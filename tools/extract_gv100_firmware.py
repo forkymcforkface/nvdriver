@@ -97,7 +97,19 @@ LEGACY_FAMILY_BUNDLES = {
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768),
     "gp104-devinit": (0x11432e0,),  # PMU+370 (_nv052066rm) on Tesla P4.
+    # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
+    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
+
+# Direct descriptors used by the GP104 protected-region image writer.
+GP104_WPR_DESCRIPTORS = (
+    0x11484f8,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x1148cc0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149e60,  # GPCCS
+    0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # Both NVDEC images and shared signature
+    0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
+    0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+)
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,6 +347,8 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        if family_name == "gp104-runtime":
+            fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

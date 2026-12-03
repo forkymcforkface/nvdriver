@@ -544,6 +544,69 @@ fn read_firmware() -> Vec<u8> {
     std::fs::read(std::env::var_os("NV_RS_GV100_FIRMWARE").expect("extract the container")).unwrap()
 }
 
+#[test]
+#[ignore = "requires the GP104 runtime firmware container"]
+fn gp104_images_match_the_original_for_both_nvdec_selections() {
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp104;
+    let mut workspace = Box::new(Workspace::new());
+    // Digests of the original five-client writer at the modeled primary address.
+    for (select, digest) in [
+        (
+            0,
+            "d8ca8a15087a1d4f578e07fb50fcd43553cf9d9152df2cf09a707b28aa6bedac",
+        ),
+        (
+            1,
+            "1b45fc93d3a68d5dccd9729af0a2cef7b13d626e9a2e2bf3b880c6e72532b327",
+        ),
+    ] {
+        let inputs = Inputs {
+            region_base: 0,
+            pmu_debug_word: 0,
+            nvdec_select_word: select,
+            pmu_hwcfg: 0x400e_0100,
+            sec2_hwcfg: 0x2042_0100,
+        };
+        let mut scratch = vec![0; firmware.scratch_bytes(&pack, select).unwrap()];
+        let mut image = vec![0xa5; 0xe0000];
+        let mut composed = Composed::EMPTY;
+        let primary = 0x1_defe_0000;
+        let region_bytes = 0xe0000;
+        let end = primary + region_bytes;
+        let mut stage = |heap: &mut crate::mmu::placement::InternalHeap<4>| {
+            super::stage_gp104(
+                heap,
+                &pack,
+                &inputs,
+                &mut workspace,
+                &mut scratch,
+                &mut image,
+                &mut composed,
+            )
+        };
+        let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
+        let before = heap;
+        assert_eq!(
+            stage(&mut heap),
+            Err(Error::Placement(crate::mmu::placement::Error::NoSpace))
+        );
+        assert_eq!(heap, before);
+        heap.initialize(primary - region_bytes, end).unwrap();
+        let regions = stage(&mut heap).unwrap();
+        assert_eq!(regions.primary.address, primary);
+        assert_eq!(regions.shadow.address, primary - region_bytes);
+        assert_eq!(regions.primary.bytes, region_bytes);
+        assert_eq!(regions.shadow.bytes, region_bytes);
+        assert!(heap.free_ranges().is_empty());
+        assert_eq!(composed.count, 5);
+        let (used, tail) = image.split_at(composed.total_bytes as usize);
+        assert_eq!(sha256(used), digest);
+        assert!(tail.iter().all(|&byte| byte == 0xa5));
+    }
+}
+
 /// The image built from the real container for the traced V100: equal to the
 /// image the original instructions compose, and equal to the trace of the
 /// original driver in every offset, length and recorded payload.
