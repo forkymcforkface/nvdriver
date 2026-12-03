@@ -1579,8 +1579,8 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
-u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie);
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 bar1_base, u64 offset, u64 length,
+                                   s32 descriptor, u64 owner, u32 block, u64 *address, u64 *cookie);
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
@@ -2567,8 +2567,8 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
     return live;
 }
 
-u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie)
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 bar1_base, u64 offset, u64 length,
+                                   s32 descriptor, u64 owner, u32 block, u64 *address, u64 *cookie)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
@@ -2578,7 +2578,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
-        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        !IS_ALIGNED(bar1_base, PAGE_SIZE) || offset < bar1_base ||
+        ((offset - bar1_base) >> PAGE_SHIFT) != block)
         return status;
     target = fget(descriptor);
     if (!target)
@@ -2600,19 +2601,26 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
         goto unlock;
     if (context->userd_pgoff) {
+        struct nv_rs_file_map_record mapping;
+        bool same_page;
+
         /* The same file and live generation were validated above. The whole
          * page is shared, so the pinned owner and block must also match.
          * A cookie undergoing a zap cannot be reused. */
         if (!context->userd_map_refs || context->userd_map_refs == U32_MAX ||
             context->userd_control != source->file ||
-            context->userd_gpu_id != gpu_id || context->userd_block != block) {
+            context->userd_gpu_id != gpu_id || context->userd_block != block)
             goto unlock;
-        } else {
-            context->userd_map_refs++;
-            *address = user_addr;
-            *cookie = context->userd_pgoff;
-            status = 0;
-        }
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        same_page = nv_rs_file_map_get(context->owner, &mapping) &&
+            mapping.is_io && mapping.io_phys == io_phys && mapping.io_bytes == PAGE_SIZE;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (!same_page)
+            goto unlock;
+        context->userd_map_refs++;
+        *address = user_addr;
+        *cookie = context->userd_pgoff;
+        status = 0;
     } else if (nv_rs_rmapi_userd_last_pgoff < (MAX_LFS_FILESIZE >> PAGE_SHIFT) - 1 &&
                nv_rs_userd_block_available_locked(gpu_id, block, owner)) {
         int rc;
@@ -3453,7 +3461,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         }
         vma->vm_pgoff = context->userd_pgoff;
         mutex_unlock(&nv_rs_rmapi_userd_lock);
-        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
         vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
         return 0;

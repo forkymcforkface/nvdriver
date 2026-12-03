@@ -211,7 +211,7 @@ echo "== install =="
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   fw_dir=target/firmware/nvidia-rs/580.178.04
-  if [ ! -f "$fw_dir/gv100.fw" ] || [ ! -f "$fw_dir/gp104-devinit.fw" ]; then
+  if [ ! -f "$fw_dir/gv100.fw" ] || [ ! -f "$fw_dir/gp104-devinit.fw" ] || [ ! -f "$fw_dir/gp104-runtime.fw" ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \

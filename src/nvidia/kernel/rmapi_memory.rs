@@ -81,6 +81,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
         gpu_id: u32,
+        bar1_base: u64,
         offset: u64,
         length: u64,
         descriptor: i32,
@@ -280,13 +281,15 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let (bar1_base, offset) = super::pascal_userd_mapping(gpu, address, length, block)
+            .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
         // The RM node mutex protects the engine and caller's owner token.
         match unsafe {
             nv_rs_rmapi_os_map_pascal_userd(
                 gpu,
+                bar1_base,
                 offset,
                 length,
                 descriptor,

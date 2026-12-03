@@ -63,7 +63,7 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
-    unavailable_userd_block: Option<u32>,
+    mapped_userd_blocks: BTreeMap<u32, u64>,
     instances: u64,
 }
 
@@ -92,7 +92,7 @@ impl Default for RecordingEngine {
             dummy: None,
             pascal_pool: None,
             ce2_runlist: None,
-            unavailable_userd_block: None,
+            mapped_userd_blocks: BTreeMap::new(),
             instances: 0,
         }
     }
@@ -234,8 +234,10 @@ impl Engine for RecordingEngine {
         *word = *word & !clear | set;
         self.result("modify")
     }
-    fn userd_block_available(&self, _: u32, block: u32, _: u64) -> bool {
-        self.unavailable_userd_block != Some(block)
+    fn userd_block_available(&self, _: u32, block: u32, owner: u64) -> bool {
+        self.mapped_userd_blocks
+            .get(&block)
+            .is_none_or(|file| *file == owner)
     }
 
     fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -1326,6 +1328,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 admin: false,
                 architecture: None,
                 owner: 1,
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -2065,6 +2068,7 @@ fn work_submit_token_writes_the_notifier() {
                 admin: false,
                 architecture: None,
                 owner: 1,
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -4312,6 +4316,8 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
     for boot0 in [0x1300_00a1, 0x1340_00a1] {
         let mut world = World::bare();
+        world.who.pid = 42;
+        world.client = world.root(world.who.owner);
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
         world.node.gpus.set_facts(GPU, facts).unwrap();
@@ -4340,7 +4346,7 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
             word(&reply, 40)
         };
 
-        world.engine.unavailable_userd_block = Some(0);
+        world.engine.mapped_userd_blocks.insert(0, who.owner + 1);
         assert_eq!(allocate(&mut world), 0);
         assert_eq!(map_userd(&mut world, &map), status::NOT_SUPPORTED.0);
         assert!(world.os.userd_calls.is_empty());
@@ -4392,8 +4398,11 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
                     0
                 );
             }
+            let channel = world.node.classes.channels.channel(client, handle).unwrap();
+            assert_eq!(channel.id, channel::CHID_BLOCK + slot);
             put(&mut map, 8, handle);
             assert_eq!(map_userd(&mut world, &map), 0);
+            world.engine.mapped_userd_blocks.insert(1, who.owner);
         }
         let release_start = world.os.userd_calls.len();
         // One explicit unmap, including the slot's nonzero page displacement.
@@ -5373,6 +5382,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 admin: false,
                 architecture: Some([0x150, 0xb, 0]),
                 owner: 1,
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },

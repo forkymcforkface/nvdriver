@@ -5253,6 +5253,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 admin: scope.caller.admin,
                 architecture,
                 owner,
+                file_owner_of: scope.owner_of,
                 params,
                 internal: scope.internal,
             },

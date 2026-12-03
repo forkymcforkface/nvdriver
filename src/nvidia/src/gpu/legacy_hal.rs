@@ -752,6 +752,7 @@ pub mod mmu_v1 {
 /// - `_nv040684rm`: `gmmuDisableFaultIntr_GP10X` (`0x180 = 0x200`, queue 1 only)
 pub mod mmu_v2_pascal {
     use super::MmioOp;
+    use crate::mmu;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
@@ -847,22 +848,15 @@ pub mod mmu_v2_pascal {
                 return None;
             }
             let page = u64::from(index);
-            let word = encode_pte(PteParams {
-                valid: true,
-                aperture: Aperture::VideoMemory,
-                volatile: false,
-                encrypted: false,
-                privilege: false,
-                read_only: false,
-                atomic_disable: true,
-                phys_addr: self.data + page * Self::PAGE,
-                peer_id: 0,
-                comptagline: 0,
-                kind: 0,
-            });
-            // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
-            // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+            let pte = mmu::Pte {
+                address: self.data + page * Self::PAGE,
+                aperture: mmu::Aperture::Video,
+                protection: mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let word = mmu::encode_pte(mmu::Architecture::Pascal, pte, Self::PAGE).ok()?;
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -2186,7 +2180,7 @@ mod tests {
         for index in 0..512 {
             let (offset, pte) = span.pte(index).unwrap();
             assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
-            assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(pte & 0xff, 1); // Valid, cached VRAM with atomics enabled.
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
@@ -2204,8 +2198,8 @@ mod tests {
                 (0x3018, 0x3fcdfe02),
             ],
         );
-        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0081)));
-        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff81)));
+        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0001)));
+        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff01)));
         let limit = 1u64 << 37;
         assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
         assert!(Span::new(table, limit, Span::PAGE).is_none());

@@ -2273,9 +2273,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
 
-    // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
-    // sleepable context before locking BAR0 register I/O.
-    let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    let p4 =
+        profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && lease.device()? == 0x1bb3;
+    let p4_runtime = p4 && runtime && !cfg!(nv_rs_edu_guest);
+    // Request firmware while the caller can sleep, before locking BAR0.
+    let legacy_fw = if p4_runtime {
+        unsafe { LoadedPack::request_gp104_runtime(pci) }
+    } else {
+        unsafe { LoadedPack::request_legacy(pci, profile.id) }
+    };
     match &legacy_fw {
         Ok(loaded) => {
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
@@ -2286,15 +2292,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    let runtime_pack = if p4_runtime {
+        Some(legacy_fw.as_ref().map_err(|error| error.errno())?)
+    } else {
+        None
+    };
     let mut guard = unsafe { lease.lock_register_io() }?;
-
-    let p4 =
-        profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && lease.device()? == 0x1bb3;
     #[cfg(not(nv_rs_edu_guest))]
     let p4_framebuffer = if p4 {
         use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
         let (posted, ram_type) =
-            crate::devinit_bringup::gp104_posted_registers(lease, guard, runtime)?;
+            crate::devinit_bringup::gp104_posted_registers(lease, guard, runtime_pack)?;
         guard = posted;
         if let Some(ram_type) = ram_type {
             // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.

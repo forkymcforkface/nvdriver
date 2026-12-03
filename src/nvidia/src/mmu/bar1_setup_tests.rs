@@ -261,18 +261,16 @@ fn replay_row(name: &str, script: &str, statuses: &str, events: &str, plan: &Pla
             _ => {}
         }
     }
-    let inputs = |_: bool| Inputs {
-        aperture: aperture_bytes(pci, registry),
+    let aperture = aperture_bytes(pci, registry);
+    let mut space = Space::new(Inputs {
+        aperture,
         instance_block: plan.bar1_instance_block(),
         mailbox: mailbox_reserved(bif.0, bif.1, bif.2),
-    };
-    let mut space = Space::new(inputs(false));
+        invalidate_membar: InvalidateMembar::Gv100,
+    });
     // Not implemented either: a GPU marked lost or in reset.
     let lost = steps.iter().any(|step| step.starts_with("E:9"));
-    if lost || !inputs(false).aperture.is_multiple_of(1 << 29) {
-        // Not implemented: an aperture that ends inside a 512 MiB entry (the
-        // original makes a lowest directory for the part). Refused before
-        // any access.
+    if lost || !aperture.is_multiple_of(1 << 21) {
         if !lost {
             let mut none = Replay::new(name, "", plan);
             assert_eq!(space.init(&mut none, plan), Err(NvStatus::NOT_SUPPORTED));
@@ -700,6 +698,7 @@ fn traced_setup_is_reproduced() {
         aperture: aperture_bytes(32 << 30, None),
         instance_block: plan.bar1_instance_block(),
         mailbox: mailbox_reserved(false, false, 0),
+        invalidate_membar: InvalidateMembar::Gv100,
     });
     assert_eq!(plan.bar1_instance_block(), 0x7_fffa_0000);
     space.instance_block_zero(&mut io, &plan).unwrap();
@@ -764,6 +763,14 @@ fn traced_setup_is_reproduced() {
 
 #[test]
 fn inputs_and_refusals() {
+    for (membar, command, flushes) in [
+        (InvalidateMembar::Gp100, 0x8000_0085, 3),
+        (InvalidateMembar::Gp104, 0x8000_0085, 1),
+        (InvalidateMembar::Gv100, 0x8000_00c5, 2),
+    ] {
+        assert_eq!(membar.command(INVALIDATE_RESERVE), command);
+        assert_eq!(membar.flushes(), flushes);
+    }
     assert_eq!(aperture_bytes(32 << 30, None), 32 << 30);
     assert_eq!(aperture_bytes(32 << 30, Some(0)), 32 << 30);
     assert_eq!(aperture_bytes(32 << 30, Some(0x100)), 256 << 20);
@@ -778,6 +785,7 @@ fn inputs_and_refusals() {
         aperture: 1 << 39,
         instance_block: plan.bar1_instance_block(),
         mailbox: true,
+        invalidate_membar: InvalidateMembar::Gv100,
     };
     let (_, heap) = heap_at_post_load();
     let mut io = Recorder {
@@ -842,11 +850,13 @@ fn the_space_fits_kernel_storage() {
         aperture: 32 << 30,
         instance_block: plan.bar1_instance_block(),
         mailbox: true,
+        invalidate_membar: InvalidateMembar::Gv100,
     };
     let mut space = Space::new(Inputs {
         aperture: 0,
         instance_block: 0,
         mailbox: false,
+        invalidate_membar: InvalidateMembar::Gv100,
     });
     space.set_inputs(inputs).unwrap();
     assert_eq!(format!("{space:?}"), format!("{:?}", Space::new(inputs)));

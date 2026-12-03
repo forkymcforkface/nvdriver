@@ -2838,17 +2838,10 @@ impl LiveEngine {
             // for this page directory, followed by one framebuffer flush.
             return self
                 .invalidate_pascal_pdb(
-                    mmu_v2_pascal::TlbInvalidateParams {
-                        pdb_phys,
-                        pdb_is_sysmem,
-                        all_va: true,
-                        all_pdb: false,
-                        replay_mode: 0,
-                        sys_membar: false,
-                        ack_type: 1,
-                        cache_level: 0,
-                    },
+                    pdb_phys,
+                    pdb_is_sysmem,
                     false,
+                    nv_rs_core::mmu::bar1_setup::InvalidateMembar::Gp104,
                 )
                 .is_ok();
         }
@@ -3128,27 +3121,33 @@ impl LiveEngine {
     /// Publish this BAR's new, VRAM-backed root to the HUB TLB before CPU access.
     #[inline(never)]
     fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
-        self.invalidate_pascal_pdb(
-            mmu_v2_pascal::TlbInvalidateParams {
-                pdb_phys: table,
-                pdb_is_sysmem: false,
-                all_va: true,
-                all_pdb: false,
-                replay_mode: 0,
-                sys_membar: true,
-                ack_type: 1,
-                cache_level: 0,
-            },
-            true,
-        )
+        use nv_rs_core::mmu::bar1_setup::InvalidateMembar;
+        let membar = match self.arch_mode {
+            EngineArchMode::Pascal(ChipId::Gp100) => InvalidateMembar::Gp100,
+            EngineArchMode::Pascal(ChipId::Gp104) => InvalidateMembar::Gp104,
+            _ => return Err(-95),
+        };
+        self.invalidate_pascal_pdb(table, false, true, membar)
     }
 
     #[inline(never)]
     fn invalidate_pascal_pdb(
         &self,
-        params: mmu_v2_pascal::TlbInvalidateParams,
+        pdb_phys: u64,
+        pdb_is_sysmem: bool,
         hub_only: bool,
+        membar: nv_rs_core::mmu::bar1_setup::InvalidateMembar,
     ) -> Result<(), i32> {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys,
+            pdb_is_sysmem,
+            all_va: true,
+            all_pdb: false,
+            replay_mode: 0,
+            sys_membar: false,
+            ack_type: 0,
+            cache_level: 0,
+        };
         self.wait_pascal_mmu(0x00ff_0000)?;
         for op in mmu_v2_pascal::encode_tlb_invalidate_mmio(params) {
             let (reg, mut val) = match op {
@@ -3159,12 +3158,15 @@ impl LiveEngine {
                 }
                 _ => return Err(-22),
             };
-            if hub_only && reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
-                val |= 1 << 2;
+            if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
+                val = membar.command(val | (u32::from(hub_only) << 2));
             }
             self.write_pascal_register(u64::from(reg), val)?;
         }
-        self.flush_pascal_framebuffer()
+        for _ in 0..membar.flushes() {
+            self.flush_pascal_framebuffer()?;
+        }
+        Ok(())
     }
 
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
@@ -3354,19 +3356,27 @@ impl LiveEngine {
             .then_some(binding)
     }
 
-    pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
+    pub(crate) fn pascal_userd_mapping(
+        &self,
+        address: u64,
+        length: u64,
+        block: u32,
+    ) -> Option<(u64, u64)> {
         use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
 
         let binding = self.live_pascal_userd()?;
+        // KernelFifo+0x208 stores the BAR1 VA in 4 KiB units below the enable bit.
+        let bar1_base = u64::from(binding.programmed_userd & 0x0fff_ffff) << 12;
         let delta = address.checked_sub(binding.data)?;
         let slot_bytes = nv_rs_core::fifo::USERD_BYTES as u64;
-        let pool_bytes = u64::from(self.num_channels) * slot_bytes;
-        (length != 0
+        let pool_bytes = binding.bytes.min(u64::from(self.num_channels) * slot_bytes);
+        (binding.programmed_userd & (1 << 28) != 0
+            && length != 0
             && delta < pool_bytes
             && delta / Span::PAGE == u64::from(block)
             && length <= slot_bytes - delta % slot_bytes
             && length <= pool_bytes - delta)
-            .then_some(Span::VA + delta)
+            .then(|| (bar1_base, bar1_base + delta))
     }
 
     #[inline(never)]

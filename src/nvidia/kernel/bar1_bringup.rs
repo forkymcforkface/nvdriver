@@ -434,6 +434,7 @@ pub(crate) fn run(
         aperture: bar1_setup::aperture_bytes(aperture, None),
         instance_block: computed.bar1_instance_block(),
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
+        invalidate_membar: bar1_setup::InvalidateMembar::Gv100,
     });
     if inputs.is_err() {
         note(NOTE_STAGE, STAGE_INPUTS | 1);
@@ -725,6 +726,7 @@ pub(crate) fn run_runtime_hold(
         aperture: bar1_setup::aperture_bytes(aperture, None),
         instance_block: computed.bar1_instance_block(),
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
+        invalidate_membar: bar1_setup::InvalidateMembar::Gv100,
     });
     if inputs.is_err() {
         return;

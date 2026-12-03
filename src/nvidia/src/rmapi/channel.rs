@@ -1128,9 +1128,10 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Architecture, implementation and revision of the owning GPU, from BOOT0.
     pub architecture: Option<[u32; 3]>,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
+    /// ChID isolation ID of the RM client.
     pub owner: u64,
+    /// Registered control file owning a client and its revocable BAR1 mappings.
+    pub file_owner_of: &'a dyn Fn(u32) -> Option<u64>,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1250,21 +1251,28 @@ impl<A: RmAlloc> Table<A> {
     /// the same isolation id. `owner_of` gives the isolation id of a client.
     fn allocate_channel_id(
         &self,
-        gpu: u32,
-        owner: u64,
+        request: &ChannelRequest,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
     ) -> Option<u32> {
+        let gpu = request.gpu;
+        let file_owner = (request.file_owner_of)(request.client);
+        let internal_pascal =
+            request.class == CLASS_CHANNEL_PASCAL && word(request.params, 0x20) == 0;
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, owner)
+            let foreign = !engine.userd_block_available(gpu, block, file_owner.unwrap_or(0))
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && owner_of(channel.client) != Some(owner)
+                        && (owner_of(channel.client) != Some(request.owner)
+                            || (internal_pascal
+                                && channel.pascal_bar1_userd
+                                && (file_owner.is_none()
+                                    || (request.file_owner_of)(channel.client) != file_owner)))
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -1777,9 +1785,7 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) =
-            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
-        else {
+        let Some(id) = self.allocate_channel_id(request, &kernel, owner_of, engine) else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };

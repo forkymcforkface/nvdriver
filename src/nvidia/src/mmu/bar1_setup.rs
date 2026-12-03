@@ -24,7 +24,9 @@
 //!   vmmCreateVaspace _nv060601rm (class 0x90f1, flags 0x04080081) pins the
 //!   root and makes the whole range sparse: three levels, each a 4 KiB page
 //!   of `mmu::placement::PAGE_LEVEL_REQUEST` (tag 0xb0) mapped through BAR2
-//!   and zeroed, and one sparse entry per 512 MiB [E][T]. The address heap
+//!   and zeroed, and one sparse entry per 512 MiB [E][T]. A final partial
+//!   directory, such as the P4's 256 MiB BAR1, has one sparse entry per
+//!   2 MiB in a fourth page [E]. The address heap
 //!   covers [0, length - 0x1001]. Unless KernelBif+350 is 1 or both +331 and
 //!   +332 are set, KernelBus+1f0 _nv039280rm reserves [0, 0x80000) for the
 //!   peer mailbox (`mailbox_reserved`); the reservation invalidates the
@@ -41,8 +43,9 @@
 //!   mapping covers whole 64 KiB groups: a 4 KiB object gets sixteen entries,
 //!   which repeat its pages in order [E]. The range is first made sparse again in the tables that exist and
 //!   the space invalidated (0x80000005); then the missing levels are made,
-//!   the entries written, the space invalidated with 0x800000c5 and the bus
-//!   flushed twice [E][T]. A lowest directory is a 4 KiB page; a table of
+//!   the entries written, the space invalidated and the bus flushed. GP104
+//!   issues 0x80000085 and flushes once [E]. GV100 issues 0x800000c5 and
+//!   flushes twice [E][T]. A lowest directory is a 4 KiB page; a table of
 //!   64 KiB pages is a 0x100-byte piece of a page the walker callback
 //!   _nv013506rm splits in sixteen (from offset 0xf00 down; every request
 //!   first asks for a new page and returns it when a piece is free) [E]; a
@@ -69,8 +72,7 @@
 //! `(page >> 12) << 8 | 1`, with bit 6 for a read-only mapping; a sparse
 //! entry is 8.
 //!
-//! Refused here: an aperture above 256 GiB or not a multiple of 512 MiB
-//! (the original then makes a lowest directory for the last part [E]), a GPU
+//! Refused here: an aperture above 256 GiB or not a multiple of 2 MiB, a GPU
 //! marked lost or in reset (GPU+917, +918, +926: the original then skips the
 //! bind wait [A] and its flushes and invalidates change too [E]), more than `DIRECTORIES` lowest directories, `TABLES` slots with
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
@@ -97,8 +99,8 @@ const FLUSH: u32 = 0x7_0000;
 pub const BIND_LINE: u32 = 0x1b8a;
 /// The invalidate after a range was reserved: trigger, all VA, hub only.
 pub const INVALIDATE_RESERVE: u32 = 0x8000_0005;
-/// The invalidate after entries changed (transcript line 167132).
-pub const INVALIDATE_ENTRIES: u32 = 0x8000_00c5;
+/// The GV100 invalidate after entries changed (transcript line 167132).
+pub const INVALIDATE_ENTRIES: u32 = InvalidateMembar::Gv100.command(INVALIDATE_RESERVE);
 /// The peer mailbox reservation of _nv039280rm.
 pub const MAILBOX_BYTES: u64 = 0x8_0000;
 /// The reservation ends below this address whatever the aperture.
@@ -174,6 +176,34 @@ pub const fn bind_word(instance_block: u64) -> u32 {
     ((instance_block >> 12) as u32 & 0x0fff_ffff) | 0x8000_0000
 }
 
+/// KernelGmmu+0x178 selects the invalidate command and the number of
+/// framebuffer flushes performed after its acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InvalidateMembar {
+    Gv100 = 0,
+    Gp100,
+    /// Also selected by GP106.
+    Gp104,
+}
+
+impl InvalidateMembar {
+    pub const fn command(self, command: u32) -> u32 {
+        match self {
+            Self::Gp100 | Self::Gp104 => (command & !0x1c0) | 0x80,
+            Self::Gv100 => (command & !0x180) | 0xc0,
+        }
+    }
+
+    pub const fn flushes(self) -> u8 {
+        match self {
+            Self::Gp100 => 3,
+            Self::Gp104 => 1,
+            Self::Gv100 => 2,
+        }
+    }
+}
+
 /// What the bring-up takes from other objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inputs {
@@ -183,6 +213,7 @@ pub struct Inputs {
     pub instance_block: u64,
     /// `mailbox_reserved`.
     pub mailbox: bool,
+    pub invalidate_membar: InvalidateMembar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,7 +421,7 @@ fn unmap_kept<I: Io>(io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
 /// polled until bits 1:0 are clear. After an expired timeout check with the
 /// bits still set the original reads the register twice more for its two
 /// diagnostics and goes on; its callers here ignore the status [E].
-fn bus_flush<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+fn bus_flush<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
     io.timeout_start(bar2_setup::Wait::Flush);
     io.write32(FLUSH, 1)?;
     let mut last = NvStatus::OK;
@@ -398,11 +429,11 @@ fn bus_flush<I: Io>(io: &mut I) -> Result<(), NvStatus> {
         if last == bar2_setup::TIMEOUT {
             io.read32(FLUSH)?;
             io.read32(FLUSH)?;
-            break;
+            return Ok(bar2_setup::TIMEOUT);
         }
         last = io.timeout_check(bar2_setup::Wait::Flush);
     }
-    Ok(())
+    Ok(NvStatus::OK)
 }
 
 /// The entry of a new BAR2 mapping of one page, the flushes and the
@@ -531,7 +562,7 @@ impl Space {
     fn check_inputs(&self) -> Result<(), NvStatus> {
         let inputs = self.inputs;
         let reserved = if inputs.mailbox { MAILBOX_BYTES } else { 0 };
-        if inputs.aperture & (DIRECTORY - 1) != 0
+        if inputs.aperture & (SLOT - 1) != 0
             || inputs.instance_block & (PAGE - 1) != 0
             || inputs.aperture > APERTURE_LIMIT
             || inputs.aperture < reserved + GROUP + PAGE
@@ -623,31 +654,76 @@ impl Space {
         ignore_waits(bar2_setup::invalidate_space(io, root, command))
     }
 
-    /// The end of every change of entries: flush read, invalidate, two bus
-    /// flushes.
+    /// An invalidate timeout ends the operation inside _nv040843rm. Its
+    /// caller continues the mapping. Register transport errors propagate.
     fn commit<I: Io>(&self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
         flush_read(io, plan)?;
-        self.invalidate(io, INVALIDATE_ENTRIES)?;
-        bus_flush(io)?;
-        bus_flush(io)
+        let root = self.root().ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let membar = self.inputs.invalidate_membar;
+        let command = membar.command(INVALIDATE_RESERVE);
+        match bar2_setup::invalidate_space(io, root, command) {
+            Ok(()) => {}
+            Err(bar2_setup::Error::Wait(..)) => return Ok(()),
+            Err(error) => return Err(status(error)),
+        }
+        for _ in 0..membar.flushes() {
+            if bus_flush(io)? != NvStatus::OK {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The allocation of a level failed while the bring-up built the
     /// directory chain: the entry above is written sparse, the request is
     /// made once more, the entry is cleared and what exists is released.
-    fn unwind_create<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
+    fn unwind_create<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        full_entries: u16,
+        partial_slots: usize,
+    ) -> Result<(), NvStatus> {
         let made = usize::from(self.upper_count);
         let parent = self.upper_level(made - 1)?;
-        Self::copy_run(io, plan, parent.bar2, &SPARSE.to_le_bytes(), 1)?;
-        if let Ok(address) = io.allocate_level(LevelRequest::Page)? {
-            // Not executed by the oracle: the second request succeeding. The
-            // page is returned and the failure stands.
+        let full_bytes = u32::from(full_entries) * 8;
+        let entry = parent.bar2 + full_bytes;
+        Self::copy_run(io, plan, entry, &SPARSE.to_le_bytes(), 1)?;
+        Self::fill_run(io, plan, parent.bar2, full_bytes)?;
+        if partial_slots != 0 {
+            if let Ok(at) = self.attach_directory(io, plan, full_entries)? {
+                // The destroy pass tried to unsparsify the unused end of
+                // the partial directory. Even if that allocation succeeds,
+                // creation still returns the first error.
+                let level = self.directory_level(at)?;
+                Self::copy_run(
+                    io,
+                    plan,
+                    level.bar2 + (partial_slots * 16) as u32,
+                    &wide(SPARSE),
+                    SLOTS - partial_slots,
+                )?;
+                for index in 0..made {
+                    let upper = self.upper_level(index)?;
+                    io.release_level(upper.address)?;
+                    io.bar2_drop(upper.bar2, PAGE as u32)?;
+                }
+                io.release_level(level.address)?;
+                io.bar2_drop(level.bar2, PAGE as u32)?;
+                self.directories[at].present = false;
+                self.upper_count = 0;
+                return Ok(());
+            }
+        } else if let Ok(address) = io.allocate_level(LevelRequest::Page)? {
+            // The original oracle for an earlier-level failure fails both
+            // requests. If only the first fails, return the extra page.
             io.release_level(address)?;
         }
+        Self::fill_run(io, plan, entry, 8)?;
         for index in (0..made).rev() {
-            let level = self.upper_level(index)?;
-            Self::fill_run(io, plan, level.bar2, 8)?;
             if index + 1 < made {
+                let level = self.upper_level(index)?;
+                Self::fill_run(io, plan, level.bar2, 8)?;
                 let child = self.upper_level(index + 1)?;
                 io.release_level(child.address)?;
                 io.bar2_drop(child.bar2, PAGE as u32)?;
@@ -685,7 +761,7 @@ impl Space {
             let level = match Self::level(io, plan)? {
                 Ok(level) => level,
                 Err(status) => {
-                    self.unwind_create(io, plan)?;
+                    self.unwind_create(io, plan, 0, 0)?;
                     return Ok(status);
                 }
             };
@@ -701,8 +777,29 @@ impl Space {
             )?;
         }
         let lowest = self.upper_level(2)?;
-        let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;
-        Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), entries)?;
+        let full_entries = (self.inputs.aperture / DIRECTORY) as u16;
+        Self::copy_run(
+            io,
+            plan,
+            lowest.bar2,
+            &SPARSE.to_le_bytes(),
+            usize::from(full_entries),
+        )?;
+        let slots = ((self.inputs.aperture % DIRECTORY) / SLOT) as usize;
+        if slots != 0 {
+            let at = match self.attach_directory(io, plan, full_entries)? {
+                Ok(at) => at,
+                Err(status) => {
+                    self.unwind_create(io, plan, full_entries, slots)?;
+                    return Ok(status);
+                }
+            };
+            let level = self.directory_level(at)?;
+            Self::copy_run(io, plan, level.bar2, &wide(SPARSE), slots)?;
+            for slot in 0..slots {
+                self.set_slot(at, slot, true, false, false);
+            }
+        }
         self.created = true;
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);
@@ -1156,14 +1253,12 @@ impl Space {
         Ok(())
     }
 
-    /// A new lowest directory for `span`: what the range does not cover
-    /// stays sparse (the slots below it, the groups around it in a slot it
-    /// covers in part, the slots above it).
-    fn new_directory<I: Io>(
+    /// Allocate and link a lowest directory below the third level.
+    fn attach_directory<I: Io>(
         &mut self,
         io: &mut I,
         plan: &Plan,
-        span: Span,
+        index: u16,
     ) -> Result<Result<usize, NvStatus>, NvStatus> {
         let lowest = self.upper_level(2)?;
         let level = match Self::level(io, plan)? {
@@ -1173,7 +1268,7 @@ impl Space {
         Self::copy_run(
             io,
             plan,
-            lowest.bar2 + u32::from(span.directory) * 8,
+            lowest.bar2 + u32::from(index) * 8,
             &bar2_setup::directory_pointer(level.address).to_le_bytes(),
             1,
         )?;
@@ -1185,7 +1280,7 @@ impl Space {
         {
             let directory = &mut self.directories[at];
             directory.present = true;
-            directory.index = span.directory;
+            directory.index = index;
             directory.level = level;
             for word in 0..4 {
                 directory.sparse[word] = 0;
@@ -1193,6 +1288,23 @@ impl Space {
                 directory.tabled[word] = 0;
             }
         }
+        Ok(Ok(at))
+    }
+
+    /// A new lowest directory for `span`: what the range does not cover
+    /// stays sparse (the slots below it, the groups around it in a slot it
+    /// covers in part, the slots above it).
+    fn new_directory<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        span: Span,
+    ) -> Result<Result<usize, NvStatus>, NvStatus> {
+        let at = match self.attach_directory(io, plan, span.directory)? {
+            Ok(at) => at,
+            Err(status) => return Ok(Err(status)),
+        };
+        let level = self.directory_level(at)?;
         Self::copy_run(io, plan, level.bar2, &wide(SPARSE), span.first_slot)?;
         for slot in 0..SLOTS {
             if slot < span.first_slot || slot > span.last_slot {
@@ -1558,7 +1670,7 @@ impl Space {
     }
 
     /// kbusDestroyBar1 _nv039357rm: the mailbox reservation is given back
-    /// (an invalidate and two bus flushes), then every level is zeroed and
+    /// (an invalidate and the chip-specific flushes), then every level is zeroed and
     /// released from the lowest up. The instance block and its mapping
     /// stay, and so does register 0x1704: `unbind` follows in the unload.
     /// Mappings that still exist are removed first, lowest address first,

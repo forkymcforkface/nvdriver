@@ -12,6 +12,7 @@ const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
 const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
 const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
 
+const GP104_RUNTIME: &[u8] = b"nvidia-rs/580.178.04/gp104-runtime.fw\0";
 const GP104_DEVINIT: &[u8] = b"nvidia-rs/580.178.04/gp104-devinit.fw\0";
 
 unsafe extern "C" {
@@ -30,6 +31,15 @@ pub enum Error {
     /// The Linux firmware loader's errno; -2 when the file is not installed.
     Request(i32),
     Format(firmware_pack::Error),
+}
+
+impl Error {
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Request(status) => status,
+            Self::Format(_) => -22,
+        }
+    }
 }
 
 pub struct LoadedPack {
@@ -89,6 +99,13 @@ impl LoadedPack {
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
         unsafe { Self::request_named(pci, path) }
+    }
+
+    /// Load the Tesla P4 runtime pack, including its PMU Devinit loader.
+    /// # Safety
+    /// Same requirements as [`Self::request_gv100`].
+    pub unsafe fn request_gp104_runtime(pci: *mut c_void) -> Result<Self, Error> {
+        unsafe { Self::request_named(pci, GP104_RUNTIME) }
     }
 
     /// Load the two GP104 PMU boot loader records used for VBIOS Devinit.

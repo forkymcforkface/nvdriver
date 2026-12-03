@@ -777,7 +777,7 @@ fn gp104_cold_post(
 pub(crate) fn gp104_posted_registers(
     lease: &crate::gpu::GpuLease,
     mut guard: LockedGpuRegisters,
-    read_ram_type: bool,
+    runtime_pack: Option<&LoadedPack>,
 ) -> Result<(LockedGpuRegisters, Option<u32>), i32> {
     fn posted(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
         if guard.has_retained_devinit_dma() {
@@ -788,22 +788,24 @@ pub(crate) fn gp104_posted_registers(
 
     let mut captured = None;
     if !posted(&mut guard)? {
-        drop(guard);
-        let firmware =
-            unsafe { LoadedPack::request_gp104_devinit(lease.pci_token()) }.map_err(|error| {
-                match error {
-                    crate::firmware_pack::Error::Request(status) => status,
-                    crate::firmware_pack::Error::Format(_) => -22,
-                }
-            })?;
-        guard = unsafe { lease.lock_register_io() }?;
-        if !posted(&mut guard)? {
+        let devinit_pack;
+        let firmware = match runtime_pack {
+            Some(firmware) => Some(firmware),
+            None => {
+                drop(guard);
+                devinit_pack = unsafe { LoadedPack::request_gp104_devinit(lease.pci_token()) }
+                    .map_err(crate::firmware_pack::Error::errno)?;
+                guard = unsafe { lease.lock_register_io() }?;
+                (!posted(&mut guard)?).then_some(&devinit_pack)
+            }
+        };
+        if let Some(firmware) = firmware {
             let prom = capture_gp104_prom(&mut guard)?;
-            gp104_cold_post(&mut guard, &firmware, prom.as_slice())?;
+            gp104_cold_post(&mut guard, firmware, prom.as_slice())?;
             captured = Some(prom);
         }
     }
-    let ram_type = if read_ram_type {
+    let ram_type = if runtime_pack.is_some() {
         let prom = match captured {
             Some(prom) => prom,
             None => capture_gp104_prom(&mut guard)?,
