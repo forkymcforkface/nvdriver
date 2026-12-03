@@ -308,18 +308,25 @@ done:
     mutex_unlock(&owner->transition);
     return error;
 }
-int nv_rs_irq_close(struct nv_rs_irq *owner)
+int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
 {
     int error;
     if (!owner) return -EINVAL;
     error = nv_rs_irq_quiesce(owner);
     if (error) return error;
     nv_rs_irq_free_handlers(owner);
+    if (retire)
+        retire(owner);
     pci_free_irq_vectors(owner->pdev);
     nv_rs_pci_put(owner->pci);
     kfree(owner);
     module_put(THIS_MODULE);
     return 0;
+}
+
+int nv_rs_irq_close(struct nv_rs_irq *owner)
+{
+    return nv_rs_irq_close_notify(owner, NULL);
 }
 unsigned int nv_rs_irq_vectors(const struct nv_rs_irq *owner) { return owner ? owner->count : 0; }
 unsigned int nv_rs_irq_mode(const struct nv_rs_irq *owner) { return owner ? owner->mode : 0; }

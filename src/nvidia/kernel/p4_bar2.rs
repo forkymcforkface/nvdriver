@@ -421,7 +421,7 @@ impl Bound {
         heap: &mut placement::InternalHeap<8>,
         aperture: nv_rs_core::mmu::ramin::Aperture,
         limit: Option<u32>,
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, nv_rs_core::gpu::gp104_nonstall::Sources), i32> {
         let mut storage = self.ready(lease, guard)?;
         let space = unsafe { storage.as_mut() };
         if space.fifo.is_some() {
@@ -430,7 +430,7 @@ impl Bound {
         let fifo = crate::p4_fifo::Fifo::discover(lease, guard, aperture, limit)?;
         let fifo = space.fifo.insert(fifo);
         fifo.reserve(lease.pci_token(), heap)?;
-        Ok(fifo.channels)
+        Ok((fifo.channels, fifo.notifications()?))
     }
 
     pub(crate) fn adopt_heap(

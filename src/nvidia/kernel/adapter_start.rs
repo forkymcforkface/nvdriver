@@ -1925,8 +1925,20 @@ fn boot_maxwell_pascal_pre_gsp(
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && level != 0 && profile.id == ChipId::Gp104 && lease.device()? == 0x1bb3 {
-        retire_p4_framebuffer(lease)?;
-        let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+        let result = lease.p4_irq().while_open(
+            || {
+                retire_p4_framebuffer(lease)?;
+                let mut guard = unsafe { lease.lock_register_io()? };
+                unsafe { ColdRegistration::register(&mut guard)? }.into_p4_owner()
+            },
+            |raw| {
+                let pci = lease.pci_token();
+                crate::rmapi_engine::set_cold_irq_handle(pci, raw.as_ptr());
+                let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+                crate::rmapi_engine::set_cold_irq_handle(pci, core::ptr::null_mut());
+                result
+            },
+        )?;
         return result.and(retire_p4_framebuffer(lease));
     }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
@@ -2035,6 +2047,7 @@ fn prepare_p4_framebuffer(
     let (mut guard, mut memory) = crate::p4_framebuffer::Framebuffer::stage(
         layout, heap.get(), bound, pack, inputs, lease, registry(b"RmNumFifos"),
     )?;
+    memory.notifications.lockless = registry(b"RMProcessNonStallIntrInLocklessIsr") != Some(0);
     memory.bar2.adopt_heap(lease, &mut guard, heap)?;
     Ok((guard, layout.userd_aperture, memory))
 }

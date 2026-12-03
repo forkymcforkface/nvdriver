@@ -66,6 +66,68 @@ pub(crate) struct P4Bar2Owner {
     pub(crate) storage: NonNull<c_void>,
     pub(crate) close_removed: unsafe fn(NonNull<c_void>, *mut c_void) -> Result<(), i32>,
 }
+/// Retain Linux's handler and PCI reference while hardware masking is uncertain.
+/// The PCI owner outlives all open attempts and callback teardown.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4IrqOwner {
+    pub(crate) raw: NonNull<c_void>,
+    pub(crate) close: unsafe fn(NonNull<c_void>) -> Result<(), i32>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4Registration {
+    busy: core::sync::atomic::AtomicBool,
+    slot: core::cell::UnsafeCell<Option<P4IrqOwner>>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl P4Registration {
+    pub(crate) const fn new() -> Self {
+        Self {
+            busy: core::sync::atomic::AtomicBool::new(false),
+            slot: core::cell::UnsafeCell::new(None),
+        }
+    }
+
+    fn close(slot: &mut Option<P4IrqOwner>) -> Result<(), i32> {
+        if let Some(registration) = slot {
+            unsafe { (registration.close)(registration.raw)? };
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_removed(&mut self) -> Result<(), i32> {
+        Self::close(self.slot.get_mut())
+    }
+
+    pub(crate) fn while_open<T>(
+        &self,
+        register: impl FnOnce() -> Result<P4IrqOwner, i32>,
+        run: impl FnOnce(NonNull<c_void>) -> T,
+    ) -> Result<T, i32> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| -16)?;
+        let _busy = Release(&self.busy);
+        // The open lease excludes removal. Only this open holds the slot.
+        let slot = unsafe { &mut *self.slot.get() };
+        Self::close(slot)?;
+        let registration = register()?;
+        let raw = registration.raw;
+        *slot = Some(registration);
+        let result = run(raw);
+        Self::close(slot)?;
+        Ok(result)
+    }
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -85,6 +147,8 @@ pub struct KernelGpu {
     software: UnsafeCell<Option<SoftwareOwner>>,
     #[cfg(not(nv_rs_edu_guest))]
     p4_bar2: UnsafeCell<Option<P4Bar2Owner>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    p4_irq: P4Registration,
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
@@ -347,6 +411,11 @@ pub struct GpuLease {
     raw: NonNull<KernelGpu>,
 }
 impl GpuLease {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn p4_irq(&self) -> &P4Registration {
+        unsafe { &(*self.raw.as_ptr()).p4_irq }
+    }
+
     /// # Safety
     /// The caller retains this exact same-GPU operation guard and does not
     /// expose or recursively borrow the software cell. The descriptor owns its
@@ -903,6 +972,8 @@ impl KernelGpu {
                 software: UnsafeCell::new(None),
                 #[cfg(not(nv_rs_edu_guest))]
                 p4_bar2: UnsafeCell::new(None),
+                #[cfg(not(nv_rs_edu_guest))]
+                p4_irq: P4Registration::new(),
                 gp100_hbm_baseline: AtomicU32::new(0),
             })
         }
@@ -933,6 +1004,8 @@ impl KernelGpu {
                 return Err(-5);
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        self.p4_irq.close_removed()?;
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
@@ -1014,6 +1087,8 @@ impl KernelGpu {
             ptr::write(ptr::addr_of_mut!((*storage).software), self.software);
             #[cfg(not(nv_rs_edu_guest))]
             ptr::write(ptr::addr_of_mut!((*storage).p4_bar2), self.p4_bar2);
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::write(ptr::addr_of_mut!((*storage).p4_irq), self.p4_irq);
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,

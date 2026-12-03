@@ -92,6 +92,13 @@ impl Fifo {
         })
     }
 
+    pub(crate) fn notifications(&self) -> Result<nv_rs_core::gpu::gp104_nonstall::Sources, i32> {
+        let table = unsafe { self.tables.pointer.cast::<Tables>().as_ref() };
+        let cache = table.cache.published(table.cache.owner()).map_err(|_| -5)?;
+        nv_rs_core::gpu::gp104_nonstall::Sources::from_fifo(&cache)
+            .map_err(crate::adapter_start::status_errno)
+    }
+
     /// Already attached to the generation-checked BAR2 Space. On a host
     /// allocation error its partially initialized Linux owner stays reachable.
     #[inline(never)]

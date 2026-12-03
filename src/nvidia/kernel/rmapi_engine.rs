@@ -739,6 +739,27 @@ impl LiveEngine {
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(memory) = &self.p4_memory {
+            if self.active && self.irq_handle.is_null() {
+                let (raw, generation) = lookup_cold_irq_handle(self.pci);
+                if !raw.is_null() && generation != 0 {
+                    let rc = if self.bound_irq_handle == raw && self.bound_irq_gen == generation {
+                        unsafe { nv_rs_irq_arm(raw) }
+                    } else {
+                        unsafe {
+                            crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, Some(&memory.notifications))
+                        }
+                    };
+                    if rc == 0 {
+                        self.bound_irq_handle = raw;
+                        self.bound_irq_gen = generation;
+                        self.irq_handle = raw;
+                    }
+                }
+            }
+            return;
+        }
         // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
         // (ga10x_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
@@ -751,7 +772,7 @@ impl LiveEngine {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
                 && r#gen != 0
-                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
+                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, None) } == 0
             {
                 self.irq_handle = raw;
             }
@@ -3550,6 +3571,13 @@ impl LiveEngine {
             }
         }
         self.active = true;
+        if self.p4_memory.is_some() {
+            self.arm_pgraph_irq();
+            if self.irq_handle.is_null() {
+                self.deactivate();
+                return Err(-19);
+            }
+        }
         Ok(())
     }
 

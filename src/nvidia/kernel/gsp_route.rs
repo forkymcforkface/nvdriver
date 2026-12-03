@@ -2541,12 +2541,18 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         }
         let node = &*(node as *mut Node);
         let events = &node.classes.events;
+        let p4 = node.gpus.facts(gpu).is_some_and(|facts|
+            facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall {
                 continue;
             }
-            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
+            let index = e.notify_index & 0xffff;
+            let slot = crate::ga10x_events::slot_of_notifier(index).or_else(|| {
+                if p4 { nv_rs_core::gpu::gp104_nonstall::event_slot(index) } else { None }
+            });
+            let Some(slot) = slot else {
                 continue;
             };
             match node.classes.find(e.client, e.source) {

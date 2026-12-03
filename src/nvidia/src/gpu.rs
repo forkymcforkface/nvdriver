@@ -71,6 +71,7 @@ pub mod gddr5x_timings;
 pub mod gmcapi;
 pub mod gmmu_fault_buffer_size;
 pub mod gp104_framebuffer;
+pub mod gp104_nonstall;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
 pub mod gp106_early;
