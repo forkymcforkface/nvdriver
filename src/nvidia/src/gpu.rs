@@ -164,6 +164,7 @@ pub mod pmu_volt;
 pub mod pmu_wait;
 pub mod rc_recovery;
 pub mod rc_watchdog;
+pub mod registry_options;
 pub mod rom;
 pub mod rom_acpi;
 pub mod rom_acquire;

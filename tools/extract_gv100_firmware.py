@@ -96,6 +96,7 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768),
+    "gp104-devinit": (0x11432e0,),  # PMU+370 (_nv052066rm) on Tesla P4.
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -186,9 +187,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-    parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                         default="gv100",
-                        help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
+                        help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
     parser.add_argument("--out", type=Path,
                         default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
     parser.add_argument("--manifest", type=Path,
@@ -356,7 +357,7 @@ def main(argv=None) -> int:
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
     if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
+        for fam in LEGACY_FAMILY_BUNDLES:
             build_legacy_pack(fam)
     elif arguments.family in LEGACY_FAMILY_BUNDLES:
         build_legacy_pack(arguments.family)

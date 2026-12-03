@@ -2280,6 +2280,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    let p4 =
+        profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && lease.device()? == 0x1bb3;
+    #[cfg(not(nv_rs_edu_guest))]
+    if p4 {
+        guard = crate::devinit_bringup::gp104_posted_registers(lease, guard)?;
+    }
+
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
@@ -2289,11 +2296,30 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let probed_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
+    let probed_vram_bytes = if p4 {
+        Some(nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?)
+    } else {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    };
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
+    // A level-one P4 first open ends at POST and verified framebuffer geometry.
+    if p4 && !runtime && level == 1 {
+        return Ok(());
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    let fifo_userd_aperture = if p4 && runtime {
+        let id = lease.pci_identity()?;
+        let device = nv_rs_core::gpu::gv100::load::access::PciAddress {
+            domain: id.domain, bus: id.bus, slot: id.slot, function: id.function,
+        };
+        let (_, global, per_device) = crate::irq::registry_options();
+        let placement = nv_rs_core::gpu::registry_options::dword(b"RMInstLoc", global, per_device, device);
+        Some(nv_rs_core::fifo::init::userd_aperture(placement.unwrap_or(0)))
+    } else {
+        None
+    };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -2466,6 +2492,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                fifo_userd_aperture,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);

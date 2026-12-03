@@ -241,6 +241,18 @@ pub trait Backend {
             Err(result) => Ok(result),
         }
     }
+    /// Order resources before assigning VAs. The live backend uses the running kernel's
+    /// `sort` so equal alignments receive the same ordering as the stock UVM module.
+    fn sort_channel_resources(&mut self, resources: &mut [ChannelResource]) {
+        for sorted in 1..resources.len() {
+            let mut position = sorted;
+            while position > 0 && resources[position - 1].alignment < resources[position].alignment
+            {
+                resources.swap(position - 1, position);
+                position -= 1;
+            }
+        }
+    }
     /// `uvm_user_channel_map_resources` for one buffer: `GetChannelResourcePtes` and the
     /// page-table writes at `va`.
     fn map_channel_resource(
@@ -1564,10 +1576,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if count > 0 && range_invalid(base, length, PAGE_SIZE) {
             result = status::INVALID_ADDRESS;
         }
-        // get_rm_channel_resources: page-size alignment and rounding, then descending
-        // alignment. The module sorts with the kernel's sort(); the order it leaves equal
-        // alignments in is not reproduced here (insertion sort), which only decides which
-        // VA inside the caller's window a buffer receives.
+        // get_rm_channel_resources rounds to the mapping page size before sorting.
         let resources = &mut info.resources[..count];
         for resource in resources.iter_mut() {
             resource.alignment = resource.alignment.max(resource.page_size);
@@ -1575,14 +1584,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
             }
         }
-        for sorted in 1..count {
-            let mut position = sorted;
-            while position > 0 && resources[position - 1].alignment < resources[position].alignment
-            {
-                resources.swap(position - 1, position);
-                position -= 1;
-            }
-        }
+        backend.sort_channel_resources(resources);
         // uvm_register_channel_under_write.
         if result == status::OK
             && self

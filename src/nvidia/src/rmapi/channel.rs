@@ -1126,8 +1126,8 @@ pub struct ChannelRequest<'a> {
     pub gpu: u32,
     /// Caller has admin / kernel privilege (`NVOS04_FLAGS_PRIVILEGED_CHANNEL`).
     pub admin: bool,
-    /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
-    pub allow_sysmem_userd: bool,
+    /// Architecture, implementation and revision of the owning GPU, from BOOT0.
+    pub architecture: Option<[u32; 3]>,
     /// Isolation id of the caller's channel ids. The original uses (domain, process id,
     /// subprocess id) of the client; here the file the client was allocated through.
     pub owner: u64,
@@ -1838,7 +1838,7 @@ impl<A: RmAlloc> Table<A> {
                     pages,
                     kernel_mapped,
                     ..
-                } if request.allow_sysmem_userd => {
+                } if matches!(request.architecture, Some([0x150, 0xb, _])) => {
                     if !in_bounds {
                         cleanup_rm_group(self, engine);
                         return status::INVALID_ADDRESS;
@@ -1935,6 +1935,7 @@ impl<A: RmAlloc> Table<A> {
             os,
             resolver,
             &Physical {
+                gp104: matches!(request.architecture, Some([0x130, 4, _])),
                 client: request.client,
                 group: &group,
                 gpu: request.gpu,
@@ -2072,33 +2073,38 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        let shares = &self.shares;
         let group = physical.group;
-        let dummy = engine.dummy_page(gpu);
-        let space_of = |veid: u32| -> Option<PdbWords> {
-            if physical.legacy {
-                return (veid < LEGACY_SUBCONTEXTS).then_some(base);
-            }
-            if veid == physical.veid {
-                return Some(base);
-            }
-            if physical.subcontexts >> veid & 1 == 0 {
-                // The zombie-subcontext workaround: VEID 0 points at the dummy page
-                // while no context share holds it.
-                return dummy.filter(|_| veid == 0).map(image::dummy_words);
-            }
-            // Another context share of the group, in its own address space. (Not in
-            // the executed cases.)
-            let share = shares.iter().flatten().find(|share| {
-                share.client == physical.client && share.group == group.handle && share.veid == veid
-            })?;
-            let space = resolver.space(physical.client, share.space).ok()?;
-            Some(PdbWords::new(&space.directory?, space.space.fault_capable))
-        };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
+        let mut result = image::directory_stores(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        // GP104 leaves KernelFifo+0x44d clear. The base directory is published
+        // by instance_end, with no subcontext directory or valid mask.
+        if result == status::OK && !physical.gp104 {
+            engine.instance_flush(gpu, instance);
+            let shares = &self.shares;
+            let dummy = engine.dummy_page(gpu);
+            let space_of = |veid: u32| -> Option<PdbWords> {
+                if physical.legacy {
+                    return (veid < LEGACY_SUBCONTEXTS).then_some(base);
+                }
+                if veid == physical.veid {
+                    return Some(base);
+                }
+                if physical.subcontexts >> veid & 1 == 0 {
+                    // The zombie-subcontext workaround: VEID 0 points at the dummy page
+                    // while no context share holds it.
+                    return dummy.filter(|_| veid == 0).map(image::dummy_words);
+                }
+                // Another context share of the group, in its own address space. (Not in
+                // the executed cases.)
+                let share = shares.iter().flatten().find(|share| {
+                    share.client == physical.client
+                        && share.group == group.handle
+                        && share.veid == veid
+                })?;
+                let space = resolver.space(physical.client, share.space).ok()?;
+                Some(PdbWords::new(&space.directory?, space.space.fault_capable))
+            };
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
@@ -2127,7 +2133,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if physical.gp104 {
+                image::gp104_ramfc_words(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4419,6 +4429,7 @@ struct SysmemUserd {
 }
 
 struct Physical<'a> {
+    gp104: bool,
     client: u32,
     group: &'a Group,
     gpu: u32,

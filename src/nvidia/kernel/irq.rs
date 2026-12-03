@@ -163,6 +163,25 @@ impl msix::Io for MsixIo<'_> {
     }
 }
 
+/// Module parameters are read-only and their strings live until module unload.
+pub(crate) fn registry_options() -> (u32, &'static [u8], &'static [u8]) {
+    let mut global = ptr::null();
+    let mut per_device = ptr::null();
+    // Read-only module parameters remain valid for the guarded call.
+    let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
+    let global = if global.is_null() {
+        &[]
+    } else {
+        unsafe { CStr::from_ptr(global).to_bytes() }
+    };
+    let per_device = if per_device.is_null() {
+        &[]
+    } else {
+        unsafe { CStr::from_ptr(per_device).to_bytes() }
+    };
+    (parameter, global, per_device)
+}
+
 impl ColdPciPolicy {
     /// Read Linux PCI capabilities, then apply the original cold MSI-X gate.
     /// Probe facts and the load-time EnableMSI policy come from this adapter.
@@ -172,20 +191,7 @@ impl ColdPciPolicy {
     pub unsafe fn resolve(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let pci = guard.pci_token();
         let (identity, boot) = guard.probe_inputs()?;
-        let mut global = ptr::null();
-        let mut per_device = ptr::null();
-        // Read-only module parameters remain valid for the guarded call.
-        let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
-        let global = if global.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(global).to_bytes() }
-        };
-        let per_device = if per_device.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(per_device).to_bytes() }
-        };
+        let (parameter, global, per_device) = registry_options();
         let msi_config = msix::startup_msi(
             parameter,
             global,

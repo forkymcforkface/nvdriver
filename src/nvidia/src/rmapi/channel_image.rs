@@ -88,6 +88,18 @@ pub fn directory_words(
     limit: u64,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
+    let result = directory_stores(base, limit, sink);
+    if result != status::OK {
+        return result;
+    }
+    sink(Op::Flush)
+}
+
+pub(super) fn directory_stores(
+    base: PdbWords,
+    limit: u64,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
     let result = sink(Op::Write64 {
         offset: RAMIN_ADR_LIMIT_LO,
         value: limit | 0xfff,
@@ -95,14 +107,10 @@ pub fn directory_words(
     if result != status::OK {
         return result;
     }
-    let result = sink(Op::Write(&[
+    sink(Op::Write(&[
         (RAMIN_PAGE_DIR_BASE_HI, base.hi),
         (RAMIN_PAGE_DIR_BASE_LO, base.lo),
-    ]));
-    if result != status::OK {
-        return result;
-    }
-    sink(Op::Flush)
+    ]))
 }
 
 /// The directory words of the zombie-subcontext dummy page (`kfifoGetDummyPageMemDesc`):
@@ -203,6 +211,33 @@ pub fn ramfc_words(
         (0xf4, config | 0x1000),
         word(0xf4),
         word(0xac),
+    ]))
+}
+
+/// Stores issued by the GP104 HAL slots in `_nv028300rm`, after the 512-byte clear.
+/// `_nv028000rm` stores 0x100 at 0x9c and `_nv028016rm` stores the low VEID bit.
+pub(super) fn gp104_ramfc_words(
+    p: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    if !p.valid() {
+        return status::INVALID_ARGUMENT;
+    }
+    sink(Op::Write(&[
+        (0x48, p.gpfifo_va as u32),
+        (0x4c, p.gp_base_hi()),
+        (0x00, 0),
+        (0x14, 0),
+        (0x10, 0xface),
+        (0x9c, 0x100),
+        (0x84, 0x20400000),
+        (0x94, p.subdevice_word()),
+        (0x30, fifo::acquire_word(*p)),
+        (0xf8, 0x10003080),
+        (0xe8, u32::from(p.channel_id)),
+        (0xe4, if p.privileged { 0x20 } else { 0 }),
+        (0xfc, u32::from(p.veid & 1)),
+        (0xf4, if p.flag_3f9 { 0x100 } else { 0 }),
     ]))
 }
 

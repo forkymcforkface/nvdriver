@@ -1604,37 +1604,42 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
             if eng.active && !resources.is_empty() {
                 use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
-                let mut entries = [PromoteEntry {
-                    gpu_phys_addr: 0,
-                    gpu_virt_addr: 0,
-                    size: 0,
-                    phys_attr: 0,
-                    buffer_id: 0,
-                    initialize: false,
-                    nonmapped: false,
-                }; 4];
-                let count = resources.len().min(entries.len());
-                for i in 0..count {
-                    entries[i].buffer_id = resources[i].0 as u16;
-                    entries[i].gpu_virt_addr = resources[i].1;
-                    entries[i].initialize = true;
+                use nv_rs_core::rmapi::slab::VecStorage;
+
+                // _nv046776rm binds the existing descriptors at UVM's addresses.
+                // Only a successful PROMOTE_CTX publishes bIsContextBound.
+                let mut entries = kernel_alloc::RmapiVec::new();
+                for &(id, va) in resources {
+                    if !entries.try_push(PromoteEntry {
+                        gpu_phys_addr: 0,
+                        gpu_virt_addr: va,
+                        size: 0,
+                        phys_attr: 0,
+                        buffer_id: id as u16,
+                        initialize: false,
+                        nonmapped: false,
+                    }) {
+                        return (nv_rs_abi::NvStatus::INSUFFICIENT_RESOURCES, info.gpu);
+                    }
                 }
                 let st = eng.promote_ctx(
                     info.gpu,
                     info.group_id,
                     info.id,
                     info.instance,
-                    &entries[..count],
+                    entries.as_slice(),
                 );
-                return (st, info.gpu);
+                if st != nv_rs_core::rmapi::status::OK {
+                    return (st, info.gpu);
+                }
             }
         }
+        node.classes
+            .channels
+            .set_context_bound(client, handle, true);
         (nv_rs_core::rmapi::status::OK, info.gpu)
     }
 }
@@ -1986,14 +1991,15 @@ unsafe fn read_p4_ce_topology(
 }
 
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
-/// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
+/// using the usable size supplied by adapter startup, including any configured lower limit.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
-    vram_bytes: u64,
+    total_vram: u64,
     vram_probed: bool,
+    fifo_userd_aperture: Option<nv_rs_core::mmu::ramin::Aperture>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2009,15 +2015,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
-        } else {
-            16 * 1024 * 1024 * 1024
-        };
-        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
-            raw_vram,
-            crate::adapter_start::effective_vram_limit_mb(pci),
-        );
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,
@@ -2031,6 +2028,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.fifo_userd_aperture = fifo_userd_aperture;
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }

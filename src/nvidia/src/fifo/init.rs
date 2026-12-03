@@ -3,6 +3,17 @@
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
+/// KernelFifo USERD placement (_nv040244rm, _nv043742rm). RMInstLoc bits
+/// 17:16 select the override. The initial discrete-GPU aperture is framebuffer.
+pub fn userd_aperture(inst_loc: u32) -> crate::mmu::ramin::Aperture {
+    use crate::mmu::ramin::Aperture;
+    match (inst_loc >> 16) & 3 {
+        1 => Aperture::SystemCoherent,
+        2 => Aperture::SystemNoncoherent,
+        _ => Aperture::Video,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     pub channels: u32,
@@ -340,5 +351,37 @@ mod tests {
             assert_eq!(result, Err(NvStatus(0x65)));
             assert_eq!(events.borrow().len(), fail);
         }
+    }
+}
+
+#[cfg(test)]
+mod userd_tests {
+    use super::userd_aperture;
+    use crate::gpu::{gv100::load::access::PciAddress, registry_options};
+    use crate::mmu::ramin::Aperture;
+
+    #[test]
+    fn fifo_userd_uses_the_effective_gpu_instance_location() {
+        let device = PciAddress {
+            domain: 1,
+            bus: 3,
+            slot: 0,
+            function: 0,
+        };
+        for (bits, expected) in [
+            (0, Aperture::Video),
+            (1, Aperture::SystemCoherent),
+            (2, Aperture::SystemNoncoherent),
+            (3, Aperture::Video),
+        ] {
+            assert_eq!(userd_aperture(0xfffc_ffff | (bits << 16)), expected);
+        }
+        let global = b"rminstloc=0x10000";
+        let overrides = b"pci=0001:02:00.0;RMInstLoc=0;pci=0001:03:00.0;RMInstLoc=0x20000";
+        let effective = registry_options::dword(b"RMInstLoc", global, overrides, device).unwrap();
+        assert_eq!(userd_aperture(effective), Aperture::SystemNoncoherent);
+        let other = PciAddress { bus: 4, ..device };
+        let effective = registry_options::dword(b"RMInstLoc", global, overrides, other).unwrap();
+        assert_eq!(userd_aperture(effective), Aperture::SystemCoherent);
     }
 }

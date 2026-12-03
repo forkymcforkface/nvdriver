@@ -17,6 +17,12 @@ use nv_rs_core::uvm::va_space::{
 };
 
 unsafe extern "C" {
+    fn nv_rs_uvm_sort_channel_resources(
+        base: *mut c_void,
+        count: usize,
+        stride: usize,
+        alignment_offset: usize,
+    );
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -1168,6 +1174,17 @@ impl Backend for KernelUvmBackend {
             out.resource_count = 0;
         }
         Ok(status::OK)
+    }
+
+    fn sort_channel_resources(&mut self, resources: &mut [ChannelResource]) {
+        unsafe {
+            nv_rs_uvm_sort_channel_resources(
+                resources.as_mut_ptr().cast(),
+                resources.len(),
+                mem::size_of::<ChannelResource>(),
+                mem::offset_of!(ChannelResource, alignment),
+            );
+        }
     }
 
     #[inline(never)]

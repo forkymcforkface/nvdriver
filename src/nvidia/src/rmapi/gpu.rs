@@ -2473,6 +2473,8 @@ pub struct GpuFacts {
     pub ce: CeState,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
+    /// Mapping aperture owned by the initialized KernelFifo (+0x350).
+    pub fifo_userd_aperture: Option<Aperture>,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2719,6 +2721,7 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             gp104_topology: None,
+            fifo_userd_aperture: None,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -5036,16 +5039,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 else {
                     return status::INVALID_STATE;
                 };
-                if aperture != Aperture::Video
-                    || !self
-                        .gpus
-                        .facts(gpu)
-                        .is_some_and(|facts| facts.arch()[0] == 0x130)
-                {
-                    return status::NOT_SUPPORTED;
+                let facts = self.gpus.facts(gpu);
+                // _nv039990rm uses the FIFO policy when runtime setup supplied it.
+                match facts.and_then(|g| g.fifo_userd_aperture) {
+                    Some(Aperture::Video) => memory::ADDR_SPACE_FBMEM,
+                    Some(Aperture::SystemCoherent | Aperture::SystemNoncoherent) => {
+                        memory::ADDR_SPACE_SYSMEM
+                    }
+                    None if aperture == Aperture::Video
+                        && facts.is_some_and(|g| g.arch()[0] == 0x130) =>
+                    {
+                        memory::ADDR_SPACE_FBMEM
+                    }
+                    None => return status::NOT_SUPPORTED,
                 }
-                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
-                memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
@@ -5188,10 +5195,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
-        let allow_sysmem_userd = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv11b());
+        let architecture = self.gpus.facts(device.gpu_id).map(GpuFacts::arch);
         let parent_is_group = self
             .classes
             .find(object.client, object.parent)
@@ -5218,7 +5222,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 va_mode: device.va_mode,
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
-                allow_sysmem_userd,
+                architecture,
                 owner,
                 params,
                 internal: scope.internal,

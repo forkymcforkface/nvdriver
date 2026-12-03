@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -93,6 +94,23 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
+void nv_rs_uvm_sort_channel_resources(void *base, size_t count, size_t stride,
+                                      size_t alignment_offset);
+
+static int nv_rs_uvm_compare_resource_alignment(const void *a, const void *b, const void *priv)
+{
+    size_t offset = *(const size_t *)priv;
+    u64 left = *(const u64 *)((const u8 *)a + offset);
+    u64 right = *(const u64 *)((const u8 *)b + offset);
+
+    return (left < right) - (left > right);
+}
+
+void nv_rs_uvm_sort_channel_resources(void *base, size_t count, size_t stride,
+                                      size_t alignment_offset)
+{
+    sort_r(base, count, stride, nv_rs_uvm_compare_resource_alignment, NULL, &alignment_offset);
+}
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {

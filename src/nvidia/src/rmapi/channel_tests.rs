@@ -1324,7 +1324,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: false,
+                architecture: None,
                 owner: 1,
                 params: &mut params,
                 internal: &generated,
@@ -2063,7 +2063,7 @@ fn work_submit_token_writes_the_notifier() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: false,
+                architecture: None,
                 owner: 1,
                 params: &mut params,
                 internal: &generated,
@@ -4176,6 +4176,41 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
+fn gp104_channel_programs_its_instance_block() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let word = |offset| world.engine.word(channel.instance.address, offset);
+    assert_eq!(word(0x200), Some(DIRECTORY.address as u32 | 0xc30));
+    assert_eq!(word(0x204), Some((DIRECTORY.address >> 32) as u32));
+    assert_eq!(word(0x298), None);
+    assert_eq!(word(0x2a0), None);
+    assert_eq!(word(0x9c), Some(0x100));
+    assert_eq!(word(0xfc), Some(channel.veid & 1));
+    assert_eq!(word(0xf4), Some(0));
+    assert_eq!(word(0xac), Some(0));
+    assert_eq!(word(0x218), None);
+    assert_eq!(word(0x220), None);
+    assert_eq!(word(0x224), None);
+}
+
+#[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
@@ -5336,7 +5371,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: true,
+                architecture: Some([0x150, 0xb, 0]),
                 owner: 1,
                 params: &mut params,
                 internal: &generated,

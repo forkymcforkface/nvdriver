@@ -888,6 +888,24 @@ impl LiveEngine {
         val
     }
 
+    fn write_gr_context_pointer(&self, instance: Instance, va: u64) {
+        let lo = ((va as u32) & !0xfff) | 4;
+        let hi = ((va >> 32) as u32) & 0xff;
+        let write_pointer = || {
+            self.pramin_write32(instance.address + 0x210, lo);
+            self.pramin_write32(instance.address + 0x214, hi);
+        };
+        write_pointer();
+        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104)) {
+            // _nv019334rm also commits the GR slot on GP104. Its target HAL
+            // (_nv028289rm) returns without changing NV_RAMFC_TARGET.
+            write_pointer();
+        } else if va != 0 {
+            let target = self.pramin_read32(instance.address + 0xac);
+            self.pramin_write32(instance.address + 0xac, target | 0x1_0000);
+        }
+    }
+
     fn pramin_zero(&self, phys: u64, bytes: u64) {
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
@@ -2549,43 +2567,25 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self
+        let reusable = self
             .tsg_gr_ctxs
             .iter()
             .position(|s| !s.active && s.vram != 0)
-            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
-        {
-            let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
-                self.tsg_gr_ctxs.as_slice()[pos].vram
-            } else {
-                match self.alloc_vram(main_sz, 0x1000) {
-                    Some(v) => v,
-                    None => return Err(status::NO_MEMORY),
-                }
-            };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
-                ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
-                }
-                ScrubCeOutcome::RetirePending => {
-                    // Quarantine only this destination that actually received a submitted copy
-                    // whose CE retirement failed.
-                    self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
-                    return Err(NvStatus(0x65));
-                }
-            }
-            self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
-                active: true,
-                group_id,
-                vram,
-            };
-            return Ok((vram, main_sz));
-        }
-        let vram = match self.alloc_vram(main_sz, 0x1000) {
-            Some(v) => v,
-            None => return Err(status::NO_MEMORY),
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active));
+        let pos = match reusable {
+            Some(pos) => pos,
+            None => self
+                .tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: false,
+                    group_id,
+                    vram: 0,
+                })
+                .ok_or(status::NO_MEMORY)?,
+        };
+        let vram = match self.tsg_gr_ctxs.as_slice()[pos].vram {
+            0 => self.alloc_vram(main_sz, 0x1000).ok_or(status::NO_MEMORY)?,
+            cached => cached,
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
@@ -2593,13 +2593,17 @@ impl LiveEngine {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
             }
-            ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+            ScrubCeOutcome::RetirePending => {
+                // A submitted copy may still write to this destination.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = 0;
+                return Err(NvStatus(0x65));
+            }
         }
-        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+        self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
             active: true,
             group_id,
             vram,
-        });
+        };
         Ok((vram, main_sz))
     }
 
@@ -4668,16 +4672,7 @@ impl Engine for LiveEngine {
     ) -> NvStatus {
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
-                // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
-                // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
-                // and `_nv028292rm` sets RAMFC +0xac bit 16 (matching `_nv019334rm`).
-                let va = entry.gpu_virt_addr;
-                let lo = ((va as u32) & !0xfff) | 0x4;
-                let hi = ((va >> 32) as u32) & 0xff;
-                self.pramin_write32(instance.address + 0x210, lo);
-                self.pramin_write32(instance.address + 0x214, hi);
-                let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-                self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+                self.write_gr_context_pointer(instance, entry.gpu_virt_addr);
                 self.flush_bus();
             }
         }
@@ -4691,8 +4686,7 @@ impl Engine for LiveEngine {
         let _ = self.disable(gpu, channel);
         let _ = self.preempt_group(gpu, group, true, None);
         self.flush_bus();
-        self.pramin_write32(instance.address + 0x210, 0x4);
-        self.pramin_write32(instance.address + 0x214, 0);
+        self.write_gr_context_pointer(instance, 0);
         self.flush_bus();
         status::OK
     }
