@@ -339,8 +339,7 @@ fn select_profile(
     Ok(profile)
 }
 
-/// Select the same GV100 physical register path as the CPU factory before
-/// touching PMC or requesting Linux IRQ handlers.
+/// The cold IRQ path has register handlers for GV100 and GP106.
 pub(crate) fn admit_cold_irq(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     if !guard.matches_gpu(gpu) {
         return Err(-19);
@@ -349,9 +348,11 @@ pub(crate) fn admit_cold_irq(gpu: &GpuLease, guard: &mut LockedGpuRegisters) -> 
     let boot = gpu.boot()?;
     #[cfg(not(nv_rs_edu_guest))]
     let boot = read_live_boot(guard)?;
-    select_profile(gpu, guard, boot)
-        .map(|_| ())
-        .map_err(|error| error.kernel)
+    let profile = select_profile(gpu, guard, boot).map_err(|error| error.kernel)?;
+    match (profile.architecture, profile.implementation) {
+        (0x14, 0) | (0x13, 6) => Ok(()),
+        _ => Err(-95),
+    }
 }
 
 unsafe fn prepare_with_boot(

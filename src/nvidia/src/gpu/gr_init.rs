@@ -99,11 +99,16 @@ pub trait Io {
 
 /// OBJBUS+300 `_nv018541rm`. On the traced V100: lines 37599-37603.
 pub fn bus_geometry<I: Io>(io: &mut I) -> Result<Bus, I::Unavailable> {
-    io.read(0x120070)?;
-    let gpc_count = io.read(0x120078)? & 0x1f;
-    let fuse_gpc_count = io.read(0x22430)? & 0x1f;
-    let bus_664 = io.read(0x22438)? & 0x1f;
-    let tpcs_per_gpc = io.read(0x22434)? & 0x1f;
+    read_bus_geometry(|offset| io.read(offset))
+}
+
+/// Read the cached GraphicsManager bus geometry with the BAR0 service.
+pub fn read_bus_geometry<E>(mut read: impl FnMut(u32) -> Result<u32, E>) -> Result<Bus, E> {
+    read(0x120070)?;
+    let gpc_count = read(0x120078)? & 0x1f;
+    let fuse_gpc_count = read(0x22430)? & 0x1f;
+    let bus_664 = read(0x22438)? & 0x1f;
+    let tpcs_per_gpc = read(0x22434)? & 0x1f;
     Ok(Bus {
         gpc_count,
         fuse_gpc_count,

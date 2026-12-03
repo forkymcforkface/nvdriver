@@ -5,6 +5,7 @@ use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gp104FramebufferGeometry {
     pub bus_width_bits: u32,
+    pub fbio_count: u32,
     pub fbp_count: u32,
     pub fbp_mask: u32,
     pub l2_bytes: u32,
@@ -57,6 +58,7 @@ impl Gp104FramebufferGeometry {
             << 10;
         Ok(Self {
             bus_width_bits,
+            fbio_count: active,
             fbp_count,
             fbp_mask: active_partition_mask(max_fbps, disabled_fbps),
             l2_bytes: if l2_mode == 7 {

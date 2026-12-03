@@ -94,9 +94,11 @@ impl bar2_setup::Io for Script {
         Ok(())
     }
     fn write_combine_flush(&mut self) {}
-    fn timeout_start(&mut self, _: Wait) {}
-    fn timeout_check(&mut self, _: Wait) -> NvStatus {
-        NvStatus::OK
+    fn timeout_start(&mut self, _: Wait) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _: Wait) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
     }
     fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
         panic!()
@@ -489,7 +491,7 @@ impl bar2_setup::Io for Replay<'_> {
     fn write_combine_flush(&mut self) {
         self.expect("f");
     }
-    fn timeout_start(&mut self, wait: Wait) {
+    fn timeout_start(&mut self, wait: Wait) -> Result<(), NvStatus> {
         match wait {
             Wait::Flush => {
                 self.expect("tr");
@@ -498,9 +500,12 @@ impl bar2_setup::Io for Replay<'_> {
             Wait::InvalidateQueue => self.expect("ts:105"),
             Wait::Bind | Wait::InvalidateAck => unreachable!(),
         }
+        Ok(())
     }
-    fn timeout_check(&mut self, wait: Wait) -> NvStatus {
-        NvStatus(self.read(&std::format!("tc:{:x}:", wait.line())) as u32)
+    fn timeout_check(&mut self, wait: Wait) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus(
+            self.read(&std::format!("tc:{:x}:", wait.line())) as u32
+        ))
     }
     fn l2_invalidate_evict(&mut self, _: u32) -> Result<(), NvStatus> {
         panic!()

@@ -901,15 +901,16 @@ impl bar2_setup::Io for PmuIo<'_, '_> {
     }
     /// The mapping is uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
-    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) -> Result<(), NvStatus> {
         *field!(self, deadline_ns) = self.deadline(0);
+        Ok(())
     }
-    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        if Self::expired(*field!(self, deadline_ns)) == NvStatus::OK {
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> Result<NvStatus, NvStatus> {
+        Ok(if Self::expired(*field!(self, deadline_ns)) == NvStatus::OK {
             NvStatus::OK
         } else {
             bar2_setup::TIMEOUT
-        }
+        })
     }
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
         self.unavailable(SERVICE_LEVEL2_CACHE)

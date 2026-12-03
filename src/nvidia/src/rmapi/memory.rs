@@ -1736,6 +1736,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    protected: Slab<(u32, [Option<Extent>; 2]), 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -1782,6 +1783,7 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             mappings: Slab::new(),
             export_pins: Slab::new(),
+            protected: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -1980,9 +1982,100 @@ impl<A: RmAlloc> Table<A> {
             *slot = None;
         }
     }
+    /// Check all existing clients and reserve table room before hardware
+    /// activation. Call the returned closure to publish after activation succeeds.
+    pub fn prepare_framebuffer_regions(
+        &mut self,
+        gpu: u32,
+        client: Option<VideoRegion>,
+        protected: [Option<Extent>; 2],
+    ) -> Result<impl FnOnce() + '_, NvStatus> {
+        self.collect_client_extents(gpu)?;
+        for allocation in self.scratch.as_slice() {
+            if !client.is_some_and(|region| {
+                region.base <= allocation.base && allocation.last <= region.last
+            }) || protected
+                .iter()
+                .flatten()
+                .any(|hole| allocation.base <= hole.last && hole.base <= allocation.last)
+            {
+                return Err(NvStatus::STATE_IN_USE);
+            }
+        }
+        let used = protected.iter().any(Option::is_some);
+        let current = self
+            .protected
+            .iter()
+            .position(|s| s.is_some_and(|(id, _)| id == gpu));
+        let slot = match (current, used) {
+            (None, true) => Some(self.protected.alloc_slot().ok_or(status::NO_MEMORY)?),
+            _ => current,
+        };
+        Ok(move || {
+            if let Some(index) = slot {
+                self.protected[index] = used.then_some((gpu, protected));
+            }
+        })
+    }
+
+    pub fn clear_framebuffer_regions(&mut self, gpu: u32) {
+        if let Some(slot) = self
+            .protected
+            .iter_mut()
+            .find(|entry| entry.is_some_and(|(id, _)| id == gpu))
+        {
+            *slot = None;
+        }
+    }
+
+    fn protected_bytes(&self, gpu: u32, region: VideoRegion) -> u128 {
+        let Some((_, ranges)) = self.protected.iter().flatten().find(|(id, _)| *id == gpu) else {
+            return 0;
+        };
+        let mut spans = [Extent { base: 0, last: 0 }; 2];
+        let mut count = 0;
+        for range in ranges.iter().flatten() {
+            let base = range.base.max(region.base);
+            let last = range.last.min(region.last);
+            if base <= last {
+                spans[count] = Extent { base, last };
+                count += 1;
+            }
+        }
+        let spans = &mut spans[..count];
+        sort_extents_by_base(spans);
+        let count = merge_sorted_extents(spans);
+        spans[..count]
+            .iter()
+            .map(|e| u128::from(e.last - e.base) + 1)
+            .sum()
+    }
+
+    /// Capacity available to the ordinary physical allocator. Calculate the
+    /// inclusive interval in full precision before narrowing the byte count.
+    pub fn framebuffer_capacity(&self, gpu: u32, region: VideoRegion) -> u64 {
+        if region.base > region.last {
+            return 0;
+        }
+        let bytes = u128::from(region.last - region.base) + 1 - self.protected_bytes(gpu, region);
+        bytes.min(u128::from(u64::MAX)) as u64
+    }
+
+    fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        self.collect_client_extents(gpu)?;
+        if let Some((_, ranges)) = self.protected.iter().flatten().find(|(id, _)| *id == gpu) {
+            for range in ranges.iter().flatten() {
+                if !self.scratch.try_push(*range) {
+                    return Err(status::NO_MEMORY);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
-    fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
+    fn collect_client_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
         for object in self.objects.iter().flatten() {
@@ -2203,7 +2296,7 @@ impl<A: RmAlloc> Table<A> {
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
     /// IPC-aliased handles are counted once).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.collect_video_extents(gpu)?;
+        self.collect_client_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut total = 0u64;
         let mut current: Option<Extent> = None;
@@ -2298,7 +2391,7 @@ impl<A: RmAlloc> Table<A> {
         self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         let mut cursor = region.base;
-        let mut used = 0u64;
+        let mut used = 0u128;
         let mut largest_free = 0u64;
         let mut largest_free_base = region.base;
         let mut exhausted = false;
@@ -2318,7 +2411,7 @@ impl<A: RmAlloc> Table<A> {
                 cursor = ext.base;
             }
             let end = ext.last.min(region.last);
-            used = used.saturating_add(end.saturating_sub(cursor).saturating_add(1));
+            used += u128::from(end - cursor) + 1;
             if end == region.last {
                 exhausted = true;
                 break;
@@ -2332,7 +2425,15 @@ impl<A: RmAlloc> Table<A> {
                 largest_free_base = cursor;
             }
         }
-        Ok((used, largest_free, largest_free_base))
+        let protected = self.protected_bytes(
+            gpu,
+            VideoRegion {
+                base: region.base,
+                last: region.last,
+            },
+        );
+        let clients = (used - protected).min(u128::from(u64::MAX)) as u64;
+        Ok((clients, largest_free, largest_free_base))
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).

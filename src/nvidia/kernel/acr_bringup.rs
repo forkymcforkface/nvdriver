@@ -624,15 +624,16 @@ impl bar2_setup::Io for AcrIo<'_> {
     }
     /// The mapping is uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
-    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) -> Result<(), NvStatus> {
         self.deadline_ns = self.timeout(0);
+        Ok(())
     }
-    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        if Self::expired(self.deadline_ns) == NvStatus::OK {
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> Result<NvStatus, NvStatus> {
+        Ok(if Self::expired(self.deadline_ns) == NvStatus::OK {
             NvStatus::OK
         } else {
             bar2_setup::TIMEOUT
-        }
+        })
     }
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
         self.unavailable(SERVICE_LEVEL2_CACHE)
@@ -1229,6 +1230,23 @@ unsafe fn slice<'a>(storage: &'a Storage, bytes: usize) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes) }
 }
 
+/// Initialize the exclusive description allocation without a large stack temporary.
+/// # Safety
+/// `composed` is valid for an aligned write of one `wpr_blob::Composed`.
+pub(crate) unsafe fn initialize_composed(composed: *mut wpr_blob::Composed) {
+    unsafe {
+        (&raw mut (*composed).total_bytes).write(0);
+        (&raw mut (*composed).count).write(0);
+        (&raw mut (*composed).request.logical_bytes).write(0);
+        (&raw mut (*composed).request.allocation_bytes).write(0);
+        (&raw mut (*composed).request.alignment).write(0);
+        (&raw mut (*composed).request.attributes).write([0, 0]);
+        for index in 0..wpr_blob::MAX_CLIENTS {
+            (&raw mut (*composed).clients[index]).write(black_box(None));
+        }
+    }
+}
+
 /// The unload on its own frame: the image preparation the constructor makes
 /// and OBJACR Unload.
 #[inline(never)]
@@ -1643,15 +1661,7 @@ fn compose<'a>(
             .pointer
             .cast::<wpr_blob::Composed>()
             .as_ptr();
-        (&raw mut (*composed).total_bytes).write(0);
-        (&raw mut (*composed).count).write(0);
-        (&raw mut (*composed).request.logical_bytes).write(0);
-        (&raw mut (*composed).request.allocation_bytes).write(0);
-        (&raw mut (*composed).request.alignment).write(0);
-        (&raw mut (*composed).request.attributes).write([0, 0]);
-        for index in 0..wpr_blob::MAX_CLIENTS {
-            (&raw mut (*composed).clients[index]).write(black_box(None));
-        }
+        initialize_composed(composed);
         (
             &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
             slice(&buffers.composed, REGION_BYTES),

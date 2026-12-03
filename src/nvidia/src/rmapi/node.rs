@@ -1519,11 +1519,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let (base, res) =
                     if let Some(v) = self.gpus.facts_mut(dev.gpu_id).and_then(|f| f.video) {
-                        let tot = if v.base <= v.last {
-                            v.last.saturating_sub(v.base).saturating_add(1)
-                        } else {
-                            0
-                        };
+                        let tot = self.classes.memory.framebuffer_capacity(dev.gpu_id, v);
                         let region = super::memory::Extent {
                             base: v.base,
                             last: v.last,

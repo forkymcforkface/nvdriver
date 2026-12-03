@@ -511,6 +511,26 @@ pub(super) fn comptag_store_aligned(
     per_ltc_alignment: u64,
     minimum_alignment: u64,
 ) -> Result<Option<Store>, Error> {
+    comptag_store_from_hal(
+        geometry,
+        ltc_count,
+        usable,
+        per_ltc_alignment,
+        minimum_alignment,
+        || Ok(ltc_count),
+    )
+}
+
+/// _nv044284rm reads the count for the raw store size. _nv044460rm reads
+/// it again for alignment only when there is a nonempty store to place.
+pub(super) fn comptag_store_from_hal(
+    geometry: Geometry,
+    ltc_count: u32,
+    usable: u64,
+    per_ltc_alignment: u64,
+    minimum_alignment: u64,
+    alignment_ltcs: impl FnOnce() -> Result<u32, Error>,
+) -> Result<Option<Store>, Error> {
     let ltcs = ltc_count & 0x1f;
     if ltcs == 0 {
         return Err(Error::Asserted(0x3f1));
@@ -533,7 +553,10 @@ pub(super) fn comptag_store_aligned(
     if bytes == 0 {
         return Ok(None);
     }
-    let alignment = common_multiple(per_ltc_alignment * u64::from(ltcs), minimum_alignment)?;
+    let alignment = common_multiple(
+        per_ltc_alignment * u64::from(alignment_ltcs()? & 31),
+        minimum_alignment,
+    )?;
     let size = (u64::from(bytes).div_ceil(alignment) as u32).wrapping_mul(alignment as u32);
     if size == 0 {
         // Descriptor creation rejects a zero size.

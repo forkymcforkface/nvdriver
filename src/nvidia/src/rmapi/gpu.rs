@@ -6385,7 +6385,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         (
                             gpu.vram_total_bytes,
                             gpu.video
-                                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+                                .map(|v| self.classes.memory.framebuffer_capacity(entry.gpu_id, v))
+                                .or_else(|| gpu.gp104_fb_geometry.is_some().then_some(0)),
                         )
                     } else {
                         (

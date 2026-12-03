@@ -236,7 +236,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
     region: impl FnOnce(AllocationRequest) -> Result<u64, Error>,
     debug_mode: bool,
     workspace: &mut Workspace,
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
     if clients.len() > MAX_CLIENTS {
@@ -272,8 +272,10 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         .map(|end| end & !4095)
         .ok_or(Error::Entry(lsf_entry::Error::Overflow))?;
     let request = AllocationRequest::for_lsf(total_bytes, false, false, false)?;
+    let bytes = total_bytes as usize;
     let output = output
-        .get_mut(..total_bytes as usize)
+        .storage(bytes)
+        .and_then(|storage| storage.get_mut(..bytes))
         .ok_or(Error::Output)?;
     let region_base = region(request)?;
     for byte in output.iter_mut() {
@@ -628,6 +630,18 @@ impl Firmware {
     }
 }
 
+/// Writable CPU storage for a complete WPR image. The writer determines the
+/// byte count after placing the signed clients and before reserving framebuffer.
+pub trait ImageBuffer {
+    fn storage(&mut self, bytes: usize) -> Option<&mut [u8]>;
+}
+
+impl<T: AsMut<[u8]> + ?Sized> ImageBuffer for T {
+    fn storage(&mut self, bytes: usize) -> Option<&mut [u8]> {
+        self.as_mut().get_mut(..bytes)
+    }
+}
+
 /// Contiguous framebuffer allocations held until the P4 has retired both images.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Gp104Regions {
@@ -644,10 +658,9 @@ pub fn stage_gp104<const N: usize>(
     inputs: &Inputs,
     workspace: &mut Workspace,
     scratch: &mut [u8],
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<Gp104Regions, Error> {
-    let mut reserved = *heap;
     let mut regions = None;
     let mut build = Build {
         inputs,
@@ -658,16 +671,28 @@ pub fn stage_gp104<const N: usize>(
                 alignment: u64::from(request.alignment),
                 small_pages: false,
             };
-            let primary = reserved.allocate(request).map_err(Error::Placement)?;
-            let shadow = reserved.allocate(request).map_err(Error::Placement)?;
+            let primary = heap.allocate(request).map_err(Error::Placement)?;
+            let shadow = match heap.allocate(request) {
+                Ok(shadow) => shadow,
+                Err(error) => {
+                    heap.release(primary).map_err(Error::Placement)?;
+                    return Err(Error::Placement(error));
+                }
+            };
             regions = Some(Gp104Regions { primary, shadow });
             Ok(primary.address)
         },
     };
-    compose_selected(pack, &mut build, workspace, scratch, output, composed)?;
-    let regions = regions.ok_or(Error::Clients)?;
-    *heap = reserved;
-    Ok(regions)
+    if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
+        if let Some(regions) = regions {
+            // No other allocator can use the borrowed heap during composition.
+            // Reverse the grants to restore its original free ranges.
+            heap.release(regions.shadow).map_err(Error::Placement)?;
+            heap.release(regions.primary).map_err(Error::Placement)?;
+        }
+        return Err(error);
+    }
+    regions.ok_or(Error::Clients)
 }
 
 #[inline(never)]
@@ -676,7 +701,7 @@ fn compose_selected(
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     workspace: &mut Workspace,
     scratch: &mut [u8],
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let records = build.records;
@@ -798,7 +823,7 @@ fn compose_clients(
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     parts: ClientParts<'_>,
     workspace: &mut Workspace,
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let records = build.records;
@@ -855,7 +880,7 @@ fn compose_last<'a>(
     loaders: (Loader, Loader),
     first: [&mut Client<'a>; 3],
     workspace: &mut Workspace,
-    output: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let Build {

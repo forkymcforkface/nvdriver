@@ -56,7 +56,7 @@ struct nv_rs_pci {
     struct kref refs;
     bool removed;
     bool devinit_dma_retained;
-    bool devinit_dma_drained;
+    bool removed_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -166,11 +166,12 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
 #ifndef NV_RS_PCI_HOST_FIXTURE
-    /* Stop the old PMU while this binding owns the function. A deferred
-     * destructor may run after a new driver has taken over the device. */
-    if (p->devinit_dma_retained && !pci_dev_is_disconnected(p->pdev)) {
+    /* Drain retained PMU DMA or a P4 BAR2 mapping while this binding still
+     * owns the function; final reference release can run after PCI removal. */
+    if ((p->devinit_dma_retained || (p->bar2 && p->pdev->device == 0x1bb3)) &&
+        !pci_dev_is_disconnected(p->pdev)) {
         pci_clear_master(p->pdev);
-        p->devinit_dma_drained = nv_rs_pci_drain_removed_dma(p) == 0;
+        p->removed_dma_drained = nv_rs_pci_drain_removed_dma(p) == 0;
     }
 #endif
     mutex_unlock(&p->access);
@@ -400,7 +401,7 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 
     if (!nv_rs_pci_is_removed(p))
         return -EBUSY;
-    if (p->devinit_dma_drained || pci_dev_is_disconnected(pdev))
+    if (p->removed_dma_drained || pci_dev_is_disconnected(pdev))
         return 0;
     if (pci_read_config_word(pdev, PCI_COMMAND, &command) != PCIBIOS_SUCCESSFUL ||
         (command & PCI_COMMAND_MASTER))

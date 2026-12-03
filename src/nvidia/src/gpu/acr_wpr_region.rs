@@ -36,7 +36,7 @@ pub trait Services: RegisterIo {
     fn log_region(&mut self, module: u32, location: u32, region: u32) -> Result<(), NvStatus>;
 }
 
-fn data<S: Services>(services: &mut S, index: u32) -> Result<u32, NvStatus> {
+fn data<S: RegisterIo>(services: &mut S, index: u32) -> Result<u32, NvStatus> {
     services.write32(INDEXED_REGISTER, index)?;
     Ok(services.read32(INDEXED_REGISTER)? >> 4)
 }
@@ -57,6 +57,15 @@ pub fn read_region<S: Services>(
         services.log_region(LOG_MODULE, LOG_LOCATION, region)?;
         return Ok(Err(NvStatus::INVALID_ARGUMENT));
     }
+    Ok(Ok(read_registered_region(services, region)?))
+}
+
+/// The four indexed reads after the caller establishes a valid physical
+/// device and supported region number.
+pub(crate) fn read_registered_region(
+    services: &mut impl RegisterIo,
+    region: u32,
+) -> Result<Region, NvStatus> {
     let mut start = u64::from(data(services, region * 2)?) << 12;
     let mut end = u64::from(data(services, region * 2 + 1)?) << 12;
     if end < start {
@@ -67,12 +76,12 @@ pub fn read_region<S: Services>(
     let shift = region * 4 - 4;
     let third = data(services, 0)? >> shift & 0xf;
     let fourth = data(services, 1)? >> shift & 0xf;
-    Ok(Ok(Region {
+    Ok(Region {
         start,
         end,
         third,
         fourth,
-    }))
+    })
 }
 
 #[cfg(test)]

@@ -9,6 +9,8 @@
 //! are separate stages.
 use super::{bar2_setup, placement as p, vram};
 
+pub mod gp104;
+
 /// `_nv039315rm`, not GV100's access-counter/fault-method-buffer register set.
 pub const FAULT_BUFFER_ENTRIES: u32 = 0x2a78;
 /// GP106 broadcast addresses from MemorySystem+6d0 `_nv045584rm`.
@@ -184,6 +186,40 @@ pub const fn attribute_buffer_bytes(input: AttributeInputs) -> u32 {
     bytes.wrapping_add(0x7f) & !0x7f
 }
 
+/// The posted GP104 physical function before Graphics InitLocked. The bus
+/// record comes from _nv018541rm. The registry callback supplies the same
+/// per-device values that the _nv031721rm constructor sees.
+pub fn gp104_cold_attribute_buffer_bytes(
+    bus: &crate::gpu::gr_init::Bus,
+    mut registry: impl FnMut(&[u8]) -> Option<u32>,
+) -> u32 {
+    // _nv031673rm supplies beta/alpha seeds 0x320 and 0x800. The constructor
+    // adds half to each. _nv031620rm supplies the separate GFXP beta count.
+    let beta = registry(b"RMFermiCBSize").unwrap_or(0x4b0);
+    let alpha = registry(b"RMFermiAlphaCBSize").unwrap_or(0xc00);
+    let gfxp = registry(b"RMGfxpCBSize").unwrap_or(0xba8);
+    let reserve = registry(b"RMSetupBetaAsTpcPerPpcMax").unwrap_or(1) != 0;
+
+    // _nv030622rm(0x1c, 0x1e) returns 3 PPCs/GPC and 2 TPCs/PPC.
+    // _nv033724rm clamps both beta counts and the rounded alpha count.
+    let beta_limit = 0x3f_ffff / 2;
+    let alpha_limit = (0xffff / 2) & !3;
+    attribute_buffer_bytes(AttributeInputs {
+        cached_bytes: u32::MAX,
+        reserve_max_tpcs: reserve,
+        max_gpcs: 3,
+        max_tpcs_per_gpc: 2,
+        tpc_multiplier: bus.gpc_count,
+        // _nv033010rm uses 6 GPCs times 5 TPCs until GRinfo+530 is set.
+        tpcs: 6 * 5,
+        alternative_entries: true,
+        entries: beta.min(beta_limit),
+        alternate_entries: gfxp.min(beta_limit),
+        alpha_entries: (alpha.wrapping_add(3) & !3).min(alpha_limit),
+        extra_page: true,
+    })
+}
+
 /// GP106 `_nv040795rm` with already-resolved `_nv040722rm` apertures. Its
 /// non-replayable HAL returns zero; only a replayable FBMEM buffer reads 0x2a78.
 pub fn read_fault_heap_bytes<E>(
@@ -244,7 +280,7 @@ pub fn prepare<const N: usize>(
     inputs: Inputs,
     table: &mut p::RegionTable<N>,
 ) -> Result<Layout, p::Error> {
-    prepare_table(inputs, table, true)
+    prepare_table(inputs, table, true, RegionPolicy::DEFAULT)
 }
 
 /// Continue placement with the original region table after console/firmware
@@ -255,14 +291,43 @@ pub fn prepare_regions<const N: usize>(
     inputs: Inputs,
     table: &mut p::RegionTable<N>,
 ) -> Result<Layout, p::Error> {
-    prepare_table(inputs, table, false)
+    prepare_table(inputs, table, false, RegionPolicy::DEFAULT)
+}
+
+#[derive(Clone, Copy)]
+struct RegionPolicy {
+    /// Some carries a live HAL result, including a confirmed empty store.
+    comptag: Option<Option<p::Store>>,
+    visible_limit: u64,
+    fb_limit_mb: u32,
+    register_access_bytes: u64,
+}
+
+impl RegionPolicy {
+    const DEFAULT: Self = Self {
+        comptag: None,
+        visible_limit: p::DEFAULT_VISIBLE_LIMIT,
+        fb_limit_mb: 0,
+        register_access_bytes: 0,
+    };
 }
 
 fn prepare_table<const N: usize>(
     inputs: Inputs,
     table: &mut p::RegionTable<N>,
     seed: bool,
+    policy: RegionPolicy,
 ) -> Result<Layout, p::Error> {
+    prepare_table_with(inputs, table, seed, policy, |layout| layout)
+}
+
+fn prepare_table_with<const N: usize, T>(
+    inputs: Inputs,
+    table: &mut p::RegionTable<N>,
+    seed: bool,
+    policy: RegionPolicy,
+    finish: impl FnOnce(Layout) -> T,
+) -> Result<T, p::Error> {
     if seed != table.regions().is_empty() {
         return Err(p::Error::Regions);
     }
@@ -287,7 +352,7 @@ fn prepare_table<const N: usize>(
     let geometry = p::comptag_geometry(inputs.ltc_geometry)?;
     let ranges = p::hidden_range(
         p::Bar2Ranges {
-            visible_limit: p::DEFAULT_VISIBLE_LIMIT,
+            visible_limit: policy.visible_limit,
             hidden_base: 0,
             hidden_limit: 0,
         },
@@ -316,7 +381,10 @@ fn prepare_table<const N: usize>(
         prefix = u64::from(extra.bytes) + u64::from(aligned);
     }
     let reserved = p::pre_init_reserved_from_offset(prefix, &levels);
-    let comptag = p::comptag_store_aligned(geometry, ltc_count, usable, 0x800, 0x1_0000)?;
+    let comptag = match policy.comptag {
+        Some(store) => store,
+        None => p::comptag_store_aligned(geometry, ltc_count, usable, 0x800, 0x1_0000)?,
+    };
     let mut usable_after = usable;
     let base = p::init_reserved(
         table,
@@ -329,6 +397,22 @@ fn prepare_table<const N: usize>(
             confidential: false,
         },
     )?;
+    // _nv043984rm reserves the high part of the remaining user region when
+    // OverrideFbSize lowers the physical heap. The BAR regions keep their
+    // original physical addresses and the public client ceiling is independent.
+    let fb_limit = u64::from(policy.fb_limit_mb);
+    if fb_limit > 0 && fb_limit < megabytes {
+        let excess = (megabytes - fb_limit) << 20;
+        let limit = table.regions().first().ok_or(p::Error::Regions)?.limit;
+        let end = limit.checked_add(0xffff).ok_or(p::Error::Regions)? & !0xffff;
+        let base = end.checked_sub(excess).ok_or(p::Error::Regions)?;
+        table.insert(p::Region {
+            base,
+            limit: end - 1,
+            reserved: true,
+            ..p::Region::default()
+        })?;
+    }
     let heap_bytes = p::internal_heap_bytes(
         usable_after,
         comptag.map_or(0, |store| store.request.size),
@@ -336,7 +420,8 @@ fn prepare_table<const N: usize>(
         u64::from(inputs.heap.runlists)
             + u64::from(inputs.heap.userd)
             + inputs.heap.context
-            + u64::from(inputs.heap.fault),
+            + u64::from(inputs.heap.fault)
+            + policy.register_access_bytes,
     );
     let iso_bytes = if let Some(display) = inputs.display {
         let iso = display.heads.wrapping_mul(0x80000).wrapping_add(0x40000);
@@ -364,7 +449,7 @@ fn prepare_table<const N: usize>(
         return Err(p::Error::Regions);
     }
     let (internal_base, internal_end) = (region.base, region.limit + 1);
-    Ok(Layout {
+    Ok(finish(Layout {
         usable,
         megabytes,
         ltc_count,
@@ -381,7 +466,7 @@ fn prepare_table<const N: usize>(
             start: base.base + offset,
             end: base.base + offset + bytes,
         }),
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -65,6 +65,7 @@ impl Architecture {
             key.tegra_type,
         ) {
             (0x14, 0, 0, 0) => 0x23, // GV100
+            (0x13, 4, 0, 0) => 0x1f, // GP104
             (0x13, 6, 0, 0) => 0x20, // GP106
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
@@ -170,7 +171,7 @@ mod tests {
                 NonZeroU64::new(1).unwrap(),
                 Key {
                     architecture: 0x13,
-                    implementation: 4,
+                    implementation: 5,
                     ..key
                 }
             ),

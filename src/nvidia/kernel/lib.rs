@@ -1,6 +1,8 @@
 //! Copied-buffer FFI for the isolated nvidia-rsctl control device.
 #![cfg_attr(not(feature = "host"), no_std)]
 mod acr_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_firmware;
 mod adapter_start;
 mod bar1_bringup;
 #[allow(dead_code)]

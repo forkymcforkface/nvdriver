@@ -10,7 +10,7 @@ use core::{
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
-    fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
+    pub(crate) fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
@@ -59,6 +59,13 @@ impl PciIdentity {
         ((self.domain as u64) << 32) | ((self.bus as u64) << 8) | self.slot as u64
     }
 }
+/// Device-local child whose removal can finish only after its outstanding
+/// hardware accesses drain. The BAR2 provider owns the concrete allocation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4Bar2Owner {
+    pub(crate) storage: NonNull<c_void>,
+    pub(crate) close_removed: unsafe fn(NonNull<c_void>, *mut c_void) -> Result<(), i32>,
+}
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -76,6 +83,8 @@ pub struct KernelGpu {
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    p4_bar2: UnsafeCell<Option<P4Bar2Owner>>,
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
@@ -692,6 +701,16 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn p4_bar2(&self) -> Option<NonNull<c_void>> {
+        unsafe { (&*(*self.registers.gpu.raw.as_ptr()).p4_bar2.get()).as_ref().map(|owner| owner.storage) }
+    }
+    /// The original BAR2 owner remains valid until its PCI mapping is unmapped
+    /// under this guard or after the removed device drains DMA.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) unsafe fn set_p4_bar2(&mut self, storage: Option<P4Bar2Owner>) {
+        unsafe { *(*self.registers.gpu.raw.as_ptr()).p4_bar2.get() = storage };
+    }
     pub(crate) fn has_retained_devinit_dma(&self) -> bool {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
@@ -882,6 +901,8 @@ impl KernelGpu {
                 implementation,
                 pci_identity: None,
                 software: UnsafeCell::new(None),
+                #[cfg(not(nv_rs_edu_guest))]
+                p4_bar2: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
             })
         }
@@ -914,6 +935,11 @@ impl KernelGpu {
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(owner) = self.p4_bar2.get_mut().as_ref() {
+            unsafe { (owner.close_removed)(owner.storage, self.pci.as_ptr())? };
+            *self.p4_bar2.get_mut() = None;
         }
         self.close_dma()?;
         if let Some(owner) = self.software.get_mut().as_ref() {
@@ -986,6 +1012,8 @@ impl KernelGpu {
                 self.pci_identity,
             );
             ptr::write(ptr::addr_of_mut!((*storage).software), self.software);
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::write(ptr::addr_of_mut!((*storage).p4_bar2), self.p4_bar2);
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,

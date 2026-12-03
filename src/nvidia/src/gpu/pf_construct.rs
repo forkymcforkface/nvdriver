@@ -17,6 +17,7 @@ struct Store {
     value: Value,
 }
 include!("pf_constructor_metadata.rs");
+include!("gp104_pf_metadata.rs");
 include!("gp106_pf_metadata.rs");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -45,7 +46,7 @@ impl Profile {
         if input.linux_is_virtfn
             || !matches!(
                 ((input.boot42 >> 24) & 63, (input.boot42 >> 20) & 15),
-                (0x14, 0) | (0x13, 6)
+                (0x14, 0) | (0x13, 4 | 6)
             )
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -126,7 +127,7 @@ fn container<B: Io>(io: &mut B, base: u16, size: u32) -> Result<(), NvStatus> {
     io.store_gpu(base + 0x24, 32, 0)
 }
 /// Caller supplies a retained logical CPU image base, never a dereferenceable
-/// native RM object. Only the recovered GV100 and GP106 legacy PF profiles are supported;
+/// native RM object. Only the recovered GV100, GP104 and GP106 legacy PF profiles are supported;
 /// other actual runtime/chip modes explicitly require their own construction.
 pub fn construct<B: Io>(
     io: &mut B,
@@ -143,6 +144,14 @@ pub fn construct<B: Io>(
             runtime: RuntimeVariant::PfMonolithic,
             display_ip_version: 0,
         } => GV100_PF_METADATA,
+        Profile {
+            architecture: 0x13,
+            implementation: 4,
+            hidrev: 0,
+            tegra_type: 0,
+            runtime: RuntimeVariant::PfMonolithic,
+            display_ip_version: 0,
+        } => GP104_PF_METADATA,
         Profile {
             architecture: 0x13,
             implementation: 6,

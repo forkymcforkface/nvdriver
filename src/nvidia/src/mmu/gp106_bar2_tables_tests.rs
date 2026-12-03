@@ -108,9 +108,11 @@ impl bar2_setup::Io for Model {
     fn write_combine_flush(&mut self) {
         self.log.push(('c', 0, 0));
     }
-    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {}
-    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        self.wait_status
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> Result<NvStatus, NvStatus> {
+        Ok(self.wait_status)
     }
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)

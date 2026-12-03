@@ -141,13 +141,14 @@ impl Io for Model {
     fn write_combine_flush(&mut self) {
         self.trace.push("f".into());
     }
-    fn timeout_start(&mut self, wait: Wait) {
+    fn timeout_start(&mut self, wait: Wait) -> Result<(), NvStatus> {
         self.trace.push(start_tokens(wait).into());
+        Ok(())
     }
-    fn timeout_check(&mut self, wait: Wait) -> NvStatus {
+    fn timeout_check(&mut self, wait: Wait) -> Result<NvStatus, NvStatus> {
         let status = self.checks.pop_front().unwrap_or(0);
         self.trace.push(format!("tc:{:x}:{status:x}", wait.line()));
-        NvStatus(status)
+        Ok(NvStatus(status))
     }
     fn l2_invalidate_evict(&mut self, flags: u32) -> Result<(), NvStatus> {
         self.trace.push(format!("L:{flags:x}"));
@@ -497,13 +498,14 @@ impl Io for Replay<'_> {
     fn write_combine_flush(&mut self) {
         self.expect("f");
     }
-    fn timeout_start(&mut self, wait: Wait) {
+    fn timeout_start(&mut self, wait: Wait) -> Result<(), NvStatus> {
         for token in start_tokens(wait).split(' ') {
             self.expect(token);
         }
+        Ok(())
     }
-    fn timeout_check(&mut self, wait: Wait) -> NvStatus {
-        NvStatus(self.read("tc", wait.line()))
+    fn timeout_check(&mut self, wait: Wait) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus(self.read("tc", wait.line())))
     }
     fn l2_invalidate_evict(&mut self, flags: u32) -> Result<(), NvStatus> {
         self.expect(&format!("L:{flags:x}"));

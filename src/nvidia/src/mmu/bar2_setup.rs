@@ -27,7 +27,8 @@ use nv_rs_abi::NvStatus;
 /// Status of an expired original timeout check.
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 /// Value of NV_PBUS_BAR2_BLOCK the bind writes is `bar2::encode_bind`.
-const BAR2_BLOCK: u32 = 0x1714;
+pub const BAR2_BLOCK: u32 = 0x1714;
+pub const BAR2_VIRTUAL: u32 = 1 << 31;
 const BIND_STATUS: u32 = 0x1710;
 const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
@@ -78,6 +79,8 @@ impl Wait {
 /// caller mapped before `commit` (the original maps `rm_aperture_limit + 1`
 /// bytes write-combined in 039563).
 pub trait Io {
+    /// The GP104 cold bus path diagnoses executed flush and invalidate errors and continues.
+    const CONTINUE_BUS_DIAGNOSTICS: bool = false;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
     fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
@@ -89,9 +92,10 @@ pub trait Io {
     /// Start the default GPU timeout of one loop. `Flush` also resets the
     /// thread timeout first; `InvalidateQueue` covers the acknowledge loop too
     /// and is started with the flags 0x105 of 040843.
-    fn timeout_start(&mut self, wait: Wait);
-    /// The original timeout check: OK while time remains, `TIMEOUT` once expired.
-    fn timeout_check(&mut self, wait: Wait) -> NvStatus;
+    fn timeout_start(&mut self, wait: Wait) -> Result<(), NvStatus>;
+    /// A completed check returns the original status, including `TIMEOUT` on
+    /// expiry. A timer access failure interrupts the register sequence.
+    fn timeout_check(&mut self, wait: Wait) -> Result<NvStatus, NvStatus>;
     /// Level-2 cache invalidate and evict of the memory system (041683). The
     /// test calls it three times; it is a service of another engine.
     fn l2_invalidate_evict(&mut self, flags: u32) -> Result<(), NvStatus>;
@@ -618,38 +622,80 @@ pub fn setup_gpu_va_space<I: Io>(
     Ok(window.set_base(&mut Bar0(io), original)?)
 }
 
-fn bind<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
-    let value = bar2::encode_bind(
+fn virtual_block(plan: &Plan) -> Result<u32, Error> {
+    bar2::encode_bind(
         bar2::BindMode::Virtual,
         Some(bar2::InstanceLocation {
             address: plan.instance_block(),
             aperture: ramin::Aperture::Video,
         }),
     )
-    .map_err(|_| Error::Address)?;
+    .map_err(|_| Error::Address)
+}
+
+fn bind<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
+    let value = virtual_block(plan)?;
     io.write32(BAR2_BLOCK, value).map_err(Error::Register)?;
     io.write_combine_flush();
-    io.timeout_start(Wait::Bind);
+    io.timeout_start(Wait::Bind).map_err(Error::Register)?;
     let mut last = NvStatus::OK;
     while io.read32(BIND_STATUS).map_err(Error::Register)? & 0xc != 0 {
         if last == TIMEOUT {
             return Err(Error::Timeout(Wait::Bind));
         }
-        last = io.timeout_check(Wait::Bind);
+        last = io.timeout_check(Wait::Bind).map_err(Error::Register)?;
     }
     Ok(())
 }
 
 /// 018613 through 039553: flush register write and poll.
 fn flush_register<I: Io>(io: &mut I) -> Result<(), Error> {
-    io.timeout_start(Wait::Flush);
+    io.timeout_start(Wait::Flush).map_err(Error::Register)?;
     io.write32(FLUSH, 1).map_err(Error::Register)?;
     let mut last = NvStatus::OK;
     while io.read32(FLUSH).map_err(Error::Register)? & 3 != 0 {
         if last == TIMEOUT {
+            if I::CONTINUE_BUS_DIAGNOSTICS {
+                io.read32(FLUSH).map_err(Error::Register)?;
+                io.read32(FLUSH).map_err(Error::Register)?;
+                return Ok(());
+            }
             return Err(Error::Timeout(Wait::Flush));
         }
-        last = io.timeout_check(Wait::Flush);
+        last = io.timeout_check(Wait::Flush).map_err(Error::Register)?;
+    }
+    Ok(())
+}
+
+/// The GP104 L2 service starts one default timeout for both requests.
+pub trait Gp104CacheIo: Io {
+    fn l2_timeout_start(&mut self) -> Result<(), NvStatus>;
+    fn l2_timeout_check(&mut self, line: u32) -> Result<NvStatus, NvStatus>;
+}
+
+/// GP104 MemorySystem cache service (_nv045418rm) for the BAR2 pattern test,
+/// before low-power firmware is running.
+pub fn gp104_first_open_cache<I: Gp104CacheIo>(io: &mut I) -> Result<(), NvStatus> {
+    const LTC_COUNT: u32 = 0x12_006c;
+    const LTC_BASE: u32 = 0x14_0000;
+    const LTC_STRIDE: u32 = 0x2000;
+    const LTC_BROADCAST: u32 = 0x17_e000;
+
+    io.l2_timeout_start()?;
+    let units = io.read32(LTC_COUNT)? & 0x1f;
+    let mut last = NvStatus::OK;
+    for (line, offset, request) in [(0x34e, 0x2a4, 0x7001_0301), (0x379, 0x2a0, 0x7000_0301)] {
+        io.write32(LTC_BROADCAST + offset, request)?;
+        for unit in 0..units {
+            let register = LTC_BASE + unit * LTC_STRIDE + offset;
+            while io.read32(register)? & 1 != 0 {
+                if last == TIMEOUT {
+                    return Err(TIMEOUT);
+                }
+                last = io.l2_timeout_check(line)?;
+                // _nv049819rm returns immediately on Linux.
+            }
+        }
     }
     Ok(())
 }
@@ -657,15 +703,21 @@ fn flush_register<I: Io>(io: &mut I) -> Result<(), Error> {
 /// 040843 for the BAR2 address space: wait for queue space (040639), page
 /// directory base (040941), trigger and wait for the acknowledge (040663).
 fn invalidate<I: Io>(io: &mut I, plan: &Plan) -> Result<(), Error> {
-    invalidate_space(io, plan.page_directory(), INVALIDATE_BAR)
+    match invalidate_space(io, plan.page_directory(), INVALIDATE_BAR) {
+        Err(Error::Wait(_, _)) if I::CONTINUE_BUS_DIAGNOSTICS => Ok(()),
+        result => result,
+    }
 }
 
 /// The invalidate of 040843 for the address space whose root directory is at
 /// `root`, with the caller's command word (0x80000005 for the BAR space).
 pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<(), Error> {
-    io.timeout_start(Wait::InvalidateQueue);
+    io.timeout_start(Wait::InvalidateQueue)
+        .map_err(Error::Register)?;
     while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0xff_0000 == 0 {
-        let status = io.timeout_check(Wait::InvalidateQueue);
+        let status = io
+            .timeout_check(Wait::InvalidateQueue)
+            .map_err(Error::Register)?;
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateQueue, status));
         }
@@ -677,7 +729,9 @@ pub fn invalidate_space<I: Io>(io: &mut I, root: u64, command: u32) -> Result<()
     io.write32(MMU_INVALIDATE, command)
         .map_err(Error::Register)?;
     while io.read32(MMU_CONTROL).map_err(Error::Register)? & 0x8000 == 0 {
-        let status = io.timeout_check(Wait::InvalidateAck);
+        let status = io
+            .timeout_check(Wait::InvalidateAck)
+            .map_err(Error::Register)?;
         if status != NvStatus::OK {
             return Err(Error::Wait(Wait::InvalidateAck, status));
         }
@@ -908,9 +962,34 @@ pub fn teardown<I: Io>(io: &mut I, window: &mut pramin::Window, plan: &Plan) -> 
 /// The register tail of 039604 alone.
 pub fn unbind<I: Io>(io: &mut I) -> Result<(), Error> {
     let value = io.read32(BAR2_BLOCK).map_err(Error::Register)?;
-    io.write32(BAR2_BLOCK, value & 0x7fff_ffff)
+    set_physical(io, value).map(|_| ())
+}
+
+fn set_physical<I: Io>(io: &mut I, value: u32) -> Result<u32, Error> {
+    io.write32(BAR2_BLOCK, value & !BAR2_VIRTUAL)
         .map_err(Error::Register)?;
-    io.read32(BAR2_BLOCK).map(|_| ()).map_err(Error::Register)
+    io.read32(BAR2_BLOCK).map_err(Error::Register)
+}
+
+/// Retire a device-owned binding after its live clients have drained. Recheck
+/// the hardware identity on retries and keep ownership until physical mode
+/// is visible. The register read completing the original write supplies that proof.
+pub fn teardown_owned<I: Io>(
+    io: &mut I,
+    window: &mut pramin::Window,
+    plan: &Plan,
+) -> Result<(), Error> {
+    let value = io.read32(BAR2_BLOCK).map_err(Error::Register)?;
+    if value & BAR2_VIRTUAL != 0 {
+        if value != virtual_block(plan)? {
+            return Err(Error::Register(NvStatus::STATE_IN_USE));
+        }
+        if set_physical(io, value)? & BAR2_VIRTUAL != 0 {
+            return Err(Error::Register(NvStatus::STATE_IN_USE));
+        }
+    }
+    *window = pramin::Window::new();
+    set_default_window(io, window, plan)
 }
 
 #[cfg(test)]

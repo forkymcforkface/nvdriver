@@ -74,6 +74,10 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "p4_bar2.rs"]
+pub(crate) mod p4_bar2;
+
 struct ApiGuard;
 
 impl ApiGuard {
@@ -550,17 +554,18 @@ impl bar2_setup::Io for Bar2Io<'_> {
     }
     /// The mapping is uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
-    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) -> Result<(), NvStatus> {
         self.deadline_ns = crate::clock::LinuxClock
             .monotonic_ns()
             .saturating_add(u64::from(self.default_us) * 1000);
+        Ok(())
     }
-    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        if crate::clock::LinuxClock.monotonic_ns() < self.deadline_ns {
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> Result<NvStatus, NvStatus> {
+        Ok(if crate::clock::LinuxClock.monotonic_ns() < self.deadline_ns {
             NvStatus::OK
         } else {
             bar2_setup::TIMEOUT
-        }
+        })
     }
     /// The memory system's level-2 cache service (_nv041683rm) is not
     /// implemented, so the pattern test stops at its first use.
@@ -2345,8 +2350,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             domain: id.domain, bus: id.bus, slot: id.slot, function: id.function,
         };
         let (_, global, per_device) = crate::irq::registry_options();
-        let placement = nv_rs_core::gpu::registry_options::dword(b"RMInstLoc", global, per_device, device);
-        Some(nv_rs_core::fifo::init::userd_aperture(placement.unwrap_or(0)))
+        let locations = nv_rs_core::mmu::gp106::gp104::instance_locations(|key| {
+            nv_rs_core::gpu::registry_options::dword(key, global, per_device, device)
+        });
+        Some(locations.userd)
     } else {
         None
     };

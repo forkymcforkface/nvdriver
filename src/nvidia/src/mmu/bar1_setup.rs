@@ -148,9 +148,9 @@ pub trait Io: bar2_setup::Io {
     /// are left as they are.
     fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus>;
     /// Start of the bind wait (the default GPU timeout).
-    fn bind_timeout_start(&mut self);
+    fn bind_timeout_start(&mut self) -> Result<(), NvStatus>;
     /// The timeout check of the bind loop (`BIND_LINE`).
-    fn bind_timeout_check(&mut self) -> NvStatus;
+    fn bind_timeout_check(&mut self) -> Result<NvStatus, NvStatus>;
 }
 
 /// _nv039375rm: the PCI size of BAR1, lowered to the registry value
@@ -422,7 +422,7 @@ fn unmap_kept<I: Io>(io: &mut I, plan: &Plan) -> Result<(), NvStatus> {
 /// bits still set the original reads the register twice more for its two
 /// diagnostics and goes on; its callers here ignore the status [E].
 fn bus_flush<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
-    io.timeout_start(bar2_setup::Wait::Flush);
+    io.timeout_start(bar2_setup::Wait::Flush)?;
     io.write32(FLUSH, 1)?;
     let mut last = NvStatus::OK;
     while io.read32(FLUSH)? & 3 != 0 {
@@ -431,7 +431,7 @@ fn bus_flush<I: Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
             io.read32(FLUSH)?;
             return Ok(bar2_setup::TIMEOUT);
         }
-        last = io.timeout_check(bar2_setup::Wait::Flush);
+        last = io.timeout_check(bar2_setup::Wait::Flush)?;
     }
     Ok(NvStatus::OK)
 }
@@ -829,7 +829,7 @@ impl Space {
         io.write32(BAR1_BLOCK, bind_word(self.inputs.instance_block))?;
         io.write_combine_flush();
         self.bound = true;
-        io.bind_timeout_start();
+        io.bind_timeout_start()?;
         let mut last = NvStatus::OK;
         while io.read32(BIND_STATUS)? & 3 != 0 {
             if last == bar2_setup::TIMEOUT {
@@ -837,7 +837,7 @@ impl Space {
                 self.destroy(io, plan)?;
                 return Ok(bar2_setup::TIMEOUT);
             }
-            last = io.bind_timeout_check();
+            last = io.bind_timeout_check()?;
         }
         Ok(NvStatus::OK)
     }

@@ -206,17 +206,18 @@ impl bar2_setup::Io for Bar1Io<'_> {
     }
     /// The mappings are uncached, so stores are not buffered.
     fn write_combine_flush(&mut self) {}
-    fn timeout_start(&mut self, _wait: bar2_setup::Wait) {
+    fn timeout_start(&mut self, _wait: bar2_setup::Wait) -> Result<(), NvStatus> {
         self.deadline_ns = crate::clock::LinuxClock
             .monotonic_ns()
             .saturating_add(u64::from(self.default_us) * 1000);
+        Ok(())
     }
-    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> NvStatus {
-        if crate::clock::LinuxClock.monotonic_ns() < self.deadline_ns {
+    fn timeout_check(&mut self, _wait: bar2_setup::Wait) -> Result<NvStatus, NvStatus> {
+        Ok(if crate::clock::LinuxClock.monotonic_ns() < self.deadline_ns {
             NvStatus::OK
         } else {
             bar2_setup::TIMEOUT
-        }
+        })
     }
     /// Not used by the BAR1 module.
     fn l2_invalidate_evict(&mut self, _flags: u32) -> Result<(), NvStatus> {
@@ -295,10 +296,10 @@ impl bar1_setup::Io for Bar1Io<'_> {
     fn bar2_drop(&mut self, _offset: u32, _bytes: u32) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn bind_timeout_start(&mut self) {
-        bar2_setup::Io::timeout_start(self, bar2_setup::Wait::Bind);
+    fn bind_timeout_start(&mut self) -> Result<(), NvStatus> {
+        bar2_setup::Io::timeout_start(self, bar2_setup::Wait::Bind)
     }
-    fn bind_timeout_check(&mut self) -> NvStatus {
+    fn bind_timeout_check(&mut self) -> Result<NvStatus, NvStatus> {
         bar2_setup::Io::timeout_check(self, bar2_setup::Wait::Bind)
     }
 }
