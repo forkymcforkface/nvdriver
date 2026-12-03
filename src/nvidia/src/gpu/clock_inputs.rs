@@ -80,10 +80,15 @@ pub fn partition_mask<B: PartitionIo>(
         io.zero_count_diagnostic()?;
         count = io.bus_count_664(owners.bus)?;
     }
-    Ok(clock_cache::PartitionQuery::Value(
-        !disabled & (1_u32.wrapping_shl(count & 31).wrapping_sub(1)),
-    ))
+    Ok(clock_cache::PartitionQuery::Value(active_partition_mask(
+        count, disabled,
+    )))
 }
+
+pub(crate) const fn active_partition_mask(count: u32, disabled: u32) -> u32 {
+    !disabled & 1_u32.wrapping_shl(count & 31).wrapping_sub(1)
+}
+
 fn read64(bytes: &[u8], offset: usize) -> Result<u64, NvStatus> {
     let end = offset.checked_add(8).ok_or(NvStatus::INVALID_ARGUMENT)?;
     Ok(u64::from_le_bytes(

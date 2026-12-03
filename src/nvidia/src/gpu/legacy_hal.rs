@@ -313,7 +313,6 @@ pub mod mmu_v1 {
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -697,9 +696,10 @@ pub mod mmu_v1 {
     }
 
     /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace.
-    /// Note: Maxwell writes ONLY `0x100cb8` (`NV_PFB_PRI_MMU_INVALIDATE_PDB`),
-    /// never `0x100cec` (which was introduced on Pascal).
-    pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 3] {
+    /// A targeted request writes the low PDB word. ALL_PDB skips the PDB callback.
+    pub fn encode_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
         let pdb_val = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
         let mut inv_val: u32 = 1u32 << 31; // TRIGGER
         if p.all_va {
@@ -726,10 +726,12 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                mask: 1 << 15,
+                expect: 1 << 15,
             },
         ]
+        .into_iter()
+        .skip(usize::from(p.all_pdb))
     }
 }
 
@@ -1191,8 +1193,10 @@ pub mod mmu_v2_pascal {
     }
 
     /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
-    /// Writes BOTH `0x100cb8` (`INVALIDATE_PDB`) and `0x100cec` (`INVALIDATE_UPPER_PDB`).
-    pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 4] {
+    /// A targeted request writes both PDB words. ALL_PDB goes straight to the trigger.
+    pub fn encode_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
         let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
         let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
         let mut inv_val: u32 = 1u32 << 31; // TRIGGER
@@ -1224,9 +1228,11 @@ pub mod mmu_v2_pascal {
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
                 mask: 1 << 15,
-                expect: 0,
+                expect: 1 << 15,
             },
         ]
+        .into_iter()
+        .skip(2 * usize::from(p.all_pdb))
     }
 
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
@@ -2126,7 +2132,7 @@ mod tests {
         assert_eq!(pdb_gm200.word_204, 0x03);
 
         // TLB invalidate Maxwell: 0x100cb8 + 0x100cbc + poll 0x100c80 (NO 0x100cec)
-        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+        let params = mmu_v1::TlbInvalidateParams {
             pdb_phys: 0x0000_0001_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2134,7 +2140,27 @@ mod tests {
             hubtlb_only: false,
             sys_membar: true,
             ack_type: 1,
-        });
+        };
+        let ops: std::vec::Vec<_> = mmu_v1::encode_tlb_invalidate_mmio(params).collect();
+        let ack = MmioOp::Poll32 {
+            reg: 0x100c80,
+            mask: 0x8000,
+            expect: 0x8000,
+        };
+        assert_eq!(ops[2], ack);
+        assert!(
+            mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            })
+            .eq([
+                MmioOp::Write32 {
+                    reg: 0x100cbc,
+                    val: 0x8000_00c3
+                },
+                ack
+            ])
+        );
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2264,7 +2290,7 @@ mod tests {
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2273,7 +2299,27 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops: std::vec::Vec<_> = mmu_v2_pascal::encode_tlb_invalidate_mmio(params).collect();
+        let ack = MmioOp::Poll32 {
+            reg: 0x100c80,
+            mask: 0x8000,
+            expect: 0x8000,
+        };
+        assert_eq!(ops[3], ack);
+        assert!(
+            mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            })
+            .eq([
+                MmioOp::Write32 {
+                    reg: 0x100cbc,
+                    val: 0x8000_00c3
+                },
+                ack
+            ])
+        );
         assert_eq!(
             ops[0],
             MmioOp::Write32 {

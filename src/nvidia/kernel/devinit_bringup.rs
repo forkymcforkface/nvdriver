@@ -777,7 +777,8 @@ fn gp104_cold_post(
 pub(crate) fn gp104_posted_registers(
     lease: &crate::gpu::GpuLease,
     mut guard: LockedGpuRegisters,
-) -> Result<LockedGpuRegisters, i32> {
+    read_ram_type: bool,
+) -> Result<(LockedGpuRegisters, Option<u32>), i32> {
     fn posted(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
         if guard.has_retained_devinit_dma() {
             return Err(-5);
@@ -785,6 +786,7 @@ pub(crate) fn gp104_posted_registers(
         vbios_devinit::gp104_posted(guard).ok_or(-5)
     }
 
+    let mut captured = None;
     if !posted(&mut guard)? {
         drop(guard);
         let firmware =
@@ -798,7 +800,19 @@ pub(crate) fn gp104_posted_registers(
         if !posted(&mut guard)? {
             let prom = capture_gp104_prom(&mut guard)?;
             gp104_cold_post(&mut guard, &firmware, prom.as_slice())?;
+            captured = Some(prom);
         }
     }
-    Ok(guard)
+    let ram_type = if read_ram_type {
+        let prom = match captured {
+            Some(prom) => prom,
+            None => capture_gp104_prom(&mut guard)?,
+        };
+        let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(prom.as_slice(), &mut guard)
+            .map_err(|_| -5)?;
+        Some(ram_type)
+    } else {
+        None
+    };
+    Ok((guard, ram_type))
 }

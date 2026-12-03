@@ -1,5 +1,7 @@
 //! BIT discovery `_nv000892rm` and header checksum `_nv000890rm`.
+mod gp104_ram;
 use super::rom_validate::SafetyError;
+pub use gp104_ram::gp104_ram_type;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitLocation {

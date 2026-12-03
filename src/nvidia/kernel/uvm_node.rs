@@ -106,6 +106,18 @@ struct SysmemPageTree {
 }
 
 impl SysmemPageTree {
+    /// The caller holds the RM API lock while invalidating the DMA-backed root.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe fn flush_tlb(&self) {
+        unsafe {
+            rmapi_node::flush_gpu_tlb(
+                self.gpu_id,
+                self.root_phys,
+                nv_rs_core::mmu::gv100::PdbAperture::SystemCoherent,
+            )
+        }
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
@@ -545,7 +557,7 @@ fn map_peer_bar1(
                 HugeMapResult::NoMemory => {
                     if cur > 0 {
                         tree.unmap_range(base, cur);
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                        unsafe { tree.flush_tlb() };
                     }
                     return status::NO_MEMORY;
                 }
@@ -562,13 +574,13 @@ fn map_peer_bar1(
         ) {
             if cur > 0 {
                 tree.unmap_range(base, cur);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                unsafe { tree.flush_tlb() };
             }
             return status::NO_MEMORY;
         }
         cur += PAGE_4K;
     }
-    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+    unsafe { tree.flush_tlb() };
     status::OK
 }
 
@@ -869,7 +881,7 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
             tree.destroy();
         }
         Ok(())
@@ -1078,12 +1090,12 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = map_res {
                 if mapped_bytes > 0 {
                     tree.unmap_range(base, mapped_bytes);
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    unsafe { tree.flush_tlb() };
                 }
                 return Ok(st);
             }
             if wrote_non_bar1 {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                unsafe { tree.flush_tlb() };
             }
             return Ok(status::OK);
         }
@@ -1109,7 +1121,7 @@ impl Backend for KernelUvmBackend {
             }
             cur += PAGE_4K;
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { tree.flush_tlb() };
         Ok(status::OK)
     }
 
@@ -1121,7 +1133,7 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
         }
         Ok(())
     }
@@ -1217,7 +1229,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { tree.flush_tlb() };
         Ok(status::OK)
     }
 
@@ -1259,7 +1271,7 @@ impl Backend for KernelUvmBackend {
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    unsafe { tree.flush_tlb() };
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
@@ -1267,7 +1279,7 @@ impl Backend for KernelUvmBackend {
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
         }
         Ok(st)
     }
@@ -1318,7 +1330,7 @@ impl Backend for KernelUvmBackend {
                 }
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { tree.flush_tlb() };
         Ok(status::OK)
     }
 
@@ -1335,7 +1347,7 @@ impl Backend for KernelUvmBackend {
                 for i in 0..(length / PAGE_4K) {
                     tree.unmap_page_4k(base + i * PAGE_4K);
                 }
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                unsafe { tree.flush_tlb() };
             }
         }
         Ok(())
@@ -1390,7 +1402,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { tree.flush_tlb() };
         Ok(status::OK)
     }
 
@@ -1404,7 +1416,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
         }
         Ok(())
     }
@@ -1598,7 +1610,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { tree.flush_tlb() };
         Ok(status::OK)
     }
 
@@ -1614,7 +1626,7 @@ impl Backend for KernelUvmBackend {
         }
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
         }
         Ok(())
     }
@@ -1672,7 +1684,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     for tree in trees.iter() {
         if tree.active {
             if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                unsafe { tree.flush_tlb() };
             } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                 all_flushed = false;
             }
@@ -1712,7 +1724,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
             if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                unsafe { tree.flush_tlb() };
             } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                 all_flushed = false;
             }

@@ -545,7 +545,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
                         if gpu_id != 0 {
-                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+                            use nv_rs_core::mmu::gv100::PdbAperture;
+                            let aperture = if vidmem_aperture {
+                                PdbAperture::Video
+                            } else {
+                                PdbAperture::SystemCoherent
+                            };
+                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address, aperture);
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {

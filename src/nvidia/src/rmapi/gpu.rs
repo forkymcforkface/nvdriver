@@ -50,6 +50,7 @@
 //!
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
+use crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -2475,6 +2476,10 @@ pub struct GpuFacts {
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
     /// Mapping aperture owned by the initialized KernelFifo (+0x350).
     pub fifo_userd_aperture: Option<Aperture>,
+    /// Framebuffer RAM technology reported by FB_GET_INFO_V2.
+    pub fb_ram_type: u32,
+    /// Framebuffer topology read during GP104 physical-function startup.
+    pub gp104_fb_geometry: Option<Gp104FramebufferGeometry>,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2722,6 +2727,8 @@ impl GpuFacts {
             ce: CeState::NotLoaded,
             gp104_topology: None,
             fifo_userd_aperture: None,
+            fb_ram_type: FB_RAM_TYPE_HBM2,
+            gp104_fb_geometry: None,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -3219,6 +3226,8 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const FB_RAM_TYPE_HBM2: u32 = crate::gpu::gddr5x_timings::DramType::Hbm2.nv2080_ram_type();
+
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
 pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
     fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
@@ -3243,6 +3252,26 @@ pub fn fb_info_v2_with_heap(
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_device(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        FB_RAM_TYPE_HBM2,
+        None,
+        params,
+    )
+}
+
+fn fb_info_v2_for_device(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    ram_type: u32,
+    geometry: Option<Gp104FramebufferGeometry>,
     params: &mut [u8],
 ) -> NvStatus {
     let count = get(params, 0) as usize;
@@ -3276,14 +3305,14 @@ pub fn fb_info_v2_with_heap(
             0x8 => ram_kib,
             0x9 => heap_kib,
             0x16 => free_kib,
-            0xb => 0x1000, // 4096-bit HBM2 bus width
-            0xd => 0xf,    // HBM2
+            0xb => geometry.map_or(0x1000, |g| g.bus_width_bits),
+            0xd => ram_type,
             0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-            0x19 => 8,         // FBP / partition count
-            0x1a => 0xff,      // active LTC mask
-            0x1b => 0x60_0000, // 6 MiB L2 cache
-            0x22 => 0x10,      // compbit backing store
-            0x23 => 0x40,      // page size / stride
+            0x19 => geometry.map_or(8, |g| g.fbp_count),
+            0x1a => geometry.map_or(0xff, |g| g.fbp_mask),
+            0x1b => geometry.map_or(0x60_0000, |g| g.l2_bytes),
+            0x22 => geometry.map_or(0x10, |g| g.ltc_count),
+            0x23 => geometry.map_or(0x40, |g| g.lts_count),
             0x3b => 0xffff_ffff,
             _ => return status::INVALID_ARGUMENT,
         };
@@ -6366,9 +6395,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         )
                     };
                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => {
-                            fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)
-                        }
+                        Ok(used) => fb_info_v2_for_device(
+                            bars,
+                            usable_vram,
+                            explicit_heap,
+                            used,
+                            gpu.fb_ram_type,
+                            gpu.gp104_fb_geometry,
+                            params,
+                        ),
                         Err(st) => st,
                     }
                 }

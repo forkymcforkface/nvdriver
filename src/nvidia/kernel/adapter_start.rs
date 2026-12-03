@@ -1684,6 +1684,14 @@ fn run_first_open_stages(
     stages.finish_result(pre_init_outcome, init_outcome, load_outcome)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::gr_level::FuseDiagnostics for LockedGpuRegisters {
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        unsafe { nv_rs_bringup_note(self.pci_token(), 0x4c47_00d0, 0x8e) };
+        Ok(())
+    }
+}
+
 /// Note codes for Maxwell (`GM107`–`GM206`) & Pascal (`GP100`–`GP108`) pre-GSP bring-up.
 const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
@@ -2283,9 +2291,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let p4 =
         profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && lease.device()? == 0x1bb3;
     #[cfg(not(nv_rs_edu_guest))]
-    if p4 {
-        guard = crate::devinit_bringup::gp104_posted_registers(lease, guard)?;
-    }
+    let p4_framebuffer = if p4 {
+        use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
+        let (posted, ram_type) =
+            crate::devinit_bringup::gp104_posted_registers(lease, guard, runtime)?;
+        guard = posted;
+        if let Some(ram_type) = ram_type {
+            // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
+            let geometry = Gp104FramebufferGeometry::read(&mut guard, ram_type, 0)
+                .map_err(status_errno)?;
+            Some((ram_type, geometry))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -2493,6 +2514,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
                 fifo_userd_aperture,
+                p4_framebuffer,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);

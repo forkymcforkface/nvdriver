@@ -2000,6 +2000,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     total_vram: u64,
     vram_probed: bool,
     fifo_userd_aperture: Option<nv_rs_core::mmu::ramin::Aperture>,
+    p4_framebuffer: Option<(u32, nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry)>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2029,6 +2030,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.fifo_userd_aperture = fifo_userd_aperture;
+            if let Some((ram_type, geometry)) = p4_framebuffer {
+                facts.fb_ram_type = ram_type;
+                facts.gp104_fb_geometry = Some(geometry);
+            }
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -2126,6 +2131,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                     facts.gp104_topology = None;
+                    facts.gp104_fb_geometry = None;
                 }
             }
             nv_rs_rmapi_node_unlock();
@@ -2134,26 +2140,30 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     }
 }
 
-/// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
+/// Invalidates the given page directory and flushes the framebuffer
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+pub(crate) unsafe fn flush_gpu_tlb(
+    gpu_id: u32,
+    pdb_phys: u64,
+    aperture: nv_rs_core::mmu::gv100::PdbAperture,
+) {
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
             crate::gsp_route::ga10x_flush_all();
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys, aperture);
             return;
         }
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
             return;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys, aperture);
     }
 }
 
-/// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
+/// Non-blocking system-memory page-directory invalidate for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
 #[cfg(not(nv_rs_edu_guest))]
@@ -2166,7 +2176,11 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
         }
-        flush_gpu_tlb(gpu_id, pdb_phys);
+        flush_gpu_tlb(
+            gpu_id,
+            pdb_phys,
+            nv_rs_core::mmu::gv100::PdbAperture::SystemCoherent,
+        );
         nv_rs_rmapi_node_unlock();
         true
     }

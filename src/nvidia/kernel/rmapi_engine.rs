@@ -9,6 +9,7 @@ use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::mmu::gv100::PdbAperture;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
@@ -1092,7 +1093,7 @@ impl LiveEngine {
                 self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
             }
             self.flush_bus();
-            if !self.flush_tlb(pde3) {
+            if !self.flush_tlb(pde3, PdbAperture::Video) {
                 return None;
             }
             return Some(());
@@ -1124,7 +1125,7 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_tlb(pde3, PdbAperture::Video) {
             // Best-effort clear of written PTEs before reporting TLB flush failure.
             let mut cleared = 0u64;
             while cleared < total_pages {
@@ -1188,7 +1189,7 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_tlb(pde3, PdbAperture::Video) {
             // Best-effort clear of written PTEs before reporting TLB flush failure.
             let mut cleared = 0u64;
             while cleared < total_pages {
@@ -1291,7 +1292,7 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_tlb(pde3, PdbAperture::Video) {
             self.unmap_rm_default_vram(va_base, page_count * 0x1000);
             return None;
         }
@@ -1343,7 +1344,7 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        let _ = self.flush_tlb(pde3, PdbAperture::Video);
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
@@ -1389,7 +1390,7 @@ impl LiveEngine {
             idx += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_tlb(pde3, PdbAperture::Video) {
             self.unmap_rm_default_vram(va_base, page_count * 0x1000);
             return None;
         }
@@ -1573,9 +1574,9 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let _ = self.flush_tlb(old_pde3);
+        let _ = self.flush_tlb(old_pde3, PdbAperture::Video);
         if vidmem {
-            let _ = self.flush_tlb(new_pde3);
+            let _ = self.flush_tlb(new_pde3, PdbAperture::Video);
         }
     }
 
@@ -1663,7 +1664,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let _ = self.flush_tlb(pde3);
+        let _ = self.flush_tlb(pde3, PdbAperture::Video);
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -2181,7 +2182,7 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
         self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
+        if !self.flush_tlb(pde3, PdbAperture::Video) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 8) };
             return;
         }
@@ -2827,13 +2828,33 @@ impl LiveEngine {
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     #[inline(never)]
     #[must_use]
-    pub fn flush_tlb(&mut self, pdb_phys: u64) -> bool {
-        if !self.active || pdb_phys == 0 {
+    pub fn flush_tlb(&mut self, pdb_phys: u64, aperture: PdbAperture) -> bool {
+        if !self.active {
             return false;
         }
-        let pdb_in_vram = pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
-        let pdb_is_sysmem = !pdb_in_vram;
+        let pdb_is_sysmem = aperture == PdbAperture::SystemCoherent;
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            // GP104 KernelGmmu+178 (_nv040946rm) requests a global ACK
+            // for this page directory, followed by one framebuffer flush.
+            return self
+                .invalidate_pascal_pdb(
+                    mmu_v2_pascal::TlbInvalidateParams {
+                        pdb_phys,
+                        pdb_is_sysmem,
+                        all_va: true,
+                        all_pdb: false,
+                        replay_mode: 0,
+                        sys_membar: false,
+                        ack_type: 1,
+                        cache_level: 0,
+                    },
+                    false,
+                )
+                .is_ok();
+        }
+        if pdb_phys == 0 {
+            return false;
+        }
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
@@ -3006,7 +3027,7 @@ impl LiveEngine {
         if !self.pascal_userd_registers_restored() {
             return Err(-5);
         }
-        self.flush_pascal_bar1()?;
+        self.flush_pascal_framebuffer()?;
         self.pascal_userd_bar1 = None;
         Ok(())
     }
@@ -3042,7 +3063,7 @@ impl LiveEngine {
         }
     }
 
-    fn flush_pascal_bar1(&self) -> Result<(), i32> {
+    fn flush_pascal_framebuffer(&self) -> Result<(), i32> {
         self.write_pascal_register(BUS_FLUSH_REG, 1)?;
         for _ in 0..10_000 {
             let value = self.read_pascal_register(BUS_FLUSH_REG as u32).ok_or(-5)?;
@@ -3107,31 +3128,43 @@ impl LiveEngine {
     /// Publish this BAR's new, VRAM-backed root to the HUB TLB before CPU access.
     #[inline(never)]
     fn invalidate_pascal_bar1(&self, table: u64) -> Result<(), i32> {
+        self.invalidate_pascal_pdb(
+            mmu_v2_pascal::TlbInvalidateParams {
+                pdb_phys: table,
+                pdb_is_sysmem: false,
+                all_va: true,
+                all_pdb: false,
+                replay_mode: 0,
+                sys_membar: true,
+                ack_type: 1,
+                cache_level: 0,
+            },
+            true,
+        )
+    }
+
+    #[inline(never)]
+    fn invalidate_pascal_pdb(
+        &self,
+        params: mmu_v2_pascal::TlbInvalidateParams,
+        hub_only: bool,
+    ) -> Result<(), i32> {
         self.wait_pascal_mmu(0x00ff_0000)?;
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-            pdb_phys: table,
-            pdb_is_sysmem: false,
-            all_va: true,
-            all_pdb: false,
-            replay_mode: 0,
-            sys_membar: true,
-            ack_type: 1,
-            cache_level: 0,
-        });
-        for op in &ops[..3] {
-            let MmioOp::Write32 { reg, mut val } = *op else {
-                return Err(-22);
+        for op in mmu_v2_pascal::encode_tlb_invalidate_mmio(params) {
+            let (reg, mut val) = match op {
+                MmioOp::Write32 { reg, val } => (reg, val),
+                MmioOp::Poll32 { mask, expect, .. } if mask == expect => {
+                    self.wait_pascal_mmu(mask)?;
+                    continue;
+                }
+                _ => return Err(-22),
             };
-            if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
-                val |= 1 << 2; // HUB_ONLY (BAR address space)
+            if hub_only && reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
+                val |= 1 << 2;
             }
-            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
-            if rc != 0 {
-                return Err(rc);
-            }
+            self.write_pascal_register(u64::from(reg), val)?;
         }
-        self.wait_pascal_mmu(1 << 15)?;
-        self.flush_pascal_bar1()
+        self.flush_pascal_framebuffer()
     }
 
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
@@ -3192,7 +3225,7 @@ impl LiveEngine {
         for (off, value) in samples {
             self.pramin_write32(data + off, value);
         }
-        let flushed = self.flush_pascal_bar1();
+        let flushed = self.flush_pascal_framebuffer();
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
@@ -3250,7 +3283,7 @@ impl LiveEngine {
                     return Err(rc);
                 }
             }
-            self.flush_pascal_bar1()?;
+            self.flush_pascal_framebuffer()?;
             for (off, expected) in samples {
                 let observed = self.pramin_read32_checked(data + off);
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0073, observed.unwrap_or(u32::MAX)) };
@@ -3264,7 +3297,7 @@ impl LiveEngine {
         for (off, _) in samples {
             self.pramin_write32(data + off, 0);
         }
-        let flushed = self.flush_pascal_bar1();
+        let flushed = self.flush_pascal_framebuffer();
         if let Err(error) = result.and(flushed) {
             self.restore_pascal_userd_bar1()?;
             return Err(error);
@@ -4167,7 +4200,7 @@ impl Engine for LiveEngine {
             return status::INVALID_ADDRESS;
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
-            || self.flush_pascal_bar1().is_err()
+            || self.flush_pascal_framebuffer().is_err()
         {
             return status::INVALID_STATE;
         }
@@ -4189,7 +4222,7 @@ impl Engine for LiveEngine {
         }
         if internal {
             if self.pramin_zero_pascal_checked(address, slot_bytes).is_err()
-                || self.flush_pascal_bar1().is_err()
+                || self.flush_pascal_framebuffer().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
             {
@@ -4621,7 +4654,7 @@ impl Engine for LiveEngine {
                 let pte_idx = (va >> 12) & 0x1ff;
                 self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
                 self.flush_bus();
-                if self.flush_tlb(pde3) {
+                if self.flush_tlb(pde3, PdbAperture::Video) {
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
                     self.pramin_write64(pte4k + pte_idx * 8, 0);
@@ -4837,7 +4870,7 @@ impl LiveEnginePool {
         // check that the old BAR1 registers have already been restored.
         if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
+            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_framebuffer().is_ok();
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
@@ -5664,18 +5697,15 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
-    pub fn flush_gpu_tlb(&mut self, gpu_id: u32, pdb_phys: u64) {
-        if pdb_phys == 0 {
-            return;
-        }
+    pub fn flush_gpu_tlb(&mut self, gpu_id: u32, pdb_phys: u64, aperture: PdbAperture) {
         if gpu_id != 0 {
             if let Some(eng) = self.by_gpu_mut(gpu_id) {
-                let _ = eng.flush_tlb(pdb_phys);
+                let _ = eng.flush_tlb(pdb_phys, aperture);
             }
         } else {
             for eng in self.engines.iter_mut() {
                 if eng.active {
-                    let _ = eng.flush_tlb(pdb_phys);
+                    let _ = eng.flush_tlb(pdb_phys, aperture);
                 }
             }
         }
