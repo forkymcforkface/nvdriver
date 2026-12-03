@@ -319,3 +319,54 @@ int nv_rs_rom_fw_info(struct nv_rs_rom_fw *c, u64 token, struct nv_rs_rom_fw_inf
         .cpu_cache=d->spec.cpu_cache,.address_space=d->spec.address_space,.physically_contiguous=1,.tag=d->tag,.copied=1};
     mutex_unlock(&c->lock); return 0;
 }
+
+/* GP104 host runlists use the same contiguous Linux page, cache-attribute
+ * and streaming-DMA owner as the firmware copy. The PF serializes every
+ * call, including cleanup of a partially initialized descriptor. */
+int nv_rs_p4_host_runlist_alloc(struct nv_rs_pci *pci, u64 bytes, u32 cache,
+                               struct nv_rs_rom_fw **out, u64 *dma)
+{
+    struct nv_rs_rom_fw_spec spec = {
+        .bytes = bytes, .address_space = 1, .cpu_cache = cache,
+        .physically_contiguous = 1,
+    };
+    struct nv_rs_rom_fw *ctx;
+    u64 token;
+    int error;
+
+    if (!out || !dma || cache > 1)
+        return -EINVAL;
+    *out = NULL;
+    *dma = 0;
+    /* PCI probe retains a 32-bit coherent lease. Its streaming mask may
+     * already be wider. PFIFO descriptors encode a 40-bit DMA address. */
+    error = nv_rs_rom_fw_create(pci, 32, PAGE_SIZE, out);
+    if (error)
+        return error;
+    ctx = *out;
+    ctx->mask = DMA_BIT_MASK(40);
+    error = nv_rs_rom_fw_desc_create(ctx, &spec, &token);
+    if (error)
+        return error;
+    error = nv_rs_rom_fw_tag(ctx, token, 0x86);
+    if (error)
+        return error;
+    error = nv_rs_rom_fw_allocate(ctx, token);
+    if (!error)
+        *dma = ctx->descriptor->dma;
+    return error;
+}
+
+int nv_rs_p4_host_runlist_free(struct nv_rs_rom_fw *ctx)
+{
+    if (ctx->descriptor) {
+        u64 token = ctx->descriptor->token;
+        int error = nv_rs_rom_fw_free(ctx, token);
+        if (error)
+            return error;
+        error = nv_rs_rom_fw_destroy(ctx, token);
+        if (error)
+            return error;
+    }
+    return nv_rs_rom_fw_close(ctx);
+}

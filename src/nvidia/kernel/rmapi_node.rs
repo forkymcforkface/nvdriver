@@ -1990,6 +1990,21 @@ unsafe fn read_p4_ce_topology(
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
 }
 
+/// Caller holds the node and RM API mutexes in that order.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retire_legacy_bar1(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return Err(-19);
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_legacy_bar1(gpu_id, pci)
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using the usable size supplied by adapter startup, including any configured lower limit.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2001,6 +2016,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_probed: bool,
     fifo_userd_aperture: Option<nv_rs_core::mmu::ramin::Aperture>,
     p4_framebuffer: Option<(u32, nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry)>,
+    p4_memory: Option<crate::p4_framebuffer::Framebuffer>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2016,16 +2032,32 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let publish_regions = match (&p4_memory, engines.by_gpu(gpu_id)) {
+            (Some(memory), None) => Some(node.classes.memory
+                .prepare_framebuffer_regions(gpu_id, memory.client, memory.protected)
+                .map_err(|status| if status == nv_rs_core::rmapi::status::NO_MEMORY { -12 } else { -16 })?),
+            _ => None,
+        };
+        engines.activate_legacy(
             gpu_id,
             pci,
             profile,
             main_ctx_size,
             total_vram,
             vram_probed,
+            p4_memory,
         )?;
-        let (_legacy_cursor, _legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        if let Some(publish) = publish_regions {
+            publish();
+        }
+        let client = match engines.by_gpu(gpu_id).and_then(|e| e.p4_memory.as_ref()) {
+            Some(memory) => memory.client,
+            None => {
+                let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+                Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last })
+            }
+        };
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2049,10 +2081,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 Some(v)
             };
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
-                last: legacy_video_last,
-            });
+            facts.video = client;
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
@@ -2128,6 +2157,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                node.classes.memory.clear_framebuffer_regions(gpu_id);
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                     facts.gp104_topology = None;

@@ -1,6 +1,6 @@
-//! Owned CPU engine cache built from a validated GV100 topology snapshot.
+//! Owned CPU engine cache built from a validated topology snapshot.
 //! Publication means immutable software records, never GPU/channel readiness.
-use super::engine_discovery::{self, EngineRecord, Topology};
+use super::engine_discovery::{self, EngineRecord, Profile, Topology};
 use crate::gpu::{registers::RegisterIo, timeout::GpuId, RuntimeVariant};
 use core::{
     num::NonZeroU32,
@@ -133,6 +133,17 @@ impl<const N: usize> EngineCache<N> {
         variant: RuntimeVariant,
         scratch: &mut Topology,
     ) -> Result<(), BuildFailure> {
+        self.discover_for(owner, io, variant, scratch, Profile::Gv100)
+    }
+
+    fn discover_for(
+        &mut self,
+        owner: Owner,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        scratch: &mut Topology,
+        profile: Profile,
+    ) -> Result<(), BuildFailure> {
         let error = |error| BuildFailure {
             error,
             retained_records: self.count,
@@ -147,14 +158,78 @@ impl<const N: usize> EngineCache<N> {
             _ => return Err(error(Error::State)),
         }
         scratch
-            .read_into(io, variant)
+            .read_into_for(io, variant, profile)
             .map_err(|e| error(Error::Discovery(e)))?;
-        self.construct(owner, scratch)
+        self.construct_for(owner, scratch, profile)
+    }
+
+    /// The cold GP104 `_nv040242rm` -> `_nv027760rm` path for an attached
+    /// monolithic GPU. Its host enable precedes the topology snapshot, and
+    /// the second `_nv040335rm` read is the PBDMA count left for later users.
+    pub fn discover_gp104(
+        &mut self,
+        owner: Owner,
+        io: &mut impl RegisterIo,
+        scratch: &mut Topology,
+    ) -> Result<(), BuildFailure> {
+        const PMC_ENABLE: u32 = 0x200;
+        const HOST_ENABLE: u32 = 0x100;
+        let error = |error, retained_records| BuildFailure {
+            error,
+            retained_records,
+        };
+        let backend = |status, count| {
+            error(
+                Error::Discovery(engine_discovery::Error::Backend(status)),
+                count,
+            )
+        };
+        self.verify(owner)
+            .map_err(|status| error(status, self.count))?;
+        match self.state {
+            State::Published => return Ok(()),
+            State::Empty => (),
+            _ => return Err(error(Error::State, self.count)),
+        }
+        // GPU+170 selects _nv030303rm. The write is followed by two reads.
+        let enable = io.read32(PMC_ENABLE).map_err(|status| backend(status, 0))?;
+        if enable & HOST_ENABLE == 0 {
+            io.write32(PMC_ENABLE, enable | HOST_ENABLE)
+                .map_err(|status| backend(status, 0))?;
+            io.read32(PMC_ENABLE).map_err(|status| backend(status, 0))?;
+            io.read32(PMC_ENABLE).map_err(|status| backend(status, 0))?;
+        }
+        self.discover_for(
+            owner,
+            io,
+            RuntimeVariant::PfMonolithic,
+            scratch,
+            Profile::Gp104,
+        )?;
+        match io.read32(0x2004) {
+            Ok(value) => {
+                scratch.pbdma_count = value as u8;
+                Ok(())
+            }
+            Err(status) => {
+                self.state = State::Failed;
+                Err(backend(status, self.count))
+            }
+        }
     }
 
     /// Idempotent when published, like the original non-NULL cache fast path.
     /// Failed staging stays owned and hidden from consumers until discarded.
     pub fn construct(&mut self, owner: Owner, topology: &Topology) -> Result<(), BuildFailure> {
+        self.construct_for(owner, topology, Profile::Gv100)
+    }
+
+    fn construct_for(
+        &mut self,
+        owner: Owner,
+        topology: &Topology,
+        profile: Profile,
+    ) -> Result<(), BuildFailure> {
         let error = |error, count| BuildFailure {
             error,
             retained_records: count,
@@ -169,7 +244,7 @@ impl<const N: usize> EngineCache<N> {
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
             let mut highest = None;
-            let mut engines = topology.engines();
+            let mut engines = topology.engines_for(profile);
             for engine in engines.by_ref() {
                 let engine = engine.map_err(Error::Discovery)?;
                 if self.count + 1 >= N {

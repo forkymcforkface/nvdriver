@@ -3,6 +3,12 @@
 mod acr_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod p4_firmware;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_framebuffer;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_fifo;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_bar1_io;
 mod adapter_start;
 mod bar1_bringup;
 #[allow(dead_code)]

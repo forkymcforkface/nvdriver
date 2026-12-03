@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -201,3 +202,22 @@ static u32 readl(const void *address)
 #endif
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
+
+static void writeq(u64 value, void *address)
+{
+    u32 *words = address;
+    assert(words >= mmio && words <= mmio + NV_RS_PCI_MOCK_MMIO_DWORDS - 2);
+    mmio_writes++;
+    words[0] = (u32)value;
+    words[1] = (u32)(value >> 32);
+}
+static void memcpy_toio(void *dst, const void *src, size_t bytes)
+{
+    mmio_writes++;
+    memcpy(dst, src, bytes);
+}
+static void memset_io(void *dst, int value, size_t bytes)
+{
+    mmio_writes++;
+    memset(dst, value, bytes);
+}

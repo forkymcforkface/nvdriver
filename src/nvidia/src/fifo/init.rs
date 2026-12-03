@@ -6,8 +6,13 @@ use nv_rs_abi::NvStatus;
 /// KernelFifo USERD placement (_nv040244rm, _nv043742rm). RMInstLoc bits
 /// 17:16 select the override. The initial discrete-GPU aperture is framebuffer.
 pub fn userd_aperture(inst_loc: u32) -> crate::mmu::ramin::Aperture {
+    instance_aperture(inst_loc >> 16)
+}
+
+/// _nv043742rm with the discrete GPU framebuffer default.
+pub(crate) fn instance_aperture(field: u32) -> crate::mmu::ramin::Aperture {
     use crate::mmu::ramin::Aperture;
-    match (inst_loc >> 16) & 3 {
+    match field & 3 {
         1 => Aperture::SystemCoherent,
         2 => Aperture::SystemNoncoherent,
         _ => Aperture::Video,
@@ -46,6 +51,60 @@ pub fn capacity(reported: u32, registry_override: Option<u32>) -> Result<Capacit
 pub fn read_capacity(io: &mut impl RegisterIo, limit: Option<u32>) -> Result<Capacity, NvStatus> {
     capacity(io.read32(0x2008)?, limit)
 }
+/// GP104 `_nv040339rm` with the eight-byte entry size. The graphics
+/// runlist includes both the channel and group capacities.
+const fn gp104_runlist_buffer_bytes(channels: u32, graphics: bool) -> u64 {
+    let entries = if graphics {
+        channels.wrapping_add(channels)
+    } else {
+        channels
+    };
+    entries as u64 * 8
+}
+
+/// Fill unpublished scheduler slots in original hardware-engine order. The
+/// caller owns all grants until it publishes the completed scheduler; on
+/// failure it discards the candidate heap and scheduler together.
+pub fn gp104_init_runlists(
+    records: &[crate::mmu::engine_discovery::EngineRecord],
+    channels: u32,
+    owners: &mut [Option<super::load::Owner>],
+    mut allocate: impl FnMut(crate::mmu::placement::Request) -> Result<u64, NvStatus>,
+) -> Result<usize, NvStatus> {
+    use super::load::{Buffers, Owner, RUNLIST_BUFFER_ALIGNMENT};
+    use crate::gpu::clock_gating;
+    use crate::mmu::{
+        engine_discovery::{hardware_engine_count, translate, Column, Selector},
+        placement::Request,
+    };
+    let engines = hardware_engine_count(records)?;
+    let graphics = translate(
+        records,
+        Selector::Column(Column::DESCRIPTOR, clock_gating::GRAPHICS_DESCRIPTOR),
+        Column::RUNLIST,
+    )?
+    .value;
+    let mut count = 0;
+    for index in 0..engines {
+        let runlist = translate(records, Selector::Index(index as u32), Column::RUNLIST)?.value;
+        let owner = owners.get_mut(runlist as usize).ok_or(NvStatus(0x40))?;
+        count = count.max(runlist as usize + 1);
+        if owner.is_none() {
+            let request = Request {
+                size: gp104_runlist_buffer_bytes(channels, runlist == graphics),
+                alignment: RUNLIST_BUFFER_ALIGNMENT,
+                small_pages: false,
+            };
+            let addresses = [allocate(request)?, allocate(request)?];
+            *owner = Some(Owner {
+                buffers: Some(Buffers::at_init(addresses)),
+                scheduler_50: false,
+            });
+        }
+    }
+    Ok(count)
+}
+
 /// Actual same-device GPU+210 PCI-config operation, not a guessed BAR value.
 pub trait PciConfig {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;

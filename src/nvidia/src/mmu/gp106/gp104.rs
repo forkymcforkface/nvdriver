@@ -12,12 +12,14 @@ pub struct Cold {
     pub layout: Layout,
     pub client: Option<vram::Range>,
     pub dummy_page_bytes: u64,
+    pub runlist_aperture: crate::mmu::ramin::Aperture,
     pub userd_aperture: crate::mmu::ramin::Aperture,
     pub protected: [Option<vram::Range>; 2],
 }
 
 /// FIFO USERD and replayable-fault placement on the posted P4 physical function.
 pub struct InstanceLocations {
+    pub runlist: crate::mmu::ramin::Aperture,
     pub userd: crate::mmu::ramin::Aperture,
     pub replayable_fault_in_video: bool,
 }
@@ -42,6 +44,8 @@ pub fn instance_locations(mut registry: impl FnMut(&[u8]) -> Option<u32>) -> Ins
         _ => {}
     }
     InstanceLocations {
+        // _nv040405rm applies _nv043742rm to RMInstLoc bits 13:12.
+        runlist: crate::fifo::init::instance_aperture(first >> 12),
         userd: crate::fifo::init::userd_aperture(first),
         replayable_fault_in_video: (fourth >> 10) & 3 == 3,
     }
@@ -170,6 +174,7 @@ fn cold_with<'a>(
             client: None,
             dummy_page_bytes: 0,
             userd_aperture: locations.userd,
+            runlist_aperture: locations.runlist,
             protected: [None; 2],
         })
     })
@@ -215,7 +220,16 @@ impl Cold {
     pub fn heap_with_bar2_test<const N: usize>(
         &self,
     ) -> Result<(p::InternalHeap<N>, p::Allocation), p::Error> {
-        let mut heap = self.layout.internal_heap()?;
+        let mut heap = p::InternalHeap::empty();
+        let test = self.initialize_heap_with_bar2_test(&mut heap)?;
+        Ok((heap, test))
+    }
+
+    pub fn initialize_heap_with_bar2_test<const N: usize>(
+        &self,
+        heap: &mut p::InternalHeap<N>,
+    ) -> Result<p::Allocation, p::Error> {
+        heap.initialize(self.layout.internal_base, self.layout.internal_end)?;
         for excluded in self.protected.iter().flatten() {
             heap.exclude(excluded.start, excluded.end)?;
         }
@@ -234,6 +248,26 @@ impl Cold {
             alignment: 0x1000,
             small_pages: false,
         })?;
-        Ok((heap, test))
+        Ok(test)
     }
+}
+
+/// PMU InitLocked follows the two ACR reservations. The P4's PMU Falcon is
+/// a managed subdescriptor of the WPR. Its optional plain surface is absent.
+pub fn reserve_pmu<const N: usize>(
+    heap: &mut p::InternalHeap<N>,
+) -> Result<p::InitLockedPlacement, p::Error> {
+    use crate::gpu::{legacy_hal::chip, pmu_surface_size};
+    let profile = chip::profile_for_chip(chip::ChipId::Gp104);
+    // The GP104 dispatcher selects _nv052177rm without consulting its predicate.
+    let surface = pmu_surface_size::super_surface(profile.hal_index as u16, || false);
+    p::init_locked(
+        heap,
+        p::InitLockedRequests {
+            wpr: None,
+            wpr_shadow: false,
+            pmu_instance_block: true,
+            pmu_surface_bytes: Some(surface.bytes),
+        },
+    )
 }

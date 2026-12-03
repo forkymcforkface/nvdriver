@@ -644,7 +644,9 @@ impl Io for Recorder {
         Ok(())
     }
     fn allocate_level(&mut self, _: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
-        let level = self.heap.allocate(placement::PAGE_LEVEL_REQUEST).unwrap();
+        let Ok(level) = self.heap.allocate(placement::PAGE_LEVEL_REQUEST) else {
+            return Ok(Err(crate::rmapi::status::NO_MEMORY));
+        };
         self.levels.push(level.address);
         Ok(Ok(level.address))
     }
@@ -683,6 +685,46 @@ impl crate::gpu::registers::RegisterIo for Recorder {
 
 fn items(text: &str) -> Vec<String> {
     text.split(';').map(String::from).collect()
+}
+
+#[test]
+fn failed_small_page_mapping_can_retry_after_releasing_or_retaining_its_va() {
+    for (failures, expected) in [(1, 0x0fdf_0000), (2, 0x0fbf_0000)] {
+        let (plan, heap) = heap_at_post_load();
+        let mut io = Recorder {
+            heap,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+        };
+        let mut space = Space::new(Inputs {
+            aperture: 256 << 20,
+            instance_block: plan.bar1_instance_block(),
+            mailbox: true,
+            invalidate_membar: InvalidateMembar::Gp104,
+        });
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+        let mapping = Mapping {
+            address: 0x1_dee0_0000,
+            bytes: 2 << 20,
+            page: PageSize::Small,
+            downward: true,
+            read_only: false,
+        };
+        let heap = core::mem::replace(&mut io.heap, placement::InternalHeap::empty());
+        for _ in 0..failures {
+            assert_eq!(
+                space.map(&mut io, &plan, mapping),
+                Ok(Err(crate::rmapi::status::NO_MEMORY))
+            );
+        }
+        io.heap = heap;
+        assert_eq!(space.map(&mut io, &plan, mapping), Ok(Ok(expected)));
+        assert_eq!(space.unmap(&mut io, &plan, expected), Ok(NvStatus::OK));
+        assert_eq!(space.destroy(&mut io, &plan), Ok(()));
+    }
 }
 
 /// From the eight placement registers of the traced board to the register

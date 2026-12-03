@@ -75,6 +75,9 @@ unsafe extern "C" {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[path = "p4_bar1.rs"]
+pub(crate) mod p4_bar1;
+#[cfg(not(nv_rs_edu_guest))]
 #[path = "p4_bar2.rs"]
 pub(crate) mod p4_bar2;
 
@@ -113,7 +116,7 @@ impl Diagnostics for UnavailableDiagnostics {
     }
 }
 
-fn status_errno(status: NvStatus) -> i32 {
+pub(crate) fn status_errno(status: NvStatus) -> i32 {
     match status {
         NvStatus(0x51) => -12,
         NvStatus::NOT_SUPPORTED => -95,
@@ -1920,6 +1923,12 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && level != 0 && profile.id == ChipId::Gp104 && lease.device()? == 0x1bb3 {
+        retire_p4_framebuffer(lease)?;
+        let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+        return result.and(retire_p4_framebuffer(lease));
+    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
@@ -1955,6 +1964,100 @@ fn boot_maxwell_pascal_pre_gsp(
     };
     let retired = retire_pascal_flush_page(page, &mut guard);
     result.and(retired)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn prepare_p4_framebuffer(
+    lease: &GpuLease,
+    mut guard: LockedGpuRegisters,
+    pack: &LoadedPack,
+    ram_type: u32,
+    fbio_count: u32,
+    client_limit_mb: u32,
+) -> Result<
+    (
+        LockedGpuRegisters,
+        nv_rs_core::mmu::ramin::Aperture,
+        crate::p4_framebuffer::Framebuffer,
+    ),
+    i32,
+> {
+    let id = lease.pci_identity()?;
+    let device = nv_rs_core::gpu::gv100::load::access::PciAddress {
+        domain: id.domain,
+        bus: id.bus,
+        slot: id.slot,
+        function: id.function,
+    };
+    let (_, global, per_device) = crate::irq::registry_options();
+    let registry =
+        |key: &[u8]| nv_rs_core::gpu::registry_options::dword(key, global, per_device, device);
+    type Cold = nv_rs_core::mmu::gp106::gp104::Cold;
+    let placement = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Cold>())
+        .filter(|storage| storage.aligned_for::<Cold>())
+        .ok_or(-12)?;
+    let output = unsafe {
+        placement
+            .pointer
+            .cast::<core::mem::MaybeUninit<Cold>>()
+            .as_mut()
+    };
+    let layout = nv_rs_core::mmu::gp106::gp104::cold_into(
+        &mut guard,
+        ram_type,
+        fbio_count,
+        client_limit_mb,
+        registry,
+        output,
+    )
+    .map_err(status_errno)?;
+    let mut heap = crate::p4_framebuffer::Heap::new()?;
+    let test = layout
+        .initialize_heap_with_bar2_test(heap.get())
+        .map_err(|_| -28)?;
+    let mut bound = p4_bar2::Bar2::open(&layout.layout, test, lease, &mut guard)?;
+    let force = registry(b"ForceP2P");
+    let mailbox = nv_rs_core::mmu::bar1_setup::mailbox_reserved(
+        force.is_some_and(|word| word & 3 == 0),
+        force.is_some_and(|word| word & 0x30 == 0),
+        registry(b"RMPcieP2PType").unwrap_or(0),
+    );
+    bound.init_bar1(
+        lease,
+        &mut guard,
+        registry(b"RMBar1ApertureSizeMB"),
+        mailbox,
+        heap.get(),
+    )?;
+    let inputs = crate::p4_firmware::WprInputs::read(&mut guard)?;
+    drop(guard);
+    let (mut guard, mut memory) = crate::p4_framebuffer::Framebuffer::stage(
+        layout, heap.get(), bound, pack, inputs, lease, registry(b"RmNumFifos"),
+    )?;
+    memory.bar2.adopt_heap(lease, &mut guard, heap)?;
+    Ok((guard, layout.userd_aperture, memory))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retire_p4_framebuffer(lease: &GpuLease) -> Result<(), i32> {
+    // The node owns BAR1 clients. Recheck on the fresh PCI lease before
+    // releasing BAR2, without taking the GPU register lock under an RM lock.
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        nv_rs_rmapi_node_lock();
+        let result = {
+            let _api = ApiGuard::acquire();
+            crate::rmapi_node::retire_legacy_bar1(lease.pci_token())
+        };
+        nv_rs_rmapi_node_unlock();
+        result?;
+        let mut guard = lease.lock_register_io()?;
+        p4_bar2::close_retained(lease, &mut guard)
+    }
 }
 
 fn retire_pascal_flush_page(
@@ -2305,6 +2408,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     };
     let mut guard = unsafe { lease.lock_register_io() }?;
     #[cfg(not(nv_rs_edu_guest))]
+    if p4_runtime && guard.p4_bar2().is_some() { return Err(-16); }
+    #[cfg(not(nv_rs_edu_guest))]
     let p4_framebuffer = if p4 {
         use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
         let (posted, ram_type) =
@@ -2344,18 +2449,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Ok(());
     }
     #[cfg(not(nv_rs_edu_guest))]
-    let fifo_userd_aperture = if p4 && runtime {
-        let id = lease.pci_identity()?;
-        let device = nv_rs_core::gpu::gv100::load::access::PciAddress {
-            domain: id.domain, bus: id.bus, slot: id.slot, function: id.function,
-        };
-        let (_, global, per_device) = crate::irq::registry_options();
-        let locations = nv_rs_core::mmu::gp106::gp104::instance_locations(|key| {
-            nv_rs_core::gpu::registry_options::dword(key, global, per_device, device)
-        });
-        Some(locations.userd)
+    let (fifo_userd_aperture, mut p4_memory) = if let Some(pack) = runtime_pack {
+        let (ram_type, geometry) = p4_framebuffer.ok_or(-19)?;
+        let (next, aperture, memory) = prepare_p4_framebuffer(lease, guard, pack, ram_type, geometry.fbio_count, effective_vram_limit_mb(pci))?;
+        guard = next;
+        (Some(aperture), Some(memory))
     } else {
-        None
+        (None, None)
     };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
@@ -2508,6 +2608,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(memory) = &mut p4_memory {
+        let channels = memory.channels;
+        let binding = memory.bar2.post_load(lease, &mut guard, channels)?;
+        memory.userd = Some(binding);
+    }
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2522,8 +2628,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
+            // User allocations and exported backings belong to the node mutex.
+            // The GPU open has released that mutex before starting this thread.
+            unsafe extern "C" {
+                fn nv_rs_rmapi_node_lock();
+                fn nv_rs_rmapi_node_unlock();
+            }
+            let publish_regions = p4_memory.is_some();
+            if publish_regions {
+                nv_rs_rmapi_node_lock();
+            }
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            let activated = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
@@ -2531,7 +2647,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
                 fifo_userd_aperture,
                 p4_framebuffer,
-            )?;
+                p4_memory,
+            );
+            if publish_regions {
+                nv_rs_rmapi_node_unlock();
+            }
+            activated?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             loop {

@@ -32,6 +32,9 @@ int nv_rs_rom_fw_unmap(struct nv_rs_rom_fw *, u64 token, u64 cookie);
 int nv_rs_rom_fw_free(struct nv_rs_rom_fw *, u64 token);
 int nv_rs_rom_fw_destroy(struct nv_rs_rom_fw *, u64 token);
 int nv_rs_rom_fw_info(struct nv_rs_rom_fw *, u64 token, struct nv_rs_rom_fw_info *);
+int nv_rs_p4_host_runlist_alloc(struct nv_rs_pci *, u64 bytes, u32 cache,
+                                struct nv_rs_rom_fw **, u64 *dma);
+int nv_rs_p4_host_runlist_free(struct nv_rs_rom_fw *);
 #ifdef NV_RS_ROM_FW_VM_FIXTURE
 /* Isolated guest observer only. Raw facts, not requested-policy assertions. */
 #define NV_RS_ROM_FW_AUDIT_PAGES 128

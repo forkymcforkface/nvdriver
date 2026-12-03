@@ -78,9 +78,9 @@
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
 //! that is not aligned to its page size; system memory; `destroy` with a
 //! mapping of a kind above. An allocation
-//! failure inside `map` is passed on and the space refuses everything but
-//! `unbind` afterwards: the original's partial release was read but is not
-//! reproduced. The console mapping, a virtual function and the reuse
+//! failure to obtain a 4 KiB leaf can be unwound against existing directories.
+//! Failure before a verified rollback leaves the space quarantined.
+//! The console mapping, a virtual function and the reuse
 //! database of _nv039502rm (a second mapping of the same range returns the
 //! first one's address and counts) have no counterpart.
 #![allow(clippy::needless_range_loop)]
@@ -272,6 +272,12 @@ enum Slot {
     Tables(u8),
 }
 
+/// Allocation status and the part of the walk that failed.
+enum MapFailure {
+    SmallLeaf(NvStatus),
+    Other(NvStatus),
+}
+
 /// A lowest directory: one bit per 2 MiB slot in each set.
 #[derive(Debug)]
 struct Directory {
@@ -353,8 +359,9 @@ struct Pieces {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Range {
     present: bool,
-    /// False for the mailbox reservation.
+    /// False for an unmapped reservation.
     mapped: bool,
+    mailbox: bool,
     /// 0, 1, 2: 4 KiB, 64 KiB, 2 MiB pages.
     page: u8,
     va: u64,
@@ -363,6 +370,7 @@ struct Range {
 const NO_RANGE: Range = Range {
     present: false,
     mapped: false,
+    mailbox: false,
     page: 0,
     va: 0,
     bytes: 0,
@@ -572,7 +580,8 @@ impl Space {
         Ok(())
     }
 
-    fn usable(&self) -> Result<(), NvStatus> {
+    /// Whether the initialized tables can accept another mapping or be retired normally.
+    pub fn usable(&self) -> Result<(), NvStatus> {
         if self.failed || !self.created {
             Err(NvStatus::NOT_SUPPORTED)
         } else {
@@ -809,6 +818,7 @@ impl Space {
             self.record(Range {
                 present: true,
                 mapped: false,
+                mailbox: true,
                 page: 1,
                 va,
                 bytes: MAILBOX_BYTES,
@@ -1093,6 +1103,15 @@ impl Space {
         Ok(())
     }
 
+    fn full_slot_run(&self, at: usize, span: Span, first: usize, kind: Slot) -> usize {
+        let mut next = first + 1;
+        while next <= span.last_slot && span.groups(next).1 == GROUPS && self.slot(at, next) == kind
+        {
+            next += 1;
+        }
+        next
+    }
+
     /// The address heap's range is made sparse again where tables exist.
     fn reserve<I: Io>(
         &mut self,
@@ -1100,18 +1119,63 @@ impl Space {
         plan: &Plan,
         va: u64,
         bytes: u64,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<Result<(), NvStatus>, NvStatus> {
         for span in Self::spans(va, bytes) {
             let Some(at) = self.directory_at(span.directory) else {
                 continue;
             };
-            for slot in span.first_slot..=span.last_slot {
-                let Slot::Tables(number) = self.slot(at, slot) else {
-                    continue;
-                };
-                let mut tables = self.tables_at(number)?;
+            let mut next = span.first_slot;
+            while next <= span.last_slot {
+                let slot = next;
+                next += 1;
                 let (first, count) = span.groups(slot);
                 let set = groups(first, count);
+                let number = match self.slot(at, slot) {
+                    Slot::Tables(number) => number,
+                    Slot::Invalid if count == GROUPS => {
+                        next = self.full_slot_run(at, span, slot, Slot::Invalid);
+                        let level = self.directory_level(at)?;
+                        Self::copy_run(
+                            io,
+                            plan,
+                            level.bar2 + (slot * 16) as u32,
+                            &wide(SPARSE),
+                            next - slot,
+                        )?;
+                        for sparse in slot..next {
+                            self.set_slot(at, sparse, true, false, false);
+                        }
+                        continue;
+                    }
+                    Slot::Invalid => {
+                        match self.big_table(io, plan, at, slot, first, count, false)? {
+                            Ok(number) => number,
+                            Err(status) => {
+                                let level = self.directory_level(at)?;
+                                Self::copy_run(
+                                    io,
+                                    plan,
+                                    level.bar2 + (slot * 16) as u32,
+                                    &wide(SPARSE),
+                                    1,
+                                )?;
+                                self.set_slot(at, slot, true, false, false);
+                                let limit = ((u64::from(span.directory) << 29)
+                                    + ((slot + 1) as u64 * SLOT))
+                                    .min(va + bytes);
+                                // The failed walker update and the outer reservation cleanup each
+                                // clear the prefix reached by the update.
+                                self.clear_partial(io, plan, va, limit - va)?;
+                                self.clear_partial(io, plan, va, limit - va)?;
+                                flush_read(io, plan)?;
+                                self.invalidate(io, INVALIDATE_RESERVE)?;
+                                return Ok(Err(status));
+                            }
+                        }
+                    }
+                    _ => continue,
+                };
+                let mut tables = self.tables_at(number)?;
                 match (tables.big(), tables.small()) {
                     (Some(piece), small) => {
                         if let Some(small) = small {
@@ -1152,7 +1216,8 @@ impl Space {
             }
         }
         flush_read(io, plan)?;
-        self.invalidate(io, INVALIDATE_RESERVE)
+        self.invalidate(io, INVALIDATE_RESERVE)?;
+        Ok(Ok(()))
     }
 
     /// Tables for slot `slot` of directory entry `at`.
@@ -1338,12 +1403,12 @@ impl Space {
         span: Span,
         mapping: Mapping,
         start: u64,
-    ) -> Result<Result<(), NvStatus>, NvStatus> {
+    ) -> Result<Result<(), MapFailure>, NvStatus> {
         let at = match self.directory_at(span.directory) {
             Some(at) => at,
             None => match self.new_directory(io, plan, span)? {
                 Ok(at) => at,
-                Err(status) => return Ok(Err(status)),
+                Err(status) => return Ok(Err(MapFailure::Other(status))),
             },
         };
         let level = self.directory_level(at)?;
@@ -1380,7 +1445,7 @@ impl Space {
                     let sparse = before == Slot::Sparse;
                     match self.big_table(io, plan, at, slot, first, count, sparse)? {
                         Ok(number) => number,
-                        Err(status) => return Ok(Err(status)),
+                        Err(status) => return Ok(Err(MapFailure::Other(status))),
                     }
                 }
                 _ => self.new_tables(at, slot, NO_TABLES)?,
@@ -1394,7 +1459,7 @@ impl Space {
                         // piece, and both tables in the directory entry.
                         let piece = match self.piece(io, plan)? {
                             Ok(piece) => piece,
-                            Err(status) => return Ok(Err(status)),
+                            Err(status) => return Ok(Err(MapFailure::Other(status))),
                         };
                         let big = self.piece_level(piece)?;
                         Self::copy_run(
@@ -1445,8 +1510,12 @@ impl Space {
                     let small = match Self::level(io, plan)? {
                         Ok(small) => small,
                         Err(status) => {
-                            self.put_tables(number, tables);
-                            return Ok(Err(status));
+                            if big.is_none() {
+                                Self::fill_run(io, plan, level.bar2 + (slot * 16) as u32, 16)?;
+                                self.drop_tables(number);
+                                self.set_slot(at, slot, false, false, false);
+                            }
+                            return Ok(Err(MapFailure::SmallLeaf(status)));
                         }
                     };
                     Self::copy_run(
@@ -1493,9 +1562,11 @@ impl Space {
             unmap_kept(io, plan)?;
             tables.small_sparse &= !set;
             tables.small_mapped |= set;
-            if let Some(piece) = tables.big().filter(|_| tables.small_mapped == u32::MAX) {
-                // The table of 4 KiB pages now maps the whole slot: the
-                // table of 64 KiB pages leaves the directory entry.
+            if let Some(piece) = tables
+                .big()
+                .filter(|_| tables.big_sparse | tables.big_mapped == 0)
+            {
+                // No mapped or sparse 64 KiB entry remains in this table.
                 Self::copy_run(
                     io,
                     plan,
@@ -1513,9 +1584,113 @@ impl Space {
         Ok(Ok(()))
     }
 
+    // The walker clears the affected groups to invalid. A partial sparse slot first
+    // needs a 64 KiB table to preserve sparse groups outside the range.
+    fn clear_partial<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+        va: u64,
+        bytes: u64,
+    ) -> Result<(), NvStatus> {
+        for span in Self::spans(va, bytes) {
+            let at = self
+                .directory_at(span.directory)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            let level = self.directory_level(at)?;
+            let mut next = span.first_slot;
+            while next <= span.last_slot {
+                let slot = next;
+                next += 1;
+                let (first, count) = span.groups(slot);
+                let set = groups(first, count);
+                let parent = level.bar2 + (slot * 16) as u32;
+                let number = match self.slot(at, slot) {
+                    Slot::Invalid => continue,
+                    Slot::Tables(number) => number,
+                    Slot::Sparse => {
+                        if count == GROUPS {
+                            next = self.full_slot_run(at, span, slot, Slot::Sparse);
+                            Self::fill_run(io, plan, parent, ((next - slot) * 16) as u32)?;
+                            for invalid in slot..next {
+                                self.set_slot(at, invalid, false, false, false);
+                            }
+                            continue;
+                        }
+                        match self.big_table(io, plan, at, slot, first, count, true)? {
+                            Ok(number) => number,
+                            Err(_) => {
+                                Self::fill_run(io, plan, parent, 16)?;
+                                self.set_slot(at, slot, false, false, false);
+                                continue;
+                            }
+                        }
+                    }
+                    Slot::Huge => return Err(NvStatus::NOT_SUPPORTED),
+                };
+                let mut tables = self.tables_at(number)?;
+                if let Some(small) = tables.small() {
+                    Self::fill_run(
+                        io,
+                        plan,
+                        small.bar2 + (first * 0x80) as u32,
+                        (count * 0x80) as u32,
+                    )?;
+                    tables.small_sparse &= !set;
+                    tables.small_mapped &= !set;
+                }
+                if let Some(piece) = tables.big() {
+                    let big = self.piece_level(piece)?;
+                    Self::fill_run(io, plan, big.bar2 + (first * 8) as u32, (count * 8) as u32)?;
+                    tables.big_sparse &= !set;
+                    tables.big_mapped &= !set;
+                }
+                let empty_big = tables
+                    .big()
+                    .filter(|_| tables.big_sparse | tables.big_mapped == 0);
+                let empty_small = tables.small().filter(|_| tables.small_empty());
+                if empty_big.is_some() || empty_small.is_some() {
+                    let keep_big = tables.big().filter(|_| empty_big.is_none());
+                    let keep_small = tables.small().filter(|_| empty_small.is_none());
+                    if keep_big.is_some() || keep_small.is_some() {
+                        let big_address = keep_big
+                            .map(|piece| self.piece_level(piece))
+                            .transpose()?
+                            .map(|level| level.address);
+                        Self::copy_run(
+                            io,
+                            plan,
+                            parent,
+                            &dual_entry(big_address, keep_small.map(|level| level.address)),
+                            1,
+                        )?;
+                    } else {
+                        Self::fill_run(io, plan, parent, 16)?;
+                    }
+                    if let Some(piece) = empty_big {
+                        self.piece_release(piece)?;
+                        tables.has_big = false;
+                    }
+                    if let Some(small) = empty_small {
+                        io.release_level(small.address)?;
+                        io.bar2_drop(small.bar2, PAGE as u32)?;
+                        tables.has_small = false;
+                    }
+                    if !tables.has_big && !tables.has_small {
+                        self.drop_tables(number);
+                        self.set_slot(at, slot, false, false, false);
+                        continue;
+                    }
+                }
+                self.put_tables(number, tables);
+            }
+        }
+        Ok(())
+    }
+
     /// _nv039501rm / _nv039502rm for framebuffer memory. Returns the
-    /// address in the space, or the allocator's status; after such a status
-    /// the space only accepts `unbind`.
+    /// address in the space or the allocator's status. A completed small-page
+    /// leaf rollback permits retry. A failed reservation keeps its selected VA.
     pub fn map<I: Io>(
         &mut self,
         io: &mut I,
@@ -1543,10 +1718,36 @@ impl Space {
             .place(bytes, alignment, mapping.downward, self.heap_limit())
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         self.mappable(va, bytes, mapping.page)?;
-        self.reserve(io, plan, va, bytes)?;
+        // Keep an interrupted walk quarantined until its normal rollback completes.
+        self.failed = true;
+        if let Err(status) = self.reserve(io, plan, va, bytes)? {
+            self.record(Range {
+                present: true,
+                mapped: false,
+                mailbox: false,
+                page: 0,
+                va,
+                bytes,
+            })?;
+            self.failed = false;
+            return Ok(Err(status));
+        }
         for span in Self::spans(va, bytes) {
-            if let Err(status) = self.map_span(io, plan, span, mapping, va)? {
-                self.failed = true;
+            if let Err(failure) = self.map_span(io, plan, span, mapping, va)? {
+                let status = match failure {
+                    MapFailure::SmallLeaf(status)
+                        if Self::spans(va, bytes)
+                            .all(|part| self.directory_at(part.directory).is_some()) =>
+                    {
+                        self.clear_partial(io, plan, va, bytes)?;
+                        self.commit(io, plan)?;
+                        flush_read(io, plan)?;
+                        self.commit(io, plan)?;
+                        self.failed = false;
+                        status
+                    }
+                    MapFailure::SmallLeaf(status) | MapFailure::Other(status) => status,
+                };
                 return Ok(Err(status));
             }
         }
@@ -1554,6 +1755,7 @@ impl Space {
         self.record(Range {
             present: true,
             mapped: true,
+            mailbox: false,
             page: match mapping.page {
                 PageSize::Small => 0,
                 PageSize::Big => 1,
@@ -1562,6 +1764,7 @@ impl Space {
             va,
             bytes,
         })?;
+        self.failed = false;
         Ok(Ok(va))
     }
 
@@ -1679,23 +1882,29 @@ impl Space {
         if !self.created || self.failed {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        if self
+        if let Some(mailbox) = self
             .ranges
             .iter()
-            .any(|range| range.present && !range.mapped)
+            .position(|range| range.present && range.mailbox)
         {
             flush_read(io, plan)?;
             self.commit(io, plan)?;
+            self.ranges[mailbox].present = false;
         }
-        loop {
-            let mut next: Option<(u64, usize)> = None;
-            for (entry, range) in self.ranges.iter().enumerate() {
-                if range.present && range.mapped && next.is_none_or(|(va, _)| range.va < va) {
-                    next = Some((range.va, entry));
-                }
+        while let Some((entry, range)) = self
+            .ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, range)| range.present)
+            .min_by_key(|(_, range)| range.va)
+        {
+            if range.mapped {
+                self.remove(io, plan, entry)?;
+            } else {
+                flush_read(io, plan)?;
+                self.commit(io, plan)?;
+                self.ranges[entry].present = false;
             }
-            let Some((_, entry)) = next else { break };
-            self.remove(io, plan, entry)?;
         }
         let lowest = self.upper_level(2)?;
         let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;

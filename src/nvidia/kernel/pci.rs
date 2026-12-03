@@ -53,6 +53,10 @@ unsafe extern "C" {
         present: *mut bool,
     ) -> i32;
 }
+pub(crate) fn flush_write_combining() {
+    unsafe { nv_rs_pci_context_wc_flush() }
+}
+
 fn status(value: i32) -> Result<(), i32> {
     if value == 0 {
         Ok(())
@@ -666,7 +670,7 @@ impl LinuxPci {
         operation: impl FnOnce(&mut IrqRegisters<'_>) -> R,
     ) -> R {
         unsafe {
-            nv_rs_pci_context_wc_flush();
+            flush_write_combining();
             let _guard = IrqGuard {
                 pci: self,
                 flags: nv_rs_pci_context_irq_lock(self.raw.as_ptr()),

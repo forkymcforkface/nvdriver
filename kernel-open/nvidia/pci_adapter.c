@@ -536,16 +536,24 @@ void nv_rs_pci_bar2_unmap(struct nv_rs_pci *p)
     p->bar2_length = 0;
     mutex_unlock(&p->access);
 }
+/* Caller holds p->access while checking and using the mapped aperture. */
+static int nv_rs_pci_bar2_bounds(struct nv_rs_pci *p, u64 offset, u32 bytes)
+{
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (!p->bar2) return -ENXIO;
+    if (bytes > p->bar2_length || offset > p->bar2_length - bytes) return -ERANGE;
+    return 0;
+}
 static int nv_rs_pci_bar2_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (!p->bar2) error = -ENXIO;
-    else if (p->bar2_length < 4 || offset > p->bar2_length - 4) error = -ERANGE;
-    else if (write) writel(*value, p->bar2 + offset);
-    else *value = readl(p->bar2 + offset);
+    error = nv_rs_pci_bar2_bounds(p, offset, sizeof(*value));
+    if (!error) {
+        if (write) writel(*value, p->bar2 + offset);
+        else *value = readl(p->bar2 + offset);
+    }
     mutex_unlock(&p->access);
     return error;
 }
@@ -556,6 +564,36 @@ int nv_rs_pci_bar2_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_bar2_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar2_access(p, offset, &value, true);
+}
+int nv_rs_pci_bar2_write64(struct nv_rs_pci *p, u64 offset, u64 value)
+{
+    int error;
+    if (!p || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar2_bounds(p, offset, sizeof(value));
+    if (!error) writeq(value, p->bar2 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar2_copy_to(struct nv_rs_pci *p, u64 offset, const u8 *src, u32 bytes)
+{
+    int error;
+    if (!p || !src || !bytes) return -EINVAL;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar2_bounds(p, offset, bytes);
+    if (!error) memcpy_toio(p->bar2 + offset, src, bytes);
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar2_fill(struct nv_rs_pci *p, u64 offset, u8 value, u32 bytes)
+{
+    int error;
+    if (!p || !bytes) return -EINVAL;
+    mutex_lock(&p->access);
+    error = nv_rs_pci_bar2_bounds(p, offset, bytes);
+    if (!error) memset_io(p->bar2 + offset, value, bytes);
+    mutex_unlock(&p->access);
+    return error;
 }
 /* Direct bring-up only: the BAR1 aperture (PCI resource 1 on these GPUs).
  * `bytes` reports its PCI size. `map` maps `bytes` of it from `offset`,
@@ -712,7 +750,7 @@ void nv_rs_pci_context_wc_flush(void)
 #elif defined(NV_RS_PCI_HOST_FIXTURE)
     __sync_synchronize();
 #else
-    wmb();
+    mb();
 #endif
 }
 

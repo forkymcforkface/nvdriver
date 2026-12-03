@@ -112,6 +112,10 @@ pub(crate) struct Space {
     generation: u64,
     plan: Plan,
     aperture: Aperture,
+    bar1: Option<super::p4_bar1::Owner>,
+    heap: Option<crate::p4_framebuffer::Heap>,
+    fifo_published: bool,
+    fifo: Option<crate::p4_fifo::Fifo>,
     window: pramin::Window,
     saved_window: u32,
     state: State,
@@ -135,12 +139,18 @@ impl Space {
     }
 
     unsafe fn close_removed(storage: NonNull<c_void>, pci: *mut c_void) -> Result<(), i32> {
-        let space = storage.cast::<Self>();
+        let mut space = storage.cast::<Self>();
         if unsafe { space.as_ref().state != State::WindowOnly } {
             let status = unsafe { crate::gpu::nv_rs_pci_drain_removed_dma(pci) };
             if status != 0 {
                 return Err(status);
             }
+        }
+        if let Some(fifo) = unsafe { space.as_mut() }.fifo.as_mut() {
+            fifo.close()?;
+        }
+        if let Some(child) = unsafe { space.as_mut() }.bar1.as_mut() {
+            child.removed(pci);
         }
         unsafe { Self::release(space, pci) };
         Ok(())
@@ -170,7 +180,19 @@ pub(crate) struct Bound {
     test: placement::Allocation,
 }
 impl Bar2 {
-    pub(crate) fn new(layout: &Layout, test: placement::Allocation) -> Result<Self, i32> {
+    pub(crate) fn open(
+        layout: &Layout,
+        test: placement::Allocation,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<Bound, i32> {
+        match Self::new(layout, test) {
+            Ok(ref builder) => builder.bind(lease, guard),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn new(layout: &Layout, test: placement::Allocation) -> Result<Self, i32> {
         let r = layout.reserved;
         let base = layout.reserved_base;
         let window = layout
@@ -212,8 +234,8 @@ impl Bar2 {
         Ok(Self { plan, test })
     }
 
-    pub(crate) fn bind(
-        self,
+    fn bind(
+        &self,
         lease: &GpuLease,
         guard: &mut LockedGpuRegisters,
     ) -> Result<Bound, i32> {
@@ -250,6 +272,10 @@ impl Bar2 {
                         end,
                         ranges: KernelVec::new(),
                     },
+                    fifo_published: false,
+                    fifo: None,
+                    bar1: None,
+                    heap: None,
                     window: pramin::Window::new(),
                     saved_window,
                     state: State::WindowOnly,
@@ -285,6 +311,22 @@ fn bus_errno(error: bar2_setup::Error) -> i32 {
 }
 fn close_locked(io: &mut Io<'_, '_>, storage: NonNull<Space>) -> Result<(), i32> {
     let space = unsafe { &mut *storage.as_ptr() };
+    if space.fifo_published {
+        return Err(-16);
+    }
+    if let Some(child) = &mut space.bar1 {
+        if let Some(heap) = &mut space.heap {
+            child.fifo_pre_unload(io, &space.plan, &mut space.aperture, heap.get())?;
+            child.bus_pre_unload(io, &space.plan, &mut space.aperture, heap.get())?;
+        } else {
+            child.release_init_locked(&mut space.aperture)?;
+        }
+        space.bar1 = None;
+    }
+    if let Some(fifo) = &mut space.fifo {
+        fifo.close()?;
+        space.fifo = None;
+    }
     if !space.aperture.empty() {
         return Err(-16);
     }
@@ -323,12 +365,7 @@ impl Bound {
         unsafe { gpu_registry::acquire(self.key) }
     }
 
-    pub(crate) fn with_ready<R>(
-        &mut self,
-        lease: &GpuLease,
-        guard: &mut LockedGpuRegisters,
-        body: impl FnOnce(&mut Io<'_, '_>, &Plan, &mut Aperture) -> Result<R, i32>,
-    ) -> Result<R, i32> {
+    fn ready(&self, lease: &GpuLease, guard: &LockedGpuRegisters) -> Result<NonNull<Space>, i32> {
         let storage = self.storage.ok_or(-19)?;
         if !guard.matches_gpu(lease)
             || guard.p4_bar2() != Some(storage.cast())
@@ -336,13 +373,114 @@ impl Bound {
         {
             return Err(-19);
         }
-        let space = unsafe { &mut *storage.as_ptr() };
-        if space.state != State::Ready {
+        if unsafe { storage.as_ref().state != State::Ready } {
             return Err(-16);
         }
+        Ok(storage)
+    }
+
+    pub(crate) fn with_ready<R>(
+        &mut self,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        body: impl FnOnce(&mut Io<'_, '_>, &Plan, &mut Aperture) -> Result<R, i32>,
+    ) -> Result<R, i32> {
+        let mut storage = self.ready(lease, guard)?;
+        let space = unsafe { storage.as_mut() };
         with_io(lease, guard, false, |io| {
             body(io, &space.plan, &mut space.aperture)
         })
+    }
+
+    pub(crate) fn init_bar1(
+        &mut self,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        registry_mb: Option<u32>,
+        mailbox: bool,
+        heap: &mut placement::InternalHeap<8>,
+    ) -> Result<(), i32> {
+        let mut storage = self.ready(lease, guard)?;
+        let space = unsafe { storage.as_mut() };
+        if space.bar1.is_some() {
+            return Err(-16);
+        }
+        let owner =
+            super::p4_bar1::Owner::new(guard.pci_token(), &space.plan, registry_mb, mailbox)?;
+        let child = space.bar1.insert(owner);
+        // InitLocked zeroes the fixed instance block. The BAR2 alias survives a failed write.
+        with_io(lease, guard, false, |io| {
+            child.init_locked(io, &space.plan, &mut space.aperture, heap)
+        })
+    }
+
+    pub(crate) fn init_fifo(
+        &mut self,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        heap: &mut placement::InternalHeap<8>,
+        aperture: nv_rs_core::mmu::ramin::Aperture,
+        limit: Option<u32>,
+    ) -> Result<u32, i32> {
+        let mut storage = self.ready(lease, guard)?;
+        let space = unsafe { storage.as_mut() };
+        if space.fifo.is_some() {
+            return Err(-16);
+        }
+        let fifo = crate::p4_fifo::Fifo::discover(lease, guard, aperture, limit)?;
+        let fifo = space.fifo.insert(fifo);
+        fifo.reserve(lease.pci_token(), heap)?;
+        Ok(fifo.channels)
+    }
+
+    pub(crate) fn adopt_heap(
+        &mut self,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        heap: crate::p4_framebuffer::Heap,
+    ) -> Result<(), i32> {
+        let mut storage = self.ready(lease, guard)?;
+        let space = unsafe { storage.as_mut() };
+        if space.heap.is_some() {
+            return Err(-16);
+        }
+        space.heap = Some(heap);
+        Ok(())
+    }
+
+    pub(crate) fn post_load(
+        &mut self,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        channels: u32,
+    ) -> Result<super::p4_bar1::Binding, i32> {
+        let mut storage = self.ready(lease, guard)?;
+        let space = unsafe { storage.as_mut() };
+        let child = space.bar1.as_mut().ok_or(-19)?;
+        let heap = space.heap.as_mut().ok_or(-19)?.get();
+        with_io(lease, guard, false, |io| {
+            child.bus_post_load(io, &space.plan, &mut space.aperture, heap)?;
+            child.fifo_post_load(io, &space.plan, &mut space.aperture, heap, channels)
+        })
+    }
+
+    fn with_space<R>(&mut self, body: impl FnOnce(&mut Space) -> R) -> Result<R, i32> {
+        let lease = self.lease()?;
+        let guard = unsafe { lease.lock_register_io() }?;
+        let mut storage = self.ready(&lease, &guard)?;
+        Ok(body(unsafe { storage.as_mut() }))
+    }
+
+    pub(crate) fn set_fifo_published(&mut self, published: bool) -> Result<(), i32> {
+        self.with_space(|space| space.fifo_published = published)
+    }
+
+    pub(crate) fn allocate(
+        &mut self,
+        request: placement::Request,
+    ) -> Option<placement::Allocation> {
+        self.with_space(|space| space.heap.as_mut()?.get().allocate(request).ok())
+            .ok()?
     }
 
     pub(crate) fn close(
@@ -502,8 +640,9 @@ impl bar2_setup::Io for Io<'_, '_> {
             _ => Err(timeout::INVALID_STATE),
         }
     }
-    // pci_iomap created an uncached BAR2 mapping.
-    fn write_combine_flush(&mut self) {}
+    fn write_combine_flush(&mut self) {
+        crate::pci::flush_write_combining();
+    }
     fn timeout_start(&mut self, wait: bar2_setup::Wait) -> Result<(), NvStatus> {
         use bar2_setup::Wait;
         let flags = match wait {
