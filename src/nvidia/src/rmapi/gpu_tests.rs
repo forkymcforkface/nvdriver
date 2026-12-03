@@ -596,6 +596,172 @@ fn original_gpu_object_record() {
 }
 
 #[test]
+fn tesla_p4_product_name_requires_the_board_subsystem() {
+    for (subsystem, expected) in [
+        (0x11d8_10de, "Tesla P4"),
+        (0x11e0_10de, "Tesla P4"),
+        (0x11d8_1028, "NVIDIA Pascal GP10x"),
+        (0, "NVIDIA Pascal GP10x"),
+    ] {
+        let gpu = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, subsystem, 0xa1);
+        let mut params = [0; 132];
+        assert_eq!(gpu_name_string(&gpu, &mut params), status::OK);
+        assert_eq!(
+            &params[4..5 + expected.len()],
+            &[expected.as_bytes(), &[0]].concat()
+        );
+    }
+}
+
+#[test]
+fn gp104_engine_queries_match_p4_native_hello() {
+    struct Fixture<'a>(core::str::Lines<'a>);
+    impl crate::gpu::registers::RegisterIo for Fixture<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            let (addr, value) = self.0.next().unwrap().split_once(' ').unwrap();
+            assert_eq!(number(addr), u64::from(offset));
+            Ok(number(value) as u32)
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("topology discovery must be read-only")
+        }
+    }
+    let mut fixture =
+        Fixture(include_str!("../../../../tests/oracles/p4-fifo-registers.txt").lines());
+    fixture.0.next();
+    let mut table = crate::mmu::engine_discovery::Topology::EMPTY;
+    let topology = kernel_ce::Gp104Topology::read(&mut fixture, &mut table).unwrap();
+    assert!(fixture.0.next().is_none());
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1bb3;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    gpu.facts.as_mut().unwrap().gp104_topology = Some(topology);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    // Relocated stock _nv018962rm on the same objects with only 0x104034 varied.
+    for (config, caps) in [
+        (0, [0x3e3, 0x3e1, 0x3e0, 0x3e0]),
+        (0x302, [0x3e1, 0x3e1, 0x3e2, 0x3e2]),
+        (0x800, [0x3e3, 0x3e3, 0x3e0, 0x3e0]),
+    ] {
+        assert_eq!([0, 1, 2, 3].map(|i| topology.caps(i, config)), caps);
+    }
+    // The GV100 PCE registers do not answer on P4. Reading them after the
+    // topology handoff must preserve the discovered GP104 class records.
+    let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+    registers[..2].copy_from_slice(&[8, 1]);
+    node.gpu_attach_registers(0, &registers).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(st, 0);
+    let (st, sub) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut request = [0u8; 32];
+    request[..4].copy_from_slice(&client.to_le_bytes());
+    request[4..8].copy_from_slice(&sub.to_le_bytes());
+    request[8..12].copy_from_slice(&CMD_ENGINES.to_le_bytes());
+    request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    request[24..28].copy_from_slice(&340u32.to_le_bytes());
+    let mut params = std::vec![0; 340];
+    params[0] = 84;
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+    assert_eq!((rc, word(&reply, 28)), (0, 0));
+    // Physical stock 580.178.04, p4-minimum-stock-caps.log, seq 52.
+    let mut expected = [0u8; 340];
+    for (i, word) in [10u32, 1, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
+        .into_iter()
+        .enumerate()
+    {
+        expected[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(params, expected);
+
+    // Request 62 in the same stock workload. The outer handler clears 136 bytes.
+    request[8..12].copy_from_slice(&CMD_CE_ALL_CAPS.to_le_bytes());
+    request[24..28].copy_from_slice(&136u32.to_le_bytes());
+    let mut caps = std::vec![0xa5; 136];
+    let mut os = super::channel_tests::TestOs::default();
+    let mut run = |os: &mut super::channel_tests::TestOs, caps: &mut [u8]| {
+        let mut top = request;
+        assert!(matches!(
+            node.prepare(&call, &mut top),
+            Step::Copy { len: 136, .. }
+        ));
+        let rc = node.execute_with(os, &call, &mut top, caps, &mut UserWrites::default());
+        (rc, word(&top, 28))
+    };
+    assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+    os.ce_reads.extend([(0xb300, 9); 4]);
+    assert_eq!(run(&mut os, &mut caps), (0, 0));
+    assert!(os.ce_reads.is_empty());
+    let mut expected = [0; 136];
+    expected[..8].copy_from_slice(&[0xe3, 3, 0xe3, 3, 0xe0, 3, 0xe0, 3]);
+    expected[0x80] = 0xf;
+    assert_eq!(caps, expected);
+
+    // This method is uncached. A second control reads the new configuration.
+    os.ce_reads.extend([(0xb300, 0x302); 4]);
+    assert_eq!(run(&mut os, &mut caps), (0, 0));
+    expected[..8].copy_from_slice(&[0xe1, 3, 0xe1, 3, 0xe2, 3, 0xe2, 3]);
+    assert_eq!(caps, expected);
+    assert!(os.ce_reads.is_empty());
+}
+
+#[test]
+fn gp104_class_and_engine_controls_match_stock_attach() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1bb3;
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    // Match the oracle snapshot taken immediately after stock attach.
+    node.gpus.facts_mut(0xb300).unwrap().swept = false;
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let fixture = include_str!("../../../../tests/oracles/gp104-rm-enumeration.txt");
+    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
+        let mut words = line.split_whitespace().map(|word| number(word) as u32);
+        let cmd = words.next().unwrap();
+        let (handle, size) = match cmd {
+            CMD_CLASS_LIST => (device, 804),
+            CMD_ENGINES => (subdevice, kernel_ce::ENGINES_BYTES),
+            _ => panic!("unknown control {cmd:#x}"),
+        };
+        let mut params = std::vec![0xa5; size];
+        let mut expected = params.clone();
+        for (index, value) in words.enumerate() {
+            expected[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut request = [0; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&handle.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let (err, top) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((err, word(&top, 28)), (0, 0));
+        assert_eq!(params, expected, "RM control {cmd:#x}");
+    }
+}
+
+#[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();

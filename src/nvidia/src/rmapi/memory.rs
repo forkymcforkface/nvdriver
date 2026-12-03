@@ -1449,6 +1449,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
+    fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(

@@ -59,6 +59,69 @@ fn register_unreadable(word: u32) -> bool {
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
 
+/// P4 class-bearing CEs and their graphics peers in the discovered FIFO table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104Topology {
+    pub(crate) present: u8,
+    graphics: u8,
+}
+
+impl Gp104Topology {
+    /// _nv018962rm with the GP104 OBJCE property and HAL selections. +45b is
+    /// set, +462 is clear, +278 reports both directions and +2f0 returns zero.
+    /// _nv019004rm reads the two selectors and the GRCE shared bit from 0x104034.
+    pub(crate) fn caps(self, instance: u32, config: u32) -> u16 {
+        // Callers enumerate GP104's six class-bearing CE descriptors.
+        let graphics = self.graphics & (1 << instance) != 0;
+        let shared = graphics && config & 8u32.rotate_left(instance * 8) != 0;
+        let selected = config & 7 == instance || (config >> 8) & 7 == instance;
+        0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
+    }
+}
+
+impl Gp104Topology {
+    /// Read the GP104 PFIFO table before publishing its copy engines to RM.
+    #[inline(never)]
+    pub fn read(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+        table: &mut crate::mmu::engine_discovery::Topology,
+    ) -> Result<Self, crate::mmu::engine_discovery::Error> {
+        use crate::mmu::engine_discovery::{Error, Profile};
+        table.read_into_for(io, crate::gpu::RuntimeVariant::PfMonolithic, Profile::Gp104)?;
+        let mut graphics_runlist = None;
+        let mut copy_runlists = [None; 6];
+        for row in table.engines_for(Profile::Gp104) {
+            let row = row?;
+            if row.descriptor == crate::gpu::clock_gating::GRAPHICS_DESCRIPTOR {
+                graphics_runlist.get_or_insert(row.runlist);
+            } else if let Some(slot) =
+                copy_runlists.get_mut(row.descriptor.wrapping_sub(class_db::ENGINE_COPY) as usize)
+            {
+                slot.get_or_insert(row.runlist);
+            }
+        }
+        if table.pbdma_count == 0 {
+            return Err(Error::NoPbdma);
+        }
+        let mut topology = Self {
+            present: 0,
+            graphics: 0,
+        };
+        for (i, runlist) in copy_runlists.into_iter().enumerate() {
+            if let Some(runlist) = runlist {
+                topology.present |= 1 << i;
+                // _nv018998rm requires the same runlist and a matching first PBDMA.
+                // PFIFO assigns lanes by runlist. Both rows have passed the nonempty
+                // lane check, so any lane selected for CE is also a GR lane.
+                if graphics_runlist == Some(runlist) {
+                    topology.graphics |= 1 << i;
+                }
+            }
+        }
+        Ok(topology)
+    }
+}
+
 /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CeMapping {
@@ -298,11 +361,17 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
 pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
+    engines_for_arch([0x140, 0, 0], stage, params)
+}
+
+pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
     // By reference: iterating the table by value copies it with a memcpy call, which the
     // kernel build of this crate does not link.
     for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::records(stage).any(|(_, engine)| engine == *descriptor) {
+        if !valid
+            || !class_db::records_for_arch(arch, stage).any(|(_, engine)| engine == *descriptor)
+        {
             continue;
         }
         let offset = 4 + 4 * count;

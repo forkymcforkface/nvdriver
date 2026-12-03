@@ -379,6 +379,7 @@ impl Engine for RecordingEngine {
 /// channel code stores through a kernel mapping is kept.
 #[derive(Default)]
 pub(super) struct TestOs {
+    pub ce_reads: Vec<(u32, u32)>,
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
@@ -388,6 +389,12 @@ pub(super) struct TestOs {
 }
 
 impl OsMemory for TestOs {
+    fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
+        let (id, value) = self.ce_reads.pop()?;
+        assert_eq!(gpu, id);
+        Some(value)
+    }
+
     fn alloc_pages(
         &mut self,
         _: u32,
