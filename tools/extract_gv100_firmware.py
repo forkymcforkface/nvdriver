@@ -96,6 +96,7 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768),
+    "gp104-devinit": (0x11432e0,),  # GP104 PMU boot loader pair (_nv052066rm).
 }
 
 # GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
@@ -241,7 +242,7 @@ def parse_args(argv=None):
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    selection.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                            default="gv100",
                            help="target firmware family (default: gv100; all includes GP107 packs)")
     selection.add_argument("--gp107-pmu", dest="family", action="store_const", const="gp107-pmu",
@@ -495,7 +496,7 @@ def main(argv=None) -> int:
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
     if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
+        for fam in LEGACY_FAMILY_BUNDLES:
             build_legacy_pack(fam)
         for name, load_records in gp107_records.items():
             build_gp107_pack(name, load_records(), arguments.out.parent / f"{name}.fw",

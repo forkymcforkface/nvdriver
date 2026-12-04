@@ -57,6 +57,8 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    bool devinit_dma_retained;
+    bool devinit_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -64,6 +66,8 @@ struct nv_rs_pci {
     atomic_t pm_resuming;
 #endif
 };
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
@@ -166,6 +170,12 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     if (!p) return;
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    /* Record quiescence while this binding still owns the function. */
+    if (p->devinit_dma_retained && !p->devinit_dma_drained &&
+        !pci_dev_is_disconnected(p->pdev))
+        WRITE_ONCE(p->devinit_dma_drained, nv_rs_pci_quiesce_dma_locked(p) == 0);
+#endif
     mutex_unlock(&p->access);
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
@@ -380,38 +390,52 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
-int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;
+
+    if (!pci_is_pcie(p->pdev))
+        return -ENODEV;
+    pci_clear_master(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER))
+        return -EIO;
+    if (!pci_wait_for_pending_transaction(p->pdev))
+        return -ETIMEDOUT;
+    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
+        return -EIO;
+    return 0;
+}
+
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
     int error;
 
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !pci_is_pcie(p->pdev)) {
-        error = -ENODEV;
-        goto unlock;
-    }
-    pci_clear_master(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
-        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
-        error = -EIO;
-        goto unlock;
-    }
-    if (!pci_wait_for_pending_transaction(p->pdev)) {
-        error = -ETIMEDOUT;
-        goto unlock;
-    }
-    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
-        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
-        error = -EIO;
-        goto unlock;
-    }
-    error = 0;
-unlock:
+    error = nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_pci_quiesce_dma_locked(p);
     mutex_unlock(&p->access);
     return error;
 }
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
+{
+    /* Called under the same GPU operation lock that serializes removal. */
+    p->devinit_dma_retained = true;
+}
+int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
+{
+    if (!nv_rs_pci_is_removed(p))
+        return -EBUSY;
+    /* Deferred cleanup cannot quiesce a function a new driver may own. */
+    if (READ_ONCE(p->devinit_dma_drained) || pci_dev_is_disconnected(p->pdev))
+        return 0;
+    return -EBUSY;
+}
+#endif
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)

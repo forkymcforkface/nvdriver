@@ -1,7 +1,7 @@
 //! PCI probe's Rust-owned preparation state. This is not engine readiness.
 use crate::dma::LinuxDma;
 use core::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
@@ -9,6 +9,8 @@ use core::{
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
+    fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
+    fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
@@ -63,7 +65,9 @@ pub struct KernelGpu {
     pm: PmState,
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
-    dma: Option<LinuxDma>,
+    // Access under the register lock, or exclusively during removal.
+    dma: UnsafeCell<Option<LinuxDma>>,
+    devinit_dma_retained: Cell<bool>,
     boot: BootRegisters,
     device: u16,
     architecture: u32,
@@ -576,6 +580,12 @@ impl GpuLease {
             Ok(((*gpu).architecture, (*gpu).implementation))
         }
     }
+    pub(crate) fn device(&self) -> Result<u16, i32> {
+        if self.removed() {
+            return Err(-19);
+        }
+        Ok(unsafe { (*self.raw.as_ptr()).device })
+    }
     fn removed(&self) -> bool {
         unsafe {
             (&*ptr::addr_of!((*self.raw.as_ptr()).lifetime)).load(Ordering::Acquire)
@@ -681,6 +691,26 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
+    }
+    pub(crate) fn has_retained_devinit_dma(&self) -> bool {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .devinit_dma_retained
+                .get()
+        }
+    }
+    pub(crate) fn take_devinit_dma(&mut self) -> Option<LinuxDma> {
+        unsafe { (*(*self.registers.gpu.raw.as_ptr()).dma.get()).take() }
+    }
+    pub(crate) fn return_devinit_dma(&mut self, dma: LinuxDma, retained: bool) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            *(*gpu).dma.get() = Some(dma);
+            if retained {
+                nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
+            }
+            (*gpu).devinit_dma_retained.set(retained);
+        }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
@@ -840,7 +870,8 @@ impl KernelGpu {
                 pm: PmState::new(),
                 cleanup: None,
                 pci: NonNull::new_unchecked(pci),
-                dma: Some(dma),
+                dma: UnsafeCell::new(Some(dma)),
+                devinit_dma_retained: Cell::new(false),
                 boot: BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,
@@ -892,13 +923,25 @@ impl KernelGpu {
         Ok(())
     }
     fn close_dma(&mut self) -> Result<(), i32> {
-        let Some(dma) = self.dma.take() else {
+        let owner = self.dma.get_mut();
+        if self.devinit_dma_retained.get() {
+            let status = unsafe { nv_rs_pci_drain_removed_dma(self.pci.as_ptr()) };
+            if status != 0 {
+                return Err(status);
+            }
+            let dma = owner.as_mut().ok_or(-5)?;
+            unsafe { dma.force_close() }.map_err(|error| error.0)?;
+            *owner = None;
+            self.devinit_dma_retained.set(false);
+            return Ok(());
+        }
+        let Some(dma) = owner.take() else {
             return Ok(());
         };
         match dma.close() {
             Ok(()) => Ok(()),
             Err(failure) => {
-                self.dma = Some(failure.backend);
+                *owner = Some(failure.backend);
                 Err(failure.error.0)
             }
         }
@@ -924,6 +967,10 @@ impl KernelGpu {
             ptr::write(ptr::addr_of_mut!((*storage).cleanup), self.cleanup);
             ptr::write(ptr::addr_of_mut!((*storage).pci), self.pci);
             ptr::write(ptr::addr_of_mut!((*storage).dma), self.dma);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).devinit_dma_retained),
+                self.devinit_dma_retained,
+            );
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(

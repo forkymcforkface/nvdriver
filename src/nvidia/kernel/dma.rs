@@ -59,6 +59,7 @@ unsafe extern "C" {
         bytes: u64,
     ) -> i32;
     fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32;
+    fn nv_rs_dma_context_live(ctx: *mut c_void) -> u32;
     fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32;
     fn nv_rs_dma_context_leaked(ctx: *mut c_void);
     fn nv_rs_dma_allocate(
@@ -274,6 +275,9 @@ impl LinuxDma {
         status(unsafe { nv_rs_dma_context_close(context) })?;
         self.context = None;
         Ok(())
+    }
+    pub(crate) fn live_allocations(&self) -> Result<u32, BackendError> {
+        Ok(unsafe { nv_rs_dma_context_live(self.context()?) })
     }
     /// Frees every allocation the context still holds and closes it; returns
     /// how many were freed. For a context whose `close` failed.

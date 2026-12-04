@@ -11,6 +11,19 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
+static unsigned fixture_pending_dma_drains;
+void fixture_fail_dma_drains(unsigned count){fixture_pending_dma_drains=count;}
+void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}
+int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci)
+{
+    if (!pci->removed)
+        return -EBUSY;
+    if (fixture_pending_dma_drains) {
+        fixture_pending_dma_drains--;
+        return -EBUSY;
+    }
+    return 0;
+}
 static atomic_uint fixture_module_references;
 static atomic_uint fixture_failed_module_gets;
 bool nv_rs_gpu_module_get(void)

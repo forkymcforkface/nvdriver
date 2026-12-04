@@ -11,6 +11,7 @@ const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
 const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
 const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
 const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
+const GP104_DEVINIT: &[u8] = b"nvidia-rs/580.178.04/gp104-devinit.fw\0";
 
 unsafe extern "C" {
     fn nv_rs_firmware_request(
@@ -110,6 +111,13 @@ impl LoadedPack {
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
         unsafe { Self::request_named(pci, path) }
+    }
+
+    /// Load the two GP104 PMU boot loader records used for VBIOS Devinit.
+    /// # Safety
+    /// The caller holds a live adapter token in sleepable process context.
+    pub unsafe fn request_gp104_devinit(pci: *mut c_void) -> Result<Self, Error> {
+        unsafe { Self::request_named(pci, GP104_DEVINIT) }
     }
 
     pub fn size(&self) -> usize {

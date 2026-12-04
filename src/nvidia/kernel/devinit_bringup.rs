@@ -9,10 +9,10 @@
 use core::{ffi::c_void, mem, ptr::NonNull, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
-    dma::Backend,
+    dma::{Backend, BackendError, Backing, DeviceMapping},
     gpu::{
         acr_load::{self, DescriptorRequest},
-        acr_unload, acr_wpr_region, clock_gating, clock_gating_providers as providers,
+        acr_unload, acr_wpr_region, bus_stage, clock_gating, clock_gating_providers as providers,
         firmware_unpack::Workspace,
         nvdec_hs_inputs as constructed,
         nvdec_hs_run::{self as flcn, GpuFlags},
@@ -74,6 +74,7 @@ impl Drop for HeapBuf {
 
 struct DevinitIo<'a> {
     guard: &'a mut LockedGpuRegisters,
+    monotonic_timeout: bool,
 }
 
 impl RegisterIo for DevinitIo<'_> {
@@ -137,10 +138,27 @@ impl flcn::Io for DevinitIo<'_> {
     fn timeout_reset(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn timeout_start(&mut self, _microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
-        Ok(0)
+    fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
+        if !self.monotonic_timeout {
+            return Ok(0);
+        }
+        let mut clock = crate::clock::LinuxClock;
+        // Default pre-compute Linux timeout from _nv049687.
+        let duration = if microseconds == 0 {
+            4_000_000_000
+        } else {
+            u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
+        };
+        Ok(clock.monotonic_ns().saturating_add(duration))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
+        if self.monotonic_timeout {
+            return Ok(if crate::clock::LinuxClock.monotonic_ns() >= *token {
+                flcn::TIMEOUT
+            } else {
+                NvStatus::OK
+            });
+        }
         *token = token.saturating_add(1);
         unsafe { nv_rs_os_busy_us(1) };
         if *token >= TIMEOUT_POLLS {
@@ -287,6 +305,48 @@ impl acr_unload::Services for DevinitIo<'_> {
     }
     fn vbios_slot_1b8(&mut self) -> Result<(), NvStatus> {
         Ok(())
+    }
+}
+
+fn gp104_devinit_inputs() -> acr_unload::Inputs {
+    acr_unload::Inputs {
+        acr: acr_unload::AcrBytes::GV100,
+        gpu: GpuFlags {
+            byte_915: true,
+            byte_917: false,
+            byte_918: false,
+            byte_919: false,
+            byte_926: false,
+        },
+        gpu_91d: false,
+        gpu_69e4: 0,
+        gpu_22c0_1eb: false,
+        gpu_914: false,
+        gpu_252c: 0,
+        // _nv028520rm skips ICD halt when byte_3b6 is set and Devinit is not
+        // yet complete (0x2240c bit 1 == 0), which is always true here.
+        gpu_97c: false,
+        gpu_4de4: false,
+        gpu_e00: 0,
+        gpu_997: false,
+        mc_present: true,
+        pmu_9a2: false,
+        pmu_state: 0,
+        gpu_1e70_108: false,
+        lpwr_234: true,
+        memory_8ccf: false,
+        vbios_2d8: false,
+        clock: clock_gating::Inputs {
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: None,
+            }),
+            gpu_6d41: false,
+        },
+        stale: [0; 5],
+        max_imem_words: MAX_IMEM_WORDS,
     }
 }
 
@@ -521,7 +581,10 @@ pub(crate) fn cold_post_if_needed(
         word_f60: acr_unload::NO_IMAGE,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
-    let mut io = DevinitIo { guard };
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: false,
+    };
     let res = acr_unload::launch_hs(
         &mut io,
         &pack,
@@ -552,4 +615,219 @@ pub(crate) fn cold_post_if_needed(
     let _ = dma.unmap(&code_backing, &code_map);
     let _ = dma.release(&code_backing);
     let _ = dma.close();
+}
+
+fn stage_devinit_dma(
+    dma: &mut LinuxDma,
+    bytes: &[u8],
+) -> Result<(Backing, DeviceMapping), BackendError> {
+    let length = bytes.len() as u64;
+    let backing = dma.allocate(length, 0x1000)?;
+    let mapping = match dma.map(&backing) {
+        Ok(mapping) => mapping,
+        Err(error) => {
+            dma.release(&backing)?;
+            return Err(error);
+        }
+    };
+    let result = unsafe { dma.write_backing(&backing, 0, bytes) }
+        .and_then(|()| dma.sync_for_device(&backing, &mapping, 0, length));
+    if let Err(error) = result {
+        dma.unmap(&backing, &mapping)?;
+        dma.release(&backing)?;
+        return Err(error);
+    }
+    Ok((backing, mapping))
+}
+
+#[inline(never)]
+fn run_gp104_devinit(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    descriptor: &[u8; 0x54],
+) -> (Result<(), i32>, bool) {
+    let pci = guard.pci_token();
+    let mut io = DevinitIo {
+        guard,
+        monotonic_timeout: true,
+    };
+    if vbios_devinit::gp104_prepare_devinit(&mut io, false).is_err() {
+        return (Err(-5), true);
+    }
+    let mut falcon = acr_unload::PmuFalcon {
+        byte_3b6: true,
+        byte_3bb: true,
+        ..acr_unload::PmuFalcon::default()
+    };
+    let mut pmu = acr_unload::PmuState {
+        word_f60: acr_unload::NO_IMAGE,
+        ..acr_unload::PmuState::default()
+    };
+    let inputs = gp104_devinit_inputs();
+    let result = acr_unload::gp104_devinit_on_pmu(
+        &mut io,
+        pack,
+        workspace,
+        scratch,
+        &mut falcon,
+        &mut pmu,
+        &inputs,
+        descriptor,
+    );
+    let halted = io
+        .guard
+        .read(acr_load::PMU_BASE + flcn::CPUCTL)
+        .is_ok_and(|word| {
+            word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
+        });
+    let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
+    unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
+    if !halted {
+        return (Err(-5), false);
+    }
+
+    let mut mask = bus_stage::INTERRUPT_MASK_AT_CONSTRUCT;
+    let bus = bus_stage::gp104_finish_devinit(
+        &mut crate::adapter_start::McReset(io.guard),
+        &mut mask,
+        |location, address, detail| unsafe {
+            for value in [location, address, detail] {
+                nv_rs_bringup_note(pci, 0x4449_00d0, value);
+            }
+        },
+    );
+    if let Ok(post) = io.guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_POST_REG, post) };
+    }
+    if let Ok(range) = io.guard.read(0x10_0ce0) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_FB_RANGE, range) };
+    }
+    let result = if status == 0 && bus.is_ok() {
+        Ok(())
+    } else {
+        Err(-5)
+    };
+    (result, true)
+}
+
+#[inline(never)]
+fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
+    let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
+    for (index, word) in prom.as_mut_slice().chunks_exact_mut(4).enumerate() {
+        let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(prom)
+}
+
+/// The discrete GP104 first-open Devinit path verified on Tesla P4.
+#[inline(never)]
+fn gp104_cold_post(
+    guard: &mut LockedGpuRegisters,
+    firmware: &LoadedPack,
+    prom: &[u8],
+) -> Result<(), i32> {
+    if guard.has_retained_devinit_dma() {
+        return Err(-5);
+    }
+    let pci = guard.pci_token();
+    let pack = firmware.pack().map_err(|_| -22)?;
+    let image = vbios_devinit::parse_devinit_from_rom(prom).map_err(|_| -22)?;
+    let mut code = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
+    let mut data = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
+    let packed =
+        vbios_devinit::pack_devinit_buffers(prom, &image, code.as_mut_slice(), data.as_mut_slice())
+            .map_err(|_| -22)?;
+    let scratch_bytes = acr_unload::loader_scratch_bytes(&pack).map_err(|_| -22)?;
+    let mut scratch = HeapBuf::alloc(scratch_bytes).ok_or(-12)?;
+    let workspace = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+    let workspace = unsafe { &mut *workspace.ptr.as_ptr().cast::<Workspace>() };
+    unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
+
+    let code_bytes = code
+        .as_slice()
+        .get(..packed.code_buf_size as usize)
+        .ok_or(-22)?;
+    let data_bytes = data
+        .as_slice()
+        .get(..packed.data_buf_size as usize)
+        .ok_or(-22)?;
+    let mut dma = guard.take_devinit_dma().ok_or(-19)?;
+    let mut code_dma = None;
+    let mut data_dma = None;
+    let mut safe_to_release = true;
+    let result = (|| {
+        code_dma = Some(stage_devinit_dma(&mut dma, code_bytes).map_err(|error| error.0)?);
+        data_dma = Some(stage_devinit_dma(&mut dma, data_bytes).map_err(|error| error.0)?);
+        let command = guard.read(PCI_COMMAND)?;
+        if command == u32::MAX || command >> 20 == 0xbad {
+            return Err(-5);
+        }
+        if command & 4 == 0 {
+            let status = unsafe { nv_rs_pci_bus_master(pci, true) };
+            if status != 0 {
+                return Err(status);
+            }
+            let command = guard.read(PCI_COMMAND)?;
+            if command == u32::MAX || command >> 20 == 0xbad || command & 4 == 0 {
+                return Err(-5);
+            }
+        }
+        let descriptor = vbios_devinit::build_pmu_bl_desc(
+            &packed,
+            code_dma.as_ref().ok_or(-5)?.1.address,
+            data_dma.as_ref().ok_or(-5)?.1.address,
+        );
+        let (status, safe) =
+            run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor);
+        safe_to_release = safe;
+        status
+    })();
+    if safe_to_release {
+        for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
+            if dma.unmap(&backing, &mapping).is_ok() {
+                let _ = dma.release(&backing);
+            }
+        }
+        if dma.live_allocations() == Ok(0) {
+            guard.return_devinit_dma(dma, false);
+            return result;
+        }
+    }
+    guard.return_devinit_dma(dma, true);
+    unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
+    Err(-5)
+}
+
+/// Return the register lock after POST. Firmware lookup may sleep, so recheck
+/// the board after reacquiring the lock. A timed-out PMU still owns its DMA.
+pub(crate) fn gp104_posted_registers(
+    lease: &crate::gpu::GpuLease,
+    mut guard: LockedGpuRegisters,
+) -> Result<LockedGpuRegisters, i32> {
+    fn posted(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+        if guard.has_retained_devinit_dma() {
+            return Err(-5);
+        }
+        vbios_devinit::gp104_posted(guard).ok_or(-5)
+    }
+
+    if !posted(&mut guard)? {
+        drop(guard);
+        let firmware =
+            unsafe { LoadedPack::request_gp104_devinit(lease.pci_token()) }.map_err(|error| {
+                match error {
+                    crate::firmware_pack::Error::Request(status) => status,
+                    crate::firmware_pack::Error::Format(_) => -22,
+                }
+            })?;
+        guard = unsafe { lease.lock_register_io() }?;
+        if !posted(&mut guard)? {
+            let prom = capture_gp104_prom(&mut guard)?;
+            gp104_cold_post(&mut guard, &firmware, prom.as_slice())?;
+        }
+    }
+    Ok(guard)
 }

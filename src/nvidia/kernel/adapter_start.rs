@@ -2425,11 +2425,24 @@ fn try_gp107_signed_runtime(
         return Ok(false);
     }
     let (fb_bytes, debug) = {
+        const TESLA_P4_DEVICE: u16 = 0x1bb3;
+        const GTX_1070_DEVICE: u16 = 0x1b81;
+
         let mut guard = unsafe { lease.lock_register_io()? };
-        (
-            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?,
-            guard.read(0x8_7408)? & 0x0010_0000 != 0,
-        )
+        let device = (profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104)
+            .then(|| lease.device())
+            .transpose()?;
+        let p4 = device == Some(TESLA_P4_DEVICE);
+        let mut fb_bytes = if p4 {
+            0
+        } else {
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?
+        };
+        if p4 || (device == Some(GTX_1070_DEVICE) && (fb_bytes == 0 || guard.has_retained_devinit_dma())) {
+            guard = crate::devinit_bringup::gp104_posted_registers(lease, guard)?;
+            fb_bytes = nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?;
+        }
+        (fb_bytes, guard.read(0x8_7408)? & 0x0010_0000 != 0)
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
     if fb_bytes <= 512 << 20 {
