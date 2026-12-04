@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Self-contained zero-external-dependency userspace desktop DRM/KMS/NVKMS smoke test
- * for QuixiAI/nvdriver (nvidia_rs_drm.ko + nvidia_rs_modeset.ko).
+ * for nvdriver/nvdriver (nvidia_rs_drm.ko + nvidia_rs_modeset.ko).
  *
  * Build (dynamic):
  *   gcc -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c

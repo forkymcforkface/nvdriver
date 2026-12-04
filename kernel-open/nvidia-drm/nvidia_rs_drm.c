@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Clean-room standalone Linux DRM Atomic KMS / GEM / PRIME / Syncobj / Explicit Sync
- * driver for QuixiAI/nvdriver (nvidia_rs_drm.ko).
+ * driver for nvdriver/nvdriver (nvidia_rs_drm.ko).
  *
  * Pairs directly with standalone `nvidia_rs_modeset.ko` (zero stock companion
  * modules required) and implements the complete NVIDIA 580.178.04

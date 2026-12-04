@@ -36,7 +36,7 @@ Setting the module's reported driver version to 580.178.04 matched the CUDA
 userspace already installed on the host. On the same build a5b1bd2, CUDA
 initialization and enumeration then returned zero. The test stopped at
 the Pascal channel address-space query (0xd01, RM status 0x56), matching
-the failure stage described in [issue #369](https://github.com/QuixiAI/nvdriver/issues/369).
+the failure stage described in [issue #369](https://github.com/nvdriver/nvdriver/issues/369).
 The flush register was updated to the coherent allocation. No DMAR read
 failure was logged during this probe.
 
@@ -63,8 +63,8 @@ The test did not cover concurrent VMA revocation or the P104 USERD request.
 
 ## P104-100 warm graphics initialization
 
-The baseline is [PR #358](https://github.com/QuixiAI/nvdriver/pull/358) revision
-38e29d9, based on [PR #332](https://github.com/QuixiAI/nvdriver/pull/332).
+The baseline is [PR #358](https://github.com/nvdriver/nvdriver/pull/358) revision
+38e29d9, based on [PR #332](https://github.com/nvdriver/nvdriver/pull/332).
 The author verified CUDA operations on a GTX 1070 (10de:1b81). The observations
 below are from a different GP104 board, the P104-100.
 
@@ -128,8 +128,8 @@ in order:
 6. [GR privileged pages](p104-gr-privileged-pages-diagnostic.patch)
 
 The P100 tree includes prior BAR1 and copy-engine work from the community,
-including [PR #246](https://github.com/QuixiAI/nvdriver/pull/246) and
-[PR #286](https://github.com/QuixiAI/nvdriver/pull/286). It also includes the
+including [PR #246](https://github.com/nvdriver/nvdriver/pull/246) and
+[PR #286](https://github.com/nvdriver/nvdriver/pull/286). It also includes the
 USERD, channel and runlist changes used for this test. The P104 patch is
 relative to the contributor's exact PR #358 tree.
 

@@ -61,7 +61,7 @@ source "$HOME/.cargo/env"
 Clone the repository and verify Rust resolves the pinned toolchain:
 
 ```sh
-git clone https://github.com/QuixiAI/nvdriver.git
+git clone https://github.com/nvdriver/nvdriver.git
 cd nvdriver
 rustc --version
 rustup target list --installed

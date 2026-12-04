@@ -109,4 +109,4 @@ The corrected module has no physical test result.
 - Check the original MAIN allocation plus the aligned clone against the
   GPFIFO boundary before FECS BIND. The measured 0xd5800-byte MAIN still fits.
 
-[Review on the archived fork commit](https://github.com/QuixiAI/nvdriver/pull/382#pullrequestreview-6165173380)
+[Review on the archived fork commit](https://github.com/nvdriver/nvdriver/pull/382#pullrequestreview-6165173380)

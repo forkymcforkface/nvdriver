@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * Clean-room standalone kernel modeset module for QuixiAI/nvdriver (nvidia_rs_modeset.ko).
+ * Clean-room standalone kernel modeset module for nvdriver/nvdriver (nvidia_rs_modeset.ko).
  *
  * Implements:
  *  1. Live GSP-RM / Display RM session management via nvidia_rs.ko's exported
