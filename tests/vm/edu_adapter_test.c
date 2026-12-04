@@ -10,6 +10,7 @@
 #include <linux/mman.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -33,6 +34,8 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void *nv_rs_uvm_kvzalloc(size_t size);
+void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
 extern size_t vm_rust_backing_size(void);

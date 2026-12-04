@@ -5,9 +5,9 @@ reviews:
   collapse_walkthrough: true
   auto_review:
     enabled: true
-    # Avoid exhausting the free OSS rolling review quota on every follow-up push/rebase.
-    # Trigger follow-up reviews explicitly with `@coderabbitai review` once changes settle.
-    auto_incremental_review: false
+    # Automatically review follow-up pushes incrementally without auto-pausing.
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
     drafts: false
     ignore_title_keywords:
       - WIP

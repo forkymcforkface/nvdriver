@@ -1,6 +1,6 @@
 # PCIe Tesla P100 copy-engine fallback
 
-The PCIe Tesla P100 reported four copy engines because its PCE mapping registers did not answer. As reported by [dcr000 in issue #141](https://github.com/QuixiAI/nvdriver/issues/141#issuecomment-7368850571), stock NVIDIA reports three. Commit 37880b3 uses the measured fallback only for PCI device 10de:15f8 with six unreadable GP100 PCE words, no measured shared GRCE and no active NVLink. Both RM controls use the same mapping.
+The PCIe Tesla P100 reported four copy engines because its PCE mapping registers did not answer. As reported by [dcr000 in issue #141](https://github.com/nvdriver/nvdriver/issues/141#issuecomment-7368850571), stock NVIDIA reports three. Commit 37880b3 uses the measured fallback only for PCI device 10de:15f8 with six unreadable GP100 PCE words, no measured shared GRCE and no active NVLink. Both RM controls use the same mapping.
 
 Physical P100 with NVIDIA 580.178.04 userspace, comparing the original 0ecd155 to its direct child 37880b3:
 

@@ -527,6 +527,21 @@ mod tests {
         assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), Some(rec));
         assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), None);
         assert_eq!(FileMappingLedger::get(&slots, 0x10), None);
+
+        // Scatter IO mapping attaches a non-zero C scatter pointer with is_io=true and io_phys=0.
+        assert!(
+            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xbb00, 0x6000, 3, 2).is_ok()
+        );
+        assert_eq!(
+            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xcc00, 0x2000, 3, 2),
+            Err(true)
+        );
+        let sc = FileMappingLedger::get(&slots, 0x30).unwrap();
+        assert!(sc.is_io);
+        assert_eq!(sc.alloc_ptr, 0xbb00);
+        assert_eq!(sc.io_phys, 0);
+        assert_eq!(sc.io_bytes, 0x6000);
+        assert_eq!(FileMappingLedger::remove(&mut slots, 0x30), Some(sc));
     }
 
     #[test]
@@ -942,6 +957,38 @@ impl FileMappingLedger {
             alloc_ptr: 0,
             page_index: 0,
             io_phys,
+            io_bytes,
+            protection,
+            caching,
+            is_io: true,
+        });
+        Ok(())
+    }
+
+    /// Attaches a scatter-gather BAR1 IO mapping context (`scatter_ptr` owned by C,
+    /// `io_bytes` total aligned span) to `owner`.
+    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
+    /// or `Err(false)` if `slots` is full and must be grown.
+    pub fn insert_io_scatter(
+        slots: &mut [Option<FileMappingRecord>],
+        owner: u64,
+        scatter_ptr: usize,
+        io_bytes: u64,
+        protection: u32,
+        caching: u32,
+    ) -> Result<(), bool> {
+        if owner == 0 || scatter_ptr == 0 || io_bytes == 0 {
+            return Err(false);
+        }
+        if slots.iter().flatten().any(|r| r.owner == owner) {
+            return Err(true);
+        }
+        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
+        *slot = Some(FileMappingRecord {
+            owner,
+            alloc_ptr: scatter_ptr,
+            page_index: 0,
+            io_phys: 0,
             io_bytes,
             protection,
             caching,

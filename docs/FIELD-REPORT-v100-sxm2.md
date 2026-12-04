@@ -214,7 +214,7 @@ to load over it versus ~90 s over `virtio-blk` with `cache=writeback`; `cache=no
 ## Reproduction
 
 ```sh
-git clone https://github.com/QuixiAI/nvdriver && cd nvdriver
+git clone https://github.com/nvdriver/nvdriver && cd nvdriver
 git checkout cbaa0fe         # the revision every number in this report was measured on
 PATH=/usr/sbin:$PATH make modules uvm-bridge modeset-bridge
 # NB: ./install.sh at cbaa0fe predates the two installer fixes (they landed in 627e607, which is

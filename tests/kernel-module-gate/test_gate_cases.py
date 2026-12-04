@@ -350,6 +350,54 @@ class KernelModuleGate(unittest.TestCase):
                                                 not_entry_pad=0, endbr_rule=True, exports=True, duplicate=1))
             CASES_RUN.append("reserved-st_shndx")
 
+    def test_make_modules_passes_kbuild_config_to_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            repo = work / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "kernel-open").mkdir()
+            (repo / "src/nvidia").mkdir(parents=True)
+            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py"):
+                shutil.copyfile(ROOT / path, repo / path)
+
+            # Exercise the real modules recipe without compiling or loading a module.
+            (repo / "src/nvidia/Makefile").write_text("all:\n\t@:\n", encoding="utf-8")
+            (repo / "tools/check_kernel_module.py").write_text(
+                "import os\n"
+                "from pathlib import Path\n"
+                "config = Path(os.environ['KERNEL_OUTPUT']) / '.config'\n"
+                "Path('kernel-open/audited.config').write_bytes(config.read_bytes())\n",
+                encoding="utf-8",
+            )
+
+            source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
+            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\n"
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+                kernel = work / directory
+                kernel.mkdir()
+                (kernel / ".config").write_bytes(config)
+                (kernel / "Makefile").write_text(
+                    'modules:\n\t@cp .config "$(M)/built-with.config"\n', encoding="utf-8"
+                )
+
+            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            cases = (
+                (("KERNEL_SOURCES=kernel-source",), source_config),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config),
+            )
+            for options, config in cases:
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        ["make", "-f", str(repo / "Makefile"), "modules", *options],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((repo / "kernel-open/built-with.config").read_bytes(), config)
+                    self.assertEqual((repo / "kernel-open/audited.config").read_bytes(), config)
+
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
         # the GOT-relocation, runtime-symbol, module-name and PCI-alias checks skipped.

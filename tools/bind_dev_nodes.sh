@@ -53,8 +53,8 @@ unbind_one() {
 
 case "$MODE" in
     --bind)
-        if [ -d /sys/module/nvidia ]; then
-            echo "ABORT: stock nvidia.ko is loaded; refusing to overwrite /dev/nvidia*." >&2
+        if [ -d /sys/module/nvidia ] || [ -d /sys/module/nvidia_uvm ] || [ -d /sys/module/nvidia_drm ]; then
+            echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
         if [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then

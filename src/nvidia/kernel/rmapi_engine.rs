@@ -1348,7 +1348,7 @@ impl LiveEngine {
     /// covering `va`, returning `None` if any intermediate table is absent.
     #[inline(never)]
     fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
-        let mut read_next = |entry_addr: u64| -> Option<u64> {
+        let read_next = |entry_addr: u64| -> Option<u64> {
             let existing = u64::from(self.pramin_read32(entry_addr))
                 | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
             if (existing & 0x3) == 2 {

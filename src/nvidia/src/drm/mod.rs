@@ -100,13 +100,18 @@ pub const fn validate_gem_alloc_nvkms(
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY` parameters matching stock
-/// `nv_drm_gem_import_nvkms_memory_ioctl` (`nvidia-drm-gem-nvkms-memory.c:515`).
-pub const fn validate_gem_import_nvkms(
+/// `nv_drm_gem_import_nvkms_memory_ioctl` (`nvidia-drm-gem-nvkms-memory.c:515`),
+/// using the caller's host kernel `page_size` (4 KiB on x86_64, 4/16/64 KiB on ARM64).
+pub const fn validate_gem_import_nvkms_with_page_size(
     modeset_enabled: bool,
     mem_size: u64,
     nvkms_params_ptr: u64,
     nvkms_params_size: u64,
+    page_size: u64,
 ) -> Result<u64, i32> {
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(EINVAL);
+    }
     if !modeset_enabled {
         return Err(EOPNOTSUPP);
     }
@@ -116,10 +121,33 @@ pub const fn validate_gem_import_nvkms(
     if nvkms_params_ptr == 0 || nvkms_params_size == 0 || nvkms_params_size > 65536 {
         return Err(EINVAL);
     }
-    match mem_size.checked_add(PAGE_SIZE - 1) {
-        Some(v) => Ok(v & !(PAGE_SIZE - 1)),
+    match mem_size.checked_add(page_size - 1) {
+        Some(v) => {
+            let aligned = v & !(page_size - 1);
+            if aligned == 0 || aligned > MAX_GEM_ALLOC_BYTES {
+                Err(EINVAL)
+            } else {
+                Ok(aligned)
+            }
+        }
         None => Err(EINVAL),
     }
+}
+
+/// Convenience 4 KiB-page wrapper around [`validate_gem_import_nvkms_with_page_size`].
+pub const fn validate_gem_import_nvkms(
+    modeset_enabled: bool,
+    mem_size: u64,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> Result<u64, i32> {
+    validate_gem_import_nvkms_with_page_size(
+        modeset_enabled,
+        mem_size,
+        nvkms_params_ptr,
+        nvkms_params_size,
+        PAGE_SIZE,
+    )
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY` parameters matching stock
@@ -199,9 +227,11 @@ pub const fn validate_gem_import_userspace(address: u64, size: u64) -> Result<u6
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE` parameters matching
-/// stock `nv_drm_prime_fence_context_create_ioctl` (`nvidia-drm-fence.c:462`).
-pub const fn validate_prime_fence_ctx_create(
+/// stock `nv_drm_prime_fence_context_create_ioctl` (`nvidia-drm-fence.c:462`),
+/// including 16-byte-stride semaphore index bounds within `size`.
+pub const fn validate_prime_fence_ctx_create_with_index(
     modeset_enabled: bool,
+    index: u32,
     size: u64,
     import_ptr: u64,
     import_size: u64,
@@ -211,10 +241,49 @@ pub const fn validate_prime_fence_ctx_create(
     if !modeset_enabled {
         return Err(EOPNOTSUPP);
     }
-    if size == 0 || import_ptr == 0 || import_size == 0 || event_ptr == 0 || event_size == 0 {
+    if size == 0
+        || size > MAX_GEM_ALLOC_BYTES
+        || import_ptr == 0
+        || import_size == 0
+        || import_size > 65536
+        || event_ptr == 0
+        || event_size == 0
+        || event_size > 65536
+    {
+        return Err(EINVAL);
+    }
+    // Stock indexes the semaphore surface with a 16-byte stride (index * 4 u32s).
+    let Some(byte_off) = (index as u64).checked_mul(16) else {
+        return Err(EINVAL);
+    };
+    let Some(byte_end) = byte_off.checked_add(16) else {
+        return Err(EINVAL);
+    };
+    if byte_end > size {
         return Err(EINVAL);
     }
     Ok(())
+}
+
+/// Validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE` parameters matching
+/// stock `nv_drm_prime_fence_context_create_ioctl` (`nvidia-drm-fence.c:462`).
+pub const fn validate_prime_fence_ctx_create(
+    modeset_enabled: bool,
+    size: u64,
+    import_ptr: u64,
+    import_size: u64,
+    event_ptr: u64,
+    event_size: u64,
+) -> Result<(), i32> {
+    validate_prime_fence_ctx_create_with_index(
+        modeset_enabled,
+        0,
+        size,
+        import_ptr,
+        import_size,
+        event_ptr,
+        event_size,
+    )
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_PRIME_FENCE_ATTACH` parameters matching stock
@@ -496,6 +565,22 @@ mod tests {
         assert_eq!(GemObjectType::DmaBuf.to_uapi(), 1);
         assert_eq!(GemObjectType::UserMemory.to_uapi(), 2);
         assert_eq!(GemObjectType::SemSurf.to_uapi(), 3);
+        assert_eq!(
+            validate_gem_import_nvkms_with_page_size(true, 1, 0x1000, 28, 65536),
+            Ok(65536)
+        );
+        assert_eq!(
+            validate_gem_import_nvkms_with_page_size(true, 1, 0x1000, 28, 3000),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_prime_fence_ctx_create_with_index(true, 0, 16, 1, 28, 2, 16),
+            Ok(())
+        );
+        assert_eq!(
+            validate_prime_fence_ctx_create_with_index(true, 1, 16, 1, 28, 2, 16),
+            Err(EINVAL)
+        );
         assert_eq!(GemObjectType::PrimeFenceCtx.to_uapi(), 0x7fff_ffff);
     }
 }

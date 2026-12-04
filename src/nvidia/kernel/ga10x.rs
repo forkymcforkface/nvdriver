@@ -70,6 +70,17 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// FECS_EVENT 0x17, PRIV_ACCESS_MAP 0x18), from GSP-RM.
 pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 
+/// One bound Display Context DMA hash-table entry in `disp_instmem_pa`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispInstBind {
+    pub used: bool,
+    pub client: u32,
+    pub ctxdma: u32,
+    pub chn_num: u32,
+    pub hash_slot: u16,
+    pub inst_32b_idx: u16,
+}
+
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
@@ -98,6 +109,14 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
+    pub disp_instmem_pa: u64,
+    /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
+    pub disp_binds: [DispInstBind; 1024],
+    pub disp_binds_hi: u16,
+    pub disp_next_inst_idx: u16,
+    pub disp_inst_used: [u64; 32],
+    pub disp_hash_used: [u64; 16],
     /// Cached static hwmon discovery metadata (valid all-zero; probed lazily with backoff).
     hwmon_disc: nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery,
     hwmon_therm_ch: u8,
@@ -125,6 +144,34 @@ enum SubdevCtrlErr {
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
+    pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
+        if self.gsp.is_null() {
+            0
+        } else {
+            unsafe { (&mut *self.gsp).drain_events() }
+        }
+    }
+
+    /// Pops the next decoded `EVENT_POST_EVENT` (`0x1003`) record from GSP-RM.
+    pub(crate) fn take_gsp_posted_event(&mut self) -> Option<ga10x_gsp::PostedEvent> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            unsafe { (&mut *self.gsp).take_posted_event() }
+        }
+    }
+
+    /// True if any decoded GSP `EVENT_POST_EVENT` records are queued for delivery.
+    pub(crate) fn has_posted_events(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
+    }
+
+    /// True if GSP-RM's message queue currently has unread pages.
+    pub(crate) fn has_pending_gsp_msgq(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }
+    }
+
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
         if self.gsp.is_null() {
             return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
@@ -322,6 +369,21 @@ impl Ga10xGpu {
             .map(|(st, _)| st)
     }
 
+    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
+    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    #[inline(never)]
+    pub fn rm_alloc_memory_contiguous(
+        &mut self,
+        hdr: &nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader,
+        phys_addr: u64,
+    ) -> Result<u32, i32> {
+        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let b = self.scratch(len)?;
+        hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
+        let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
+        Ok(res)
+    }
+
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
@@ -372,7 +434,7 @@ impl Ga10xGpu {
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
-    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
+    pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         match self.rm_control(c, s, cmd, params)? {
             0 => Ok(()),
@@ -986,6 +1048,46 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.gr_buffer_info()?;
         self.device_info()?;
+        // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
+        // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
+        if let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000) {
+            let _ = self.mem.fill(pa, 0, 0x1_0000);
+            let _ = self.mem.fb_flush();
+            let mut p = [0u8; 24];
+            let _ = fw::wr64(&mut p, 0x00, pa);
+            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+            let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+            let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+            let note_rc = match rc {
+                Ok(0) => 0u64,
+                Ok(st) => u64::from(st),
+                Err((e, _)) => e as u64,
+            };
+            ga10x_gsp::note(
+                self.pci,
+                b"display instmem: pa, size, rc\0",
+                pa,
+                0x1_0000,
+                note_rc,
+                0,
+            );
+            match rc {
+                Ok(0) => {
+                    self.disp_instmem_pa = pa;
+                }
+                Ok(_) | Err((_, false)) => {
+                    // Confirmed rejection by GSP-RM or transport error before publication.
+                    self.mem.free(pa, 0x1_0000);
+                }
+                Err((_, true)) => {
+                    // Published to GSP-RM with unconfirmed outcome: keep backing allocated
+                    // (without exposing `disp_instmem_pa`) until teardown when firmware can no
+                    // longer access the region.
+                }
+            }
+        }
         self.init_telemetry();
         if self.mem.ce_class_db {
             self.ce_class_db();
@@ -1202,6 +1304,10 @@ impl Ga10xGpu {
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
             self.mem.free(pa, sz);
+        }
+        if self.disp_instmem_pa != 0 {
+            self.mem.free(self.disp_instmem_pa, 0x1_0000);
+            self.disp_instmem_pa = 0;
         }
         self.mem.fini();
         let mut dma_leaked = false;

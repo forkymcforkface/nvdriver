@@ -47,6 +47,8 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    void __iomem *bar1_wc;
+    resource_size_t bar1_wc_length;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -69,6 +71,7 @@ static void nv_rs_pci_release(struct kref *ref)
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
@@ -665,6 +668,143 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
 }
+int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return -ENODEV;
+#else
+    int error = 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->bar1_wc) error = -EBUSY;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        error = -ENXIO;
+    else {
+        p->bar1_wc = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+        if (!p->bar1_wc) error = -ENOMEM;
+        else p->bar1_wc_length = bytes;
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
+{
+    if (!p) return;
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+    mutex_lock(&p->access);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
+    p->bar1_wc = NULL;
+    p->bar1_wc_length = 0;
+    mutex_unlock(&p->access);
+#endif
+}
+int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
+{
+    if (!p || !value || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+        *value = (u64)lo | ((u64)hi << 32);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
+{
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        writel_relaxed((u32)value, dst);
+        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
+{
+    u32 i;
+    if (!p || !words || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(words[i], dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(value, dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
+                                      u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const u64 *dmas,
+                                        u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || !dmas || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
     return nv_rs_pci_access(p, offset, value, false);
@@ -687,6 +827,51 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++)
             writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_start,
+                                   u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *p, u64 offset, const u64 *dmas,
+                                     u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || !dmas || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
     }
     mutex_unlock(&p->access);
     return error;

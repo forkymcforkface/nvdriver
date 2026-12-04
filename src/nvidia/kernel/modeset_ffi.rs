@@ -5,10 +5,12 @@
 //! can coexist with stock `nvidia.ko` during side-by-side Dual-GPU Parity runs without
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
-    DispIrqCallback, DispIrqEventKind, DispIrqRegistry, DisplayEngineState, RmKernelOp, NV_OK,
+    DispIrqEventKind, DispIrqRegistry, DisplayEngineState, RmKernelOp, MAX_DISP_IRQ_CALLBACKS,
+    NV_OK,
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
@@ -18,12 +20,89 @@ use nv_rs_core::gpu::display::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
 }
 
+/// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
+#[derive(Clone, Copy, Default)]
+struct Nvos61VblankCb {
+    active: bool,
+    h_client: u32,
+    h_vblank: u32,
+    gpu_id: u32,
+    head: u32,
+    p_proc: usize,
+    p_parm1: usize,
+    p_parm2: usize,
+}
+
+const MAX_NVOS61_VBLANK_CBS: usize = 16;
+
+/// Compact dispatch record for `NVOS61` vblank callbacks (24 bytes each, keeping
+/// `[VblankDispatchItem; MAX_NVOS61_VBLANK_CBS]` at 384 bytes on the kernel stack).
+#[derive(Clone, Copy, Default)]
+struct VblankDispatchItem {
+    p_proc: usize,
+    p_parm1: usize,
+    p_parm2: usize,
+}
+
+/// Compact dispatch record for registered `DISP_IRQS` slot callbacks.
+#[derive(Clone, Copy, Default)]
+struct IrqDispatchItem {
+    slot: u8,
+    callback_fn: usize,
+    user_data: usize,
+}
+
+/// Per-slot in-flight callback counters for `DISP_IRQS`.
+/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects a slot
+/// and decremented (`Release`) after its callback returns, so `nv_rs_modeset_unregister_irq_callback`
+/// can wait (`Acquire`) outside `nv_rs_rm_api_lock` for any in-flight invocation to finish.
+static IRQ_SLOT_INFLIGHT: [AtomicU32; MAX_DISP_IRQ_CALLBACKS] =
+    [const { AtomicU32::new(0) }; MAX_DISP_IRQ_CALLBACKS];
+
+/// Per-slot in-flight callback counters for `NVOS61_VBLANK_CBS`.
+/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects an entry
+/// and decremented (`Release`) after its callback returns, so `NVOS61` removal can release
+/// `nv_rs_rm_api_lock` and wait (`Acquire`) before returning `NV_OK` or allowing slot reuse.
+static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
+    [const { AtomicU32::new(0) }; MAX_NVOS61_VBLANK_CBS];
+
+#[inline(always)]
+fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    match (boot0 >> 20) & 0x1ff {
+        0x110..=0x11f => ArchFamily::Maxwell1,
+        0x120..=0x12f => ArchFamily::Maxwell2,
+        0x130..=0x13f => ArchFamily::Pascal,
+        0x140..=0x14f => ArchFamily::Volta,
+        0x160..=0x16f => ArchFamily::Turing,
+        0x170..=0x17f => ArchFamily::Ampere,
+        0x180..=0x18f => ArchFamily::Hopper,
+        0x190..=0x19f => ArchFamily::Ada,
+        0x1a0..=0x1af => ArchFamily::Blackwell1,
+        0x1b0..=0x1bf => ArchFamily::Blackwell2,
+        0x1c0..=0x1cf => ArchFamily::Rubin,
+        _ => ArchFamily::Volta,
+    }
+}
+
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
+static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61VblankCb {
+    active: false,
+    h_client: 0,
+    h_vblank: 0,
+    gpu_id: 0,
+    head: 0,
+    p_proc: 0,
+    p_parm1: 0,
+    p_parm2: 0,
+}; MAX_NVOS61_VBLANK_CBS];
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
 static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
@@ -38,22 +117,7 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
         if (opt_display_fuse & 1) != 0 {
             return;
         }
-        use nv_rs_core::gpu::chip_arch::ArchFamily;
-        let arch_id = (boot0 >> 20) & 0x1ff;
-        let family = match arch_id {
-            0x110..=0x11f => ArchFamily::Maxwell1,
-            0x120..=0x12f => ArchFamily::Maxwell2,
-            0x130..=0x13f => ArchFamily::Pascal,
-            0x140..=0x14f => ArchFamily::Volta,
-            0x160..=0x16f => ArchFamily::Turing,
-            0x170..=0x17f => ArchFamily::Ampere,
-            0x190..=0x19f => ArchFamily::Ada,
-            0x180..=0x18f => ArchFamily::Hopper,
-            0x1a0..=0x1af => ArchFamily::Blackwell1,
-            0x1b0..=0x1bf => ArchFamily::Blackwell2,
-            0x1c0..=0x1cf => ArchFamily::Rubin,
-            _ => ArchFamily::Volta,
-        };
+        let family = arch_family_from_boot0(boot0);
         // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
         disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
     }
@@ -78,6 +142,30 @@ impl Drop for LockGuard {
     }
 }
 
+/// RAII guard for `nv_rs_rmapi_lock` (`kernel-open/nvidia/rmapi_node.c`).
+///
+/// Strict lock order: `nv_rs_rm_api_lock` (`LockGuard`) -> `nv_rs_rmapi_lock`
+/// (`RmapiNodeLockGuard`), NEVER reverse. Never call `nv_rs_modeset_dispatch_irq`
+/// or external callbacks while holding `RmapiNodeLockGuard`.
+struct RmapiNodeLockGuard;
+
+impl RmapiNodeLockGuard {
+    #[inline(always)]
+    unsafe fn acquire() -> Self {
+        unsafe {
+            nv_rs_rmapi_node_lock();
+            Self
+        }
+    }
+}
+
+impl Drop for RmapiNodeLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
 #[inline(always)]
 unsafe fn reg_mut() -> &'static mut ModesetRegistry {
     unsafe { &mut *ptr::addr_of_mut!(MODESET_REG) }
@@ -86,6 +174,125 @@ unsafe fn reg_mut() -> &'static mut ModesetRegistry {
 #[inline(always)]
 unsafe fn irqs_mut() -> &'static mut DispIrqRegistry {
     unsafe { &mut *ptr::addr_of_mut!(DISP_IRQS) }
+}
+
+#[inline(always)]
+unsafe fn vblank_cbs_mut() -> &'static mut [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] {
+    unsafe { &mut *ptr::addr_of_mut!(NVOS61_VBLANK_CBS) }
+}
+
+unsafe fn any_vblank_listener(gpu_id: u32, head: u32) -> bool {
+    unsafe {
+        if irqs_mut().has_active(DispIrqEventKind::Vblank, gpu_id, head) {
+            return true;
+        }
+        for cb in vblank_cbs_mut().iter() {
+            if cb.active && cb.gpu_id == gpu_id && cb.head == head {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Handles `NVOS61_PARAMETERS` (`op = 0x3d`, `Nv04AddVblankCallbackKernel`, verified at `0x134ee0`).
+///
+/// Layout at `nvos61` (`ops_cmd + 8`):
+/// `+0x00 hClient`, `+0x04 hDevice`, `+0x08 hVblank`, `+0x10 pProc`, `+0x18 LogicalHead`,
+/// `+0x20 pParm1`, `+0x28 pParm2`, `+0x30 bAdd`, `+0x34 status`.
+/// Takes ownership of `LockGuard` so the removal path can release `nv_rs_rm_api_lock` and wait
+/// for any in-flight vblank callback on the removed slot before returning `NV_OK`.
+#[inline(never)]
+unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
+    unsafe {
+        let h_client = ptr::read_unaligned(nvos61.add(0x00) as *const u32);
+        let h_device = ptr::read_unaligned(nvos61.add(0x04) as *const u32);
+        let h_vblank = ptr::read_unaligned(nvos61.add(0x08) as *const u32);
+        let p_proc = ptr::read_unaligned(nvos61.add(0x10) as *const u64) as usize;
+        let head = ptr::read_unaligned(nvos61.add(0x18) as *const u32);
+        let p_parm1 = ptr::read_unaligned(nvos61.add(0x20) as *const u64) as usize;
+        let p_parm2 = ptr::read_unaligned(nvos61.add(0x28) as *const u64) as usize;
+        let b_add = ptr::read_unaligned(nvos61.add(0x30) as *const u32);
+        let status_ptr = nvos61.add(0x34) as *mut u32;
+
+        let gpu_id_opt = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_object_gpu_id(h_client, h_device)
+        };
+
+        if b_add != 0 {
+            let Some(gpu_id) = gpu_id_opt else {
+                ptr::write_unaligned(
+                    status_ptr,
+                    nv_rs_core::rmapi::status::INVALID_OBJECT_PARENT.0,
+                );
+                return;
+            };
+            if p_proc == 0 || head >= 8 {
+                ptr::write_unaligned(status_ptr, 0x1f); // NV_ERR_INVALID_ARGUMENT
+                return;
+            }
+            let cbs = vblank_cbs_mut();
+            let mut slot = None;
+            for (i, cb) in cbs.iter().enumerate() {
+                if !cb.active && NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire) == 0 {
+                    slot = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = slot else {
+                ptr::write_unaligned(status_ptr, 0x26); // NV_ERR_INSUFFICIENT_RESOURCES
+                return;
+            };
+            cbs[idx] = Nvos61VblankCb {
+                active: true,
+                h_client,
+                h_vblank,
+                gpu_id,
+                head,
+                p_proc,
+                p_parm1,
+                p_parm2,
+            };
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                if let Some(g) = crate::ga10x::get(gpu_id) {
+                    crate::ga10x_events::set_vblank_intr(g, head, true);
+                    crate::ga10x_events::arm(g);
+                }
+            }
+            ptr::write_unaligned(status_ptr, NV_OK);
+        } else {
+            let cbs = vblank_cbs_mut();
+            let mut removed: Option<(usize, u32, u32)> = None;
+            for (i, cb) in cbs.iter_mut().enumerate() {
+                if cb.active && cb.h_client == h_client && cb.h_vblank == h_vblank {
+                    removed = Some((i, cb.gpu_id, cb.head));
+                    cb.active = false;
+                    cb.p_proc = 0;
+                    break;
+                }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some((_, rem_gpu, rem_head)) = removed {
+                if !any_vblank_listener(rem_gpu, rem_head) {
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    if let Some(g) = crate::ga10x::get(rem_gpu) {
+                        crate::ga10x_events::set_vblank_intr(g, rem_head, false);
+                    }
+                }
+            }
+            drop(guard);
+            if let Some((idx, _, _)) = removed {
+                let inflight = &NVOS61_VBLANK_INFLIGHT[idx];
+                while inflight.load(Ordering::Acquire) != 0 {
+                    core::hint::spin_loop();
+                }
+            }
+            ptr::write_unaligned(status_ptr, NV_OK);
+        }
+    }
 }
 
 #[inline(always)]
@@ -230,7 +437,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             _ => return -22,
         };
         let _guard = LockGuard::acquire();
-        match irqs_mut().register(
+        let slot = match irqs_mut().register(
             ev,
             gpu_id,
             head_or_dpy_mask,
@@ -239,17 +446,56 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             user_data,
         ) {
             Ok(slot) => slot as i32,
-            Err(_) => -22,
+            Err(_) => return -22,
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+            // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(g) = crate::ga10x::get(gpu_id) {
+                if ev == DispIrqEventKind::Vblank {
+                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                }
+                crate::ga10x_events::arm(g);
+            }
         }
+        slot
     }
 }
 
-/// Unregisters a display IRQ callback slot.
+/// Unregisters a display IRQ callback slot and waits (outside `nv_rs_rm_api_lock`) for any
+/// already-collected invocation of that slot to complete before returning.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool {
     unsafe {
-        let _guard = LockGuard::acquire();
-        irqs_mut().unregister(slot as usize)
+        let removed = {
+            let _guard = LockGuard::acquire();
+            let info = irqs_mut().slot_info(slot as usize);
+            let removed = irqs_mut().unregister(slot as usize);
+            #[cfg(not(nv_rs_edu_guest))]
+            if removed {
+                if let Some(cb) = info {
+                    if cb.kind == DispIrqEventKind::Vblank as u32
+                        && !any_vblank_listener(cb.gpu_id, cb.head_or_dpy_mask)
+                    {
+                        let _node_guard = RmapiNodeLockGuard::acquire();
+                        if let Some(g) = crate::ga10x::get(cb.gpu_id) {
+                            crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
+                        }
+                    }
+                }
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = info;
+            removed
+        };
+        if removed && (slot as usize) < MAX_DISP_IRQ_CALLBACKS {
+            let inflight = &IRQ_SLOT_INFLIGHT[slot as usize];
+            while inflight.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+        }
+        removed
     }
 }
 
@@ -270,8 +516,13 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             3 => DispIrqEventKind::RgLine,
             _ => return 0,
         };
-        let mut batch = [DispIrqCallback::default(); 4];
-        let count = {
+        let mut batch = [IrqDispatchItem::default(); 4];
+        let mut vb_batch =
+            [core::mem::MaybeUninit::<VblankDispatchItem>::uninit(); MAX_NVOS61_VBLANK_CBS];
+        let mut vb_slots = [0u8; MAX_NVOS61_VBLANK_CBS];
+        let mut count = 0usize;
+        let mut vb_count = 0usize;
+        {
             let _guard = LockGuard::acquire();
             match ev {
                 DispIrqEventKind::Hotplug => {
@@ -279,20 +530,72 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
                 }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
+                    for (slot, cb) in vblank_cbs_mut().iter().enumerate() {
+                        if cb.active
+                            && cb.gpu_id == gpu_id
+                            && cb.head == head_or_dpy
+                            && vb_count < vb_batch.len()
+                        {
+                            NVOS61_VBLANK_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
+                            vb_slots[vb_count] = slot as u8;
+                            vb_batch[vb_count].write(VblankDispatchItem {
+                                p_proc: cb.p_proc,
+                                p_parm1: cb.p_parm1,
+                                p_parm2: cb.p_parm2,
+                            });
+                            vb_count += 1;
+                        }
+                    }
                 }
                 DispIrqEventKind::RgLine => {}
             }
-            irqs_mut().collect_matching(ev, gpu_id, head_or_dpy, &mut batch)
-        };
+            let irqs = irqs_mut();
+            let mut slot = 0usize;
+            while slot < MAX_DISP_IRQ_CALLBACKS && count < batch.len() {
+                if let Some(s) = irqs.slot_info(slot) {
+                    if s.active && s.kind == ev as u32 && s.gpu_id == gpu_id {
+                        let matched = match ev {
+                            DispIrqEventKind::Hotplug => {
+                                (s.head_or_dpy_mask & (head_or_dpy | extra_unplug_mask)) != 0
+                            }
+                            DispIrqEventKind::Vblank | DispIrqEventKind::RgLine => {
+                                s.head_or_dpy_mask == head_or_dpy
+                            }
+                        };
+                        if matched {
+                            IRQ_SLOT_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
+                            batch[count] = IrqDispatchItem {
+                                slot: slot as u8,
+                                callback_fn: s.callback_fn,
+                                user_data: s.user_data,
+                            };
+                            count += 1;
+                        }
+                    }
+                }
+                slot += 1;
+            }
+        }
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
                 let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
                 cb(batch[i].user_data, head_or_dpy);
             }
+            IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
         }
-        count as u32
+        let mut j = 0;
+        while j < vb_count {
+            let item = vb_batch[j].assume_init_read();
+            if item.p_proc != 0 {
+                let cb: extern "C" fn(usize, usize) = core::mem::transmute(item.p_proc);
+                cb(item.p_parm1, item.p_parm2);
+            }
+            NVOS61_VBLANK_INFLIGHT[vb_slots[j] as usize].fetch_sub(1, Ordering::Release);
+            j += 1;
+        }
+        (count + vb_count) as u32
     }
 }
 
@@ -398,6 +701,122 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
     }
 }
 
+/// Per-GPU display & memory-layout capabilities exposed to standalone
+/// `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (matching 580.178.04 DRM/KAPI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvRsKmsGpuCaps {
+    pub gpu_id: u32,
+    pub boot0: u32,
+    pub arch_family: u32,
+    pub display_present: u8,
+    pub is_gsp_rm: u8,
+    pub max_heads: u8,
+    pub max_sors: u8,
+    pub max_windows: u8,
+    pub generic_page_kind: u8,
+    pub page_kind_generation: u8,
+    pub sector_layout: u8,
+    pub disp_class: u32,
+    pub sf_user_class: u32,
+    pub core_channel_class: u32,
+    pub window_channel_class: u32,
+    pub window_imm_channel_class: u32,
+    pub cursor_channel_class: u32,
+    pub reserved: u32,
+    pub bar0_phys: u64,
+    pub bar0_size: u64,
+    pub bar1_phys: u64,
+    pub bar1_size: u64,
+    pub os_device_ptr: usize,
+}
+
+#[inline(always)]
+fn has_live_gsp_display() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::any_active() || crate::gsp_bringup::any_active_session()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
+/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(info) = reg_mut().gpu_info(gpu_id) else {
+            return -19;
+        };
+        let hw_facts = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_gpu_hw_facts(gpu_id)
+        };
+        let Some((boot0, opt_display_fuse, bar0, bar0_size, bar1, bar1_size, uses_gsp)) = hw_facts
+        else {
+            return -19;
+        };
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let arch_id = (boot0 >> 20) & 0x1ff;
+        let family = arch_family_from_boot0(boot0);
+        let prof = DisplayProfile::for_family(family);
+        let is_turing_plus = matches!(
+            family,
+            ArchFamily::Turing
+                | ArchFamily::Ampere
+                | ArchFamily::Hopper
+                | ArchFamily::Ada
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        );
+        // Turing+ desktop GOB page kind is 0x06 (gen 2, sector_layout 1); Maxwell–Volta is 0xfe (gen 0).
+        let (generic_page_kind, page_kind_generation) = if is_turing_plus {
+            (0x06u8, 2u8)
+        } else {
+            (0xfeu8, 0u8)
+        };
+        let display_present = u8::from((opt_display_fuse & 1) == 0);
+        *out = NvRsKmsGpuCaps {
+            gpu_id,
+            boot0,
+            arch_family: arch_id,
+            display_present,
+            is_gsp_rm: u8::from(uses_gsp || is_turing_plus),
+            max_heads: prof.max_heads,
+            max_sors: prof.max_sors,
+            max_windows: prof.max_windows,
+            generic_page_kind,
+            page_kind_generation,
+            sector_layout: 1,
+            disp_class: prof.disp_class,
+            sf_user_class: prof.sf_user_class,
+            core_channel_class: prof.core_channel_class,
+            window_channel_class: prof.window_channel_class,
+            window_imm_channel_class: prof.window_imm_channel_class,
+            cursor_channel_class: prof.cursor_channel_class,
+            reserved: 0,
+            bar0_phys: bar0,
+            bar0_size,
+            bar1_phys: bar1,
+            bar1_size,
+            os_device_ptr: info.os_device_ptr,
+        };
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_op(
     _sp: *mut core::ffi::c_void,
@@ -407,42 +826,291 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         if ops_cmd.is_null() {
             return;
         }
-        let _guard = LockGuard::acquire();
+        let guard = LockGuard::acquire();
         let op_raw = *(ops_cmd as *const u32);
-        match RmKernelOp::from_u32(op_raw) {
-            Some(RmKernelOp::Control) => {
-                // NVOS54_PARAMETERS at ops_cmd + 8:
-                // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
-                // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
-                let nvos54 = (ops_cmd as *mut u8).add(8);
-                let cmd = *(nvos54.add(0x08) as *const u32);
-                let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
-                let params_size = *(nvos54.add(0x18) as *const u32);
-                if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
-                    *(nvos54.add(0x1c) as *mut u32) = status;
-                    return;
-                }
-            }
-            Some(RmKernelOp::Alloc) => {
-                let nvos21 = (ops_cmd as *mut u8).add(8);
-                if let Some(status) = try_handle_disp_alloc(nvos21) {
-                    *(nvos21.add(0x18) as *mut u32) = status;
-                    return;
-                }
-            }
-            Some(RmKernelOp::Free) => {
-                // NVOS00_PARAMETERS at ops_cmd + 8:
-                // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
-                let nvos00 = (ops_cmd as *mut u8).add(8);
-                let h_object_old = *(nvos00.add(0x08) as *const u32);
-                if disp_mut().free_object(h_object_old) {
-                    *(nvos00.add(0x0c) as *mut u32) = NV_OK;
-                    return;
-                }
-            }
-            _ => {}
+        // `NVOS61_PARAMETERS` (`0x3d` = `Nv04AddVblankCallbackKernel`): handle directly
+        // for both GSP-RM and non-GSP GPUs so stock `nvidia-modeset.ko` receives real VBLANKs.
+        if op_raw == RmKernelOp::Nvos61 as u32 {
+            handle_nvos61_vblank_cb((ops_cmd as *mut u8).add(8), guard);
+            return;
         }
+        let _guard = guard;
+        // On live GSP-RM GPUs (Turing–Blackwell desktop), route Display RM allocs,
+        // NV0073 controls, and frees directly through execute_kernel_rmapi_op -> GSP-RM
+        // so GSP firmware drives real physical connectors, EDID, SORs, and heads.
+        if !has_live_gsp_display() {
+            match RmKernelOp::from_u32(op_raw) {
+                Some(RmKernelOp::Control) => {
+                    // NVOS54_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
+                    // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
+                    let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let cmd = *(nvos54.add(0x08) as *const u32);
+                    let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
+                    let params_size = *(nvos54.add(0x18) as *const u32);
+                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                        *(nvos54.add(0x1c) as *mut u32) = status;
+                        return;
+                    }
+                }
+                Some(RmKernelOp::Alloc) => {
+                    // NVOS64_PARAMETERS at ops_cmd + 8 (48 bytes, status at +0x28).
+                    let nvos64 = (ops_cmd as *mut u8).add(8);
+                    if let Some(status) = try_handle_disp_alloc(nvos64) {
+                        *(nvos64.add(0x28) as *mut u32) = status;
+                        return;
+                    }
+                }
+                Some(RmKernelOp::Free) => {
+                    // NVOS00_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
+                    let nvos00 = (ops_cmd as *mut u8).add(8);
+                    let h_object_old = *(nvos00.add(0x08) as *const u32);
+                    if disp_mut().free_object(h_object_old) {
+                        *(nvos00.add(0x0c) as *mut u32) = NV_OK;
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
+        let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+    }
+}
+
+/// Contiguous VRAM scanout buffer descriptor returned by [`nv_rs_modeset_vram_alloc`].
+/// Layout matches `struct nv_rs_modeset_vram_alloc` in `nv_rs_kms_abi.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvRsModesetVramAlloc {
+    pub vram_offset: u64,
+    pub bar1_phys: u64,
+    pub size: u64,
+    pub token: u64,
+    pub pte_kind: u8,
+    pub bar1_mappable: u8,
+    pub pad: [u8; 6],
+}
+
+/// Allocates a contiguous VRAM scanout buffer out of `ControlNode.classes.memory` on `gpu_id`.
+///
+/// `flags & 1 != 0` (`BAR1_MAPPABLE`) constrains the allocation to the BAR1-mapped window.
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
+    gpu_id: u32,
+    size: u64,
+    align: u64,
+    flags: u32,
+    out: *mut NvRsModesetVramAlloc,
+) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::modeset_vram_alloc(gpu_id, size, align, flags, &mut *out)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu_id, flags);
+            *out = NvRsModesetVramAlloc {
+                vram_offset: 0,
+                bar1_phys: 0,
+                size: 0,
+                token: 0,
+                pte_kind: 0,
+                bar1_mappable: 0,
+                pad: [0; 6],
+            };
+            if size == 0 || (align != 0 && !align.is_power_of_two()) {
+                return -22;
+            }
+            -19 // -ENODEV
+        }
+    }
+}
+
+/// Frees a VRAM scanout buffer previously allocated via [`nv_rs_modeset_vram_alloc`].
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::modeset_vram_free(gpu_id, token);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, token);
+}
+
+/// Resolves the BAR1 physical address for `[vram_offset, vram_offset + size)` on `gpu_id`.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
+    gpu_id: u32,
+    vram_offset: u64,
+    size: u64,
+    out_bar1_phys: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_bar1_phys.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::modeset_vram_bar1_info(
+                gpu_id,
+                vram_offset,
+                size,
+                &mut *out_bar1_phys,
+            )
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu_id;
+            *out_bar1_phys = 0;
+            if size == 0 || vram_offset.checked_add(size).is_none() {
+                return -22;
+            }
+            -19 // -ENODEV
+        }
+    }
+}
+
+/// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
+/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
+    gpu_id: u32,
+    h_client: u32,
+    h_device: u32,
+    h_memory: u32,
+    h_class: u32,
+    phys_addr: u64,
+    size: u64,
+    pte_kind: u32,
+    flags: u32,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let rc = crate::gsp_route::modeset_gsp_register_mem(
+            gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
+        );
+        if rc == 0 && (h_class == 0 || h_class == 0x0040) {
+            let _ = crate::rmapi_node::register_modeset_video_mem(
+                h_client,
+                h_device,
+                h_memory,
+                gpu_id,
+                phys_addr,
+                size,
+                pte_kind as u8,
+            );
+        }
+        rc
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
+        );
+        0x56
+    }
+}
+
+/// Allocates an `NV01_CONTEXT_DMA` (`0x0002`) handle on GSP-RM when active.
+/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_device: u32,
+    h_subdevice: u32,
+    h_ctxdma: u32,
+    h_memory: u32,
+    flags: u32,
+    offset: u64,
+    limit: u64,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::gsp_route::modeset_gsp_alloc_ctxdma(
+            gpu_id,
+            h_client,
+            h_device,
+            h_subdevice,
+            h_ctxdma,
+            h_memory,
+            flags,
+            offset,
+            limit,
+        )
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id,
+            h_client,
+            h_device,
+            h_subdevice,
+            h_ctxdma,
+            h_memory,
+            flags,
+            offset,
+            limit,
+        );
+        0x56
+    }
+}
+
+/// Binds an allocated `NV01_CONTEXT_DMA` handle to display channel `h_channel` on GSP-RM when active.
+/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
+    gpu_id: u32,
+    h_client: u32,
+    h_channel: u32,
+    h_ctxdma: u32,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, h_client, h_channel, h_ctxdma);
+        0x56
     }
 }
 
@@ -1015,6 +1683,119 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
 ) -> i32 {
     match nv_rs_core::drm::validate_semsurf_fence_attach(
         modeset_enabled != 0,
+        target_present != 0,
+        gem_type_from_u32(ctx_type),
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
+    modeset_enabled: u8,
+    mem_size: u64,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+    page_size: u64,
+    out_aligned_size: *mut u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_import_nvkms_with_page_size(
+        modeset_enabled != 0,
+        mem_size,
+        nvkms_params_ptr,
+        nvkms_params_size,
+        page_size,
+    ) {
+        Ok(aligned) => {
+            if !out_aligned_size.is_null() {
+                unsafe { *out_aligned_size = aligned };
+            }
+            0
+        }
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_nvkms(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_nvkms(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_export_dmabuf(
+    modeset_enabled: u8,
+    pad: u32,
+    obj_type: u32,
+    nvkms_params_ptr: u64,
+    nvkms_params_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_export_dmabuf(
+        modeset_enabled != 0,
+        pad,
+        gem_type_from_u32(obj_type),
+        nvkms_params_ptr,
+        nvkms_params_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_prime_fence_ctx_create(
+    modeset_enabled: u8,
+    index: u32,
+    size: u64,
+    import_ptr: u64,
+    import_size: u64,
+    event_ptr: u64,
+    event_size: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_prime_fence_ctx_create_with_index(
+        modeset_enabled != 0,
+        index,
+        size,
+        import_ptr,
+        import_size,
+        event_ptr,
+        event_size,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_PRIME_FENCE_ATTACH`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
+    modeset_enabled: u8,
+    pad: u32,
+    target_present: u8,
+    ctx_type: u32,
+) -> i32 {
+    match nv_rs_core::drm::validate_gem_prime_fence_attach(
+        modeset_enabled != 0,
+        pad,
         target_present != 0,
         gem_type_from_u32(ctx_type),
     ) {

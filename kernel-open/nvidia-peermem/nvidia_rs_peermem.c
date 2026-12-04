@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * Standalone GPUDirect RDMA peermem shim for QuixiAI/nvdriver (nvidia_rs_peermem.ko).
+ * Standalone GPUDirect RDMA peermem shim for nvdriver/nvdriver (nvidia_rs_peermem.ko).
  *
  * Bridges InfiniBand / RoCE peer-memory clients to nvidia_rs.ko's exported BAR1
  * P2PDMA page-table interface (nv_rs_p2p_get_pages / nv_rs_p2p_put_pages).

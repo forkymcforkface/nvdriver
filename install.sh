@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build, sign (when Secure Boot needs it), install and reload nvdriver
-# (nvidia_rs.ko + optional UVM/modeset bridge modules).
+# (standalone nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko, plus
+# optional UVM/modeset bridge modules).
 #
 # Order matters: build first, so a build failure leaves the running driver
 # untouched; unload only once there is something to install; never report
@@ -18,6 +19,8 @@ SIGN_FILE=/lib/modules/$KREL/build/scripts/sign-file
 MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
 INSTALL_DIR=/lib/modules/$KREL/updates/nvdriver
+STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
+LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
 BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
@@ -132,9 +135,15 @@ install_volta_forever() {
 echo "== build =="
 make modules
 KO_FILES=(kernel-open/nvidia_rs.ko)
+HAS_MODESET_KO=0
+HAS_DRM_KO=0
 for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
-  [ -f "$opt_ko" ] && KO_FILES+=("$opt_ko")
+  if [ -f "$opt_ko" ]; then
+    KO_FILES+=("$opt_ko")
+  fi
 done
+if [ -f kernel-open/nvidia_rs_modeset.ko ]; then HAS_MODESET_KO=1; fi
+if [ -f kernel-open/nvidia_rs_drm.ko ]; then HAS_DRM_KO=1; fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
   make uvm-bridge
   make modeset-bridge
@@ -256,7 +265,8 @@ sudo depmod -a "$KREL"
 
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
-  sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null <<'EOF'
+  {
+    cat <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
 blacklist nouveau
 blacklist nvidia
@@ -269,19 +279,26 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
-  # The same options as the reload below, so the module comes up the same way after a reboot.
-  printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS" | sudo tee -a /etc/modprobe.d/nvdriver.conf >/dev/null
-  if [ "$BUILD_BRIDGES" = "1" ]; then
-    sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
-nvidia_rs
-nvidia_rs_uvm_bridge
-nvidia_rs_modeset_bridge
-EOF
-  else
-    sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
-nvidia_rs
-EOF
-  fi
+    printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
+    if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
+      echo "options nvidia_rs_drm modeset=1"
+    fi
+  } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+  {
+    echo "nvidia_rs"
+    if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+      if [ "$HAS_MODESET_KO" = "1" ]; then
+        echo "nvidia_rs_modeset"
+      fi
+      if [ "$HAS_DRM_KO" = "1" ]; then
+        echo "nvidia_rs_drm"
+      fi
+    fi
+    if [ "$BUILD_BRIDGES" = "1" ]; then
+      echo "nvidia_rs_uvm_bridge"
+      echo "nvidia_rs_modeset_bridge"
+    fi
+  } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
@@ -295,6 +312,10 @@ KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
 KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
+# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
@@ -325,33 +346,16 @@ EOF
   # generated CDI spec includes a read-only /dev/char bind mount so NVML inside
   # containers can resolve misc-major nvidia_rs nodes (#159).
   if systemctl list-unit-files nvidia-cdi-refresh.service 2>/dev/null | grep -q nvidia-cdi-refresh; then
-    sudo tee /usr/local/sbin/nvdriver-cdi-patch >/dev/null <<'EOF'
-#!/bin/sh
-set -eu
-CDI="${1:-/var/run/cdi/nvidia.yaml}"
-[ -f "$CDI" ] || exit 0
-grep -q 'containerPath: /dev/char' "$CDI" && exit 0
-python3 - "$CDI" <<'PY'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text()
-entry = "        - hostPath: /dev/char\n          containerPath: /dev/char\n          options:\n            - ro\n            - nosuid\n            - rbind\n"
-if "    mounts:\n" in txt:
-    txt = txt.replace("    mounts:\n", "    mounts:\n" + entry, 1)
-elif "containerEdits:\n" in txt:
-    txt = txt.replace("containerEdits:\n", "containerEdits:\n    mounts:\n" + entry, 1)
-else:
-    txt += "\ncontainerEdits:\n    mounts:\n" + entry
-p.write_text(txt)
-PY
-EOF
-    sudo chmod 0755 /usr/local/sbin/nvdriver-cdi-patch
+    if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+      echo "WARN: NVIDIA CDI integration requires PyYAML for python3. Install it and restart nvidia-cdi-refresh.service." >&2
+    fi
+    sudo install -m 0755 tools/patch_cdi.py /usr/local/sbin/nvdriver-cdi-patch
     sudo install -d -m 0755 /etc/systemd/system/nvidia-cdi-refresh.service.d
     sudo tee /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf >/dev/null <<'EOF'
 [Unit]
 After=nvdriver-devnodes.service
 [Service]
-ExecStartPost=/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
+ExecStartPost=-/usr/local/sbin/nvdriver-cdi-patch /var/run/cdi/nvidia.yaml
 EOF
     sudo systemctl daemon-reload 2>/dev/null || true
   fi
@@ -360,6 +364,14 @@ fi
 echo "== reload =="
 # shellcheck disable=SC2086
 sudo modprobe nvidia_rs $MODPROBE_ARGS
+if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+  if [ "$HAS_MODESET_KO" = "1" ]; then
+    sudo modprobe nvidia_rs_modeset
+  fi
+  if [ "$HAS_DRM_KO" = "1" ]; then
+    sudo modprobe nvidia_rs_drm modeset=1
+  fi
+fi
 if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_uvm_bridge || true
   sudo modprobe nvidia_rs_modeset_bridge || true

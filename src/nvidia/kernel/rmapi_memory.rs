@@ -18,7 +18,7 @@ use nv_rs_core::rmapi::alloc_registry::{
     PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
     UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
-use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
+use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
 use crate::kernel_vec::KernelVec;
@@ -78,6 +78,36 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_map_video_scatter(
+        gpu_id: u32,
+        bar1_base: u64,
+        extents: *const Extent,
+        count: usize,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
+        -> u32;
+    fn nv_rs_rmapi_os_kernel_map_register(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map_video(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        address: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_video_phys(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        phys_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, val_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_unmap_io(address: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
         gpu_id: u32,
@@ -271,6 +301,61 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    /// BAR1 scatter-gather video-memory mapping (`scatter_id != 0`).
+    fn map_video_scatter(
+        &mut self,
+        gpu: u32,
+        extents: &[Extent],
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_base = super::bar1_identity_base(gpu);
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let doorbell = crate::gsp_route::bar1_doorbell(gpu);
+            for ext in extents {
+                if ext.last < ext.base {
+                    return Err(status::INVALID_ARGUMENT);
+                }
+                let seg_len = (ext.last - ext.base)
+                    .checked_add(1)
+                    .ok_or(status::INVALID_ARGUMENT)?;
+                let bar1_offset = ext
+                    .base
+                    .checked_add(bar1_base)
+                    .ok_or(status::INVALID_ADDRESS)?;
+                let bar1_end = bar1_offset
+                    .checked_add(seg_len)
+                    .ok_or(status::INVALID_ADDRESS)?;
+                if doorbell.is_some_and(|d| bar1_end > d) {
+                    // The doorbell's slot of the window is not video memory.
+                    return Err(status::INVALID_ADDRESS);
+                }
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_base = 0u64;
+        // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
+        match unsafe {
+            nv_rs_rmapi_os_map_video_scatter(
+                gpu,
+                bar1_base,
+                extents.as_ptr(),
+                extents.len(),
+                descriptor,
+                &mut address,
+            )
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
     #[cfg(not(nv_rs_edu_guest))]
     fn map_pascal_userd(
         &mut self,
@@ -308,7 +393,6 @@ impl OsMemory for KernelOs {
     fn unmap_pascal_userd(&mut self, cookie: u64) {
         unsafe { nv_rs_rmapi_os_unmap_pascal_userd(cookie) };
     }
-
     fn unmap_video(&mut self, _: u32, _: u64) {}
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
@@ -350,6 +434,78 @@ impl OsMemory for KernelOs {
     fn unmap_register(&mut self, _: u32, _: u64) {}
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
+    }
+    fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
+        if addr == 0 {
+            return None;
+        }
+        unsafe {
+            let p = addr as *const u64;
+            let func = core::ptr::read_unaligned(p);
+            let arg = core::ptr::read_unaligned(p.add(1));
+            Some((func, arg))
+        }
+    }
+    fn kernel_map_va(
+        &mut self,
+        _gpu: u32,
+        pages: OsToken,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        match unsafe { nv_rs_rmapi_os_kernel_map_va(pages, offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_offset = offset;
+        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let mut phys = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        #[cfg(nv_rs_edu_guest)]
+        let bar1_offset = offset;
+        match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
+            0 => Ok(phys),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+        let mut val = 0u64;
+        if unsafe { nv_rs_rmapi_os_kernel_read_u64(pages, offset, &mut val) } == 0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+    fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        match unsafe { nv_rs_rmapi_os_kernel_map_register(gpu, offset, length, &mut address) } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn kernel_unmap_io(&mut self, address: u64) {
+        unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) }
+    }
+    fn cancel_kernel_event(&mut self, gpu: u32, client: u32, handle: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::cancel_kernel_event(gpu, client, handle);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, client, handle);
+        }
     }
     fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
         let mut dma = 0u64;
@@ -502,8 +658,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
-    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
-        as *mut c_void
+    DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]
@@ -616,10 +776,46 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io(
     })
 }
 
+/// Inserts a scatter-gather BAR1 IO file mapping context for `owner`.
+/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
+    owner: u64,
+    scatter_ptr: *mut c_void,
+    io_bytes: u64,
+    protection: u32,
+    caching: u32,
+) -> i32 {
+    insert_file_map(|slots| {
+        FileMappingLedger::insert_io_scatter(
+            slots,
+            owner,
+            scatter_ptr as usize,
+            io_bytes,
+            protection,
+            caching,
+        )
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRecord) -> bool {
     let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
     match FileMappingLedger::get(slots.as_slice(), owner) {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRecord) -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    match FileMappingLedger::remove(slots.as_mut_slice(), owner) {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };

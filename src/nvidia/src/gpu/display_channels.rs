@@ -117,8 +117,14 @@ impl DispChannelClass {
     }
 
     /// True if this channel class uses a DMA pushbuffer (`is_dma != 0` in `_nv025217rm`).
+    /// Matches `nvRMAllocateWindowChannels+0xc6..0x114` which allocates both `Window`
+    /// and `WindowImm` via `RmAllocEvoChannel` 40-byte DMA; only `CursorImm` (and legacy
+    /// EVO `OverlayImm`) are PIO.
     pub const fn is_dma(self) -> bool {
-        matches!(self, Self::Core | Self::Base | Self::Overlay | Self::Window)
+        matches!(
+            self,
+            Self::Core | Self::Base | Self::Overlay | Self::Window | Self::WindowImm
+        )
     }
 }
 
@@ -672,6 +678,30 @@ impl DispIrqRegistry {
         self.slots[slot].active = false;
         self.slots[slot].callback_fn = 0;
         true
+    }
+
+    pub const fn slot_info(&self, slot: usize) -> Option<DispIrqCallback> {
+        if slot < MAX_DISP_IRQ_CALLBACKS && self.slots[slot].active {
+            Some(self.slots[slot])
+        } else {
+            None
+        }
+    }
+
+    pub fn has_active(&self, kind: DispIrqEventKind, gpu_id: u32, head_or_dpy_mask: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_DISP_IRQ_CALLBACKS {
+            let s = self.slots[i];
+            if s.active
+                && s.kind == kind as u32
+                && s.gpu_id == gpu_id
+                && s.head_or_dpy_mask == head_or_dpy_mask
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     pub fn record_hotplug(&mut self, hotplug_mask: u32, unplug_mask: u32) {
@@ -2221,12 +2251,14 @@ mod tests {
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::WindowImm)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         for c in [0xc37e, 0xc57e, 0xc67e, 0xc97e, 0xca7e, 0xcb7e, 0xcc7e] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::Window)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         assert_eq!(
             DispChannelClass::from_rm_class(0xc77f),

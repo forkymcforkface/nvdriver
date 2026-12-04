@@ -49,15 +49,16 @@ impl Sources {
     }
 }
 
-/// Extra slots carried by the existing Linux deferred event delivery. Slots 0..10
-/// already name GR0 and CE0..9. These are indexes in cl2080_notification.h.
+/// GP104 notification indices from cl2080_notification.h and their deferred event bits.
 pub fn event_slot(index: u32) -> Option<u32> {
     match index {
-        35 => Some(11),  // FIFO method
-        38 => Some(12),  // NVENC0
-        39 => Some(13),  // NVENC1
-        115 => Some(14), // SEC2
-        14 => Some(15),  // NVDEC0
+        0x0c => Some(0),                       // GR0
+        0x17..=0x20 => Some(1 + index - 0x17), // CE0..9
+        35 => Some(11),                        // FIFO method
+        38 => Some(12),                        // NVENC0
+        39 => Some(13),                        // NVENC1
+        115 => Some(14),                       // SEC2
+        14 => Some(15),                        // NVDEC0
         _ => None,
     }
 }

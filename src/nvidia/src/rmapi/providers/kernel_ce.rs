@@ -205,13 +205,55 @@ impl CeMapping {
                     Some(Self::from_present_mask(0x0f, 0x03))
                 }
             }
+            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs + 2 async CEs (0x0f).
+            0x150 => Some(Self::from_present_mask(0x0f, 0x03)),
             _ => None,
+        }
+    }
+
+    fn decode_partial_pce(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+        pce_count: usize,
+        max_lce: u32,
+    ) -> Option<Self> {
+        let max_lce_mask: u32 = (1u32 << max_lce) - 1;
+        let mut mapping = Self {
+            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+            grce: [0; GRCE_COUNT],
+        };
+        let mut any_valid = false;
+        for (dst, &val) in mapping.pce2lce[..pce_count]
+            .iter_mut()
+            .zip(&values[..pce_count])
+        {
+            if !register_unreadable(val) {
+                *dst = if (val & 0xf) < max_lce {
+                    val
+                } else {
+                    PCE_ASSIGNED_LCE_NONE
+                };
+                any_valid = true;
+            }
+        }
+        for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
+            if !register_unreadable(val) {
+                *dst = val;
+                any_valid = true;
+            }
+        }
+        let present = (!mapping.stubbed()) & max_lce_mask;
+        if any_valid && present != 0 {
+            Some(mapping)
+        } else {
+            Self::default_for_arch(arch)
         }
     }
 
     /// Architecture-aware CE topology decoder for [`REGISTERS`].
     ///
-    /// - Volta (`0x140`): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
+    /// - Volta (`0x140`, GV100): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
+    /// - Volta integrated (`0x150`, GV11B): reads the 4-PCE window and `GRCE_CONFIG(0..2)`.
     /// - Pascal (`0x130`): reads only the chip's physical PCE window (6 on GP100, 4 on
     ///   GP102/GP104/GP106, 3 on GP107/GP108) plus `GRCE_CONFIG(0..2)` so unimplemented
     ///   GV100 PCE registers returning `0xbadf10xx` do not discard Pascal CE state (#177).
@@ -231,38 +273,9 @@ impl CeMapping {
                 } else {
                     (3usize, 3u32)
                 };
-                let max_lce_mask: u32 = (1u32 << max_lce) - 1;
-                let mut mapping = Self {
-                    pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
-                    grce: [0; GRCE_COUNT],
-                };
-                let mut any_valid = false;
-                for (dst, &val) in mapping.pce2lce[..pce_count]
-                    .iter_mut()
-                    .zip(&values[..pce_count])
-                {
-                    if !register_unreadable(val) {
-                        *dst = if (val & 0xf) < max_lce {
-                            val
-                        } else {
-                            PCE_ASSIGNED_LCE_NONE
-                        };
-                        any_valid = true;
-                    }
-                }
-                for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
-                    if !register_unreadable(val) {
-                        *dst = val;
-                        any_valid = true;
-                    }
-                }
-                let present = (!mapping.stubbed()) & max_lce_mask;
-                if any_valid && present != 0 {
-                    Some(mapping)
-                } else {
-                    Self::default_for_arch(arch)
-                }
+                Self::decode_partial_pce(arch, values, pce_count, max_lce)
             }
+            0x150 => Self::decode_partial_pce(arch, values, 4, 4),
             _ => Self::from_registers(values),
         }
     }

@@ -317,6 +317,30 @@ int nv_rs_dma_write_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_b
                          const struct nv_rs_dma_mapping *m, u64 offset, u32 value)
 { return shared_word(ctx, b, m, offset, &value, true); }
 
+int nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
+                      const struct nv_rs_dma_mapping *m, void **cpu_out, u64 *bytes_out)
+{
+    struct nv_rs_dma_slot *s;
+    if (!ctx || !cpu_out || !bytes_out)
+        return -EINVAL;
+    *cpu_out = NULL;
+    *bytes_out = 0;
+    mutex_lock(&ctx->lock);
+    if (nv_rs_pci_is_removed(ctx->pci)) {
+        mutex_unlock(&ctx->lock);
+        return -ENODEV;
+    }
+    s = lookup(ctx, b);
+    if (!s || !s->mapped || !mapping_matches(s, m)) {
+        mutex_unlock(&ctx->lock);
+        return -EINVAL;
+    }
+    *cpu_out = s->cpu;
+    *bytes_out = s->bytes;
+    mutex_unlock(&ctx->lock);
+    return 0;
+}
+
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b)
 {
     struct nv_rs_dma_slot *s;

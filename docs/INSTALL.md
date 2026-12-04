@@ -61,7 +61,7 @@ source "$HOME/.cargo/env"
 Clone the repository and verify Rust resolves the pinned toolchain:
 
 ```sh
-git clone https://github.com/QuixiAI/nvdriver.git
+git clone https://github.com/nvdriver/nvdriver.git
 cd nvdriver
 rustc --version
 rustup target list --installed
@@ -289,6 +289,18 @@ Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == 
      --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
      --bdf 0=0000:01:00.0 -- nvidia-smi
    ```
+
+### NVIDIA CDI refresh requires PyYAML
+
+For NVIDIA Container Toolkit installations, nvdriver's CDI refresh hook adds a
+read-only `/dev/char` mount so NVML can resolve nvdriver device nodes inside
+containers. Install the PyYAML package for your system Python
+(`python3-yaml` on Debian/Ubuntu, `python3-pyyaml` on Fedora/RHEL,
+or `python-yaml` on Arch), then regenerate the spec:
+
+```sh
+sudo systemctl restart nvidia-cdi-refresh.service
+```
 
 ### Bridge build fails with `modprobe: FATAL: could not get modversions ... No data available`
 

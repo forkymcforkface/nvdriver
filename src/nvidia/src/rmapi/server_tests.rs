@@ -564,7 +564,6 @@ fn gsp_dup_forwarding_follows_the_dup_share_policy() {
     // Too short to carry the source handles.
     assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)[..16]));
 }
-
 #[test]
 fn may_share_follows_the_dup_share_policy() {
     let mut server = std::boxed::Box::new(Server::<4, 64>::new());

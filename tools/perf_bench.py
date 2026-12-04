@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs QuixiAI/nvdriver).
+"""Head-to-head GPU performance benchmark suite (proprietary nvidia.ko vs nvdriver/nvdriver).
 
 Measures:
   1. HBM2 Device-to-Device bandwidth (cuMemcpyDtoD 512 MiB) & PyTorch STREAM Triad (GB/s)

@@ -7,16 +7,25 @@ collectives (all_reduce, all_gather, broadcast, reduce_scatter, DDP training)
 across all visible CUDA GPUs, emitting bit-exact SHA-256 digests for stock vs
 nvidia_rs.ko comparison.
 """
+from __future__ import annotations
+
 import hashlib
 import json
 import os
 import socket
+import struct
 import sys
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+ALL_REDUCE_SIZE = 1024
+BROADCAST_SIZE = 256
+ALL_GATHER_CHUNK_SIZE = 128
+REDUCE_SCATTER_CHUNK_SIZE = 64
 
 
 def _pick_master_port() -> str:
@@ -28,6 +37,10 @@ def _pick_master_port() -> str:
         return str(sock.getsockname()[1])
 
 
+def _payload_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def tensor_digest(t: torch.Tensor) -> str:
     arr = t.detach().to("cpu", non_blocking=False).contiguous()
     if arr.dtype == torch.float16:
@@ -36,7 +49,7 @@ def tensor_digest(t: torch.Tensor) -> str:
         raw = arr.view(torch.int32).numpy().tobytes()
     else:
         raw = arr.numpy().tobytes()
-    return hashlib.sha256(raw).hexdigest()[:16]
+    return _payload_digest(raw)
 
 
 def set_deterministic(seed: int = 42) -> None:
@@ -143,6 +156,30 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
     }
 
 
+def _expected_f32_digest(values: list[int]) -> str:
+    """Hash the known-good payload in the same native float32 format as tensor_digest."""
+    return _payload_digest(struct.pack(f"={len(values)}f", *values))
+
+
+def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
+    rank_sum = world_size * (world_size + 1) // 2
+    all_reduce = _expected_f32_digest([rank_sum] * ALL_REDUCE_SIZE)
+    broadcast = _expected_f32_digest(list(range(BROADCAST_SIZE)))
+    all_gather = _expected_f32_digest(
+        [rank * 10 + 3 for rank in range(world_size) for _ in range(ALL_GATHER_CHUNK_SIZE)]
+    )
+    return len(items) == world_size and all(
+        result["rank"] == rank
+        and result["all_reduce_digest"] == all_reduce
+        and result["broadcast_digest"] == broadcast
+        and result["all_gather_digest"] == all_gather
+        and result["reduce_scatter_digest"] == _expected_f32_digest(
+            [rank_sum * (rank + 1)] * REDUCE_SCATTER_CHUNK_SIZE
+        )
+        for rank, result in enumerate(items)
+    )
+
+
 def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: str) -> None:
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ["MASTER_PORT"] = master_port
@@ -155,25 +192,37 @@ def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: s
         dev = torch.device(f"cuda:{rank}")
 
         # 1. AllReduce (SUM)
-        t_ar = torch.full((1024,), float(rank + 1), device=dev, dtype=torch.float32)
+        t_ar = torch.full((ALL_REDUCE_SIZE,), float(rank + 1), device=dev, dtype=torch.float32)
         dist.all_reduce(t_ar, op=dist.ReduceOp.SUM)
 
         # 2. Broadcast from rank 0
-        t_bc = torch.arange(256, device=dev, dtype=torch.float32) * (1.0 if rank == 0 else 0.0)
+        t_bc = torch.arange(BROADCAST_SIZE, device=dev, dtype=torch.float32) * (
+            1.0 if rank == 0 else 0.0
+        )
         dist.broadcast(t_bc, src=0)
 
         # 3. AllGather
-        t_ag_in = torch.full((128,), float(rank * 10 + 3), device=dev, dtype=torch.float32)
-        t_ag_out = [torch.empty(128, device=dev, dtype=torch.float32) for _ in range(world_size)]
+        t_ag_in = torch.full(
+            (ALL_GATHER_CHUNK_SIZE,), float(rank * 10 + 3), device=dev, dtype=torch.float32
+        )
+        t_ag_out = [
+            torch.empty(ALL_GATHER_CHUNK_SIZE, device=dev, dtype=torch.float32)
+            for _ in range(world_size)
+        ]
         dist.all_gather(t_ag_out, t_ag_in)
         ag_cat = torch.cat(t_ag_out, dim=0)
 
         # 4. ReduceScatter
         rs_in = [
-            torch.full((64,), float((rank + 1) * (i + 1)), device=dev, dtype=torch.float32)
+            torch.full(
+                (REDUCE_SCATTER_CHUNK_SIZE,),
+                float((rank + 1) * (i + 1)),
+                device=dev,
+                dtype=torch.float32,
+            )
             for i in range(world_size)
         ]
-        rs_out = torch.empty(64, device=dev, dtype=torch.float32)
+        rs_out = torch.empty(REDUCE_SCATTER_CHUNK_SIZE, device=dev, dtype=torch.float32)
         dist.reduce_scatter(rs_out, rs_in, op=dist.ReduceOp.SUM)
 
         # 5. Real DistributedDataParallel training step
@@ -193,11 +242,11 @@ def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: s
         torch.cuda.synchronize(dev)
         res = {
             "rank": rank,
-            "all_reduce_val": float(t_ar[0].item()),
             "all_reduce_digest": tensor_digest(t_ar),
             "broadcast_digest": tensor_digest(t_bc),
             "all_gather_digest": tensor_digest(ag_cat),
             "reduce_scatter_val": float(rs_out[0].item()),
+            "reduce_scatter_digest": tensor_digest(rs_out),
             "ddp_weight_digest": tensor_digest(ddp.module[0].weight),
         }
         dist.barrier()
@@ -221,16 +270,8 @@ def main() -> int:
         q = ctx.Queue()
         mp.spawn(_nccl_worker, args=(n_gpus, q, master_port), nprocs=n_gpus, join=True)
         items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
-        expected_ar = float(n_gpus * (n_gpus + 1) // 2)
         all_synced = (
-            all(abs(r["all_reduce_val"] - expected_ar) < 1e-4 for r in items)
-            and all(
-                abs(r["reduce_scatter_val"] - expected_ar * float(r["rank"] + 1)) < 1e-4
-                for r in items
-            )
-            and len({r["all_reduce_digest"] for r in items}) == 1
-            and len({r["broadcast_digest"] for r in items}) == 1
-            and len({r["all_gather_digest"] for r in items}) == 1
+            _collectives_match_expected(items, n_gpus)
             and len({r["ddp_weight_digest"] for r in items}) == 1
         )
         nccl_results = {

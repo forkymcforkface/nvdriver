@@ -221,3 +221,6 @@ static void memset_io(void *dst, int value, size_t bytes)
     mmio_writes++;
     memset(dst, value, bytes);
 }
+static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline void iounmap(void *addr) { (void)addr; }
+static inline void wmb(void) {}
