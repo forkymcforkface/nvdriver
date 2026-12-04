@@ -3257,20 +3257,27 @@ pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) 
     fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
 }
 
-/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
-/// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
-/// Evaluates a single `NV2080_CTRL_FB_INFO` index entry for `fb_info_v1` / `fb_info_v2`.
-#[allow(clippy::too_many_arguments)]
-fn fb_info_entry(
-    bars: &PciBars,
+/// Framebuffer information shared by the v1 and v2 control encodings.
+struct FbInfo<'a> {
+    bars: &'a PciBars,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     largest_free_bytes: Option<u64>,
     ram_type: u32,
     geometry: Option<Gp104FramebufferGeometry>,
-    idx: u32,
-) -> Option<u32> {
+}
+
+fn fb_info_entry(info: &FbInfo<'_>, idx: u32) -> Option<u32> {
+    let FbInfo {
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        largest_free_bytes,
+        ram_type,
+        geometry,
+    } = *info;
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3335,43 +3342,27 @@ pub fn fb_info_v2_with_heap(
     params: &mut [u8],
 ) -> NvStatus {
     fb_info_v2_with_stats(
-        bars,
-        usable_vram_bytes,
-        explicit_heap_bytes,
-        allocated_vram_bytes,
-        None,
-        FB_RAM_TYPE_HBM2,
-        None,
+        &FbInfo {
+            bars,
+            usable_vram_bytes,
+            explicit_heap_bytes,
+            allocated_vram_bytes,
+            largest_free_bytes: None,
+            ram_type: FB_RAM_TYPE_HBM2,
+            geometry: None,
+        },
         params,
     )
 }
 
-fn fb_info_v2_with_stats(
-    bars: &PciBars,
-    usable_vram_bytes: u64,
-    explicit_heap_bytes: Option<u64>,
-    allocated_vram_bytes: u64,
-    largest_free_bytes: Option<u64>,
-    ram_type: u32,
-    geometry: Option<Gp104FramebufferGeometry>,
-    params: &mut [u8],
-) -> NvStatus {
+fn fb_info_v2_with_stats(info: &FbInfo<'_>, params: &mut [u8]) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
-        let Some(val) = fb_info_entry(
-            bars,
-            usable_vram_bytes,
-            explicit_heap_bytes,
-            allocated_vram_bytes,
-            largest_free_bytes,
-            ram_type,
-            geometry,
-            idx,
-        ) else {
+        let Some(val) = fb_info_entry(info, idx) else {
             return status::INVALID_ARGUMENT;
         };
         put(params, 8 + 8 * i, val);
@@ -3389,30 +3380,21 @@ pub fn fb_info_v1_with_usable(
     nested: &mut [u8],
 ) -> NvStatus {
     fb_info_v1_with_stats(
-        bars,
-        usable_vram_bytes,
-        None,
-        allocated_vram_bytes,
-        None,
-        FB_RAM_TYPE_HBM2,
-        None,
+        &FbInfo {
+            bars,
+            usable_vram_bytes,
+            explicit_heap_bytes: None,
+            allocated_vram_bytes,
+            largest_free_bytes: None,
+            ram_type: FB_RAM_TYPE_HBM2,
+            geometry: None,
+        },
         params,
         nested,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fb_info_v1_with_stats(
-    bars: &PciBars,
-    usable_vram_bytes: u64,
-    explicit_heap_bytes: Option<u64>,
-    allocated_vram_bytes: u64,
-    largest_free_bytes: Option<u64>,
-    ram_type: u32,
-    geometry: Option<Gp104FramebufferGeometry>,
-    params: &[u8],
-    nested: &mut [u8],
-) -> NvStatus {
+fn fb_info_v1_with_stats(info: &FbInfo<'_>, params: &[u8], nested: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3422,16 +3404,7 @@ fn fb_info_v1_with_stats(
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = fb_info_entry(
-            bars,
-            usable_vram_bytes,
-            explicit_heap_bytes,
-            allocated_vram_bytes,
-            largest_free_bytes,
-            ram_type,
-            geometry,
-            idx,
-        ) else {
+        let Some(val) = fb_info_entry(info, idx) else {
             return status::INVALID_ARGUMENT;
         };
         put(nested, 4 + 8 * i, val);
@@ -7636,29 +7609,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     };
                     match stats {
                         Ok((used, largest_free)) => {
+                            let info = FbInfo {
+                                bars,
+                                usable_vram_bytes: usable_vram,
+                                explicit_heap_bytes: explicit_heap,
+                                allocated_vram_bytes: used,
+                                largest_free_bytes: largest_free,
+                                ram_type: gpu.fb_ram_type,
+                                geometry: gpu.gp104_fb_geometry,
+                            };
                             if method.id == CMD_FB_INFO_V1 {
-                                fb_info_v1_with_stats(
-                                    bars,
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    largest_free,
-                                    gpu.fb_ram_type,
-                                    gpu.gp104_fb_geometry,
-                                    params,
-                                    self.nested,
-                                )
+                                fb_info_v1_with_stats(&info, params, self.nested)
                             } else {
-                                fb_info_v2_with_stats(
-                                    bars,
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    largest_free,
-                                    gpu.fb_ram_type,
-                                    gpu.gp104_fb_geometry,
-                                    params,
-                                )
+                                fb_info_v2_with_stats(&info, params)
                             }
                         }
                         Err(st) => st,
