@@ -1140,6 +1140,31 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
+        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
+        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
+        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
+        // Return GSP-RM's status directly rather than falling back to the software no-op stub.
+        fw::CMD_PERF_BOOST if m.class == 0x2080 => {
+            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+                Ok(v) => v,
+                Err(st) => {
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            };
+            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+            let st = status(r);
+            trace(
+                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+                object,
+                flags,
+                duration,
+                st,
+            );
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: its list is behind a user pointer (nested, up to 32 entries in v1);
         // GSP-RM gets BIOS_GET_INFO_V2 (0x20800810: count, 15 inline { index, data }; 124 bytes) in bounded
         // chunks of at most 15 entries so live VBIOS values are returned for all valid v1 list lengths.
@@ -1217,31 +1242,51 @@ pub(crate) fn pre(
             }
         }
         // NV2080_CTRL_CMD_GR_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets GR_GET_INFO_V2
-        // (0x20801228: count, 58 inline { index, data }, route info at +472; 488 bytes)
+        // (0x20801228: count, 58 inline { index, data }, route info at +472; 488 bytes).
+        // R620 620.73.04 accepts up to 63 entries (indices 0x00..=0x3e); indices <= 0x39 are batched
+        // to R580 GSP-RM and R620-only indices 0x3a..=0x3e are answered locally as 0.
         0x2080_1201 if params.len() >= 32 => {
+            use nv_rs_core::rmapi::r620_translate as r620;
             let n = rd(params, 0) as usize;
-            if n == 0 || n > 58 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(488);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            fw::copy(&mut v2[472..488], &params[16..32]);
-            let r = g.rm_control(client, object, 0x2080_1228, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
+            let plan = match r620::gr_info_plan(n, nested) {
+                Ok(p) => p,
+                Err(st) => {
+                    wr(top, 28, st);
+                    return Some(0);
                 }
+            };
+            let total_fwd = plan.forwarded_len as usize;
+            let mut start = 0usize;
+            while start < total_fwd {
+                let end = (start + r620::GR_INFO_MAX_580).min(total_fwd);
+                let v2 = scratch(r620::SIZE_580_GR_INFO_V2);
+                r620::gr_info_encode_batch(&plan, start, end, nested, &params[16..32], v2);
+                // Decode only a complete 488-byte reply: `rm_control` returns `Ok(0)` without
+                // replacing `v2` on a short copyback, which would decode the zeroed request.
+                let r =
+                    require_copyback(g.rm_control_with_copyback(client, object, 0x2080_1228, v2));
+                if r != Ok(0) {
+                    let st = status(r);
+                    wr(top, 28, st);
+                    trace(
+                        b"control GR_GET_INFO (object, count, status)\0",
+                        object,
+                        n as u32,
+                        st,
+                        0,
+                    );
+                    return Some(0);
+                }
+                r620::gr_info_decode_batch(&plan, start, end, v2, nested);
+                start = end;
             }
-            wr(top, 28, status(r));
+            r620::gr_info_fill_r620_only(&plan, nested);
+            wr(top, 28, 0);
             trace(
                 b"control GR_GET_INFO (object, count, status)\0",
                 object,
                 n as u32,
-                status(r),
+                0,
                 0,
             );
             return Some(0);
@@ -1408,6 +1453,7 @@ pub(crate) fn pre(
             }
             let r = g.rm_control(client, object, 0x2080_0102, v2);
             if r == Ok(0) {
+                answer_dmabuf_capability(v2);
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
                 }
@@ -1594,6 +1640,10 @@ pub(crate) fn pre(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
+    if let Some(target_len) = nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
+    {
+        return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
+    }
     let r = g.rm_control_with_copyback(client, object, cmd, params);
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
@@ -1652,7 +1702,101 @@ pub(crate) fn pre(
             let _ = (m.gpu, sample);
         }
     }
+    if copied_back && cmd == 0x2080_0102 {
+        answer_dmabuf_capability(params);
+    }
     wr(top, 28, 0);
+    Some(0)
+}
+
+/// Translates R620-sized RM controls accepted by `validate()` into R580 parameter layouts
+/// inside `g.scratch` before forwarding them to R580 GSP-RM (`ga10x_gsp=1`), then expands
+/// the reply back into the caller's R620 buffer.
+#[inline(never)]
+fn forward_r620_resized_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    target_len: usize,
+    top: &mut [u8],
+    params: &mut [u8],
+) -> Option<i32> {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if cmd == r620::CMD_GPU_GET_INFO_V2 {
+        let plan = match r620::gpu_info_v2_plan(params) {
+            Ok(p) => p,
+            Err(st) => {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        };
+        let total_fwd = plan.forwarded_len as usize;
+        let mut start = 0usize;
+        while start < total_fwd {
+            let end = (start + r620::GPU_INFO_V2_MAX_580).min(total_fwd);
+            let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
+                r620::gpu_info_v2_encode_batch(&plan, start, end, params, v580);
+                Ok(())
+            });
+            trace(
+                b"control -> GSP-RM R620->580 (object, command, size, status)\0",
+                object,
+                cmd,
+                target_len as u32,
+                err(r.as_ref().map(|(st, _)| *st).map_err(|e| *e)),
+            );
+            match r {
+                Ok((0, Some(v580))) => {
+                    r620::gpu_info_v2_decode_batch(&plan, start, end, v580, params);
+                }
+                Ok((0, None)) => {
+                    wr(top, 28, ST_NOT_SUPPORTED);
+                    return Some(0);
+                }
+                Ok((ST_NOT_SUPPORTED, _)) | Err(_) => return None,
+                Ok((st, _)) => {
+                    wr(top, 28, st);
+                    return Some(0);
+                }
+            }
+            start = end;
+        }
+        r620::gpu_info_v2_fill_r620_only(&plan, params);
+        answer_dmabuf_capability(params);
+        wr(top, 28, 0);
+        return Some(0);
+    }
+
+    let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
+        r620::encode_single_req(cmd, params, v580)
+    });
+    trace(
+        b"control -> GSP-RM R620->580 (object, command, size, status)\0",
+        object,
+        cmd,
+        target_len as u32,
+        err(r.as_ref().map(|(st, _)| *st).map_err(|e| *e)),
+    );
+    let st = match r {
+        Ok((0, Some(v580))) => match r620::decode_single_reply(cmd, v580, params) {
+            Ok(()) => 0,
+            Err(st) => st,
+        },
+        Ok((0, None)) => ST_NOT_SUPPORTED,
+        Ok((ST_NOT_SUPPORTED, _)) | Err(_) => {
+            // Only fall back to native handlers that explicitly understand R620 buffer layouts.
+            if matches!(
+                cmd,
+                r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
+            ) {
+                return None;
+            }
+            ST_NOT_SUPPORTED
+        }
+        Ok((st, _)) => st,
+    };
+    wr(top, 28, st);
     Some(0)
 }
 
@@ -3633,7 +3777,34 @@ fn post_alloc(
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(0x400);
             let p = scratch(len);
-            fw::copy(p, &params[..len]);
+            // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
+            // the kernel-side channel path reads the R580 layout, so translate it first.
+            let r620_alloc = is_gsp_channel_class(class)
+                && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if is_gsp_channel_class(class) {
+                trace(
+                    b"channel alloc params (bytes, R620 struct, userspace major, +0x20)\0",
+                    params.len() as u32,
+                    u32::from(r620_alloc),
+                    node.negotiated_major(owner).unwrap_or(0),
+                    rd(params, 0x20),
+                );
+                trace(
+                    b"channel alloc params (+0x24, +0x40, +0x44, +0x48)\0",
+                    rd(params, 0x24),
+                    rd(params, 0x40),
+                    rd(params, 0x44),
+                    rd(params, 0x48),
+                );
+            }
+            if r620_alloc {
+                if nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(params, p).is_err()
+                {
+                    return Some(ST_INVALID_ARGUMENT);
+                }
+            } else {
+                fw::copy(p, &params[..len]);
+            }
             let r = if class == 0xa06c {
                 objs::tsg_alloc(g, client, parent, object, p)
             } else if class == 0x9067 {
@@ -3666,7 +3837,13 @@ fn post_alloc(
             // back to the caller: the context share's subcontext id, a channel's ChID only (the kernel-side fields
             // of NV_CHANNEL_ALLOC_PARAMS stay ours, as with NVIDIA's kernel side)
             if is_gsp_channel_class(class) {
-                wr(params, 0x84, rd(p, 0x84));
+                let cid = rd(p, nv_rs_core::rmapi::r620_translate::CHANNEL_580_CID);
+                let at = if r620_alloc {
+                    nv_rs_core::rmapi::r620_translate::CHANNEL_620_CID
+                } else {
+                    nv_rs_core::rmapi::r620_translate::CHANNEL_580_CID
+                };
+                wr(params, at, cid);
             } else if class == 0x9067 {
                 wr(params, 8, rd(p, 8));
             }
@@ -5590,6 +5767,11 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
+pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
@@ -6132,11 +6314,55 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
+/// Turns a `rm_control_with_copyback` result into an RM status only when a `status == 0`
+/// reply actually copied back the full parameter buffer; a short copyback returns
+/// `ST_INVALID_STATE` so callers never decode stale/zeroed request bytes.
+fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
+    match r {
+        Ok((0, true)) => Ok(0),
+        Ok((0, false)) => Ok(ST_INVALID_STATE),
+        Ok((st, _)) => Ok(st),
+        Err(e) => Err(e),
+    }
+}
+
+/// NV2080_CTRL_CMD_GPU_GET_INFO_V2 reply (gpuInfoListSize@0, {index, data}[]@4):
+/// NV2080_CTRL_GPU_INFO_INDEX_DMABUF_CAPABILITY (0x3d) is answered by NVIDIA's kernel-side RM, not
+/// by GSP-RM (subdevice_ctrl_gpu_kernel.c: YES when osDmabufIsSupported()); GSP-RM has no dma-buf
+/// and says NO. nvdriver exports dma-bufs itself (NV_ESC_EXPORT_TO_DMABUF_FD), so it answers as
+/// the kernel-side RM does. Applied to V1 queries too, which are translated to V2.
+fn answer_dmabuf_capability(v2: &mut [u8]) {
+    if v2.len() < 4 {
+        return;
+    }
+    let n = (rd(v2, 0) as usize).min((v2.len() - 4) / 8);
+    for i in 0..n {
+        if rd(v2, 4 + i * 8) == 0x3d {
+            wr(v2, 8 + i * 8, 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn require_copyback_rejects_short_zero_status_reply() {
+        assert_eq!(require_copyback(Ok((0, true))), Ok(0));
+        assert_eq!(require_copyback(Ok((0, false))), Ok(ST_INVALID_STATE));
+        assert_eq!(
+            require_copyback(Ok((ST_INVALID_ARGUMENT, false))),
+            Ok(ST_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            require_copyback(Ok((ST_NOT_SUPPORTED, true))),
+            Ok(ST_NOT_SUPPORTED)
+        );
+        assert_eq!(require_copyback(Err(ETIMEDOUT)), Err(ETIMEDOUT));
+    }
 
     #[test]
     fn staged_error_distinguishes_stopped_transport_from_post_publish_enodev() {

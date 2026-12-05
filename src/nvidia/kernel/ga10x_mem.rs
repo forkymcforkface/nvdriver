@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
@@ -762,6 +763,20 @@ impl Ga10xMem {
             pd0,
             root,
         );
+        Ok(())
+    }
+
+    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
+    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    #[inline(never)]
+    pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
+        while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
+            if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
+                self.fill(at, 0, len)?;
+            }
+            at += len;
+        }
         Ok(())
     }
 

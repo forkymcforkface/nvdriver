@@ -266,7 +266,7 @@ fn gp104_devinit_launch_matches_original() {
         ..PmuFalcon::default()
     };
     let mut pmu = PmuState::default();
-    let status = launch_hs(
+    let status = launch(
         &mut io,
         &pack,
         &mut workspace,
@@ -275,6 +275,7 @@ fn gp104_devinit_launch_matches_original() {
         &mut pmu,
         &inputs,
         &descriptor,
+        vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
     );
     assert_eq!(status, Ok(NvStatus::OK));
     assert_eq!(pmu.word_f60, 0xb);

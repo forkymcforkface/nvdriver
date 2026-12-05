@@ -15,7 +15,7 @@ use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
-use crate::rmapi::{escape, status};
+use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
@@ -255,6 +255,7 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x0073_010c => Some(20),
         0x2080_0102 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),
         0x2080_3002 => Some(27_704),
@@ -800,26 +801,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
-        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 5 (target = non-zero PID).
-        match action {
-            2 => {
-                res.shared_all = false;
-                res.shared_pid = 0;
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
+        // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
+        // The policy here is one ALL flag plus one PID, so REQUIRE (a restriction, never a
+        // grant) and COMPOSE (adds to or removes from a policy list) are refused without
+        // touching the existing grants. Everything is validated before anything changes.
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        if action & 0x6 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        match share_type {
+            1 => {}
+            4 => {
+                if action == 0 && target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
             }
-            1 => match share_type {
-                5 => {
-                    if target == 0 {
-                        return status::INVALID_ARGUMENT;
-                    }
-                    res.shared_pid = target;
-                }
-                1 => {
-                    res.shared_all = true;
-                }
-                _ => return status::NOT_SUPPORTED,
-            },
-            _ => return status::INVALID_ARGUMENT,
+            _ => return status::NOT_SUPPORTED,
+        }
+        if action & 0x1 != 0 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+        } else if share_type == 4 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
         }
         status::OK
     }
@@ -1075,7 +1084,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            return status::INVALID_ARGUMENT;
+            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
+            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
+            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
+                && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
+            if !r620_channel {
+                return status::INVALID_ARGUMENT;
+            }
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;

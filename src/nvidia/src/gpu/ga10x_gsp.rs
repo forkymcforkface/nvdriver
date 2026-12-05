@@ -158,6 +158,18 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
     Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
 }
 
+/// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
+/// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
+pub const fn bar1_zero_len(at: u64, end: u64, mapped: u64) -> Option<u64> {
+    const CHUNK: u64 = 16 << 20;
+    let end = if end < mapped { end } else { mapped };
+    if at >= end {
+        return None;
+    }
+    let (left, chunk) = (end - at, CHUNK - at % CHUNK);
+    Some(if left < chunk { left } else { chunk })
+}
+
 /// Main GR context buffer size matching 580.178.04 `kgraphicsGetMainCtxBufferSize_IMPL`
 /// (`bIncludeSubctxHeader = true`): when per-subcontext headers are supported (`0x20800a48`),
 /// round `gr_size[0]` (`0x20800a32`) up to 4 KiB and append `max_subctx * 4 KiB`
@@ -1768,6 +1780,39 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     Ok(s)
 }
 
+/// `NV2080_CTRL_CMD_PERF_BOOST` (8 B CPU-RM control: `u32 flags @ 0`, `u32 duration @ 4`).
+pub const CMD_PERF_BOOST: u32 = 0x2080_200a;
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (8 B physical/GSP-RM control:
+/// `NvBool flags @ 0` + 3 pad bytes, `NvU32 duration @ 4`).
+pub const CMD_INTERNAL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+pub const LEN_INTERNAL_PERF_BOOST_SET_2X: usize = 8;
+/// `NV2080_CTRL_PERF_BOOST_DURATION_*` (seconds).
+pub const PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
+/// Validates `NV2080_CTRL_PERF_BOOST_PARAMS` (`params`, 8 B) and encodes
+/// `NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X` into `out` (8 B), matching OpenRM
+/// `subdeviceCtrlCmdKPerfBoost_IMPL` / `kperfBoostSet_IMPL`. Returns `(flags, duration)` on
+/// success or `NV_ERR_INVALID_ARGUMENT` (`0x1f`) on invalid length or out-of-range duration.
+#[inline]
+pub fn translate_perf_boost_2x(
+    params: &[u8],
+    out: &mut [u8],
+) -> core::result::Result<(u32, u32), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if params.len() < LEN_INTERNAL_PERF_BOOST_SET_2X || out.len() < LEN_INTERNAL_PERF_BOOST_SET_2X {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let flags = rd32(params, 0).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    let duration = rd32(params, 4).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    if duration != PERF_BOOST_DURATION_INFINITE && duration > PERF_BOOST_DURATION_MAX {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    wr32(out, 0, flags & 0xff).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 4, duration).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    Ok((flags, duration))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -2536,6 +2581,31 @@ mod tests {
     }
 
     #[test]
+    fn bar1_zero_len_covers_exactly_what_the_window_shows() {
+        const MIB: u64 = 1 << 20;
+        let pieces = |at: u64, end: u64, mapped: u64| {
+            let (mut at, mut v) = (at, Vec::new());
+            while let Some(len) = bar1_zero_len(at, end, mapped) {
+                v.push((at, len));
+                at += len;
+            }
+            v
+        };
+        // A cursor, and a block that starts and ends inside a 16 MiB piece.
+        assert_eq!(pieces(0x5000, 0x6000, 8192 * MIB), [(0x5000, 0x1000)]);
+        assert_eq!(
+            pieces(15 * MIB, 33 * MIB, 8192 * MIB),
+            [(15 * MIB, MIB), (16 * MIB, 16 * MIB), (32 * MIB, MIB)]
+        );
+        // A 256 MiB window: up to its end, and nothing above it.
+        assert_eq!(pieces(255 * MIB, 300 * MIB, 256 * MIB), [(255 * MIB, MIB)]);
+        assert_eq!(pieces(256 * MIB, 300 * MIB, 256 * MIB), []);
+        // No window, an empty block.
+        assert_eq!(pieces(0, MIB, 0), []);
+        assert_eq!(pieces(MIB, MIB, 256 * MIB), []);
+    }
+
+    #[test]
     fn bar1_identity_extent_rounds_the_last_pd0_up() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
@@ -2651,5 +2721,52 @@ mod tests {
         assert_eq!(rd16(&buf, 0x5e).unwrap(), 0x0b19);
         assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
         assert_eq!(buf[0x7e], 0); // 32-bit BAR0
+    }
+
+    #[test]
+    fn perf_boost_translation_matches_control_table_and_bounds() {
+        const RMCTRL_ROUTE_TO_PHYSICAL: u32 = 0x40;
+        const RMCTRL_INTERNAL: u32 = 0x80;
+
+        let user_ctrl = crate::rmapi::server::control_info(CMD_PERF_BOOST).unwrap();
+        assert_eq!(
+            user_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
+        assert_eq!(user_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
+
+        let phys_ctrl = crate::rmapi::server::control_info(CMD_INTERNAL_PERF_BOOST_SET_2X).unwrap();
+        assert_eq!(
+            phys_ctrl.param_size as usize,
+            LEN_INTERNAL_PERF_BOOST_SET_2X
+        );
+        assert_ne!(phys_ctrl.flags & RMCTRL_ROUTE_TO_PHYSICAL, 0);
+        assert_ne!(phys_ctrl.flags & RMCTRL_INTERNAL, 0);
+
+        // Flags truncate to NvBool (low 8 bits) with padding bytes zeroed; INFINITE allowed.
+        let mut req = [0u8; 8];
+        let mut out = [0xaau8; 8];
+        wr32(&mut req, 0, 0xdead_be12).unwrap();
+        wr32(&mut req, 4, PERF_BOOST_DURATION_INFINITE).unwrap();
+        assert_eq!(
+            translate_perf_boost_2x(&req, &mut out),
+            Ok((0xdead_be12, PERF_BOOST_DURATION_INFINITE))
+        );
+        assert_eq!(out, [0x12, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+
+        // Max valid finite duration (3600 s) succeeds; 3601 s and 0xfffffffe fail with 0x1f.
+        wr32(&mut req, 0, 0x02).unwrap();
+        wr32(&mut req, 4, PERF_BOOST_DURATION_MAX).unwrap();
+        assert!(translate_perf_boost_2x(&req, &mut out).is_ok());
+
+        wr32(&mut req, 4, PERF_BOOST_DURATION_MAX + 1).unwrap();
+        assert_eq!(translate_perf_boost_2x(&req, &mut out), Err(0x1f));
+
+        wr32(&mut req, 4, PERF_BOOST_DURATION_INFINITE - 1).unwrap();
+        assert_eq!(translate_perf_boost_2x(&req, &mut out), Err(0x1f));
+
+        // Short buffers rejected.
+        assert_eq!(translate_perf_boost_2x(&req[..4], &mut out), Err(0x1f));
+        assert_eq!(translate_perf_boost_2x(&req, &mut out[..4]), Err(0x1f));
     }
 }

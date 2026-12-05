@@ -95,7 +95,7 @@ MINION_BUNDLES = (0x1143968,)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768),
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
     "gp104-devinit": (0x11432e0,),  # PMU+370 (_nv052066rm) on Tesla P4.
     # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),

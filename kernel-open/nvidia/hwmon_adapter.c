@@ -34,6 +34,15 @@
 static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
 
+/*
+ * CONFIG_HWMON is optional: Debian's cloud-amd64 kernel ships with it unset, and
+ * hwmon_device_register_with_info()/hwmon_device_unregister() are then not built
+ * at all, so modpost fails on the module. The telemetry plumbing below is a
+ * convenience view over RM data that already exists -- compile it out and let the
+ * Rust side mirror telemetry into nothing rather than refusing to build.
+ */
+#if IS_ENABLED(CONFIG_HWMON)
+
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
@@ -559,3 +568,44 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     }
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
+
+#else /* !IS_ENABLED(CONFIG_HWMON) */
+
+/*
+ * No in-kernel hwmon class. Registration is a no-op success so probe continues;
+ * all telemetry sinks discard their input. NVML/nvidia-smi paths are unaffected.
+ */
+int nv_rs_hwmon_register(struct pci_dev *pdev)
+{
+    (void)pdev;
+    return 0;
+}
+
+void nv_rs_hwmon_unregister(struct pci_dev *pdev)
+{
+    (void)pdev;
+}
+
+void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,
+                        u32 gpc_mhz, u32 mem_mhz, u32 gpu_util_pct, u32 mem_util_pct)
+{
+    (void)gpu_id; (void)temp_c; (void)power_mw; (void)volt_uv;
+    (void)gpc_mhz; (void)mem_mhz; (void)gpu_util_pct; (void)mem_util_pct;
+}
+
+void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
+{
+    (void)gpu_id; (void)sample;
+}
+
+void nv_rs_hwmon_mark_polled(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+#endif /* IS_ENABLED(CONFIG_HWMON) */

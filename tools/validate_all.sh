@@ -57,18 +57,18 @@ step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
-guest_skip() {
+skip_step() {
     local name=$1 reason=$2
     echo "$reason" >"$LOGS/$name.log"
     echo "SKIP $name ($reason)"
 }
 if ! step guest_build sh tools/vm/build_guest_test.sh; then
-    guest_skip initramfs "guest build failed"
-    guest_skip guest "guest build failed"
-    guest_skip guest_iommu "guest build failed"
+    skip_step initramfs "guest build failed"
+    skip_step guest "guest build failed"
+    skip_step guest_iommu "guest build failed"
 elif ! step initramfs sh tools/vm/build_initramfs.sh; then
-    guest_skip guest "initramfs build failed"
-    guest_skip guest_iommu "initramfs build failed"
+    skip_step guest "initramfs build failed"
+    skip_step guest_iommu "initramfs build failed"
 else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
@@ -76,7 +76,7 @@ fi
 step result_gate python3 tests/vm/test_result_gate.py
 # The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
 if [ "$SKIP_LIVE" = "1" ]; then
-    echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
+    skip_step live "--offline / NV_RS_SKIP_LIVE=1"
 else
     [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
     step live sudo -n python3 tools/run_live_control.py

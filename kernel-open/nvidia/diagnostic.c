@@ -15,6 +15,7 @@
 #endif
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "gpu_owner.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -240,7 +241,8 @@ static int __init nvidia_rs_init(void)
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
     if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
-    pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u; GPU/CUDA unsupported\n", protocol_version);
+    pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
+            protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
 fail_software_manager:
     drain_software_manager();

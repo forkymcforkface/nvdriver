@@ -1831,23 +1831,21 @@ pub(crate) unsafe fn activate_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
-            let uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
-                rd(0x2_125c),
-                rd(0x2_1260),
-                rd(0x2_1264),
-                rd(0x2_1268),
-                rd(0x2_126c),
-                rd(0x2_1270),
-                rd(0x2_1274),
-                rd(0x0),
-                rd(0xa00),
-            );
+            let try_rd = |off: u64| -> Option<u32> {
+                let mut v = 0u32;
+                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                    return None;
+                }
+                Some(v)
+            };
+            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
+                .unwrap_or(f.uuid);
+            f.uuid = uuid;
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
             populate_live_inforom(pci, &mut f.props);
-            f.uuid = uuid;
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
                 fn nv_rs_pci_bar0_info(
@@ -2135,6 +2133,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            facts.vbios_ecc_capable =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
@@ -2903,9 +2903,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             }),
             opens: 0,
         }) {
-            Ok(_) => minor as i32,
+            Ok(_) => {
+                // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
+                // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
+                // reads the build version (0x101) before any 0xd2 negotiation and fails
+                // with 803 on 620.73.04.
+                prefer_pre_gsp_auto_version(gpu.boot0);
+                minor as i32
+            }
             Err(error) => error,
         }
+    }
+}
+
+/// #489: with `driver_version=auto` and a pre-GSP GPU (Maxwell, Pascal, Volta; PMC_BOOT_0
+/// architecture 0x110..0x140 as in `GpuFacts::arch`), report 580.178.04 instead of the
+/// `gsp_abi` default. R590+ userspace dropped these GPUs, and R580's `cuInit` reads the
+/// build version (0x101) before any 0xd2 negotiation, so 620.73.04 fails it with 803.
+#[inline(never)]
+fn prefer_pre_gsp_auto_version(boot0: u32) {
+    let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
+    if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+        let _ver_guard = VersionLockGuard::acquire();
+        nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
     }
 }
 
@@ -3008,6 +3028,37 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
 /// is to be copied back), 0 when `*length` bytes at user address `*address` are to be
 /// copied in before `nv_rs_rmapi_execute`, or a negative errno for invalid arguments.
 ///
+/// Stateless `RM_ALLOC` (`0x2b`) parameter-copy planner; safe to call without `nv_rs_rmapi_lock`.
+/// # Safety
+/// `top` points to `top_length` readable bytes; `address` and `length` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
+    control_node: bool,
+    top: *const u8,
+    top_length: usize,
+    address: *mut u64,
+    length: *mut usize,
+) -> i32 {
+    unsafe {
+        if (top.is_null() && top_length != 0)
+            || top_length > TOP_MAX
+            || address.is_null()
+            || length.is_null()
+        {
+            return EINVAL;
+        }
+        let slice = if top_length == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(top, top_length)
+        };
+        let (user, len) = Node::prepare_alloc_stateless(control_node, slice);
+        ptr::write(address, user);
+        ptr::write(length, len);
+        0
+    }
+}
+
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `top` holds `top_length`
 /// copied bytes; the three out pointers are writable.
@@ -3015,6 +3066,7 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
 pub unsafe extern "C" fn nv_rs_rmapi_prepare(
     node: *mut Node,
     owner: u64,
+    file_owner: u64,
     admin: bool,
     control_node: bool,
     gpu_access: u32,
@@ -3055,7 +3107,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             escape,
             control_node,
         };
-        match (&*node).prepare(&call, block(top, top_length)) {
+        match (&*node).prepare_with_file_owner(&call, file_owner, block(top, top_length)) {
             Step::Finish(value) => {
                 ptr::write(result, value);
                 1
@@ -4977,5 +5029,231 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
         let n = (&*node).gpu_nice.copy_custom_desktop_comms(dst);
         ptr::write(out.add(n), 0);
         n
+    }
+}
+
+/// Returns the DMA addressable bit width derived from `NV_PMC_BOOT_0` for `rmapi_node.c`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {
+    nv_rs_core::uvm::va_space::GpuProperties::dma_bits_for_arch((boot0 >> 20) & 0x1f0)
+}
+
+/// Where one `(h_client, h_memory, offset, size)` entry of `NV_ESC_EXPORT_TO_DMABUF_FD (0xd9)`
+/// lives: its GPU, the owner of its client, and how many BAR1 ranges it took.
+#[repr(C)]
+pub struct DmabufResolved {
+    pub gpu_minor: u32,
+    pub gpu_id: u32,
+    pub client_owner: u64,
+    pub num_ranges: u32,
+    pub reserved: u32,
+}
+
+/// One physically contiguous piece of an exported entry, as an offset into the GPU's BAR1.
+#[repr(C)]
+pub struct DmabufRange {
+    pub bar1_offset: u64,
+    pub size: u64,
+}
+
+/// The video backing a dma-buf holds through [`Table::pin_export`]: enough to find the pin again
+/// and to release the frames once nothing else holds them.
+///
+/// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
+#[repr(C)]
+pub struct DmabufPin {
+    pub gpu: u32,
+    pub scatter_id: u32,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// `[vram_start, vram_start + size)` as a BAR1 offset, if BAR1 maps all of it. Only GSP-RM GPUs
+/// export: their BAR1 maps VRAM 1:1 for as long as the GPU is in the RM. A pre-GSP GPU's BAR1
+/// window belongs to the runtime engines, which clear it when they stop (suspend, AER) while an
+/// export would keep its offsets, so those GPUs do not export.
+fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> {
+    use nv_rs_core::rmapi::status;
+    let vram_end = vram_start
+        .checked_add(size)
+        .ok_or(status::INVALID_ARGUMENT.0)?;
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let Some(g) = crate::ga10x::get(gpu) else {
+            return Err(status::NOT_SUPPORTED.0);
+        };
+        if vram_end > g.mem.bar1_mapped {
+            return Err(status::NOT_SUPPORTED.0);
+        }
+        Ok(vram_start)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu, vram_end);
+        Ok(vram_start)
+    }
+}
+
+/// Validates client ownership and resolves `[offset, offset + size)` of one RM video memory
+/// handle into BAR1 ranges, one per physically contiguous piece (a non-contiguous allocation
+/// has several), for Linux `dma-buf` P2PDMA export. On success the backing is pinned
+/// ([`Table::pin_export`]): freeing the handle by any route leaves the frames allocated until
+/// [`nv_rs_rmapi_dmabuf_unpin`] drops the pin, as the original's export holds its own reference
+/// to the memory. `ranges` has room for `max_ranges`; when more are needed, nothing is pinned,
+/// `num_ranges` says how many and the status is `NV_ERR_BUFFER_TOO_SMALL`.
+///
+/// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `out` and `pin` are writable;
+/// `ranges` is writable for `max_ranges` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
+    node: *mut Node,
+    owner: u64,
+    control_owner: u64,
+    admin: bool,
+    h_client: u32,
+    h_memory: u32,
+    offset: u64,
+    size: u64,
+    out: *mut DmabufResolved,
+    ranges: *mut DmabufRange,
+    max_ranges: u32,
+    pin: *mut DmabufPin,
+) -> u32 {
+    unsafe {
+        use nv_rs_core::rmapi::memory::Backing;
+        use nv_rs_core::rmapi::status;
+        const BUFFER_TOO_SMALL: u32 = 0x02;
+
+        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0)
+        {
+            return status::INVALID_ARGUMENT.0;
+        }
+        if size == 0 || ((offset | size) & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(client_owner) = (&*node).server.client_owner(h_client) else {
+            return status::INVALID_CLIENT.0;
+        };
+        let authorized =
+            admin || client_owner == owner || (control_owner != 0 && client_owner == control_owner);
+        if !authorized {
+            return status::INVALID_CLIENT.0;
+        }
+        let Some(obj) = (&*node).classes.memory.find(h_client, h_memory) else {
+            return status::OBJECT_NOT_FOUND.0;
+        };
+        let Backing::Video {
+            offset: vram_offset,
+            bytes,
+            scatter_id,
+            ..
+        } = obj.backing
+        else {
+            return status::NOT_SUPPORTED.0;
+        };
+        let Some(end_in_obj) = offset.checked_add(size) else {
+            return status::INVALID_ARGUMENT.0;
+        };
+        if end_in_obj > obj.size.min(bytes) {
+            return status::INVALID_ARGUMENT.0;
+        }
+        let Some(gpu_minor) = (&*node).gpus.minor_of(obj.gpu) else {
+            return status::INVALID_STATE.0;
+        };
+        // One range per physically contiguous piece; pieces that happen to be adjacent merge.
+        let mut count: u32 = 0;
+        let mut last_end: u64 = u64::MAX;
+        let walk = (&*node)
+            .classes
+            .memory
+            .visit_video_range(&obj, offset, size, |_, phys, len| {
+                if count != 0 && phys == last_end {
+                    let idx = (count - 1) as usize;
+                    if idx < max_ranges as usize {
+                        let r = &mut *ranges.add(idx);
+                        let merged = r.size + len;
+                        let start = phys - r.size;
+                        r.bar1_offset = dmabuf_bar1_offset(obj.gpu, start, merged)
+                            .map_err(nv_rs_abi::NvStatus)?;
+                        r.size = merged;
+                    }
+                } else {
+                    if (count as usize) < max_ranges as usize {
+                        let bar1 = dmabuf_bar1_offset(obj.gpu, phys, len)
+                            .map_err(nv_rs_abi::NvStatus)?;
+                        ptr::write(
+                            ranges.add(count as usize),
+                            DmabufRange {
+                                bar1_offset: bar1,
+                                size: len,
+                            },
+                        );
+                    }
+                    count = count.checked_add(1).ok_or(status::INVALID_ARGUMENT)?;
+                }
+                last_end = phys.saturating_add(len);
+                Ok(())
+            });
+        if let Err(e) = walk {
+            return e.0;
+        }
+        ptr::write(
+            out,
+            DmabufResolved {
+                gpu_minor,
+                gpu_id: obj.gpu,
+                client_owner,
+                num_ranges: count,
+                reserved: 0,
+            },
+        );
+        if count > max_ranges {
+            return BUFFER_TOO_SMALL;
+        }
+        if !(&mut *node).classes.memory.pin_export(obj.gpu, obj.backing) {
+            return status::INSUFFICIENT_RESOURCES.0;
+        }
+        ptr::write(
+            pin,
+            DmabufPin {
+                gpu: obj.gpu,
+                scatter_id,
+                offset: vram_offset,
+                bytes,
+            },
+        );
+        status::OK.0
+    }
+}
+
+/// Drops a pin [`nv_rs_rmapi_resolve_dmabuf_object`] took, releasing the frames when no memory
+/// handle or other pin holds them any more (as a freed handle's release would have).
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `pin` came from a successful
+/// resolve and is dropped once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const DmabufPin) {
+    unsafe {
+        use nv_rs_core::rmapi::memory::Backing;
+        if !valid(node) || pin.is_null() {
+            return;
+        }
+        let p = &*pin;
+        let backing = Backing::Video {
+            offset: p.offset,
+            bytes: p.bytes,
+            page: 0,
+            pte_kind: 0,
+            scatter_id: p.scatter_id,
+        };
+        let memory = &mut (&mut *node).classes.memory;
+        memory.unpin_export(p.gpu, backing);
+        if !memory.has_backing_ref(p.gpu, backing) {
+            memory.release_video_scatter(backing);
+        }
     }
 }

@@ -545,7 +545,7 @@ pub fn pmu_reset_sequence<S: Services>(
     reset(io, &falcon, state, inputs, true)
 }
 
-/// PMU+2e0 as called by VBIOS Devinit (_nv000286rm).
+/// Existing GV100 PMU bootstrap entry point.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_hs<S: Services>(
     io: &mut S,
@@ -558,15 +558,7 @@ pub fn launch_hs<S: Services>(
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
     launch(
-        io,
-        pack,
-        workspace,
-        scratch,
-        state,
-        pmu_state,
-        inputs,
-        descriptor,
-        super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE,
     )
 }
 
@@ -599,8 +591,16 @@ pub fn gp104_devinit_on_pmu<S: Services>(
     // completed launch call, including a nonzero launch status. The GP104
     // diagnostic callback at VBIOS+220 returns immediately.
     super::vbios_devinit::gp104_preos(io)?;
-    let status = launch_hs(
-        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor,
+    let status = launch(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
     )?;
     let posted = super::vbios_devinit::is_gpu_posted(io);
     pmu_state.word_f60 = NO_IMAGE;

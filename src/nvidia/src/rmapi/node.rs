@@ -20,6 +20,7 @@ use crate::rmapi::gpu::{Bound, CeState, GpuClasses, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
+use crate::rmapi::r620_translate;
 use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -250,6 +251,28 @@ fn set_quad(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn parse_version_major(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut major = 0u32;
+    let mut digits = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'.' {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        major = major.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        digits += 1;
+        i += 1;
+    }
+    (digits > 0).then_some(major)
+}
+
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
     match (escape, size) {
@@ -412,9 +435,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    #[cfg(test)]
+    /// The driver's active version store: the isolated one of a unit test, else the global one.
     #[inline]
     fn version_store(&self) -> &client::VersionStore {
+        #[cfg(test)]
         if let Some(ref store) = self.test_version_store {
             return store;
         }
@@ -492,6 +516,52 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The major version the userspace behind `owner` speaks: what that file named in
+    /// `NV_ESC_CHECK_VERSION_STR` (`0xd2`), else the driver's active version (the `driver_version`
+    /// module parameter, which is what an unnegotiated file is served). Struct layouts that changed
+    /// with R620 (the controls `server::r620_resized_control` lists, `NV_CHANNEL_ALLOC_PARAMS`) are
+    /// selected by it, since the parameter sizes in [`resources`] and the control table are R580's.
+    pub fn negotiated_major(&self, owner: u64) -> Option<u32> {
+        let mut buf = [0u8; 64];
+        let mut len = self.copy_negotiated_version(owner, &mut buf);
+        if len == 0 {
+            len = self.version_store().copy_version(&mut buf);
+        }
+        parse_version_major(&buf[..len])
+    }
+
+    /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
+    /// the first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
+    ///
+    /// Inspects `file_owner` (the physical issuing fd) first so a registered control file that
+    /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
+    /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
+    /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
+    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
+    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
+    pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
+        let mut buf = [0u8; 64];
+        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
+        if len == 0 && file_owner != caller_owner {
+            len = self.copy_negotiated_version(caller_owner, &mut buf);
+        }
+        parse_version_major(&buf[..len]).is_some_and(|major| major >= 620)
+    }
+
+    /// `true` when this file explicitly negotiated R620 or later (`620.x`, `630.x`, ...).
+    pub fn userspace_from_r620(&self, owner: u64) -> bool {
+        self.userspace_from_r620_for(owner, owner)
+    }
+
+    /// `true` when the `NV_ESC_RM_ALLOC` in `top` names a parent on a GPU whose objects GSP-RM builds,
+    /// the only case where the kernel route sees a channel's parameters itself.
+    fn alloc_parent_is_gsp(&self, top: &[u8]) -> bool {
+        self.classes
+            .find(word(top, 0), word(top, 4))
+            .and_then(|entry| self.gpus.facts(entry.gpu_id))
+            .is_some_and(|facts| facts.uses_gsp_rm())
+    }
+
     /// Executes `NV_ESC_CHECK_VERSION_STR` (`0xd2`) for file `owner`.
     pub fn check_version_str(&mut self, owner: u64, bytes: &mut [u8]) -> i32 {
         let mut cur_buf = [0u8; 64];
@@ -543,7 +613,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// What has to be copied before [`Self::execute`]. Only a control request that ends
     /// before its parameter copy changes `top` (its status field).
+    /// Stateless `prepare()` fast path for `NV_ESC_RM_ALLOC` (`0x2b`): computes the
+    /// user parameter `(address, len)` to copy without needing `nv_rs_rmapi_lock`.
+    pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
+        let class = if top.len() >= 16 { word(top, 12) } else { 0 };
+        let Route::Accept { class, .. } =
+            escape::route(escape::RM_ALLOC, top.len(), control_node, class)
+        else {
+            return (0, 0);
+        };
+        let address = quad(top, 16);
+        match resources::parameter_size(class, address != 0) {
+            Ok(len) => (address, len as usize),
+            Err(_) => (0, 0),
+        }
+    }
+
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
+        self.prepare_with_file_owner(call, call.caller.owner, top)
+    }
+
+    /// [`Self::prepare`] using `file_owner` (the physical issuing fd) for per-file userspace ABI
+    /// selection while keeping `call.caller.owner` (which may be a `NV_ESC_REGISTER_FD` target)
+    /// for RM handle checks.
+    pub fn prepare_with_file_owner(&self, call: &Call, file_owner: u64, top: &mut [u8]) -> Step {
         let Call {
             caller,
             escape,
@@ -574,10 +667,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_ALLOC => {
                 let address = quad(top, 16);
                 match resources::parameter_size(class, address != 0) {
-                    Ok(len) => Step::Copy {
-                        address,
-                        len: len as usize,
-                    },
+                    Ok(len) => {
+                        // R620 userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it inserted
+                        // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so
+                        // `gsp_route` can translate it instead of reading the caller's fields at R580
+                        // offsets. A user that negotiated no version, or a GPU whose objects the
+                        // native server builds, keeps the table's R580 size.
+                        let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
+                            && r620_translate::is_channel_alloc_class(class)
+                            && self.userspace_from_r620_for(file_owner, caller.owner)
+                            && self.alloc_parent_is_gsp(top)
+                        {
+                            r620_translate::SIZE_620_CHANNEL_ALLOC as u32
+                        } else {
+                            len
+                        };
+                        Step::Copy {
+                            address,
+                            len: len as usize,
+                        }
+                    }
                     Err(_) => none,
                 }
             }
@@ -648,7 +757,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_GR_INFO && params.len() == 32 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x3a && list_ptr != 0).then(|| Nested {
+            // 580 max is 0x3a (58); R620 620.73.04 raised NV0080_CTRL_GR_INFO_MAX_SIZE to 0x3f (63).
+            return (count != 0 && count <= 0x3f && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -898,11 +1008,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let client = word(top, 0);
         let handle = word(top, 4);
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
-        // type (u16 @ +16), action (u16 @ +18).
+        // type (u16 @ +16), action (u8 @ +18; +19 is padding).
         let target = word(top, 8);
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
-        let action = (type_action >> 16) as u16;
+        let action = ((type_action >> 16) & 0xff) as u16;
         self.server
             .share_resource(caller, client, handle, target, share_type, action)
     }
@@ -3172,6 +3282,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    order: 0,
                 };
                 if !self.classes.add_semsurf_waiter(waiter) {
                     return status::NO_MEMORY;
@@ -3997,6 +4108,231 @@ mod version_negotiation_tests {
         (rc, decoded)
     }
 
+    /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace
+    /// version: R620+ sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it has `hHandleVASpace`), R580 a
+    /// 368-byte one, and every other class keeps the size its table entry names.
+    #[test]
+    fn rm_alloc_channel_params_size_follows_negotiated_userspace_version() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let (r620_owner, r580_owner, plain_owner) = (0x6001u64, 0x6002u64, 0x6003u64);
+        // A file that opened a device node reaches the GPU's allocs (gpu_access bit 0).
+        let caller_for = |owner: u64| Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        assert_eq!(
+            run_version_ioctl(&mut node, r620_owner, true, 0, b"620.73.04").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580_owner, true, 0, b"580.178.04").0,
+            0
+        );
+
+        assert_eq!(node.negotiated_major(r620_owner), Some(620));
+        assert!(node.userspace_from_r620(r620_owner));
+        assert_eq!(node.negotiated_major(r580_owner), Some(580));
+        assert!(!node.userspace_from_r620(r580_owner));
+        // A file that never ran `NV_ESC_CHECK_VERSION_STR` is served the driver's active version
+        // (here the `driver_version` the test configured), so it is not mistaken for R620.
+        assert_eq!(node.negotiated_major(plain_owner), Some(580));
+        assert!(!node.userspace_from_r620(plain_owner));
+
+        let alloc = |class: u32, owner: u64| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, 0xc100_0001);
+            set_word(&mut top, 4, 0);
+            set_word(&mut top, 8, 0xc56f_0001);
+            set_word(&mut top, 12, class);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare(&call, &mut top) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        // Without a GPU behind the parent the length stays the table's (the native server builds
+        // the object and checks the exact size).
+        assert_eq!(alloc(0xc56f, r620_owner), 368);
+        assert_eq!(alloc(0x80, r620_owner), 56);
+
+        // A GA102 (GSP-RM) with a client and its device, as `nvidia-smi` and `libcuda` set it up.
+        let mut ga102 = ga102_gpu();
+        ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2204_10de,
+            0x2204_10de,
+            0xa1,
+        ));
+        node.gpus.add(ga102).unwrap();
+        node.gpu_open(0).unwrap();
+        let client = 0xc100_0001u32;
+        alloc_root(&mut node, r620_owner, client);
+        let device = alloc_device(&mut node, r620_owner, client);
+        assert!(node
+            .gpus
+            .facts(0xb300)
+            .is_some_and(|facts| facts.uses_gsp_rm()));
+
+        let alloc_on_device = |class: u32, owner: u64| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, device);
+            set_word(&mut top, 8, 0xc56f_0001);
+            set_word(&mut top, 12, class);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare(&call, &mut top) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        // Every channel class shares `NV_CHANNEL_ALLOC_PARAMS` (368 bytes in R580).
+        for class in [0x906f, 0xa06f, 0xc36f, 0xc56f, 0xca6f] {
+            assert_eq!(alloc_on_device(class, r620_owner), 376, "class {class:#x}");
+            assert_eq!(alloc_on_device(class, r580_owner), 368, "class {class:#x}");
+            assert_eq!(alloc_on_device(class, plain_owner), 368, "class {class:#x}");
+        }
+        // Other classes are untouched: the subdevice's `NV2080_ALLOC_PARAMETERS` is 4 bytes.
+        assert_eq!(alloc_on_device(0x2080, r620_owner), 4);
+    }
+
+    #[test]
+    fn rm_alloc_channel_params_size_uses_physical_file_owner_and_requires_negotiation() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        // Configure an R620-advertising host to verify unnegotiated callers stay at 368 B.
+        node.configure_version_for_test(false, true, b"620.73.04");
+        let (owner_a, owner_b, unneg_reg_fd, plain_fd) =
+            (0x7001u64, 0x7002u64, 0x7003u64, 0x7004u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_a, true, 0, b"620.73.04").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, owner_b, true, 0, b"580.178.04").0,
+            0
+        );
+
+        let mut ga102 = ga102_gpu();
+        ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2204_10de,
+            0x2204_10de,
+            0xa1,
+        ));
+        node.gpus.add(ga102).unwrap();
+        node.gpu_open(0).unwrap();
+        let client = 0xc100_0002u32;
+        alloc_root(&mut node, owner_a, client);
+        let device = alloc_device(&mut node, owner_a, client);
+
+        let prepare_channel = |caller_owner: u64, file_owner: u64, control_node: bool| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, device);
+            set_word(&mut top, 8, 0xc56f_0002);
+            set_word(&mut top, 12, 0xc56f);
+            top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: Caller {
+                    owner: caller_owner,
+                    pid: 0,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                },
+                escape: escape::RM_ALLOC,
+                control_node,
+            };
+            match node.prepare_with_file_owner(&call, file_owner, &mut top) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        // Registered control file B negotiated R580 against R620 owner A: must use B's 368 B ABI.
+        assert_eq!(prepare_channel(owner_a, owner_b, true), 368);
+        // Reverse: R620 file A registered to R580 owner B uses A's 376 B ABI.
+        assert_eq!(prepare_channel(owner_b, owner_a, true), 376);
+        // Unnegotiated control fd registered to R620 control file A inherits A's explicit 376 B ABI.
+        assert_eq!(prepare_channel(owner_a, unneg_reg_fd, true), 376);
+        // Unnegotiated standalone file keeps 368 B even when the host advertises 620.73.04.
+        assert_eq!(prepare_channel(plain_fd, plain_fd, true), 368);
+        assert!(!node.userspace_from_r620(plain_fd));
+    }
+
+    fn ga102_gpu() -> system::Gpu {
+        system::Gpu {
+            card: nv_rs_abi::CardInfo {
+                valid: 0,
+                pci_info: nv_rs_abi::PciInfo {
+                    domain: 0,
+                    bus: 0x65,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2232,
+                },
+                gpu_id: 0xb300,
+                interrupt_line: 0xd3,
+                reg_address: 0xa900_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x3870_0000_0000,
+                fb_size: 0x4_0000_0000,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        }
+    }
+
+    fn alloc_device(node: &mut ControlNode<0, 0>, owner: u64, client: u32) -> u32 {
+        let mut top = [0u8; 48];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, client);
+        set_word(&mut top, 8, 0);
+        set_word(&mut top, 12, 0x80);
+        top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+        let call = Call {
+            // The device node is open, so the caller reaches the GPU (`nv_rs_rmapi_gpu_access`).
+            caller: Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 1,
+                pinned: false,
+            },
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        // NV0080_ALLOC_PARAMETERS: hClientShare = the client, flags 2.
+        let mut params = [0u8; 56];
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        params[48] = 2;
+        let mut writes = UserWrites::default();
+        assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+        assert_eq!(word(&top, 40), 0, "device alloc status");
+        word(&top, 8)
+    }
+
     fn alloc_root(node: &mut ControlNode<0, 0>, owner: u64, client: u32) {
         let mut top = [0u8; 48];
         set_word(&mut top, 0, client);
@@ -4565,5 +4901,42 @@ mod version_negotiation_tests {
 
         assert_eq!(node.close(owner), 1);
         assert!(node.classes.find(client, dev).is_none());
+    }
+
+    #[test]
+    fn prepare_alloc_stateless_matches_node_prepare() {
+        let node = ControlNode::<8, 64>::new();
+        let caller = Caller {
+            owner: 1,
+            pid: 1,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        // Accepted RM_ALLOC (class 0x80 NV01_DEVICE_0, 32-byte params)
+        let mut top = [0u8; 48];
+        set_word(&mut top, 12, 0x80);
+        set_quad(&mut top, 16, 0x7f00_0000_1000);
+        let call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let step = node.prepare(&call, &mut top);
+        let (addr, len) = ControlNode::<8, 64>::prepare_alloc_stateless(true, &top);
+        assert_eq!(step, Step::Copy { address: addr, len });
+        assert_eq!(addr, 0x7f00_0000_1000);
+        assert!(len > 0);
+
+        // Short/rejected buffer returns (0, 0)
+        let mut short = [0u8; 8];
+        assert_eq!(
+            node.prepare(&call, &mut short),
+            Step::Copy { address: 0, len: 0 }
+        );
+        assert_eq!(
+            ControlNode::<8, 64>::prepare_alloc_stateless(true, &short),
+            (0, 0)
+        );
     }
 }

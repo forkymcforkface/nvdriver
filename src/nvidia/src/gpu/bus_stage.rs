@@ -269,6 +269,29 @@ fn enable_bus_interrupts<S: RegisterIo + Diagnostics>(
     services.write32(BUS_INTR_EN_0, *mask)
 }
 
+const GP104_BUS_WINDOWS: [u32; 2] = [0x12_2310, 0x12_232c];
+
+/// A fresh PCI owner cannot tell from POST whether the previous owner's
+/// OBJBUS+220 and GPU+788 writes finished. Check their register effects.
+pub fn gp104_devinit_bus_ready(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
+    let interrupts = INTERRUPT_MASK_AT_CONSTRUCT | INTERRUPT_MASK_AT_LOAD;
+    let mut ready = true;
+    for (reg, mask, expected) in [
+        (BUS_INTR_EN_0, interrupts, interrupts),
+        (GP104_BUS_WINDOWS[0], 0x3_ffff, 0x800),
+        (GP104_BUS_WINDOWS[1], 0x3_ffff, 0x800),
+        (BUS_INTR_0, 0xe, 0),
+        (TIMEOUT_ADDRESS, u32::MAX, 0),
+    ] {
+        let value = io.read32(reg)?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(INVALID_STATE);
+        }
+        ready &= value & mask == expected;
+    }
+    Ok(ready)
+}
+
 /// GP104 OBJBUS+220 and GPU+788 on the single-GPU return from _nv000283rm.
 pub fn gp104_finish_devinit<S: RegisterIo + Diagnostics>(
     services: &mut S,
@@ -277,7 +300,7 @@ pub fn gp104_finish_devinit<S: RegisterIo + Diagnostics>(
 ) -> Result<(), NvStatus> {
     enable_bus_interrupts(services, bus_668)?;
     // OBJBUS+230 (_nv018642rm) returns immediately. OBJBUS+228 is _nv018638rm.
-    for register in [0x12_2310, 0x12_232c] {
+    for register in GP104_BUS_WINDOWS {
         let value = services.read32(register)?;
         services.write32(register, value & 0xfffc_0000 | 0x800)?;
     }
@@ -433,6 +456,39 @@ mod tests {
             Ok(byte.wrapping_add(id as u8))
         }
     }
+    #[test]
+    fn gp104_rebind_checks_each_finalization_write() {
+        let complete = [
+            (
+                BUS_INTR_EN_0,
+                INTERRUPT_MASK_AT_CONSTRUCT | INTERRUPT_MASK_AT_LOAD,
+            ),
+            (GP104_BUS_WINDOWS[0], 0xff80_0800),
+            (GP104_BUS_WINDOWS[1], 0x0004_0800),
+            (BUS_INTR_0, 0x10),
+            (TIMEOUT_ADDRESS, 0),
+        ];
+        assert_eq!(
+            gp104_devinit_bus_ready(&mut Model::with_reads(&complete)),
+            Ok(true)
+        );
+        for (index, unfinished) in [0, 0x78, 0x400, 8, 0x12345].into_iter().enumerate() {
+            let mut partial = complete;
+            partial[index].1 = unfinished;
+            assert_eq!(
+                gp104_devinit_bus_ready(&mut Model::with_reads(&partial)),
+                Ok(false)
+            );
+            for invalid in [u32::MAX, 0xbad0_0800] {
+                partial[index].1 = invalid;
+                assert_eq!(
+                    gp104_devinit_bus_ready(&mut Model::with_reads(&partial)),
+                    Err(INVALID_STATE)
+                );
+            }
+        }
+    }
+
     #[test]
     fn gp104_devinit_finish_matches_original() {
         for row in include_str!("../../../../tests/oracles/gp104-devinit-finish.txt").lines() {

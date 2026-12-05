@@ -32,6 +32,18 @@ ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/incl
 ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 endif
 
+# class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
+# RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
+NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h
+NV_RS_CLASS_CREATE_DECL := class_create(const char *name)
+NV_RS_CLASS_DEVNODE_DECL := (*devnode)(const struct device
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_CREATE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_CREATE_NO_OWNER
+endif
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
@@ -70,6 +82,14 @@ ifeq ($(shell grep -A4 '\*fb_create' $(NV_RS_DRM_MODE_CFG_H) 2>/dev/null | grep 
 ccflags-y += -DNV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
 endif
 
+# The atomic state container was renamed from struct drm_atomic_state to
+# struct drm_atomic_commit (seen in 7.3); the plane and CRTC helper callbacks
+# take the renamed type there.
+NV_RS_DRM_ATOMIC_H := $(srctree)/include/drm/drm_atomic.h
+ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
+endif
+
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP
@@ -95,4 +115,23 @@ endif
 NV_RS_DMA_FENCE_H := $(srctree)/include/linux/dma-fence.h
 ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
+endif
+
+NV_RS_LINUX_FS_H := $(srctree)/include/linux/fs.h
+ifeq ($(shell grep -Eq 'file_ref_t[[:space:]]+f_ref;' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FILE_REF
+endif
+
+NV_RS_DMABUF_H := $(srctree)/include/linux/dma-buf.h
+ifeq ($(shell grep -q 'dma_buf_invalidate_mappings' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
+endif
+ifeq ($(shell grep -q 'dma_buf_attach_revocable' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE
+endif
+ifeq ($(shell grep -q 'enum dma_resv_usage' $(srctree)/include/linux/dma-resv.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
+endif
+ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
 endif

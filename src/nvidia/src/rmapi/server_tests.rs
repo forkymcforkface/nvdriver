@@ -557,7 +557,7 @@ fn gsp_dup_forwarding_follows_the_dup_share_policy() {
     assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
     assert_eq!(
         node.server
-            .share_resource(&other, theirs, shared, 100, 5, 1),
+            .share_resource(&other, theirs, shared, 100, 4, 0),
         status::OK
     );
     assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
@@ -621,9 +621,10 @@ fn may_share_follows_the_dup_share_policy() {
         server.may_share(&pid_zero, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
-    // NV_ESC_RM_SHARE to one PID, then to everyone, then revoked
+    // NV_ESC_RM_SHARE (rs_access.h: action 0 = share, NVBIT(0) = revoke; type 1 = ALL, 4 = PID)
+    // to one PID, then to everyone, then revoked
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 99, 5, 1),
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 0),
         status::OK
     );
     assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
@@ -639,7 +640,7 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
         status::OK
     );
     assert_eq!(
@@ -654,7 +655,7 @@ fn may_share_follows_the_dup_share_policy() {
         Ok(())
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 2),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
         status::OK
     );
     assert_eq!(
@@ -663,15 +664,41 @@ fn may_share_follows_the_dup_share_policy() {
     );
     // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 8),
         status::INVALID_ARGUMENT
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 5, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 4, 0),
         status::INVALID_ARGUMENT
     );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
+        status::NOT_SUPPORTED
+    );
+    // REQUIRE and COMPOSE are refused and leave the grants alone; an unsupported type is
+    // refused before a revoke clears anything.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        status::OK
+    );
+    for action in [2u16, 4, 5, 6] {
+        assert_eq!(
+            server.share_resource(&CALLER, root, 0x200, 99, 4, action),
+            status::NOT_SUPPORTED
+        );
+    }
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 99, 1),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        status::OK
+    );
+    // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 7, 5, 0),
         status::NOT_SUPPORTED
     );
     assert_eq!(

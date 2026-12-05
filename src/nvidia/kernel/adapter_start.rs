@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
@@ -264,6 +265,7 @@ impl mc_load::Io for McRegisters<'_> {
 /// Note codes logged by the first-open hardware bring-up stages.
 const NOTE_MC_RESET: u32 = 0x4d43_0003;
 const NOTE_MC_RESET_ENABLE: u32 = 0x4d43_0004;
+const NOTE_CE_PREBOND: u32 = 0x5343_0002;
 const NOTE_RESET_DIAGNOSTIC: u32 = 0x4d43_00d0;
 const NOTE_MC_LOAD: u32 = 0x4d43_0001;
 /// The PMC enable word or the bus interrupt mask could not be written back
@@ -1228,6 +1230,13 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
+        if self.level >= 3
+            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
+            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
+        {
+            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
+            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        }
         if self.level >= 3 {
             let mut state = mc_reset::State {
                 gpu_96c: 0,
@@ -1883,31 +1892,29 @@ fn run_legacy_acr_hs_falcon(
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
-/// returning the last read value (if any).
+/// returning the last read value (if any). A poll that reads a lost BAR0 or never
+/// matches reports `-5` (`-EIO`) / `-110` (`-ETIMEDOUT`) instead of continuing
+/// silently with a stale readback.
 #[inline(never)]
 fn exec_legacy_mmio_ops(
     guard: &mut LockedGpuRegisters,
     ops: &[nv_rs_core::gpu::legacy_hal::MmioOp],
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::legacy_hal::MmioOp;
-    let mut last_read = 0u32;
-    for &op in ops {
-        match op {
-            MmioOp::Write32 { reg, val } => guard.write(reg, val)?,
-            MmioOp::Read32 { reg } => last_read = guard.read(reg)?,
-            MmioOp::Poll32 { reg, mask, expect } => {
-                for _ in 0..10_000 {
-                    let v = guard.read(reg)?;
-                    last_read = v;
-                    if (v & mask) == expect {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
-            }
-        }
-    }
-    Ok(last_read)
+    nv_rs_core::gpu::legacy_hal::pre_gsp_boot::exec_mmio_ops(
+        |op| match op {
+            MmioOp::Write32 { reg, val } => guard.write(reg, val).map(|()| 0),
+            MmioOp::Read32 { reg } => guard.read(reg),
+            MmioOp::Poll32 { .. } => Err(-22),
+        },
+        ops,
+        || unsafe { nv_rs_os_busy_us(1) },
+    )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Register(errno) => errno,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::BusLost => -5,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Timeout => -110,
+    })
 }
 
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
@@ -2400,6 +2407,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Request firmware while the caller can sleep, before locking BAR0.
     let legacy_fw = if p4_runtime {
         unsafe { LoadedPack::request_gp104_runtime(pci) }
+    } else if p4 {
+        unsafe { LoadedPack::request_legacy(pci, profile.id) }
+            .or_else(|_| unsafe { LoadedPack::request_gp104_devinit(pci) })
     } else {
         unsafe { LoadedPack::request_legacy(pci, profile.id) }
     };
@@ -2425,10 +2435,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     let p4_framebuffer = if p4 {
         use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
-        let (posted, ram_type) =
-            crate::devinit_bringup::gp104_posted_registers(lease, guard, runtime_pack)?;
-        guard = posted;
-        if let Some(ram_type) = ram_type {
+        let firmware = match runtime_pack {
+            Some(pack) => Ok(pack),
+            None => legacy_fw.as_ref().map_err(|error| error.errno()),
+        };
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, firmware)?;
+        if p4_runtime {
+            let ram_type = crate::devinit_bringup::gp104_framebuffer_ram_type(&mut guard)?;
             // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
             let geometry = Gp104FramebufferGeometry::read(&mut guard, ram_type, 0)
                 .map_err(status_errno)?;
@@ -2449,10 +2462,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
+
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if !p4 && runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_runtime_vram(
+            &mut guard, lease.device()?, legacy_fw.as_ref().map_err(|error| error.errno()),
+        )?
+    } else {
+        None
+    };
     let probed_vram_bytes = if p4 {
         Some(nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?)
     } else {
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+        posted_vram.or_else(|| nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok()))
     };
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =

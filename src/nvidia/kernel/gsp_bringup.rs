@@ -2796,19 +2796,23 @@ pub fn forward_escape(
                         ws.legacy_objects.remove_client(client);
                         unsafe { crate::rmapi_node::on_gsp_client_free(client) };
                     } else {
-                        ws.legacy_objects.remove_subtree(client, object, |obj, _cls| {
-                            session.remove_subdevice(client, obj);
-                            unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
-                        });
+                        ws.legacy_objects
+                            .remove_subtree(client, object, |obj, _cls| {
+                                session.remove_subdevice(client, obj);
+                                unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
+                            });
                     }
                 }
                 res if is_ambiguous_rm_control_result(res) => {
                     if object == client {
                         unsafe { crate::rmapi_node::on_gsp_client_free_pending(client) };
                     } else {
-                        ws.legacy_objects.for_each_subtree(client, object, |obj, _cls| {
-                            unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, obj) };
-                        });
+                        ws.legacy_objects
+                            .for_each_subtree(client, object, |obj, _cls| {
+                                unsafe {
+                                    crate::rmapi_node::on_gsp_object_free_pending(client, obj)
+                                };
+                            });
                     }
                 }
                 _ => {}
@@ -3060,22 +3064,63 @@ pub fn forward_escape(
                     wr_u32_le(top, status_off, st.0);
                     return Some(st);
                 }
-                let st = session
-                    .engine
-                    .rm_alloc(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        parent,
-                        object,
-                        class,
-                        params,
-                    )
-                    .unwrap_or_else(|e| e);
+                // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
+                // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
+                // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
+                // R580 callers forward `params` unchanged.
+                let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
+                    && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+                    && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
+                let st = if translate_r620_channel {
+                    let v580 = &mut ws.payload_page
+                        [..nv_rs_core::rmapi::r620_translate::SIZE_580_CHANNEL_ALLOC];
+                    match nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(params, v580)
+                    {
+                        Err(code) => NvStatus(code),
+                        Ok(()) => {
+                            let st = session
+                                .engine
+                                .rm_alloc(
+                                    &mut host,
+                                    &mut ws.cmdq,
+                                    &mut ws.msgq,
+                                    &mut ws.scratch,
+                                    &mut ws.tx_payload,
+                                    &mut ws.rx_payload,
+                                    client,
+                                    parent,
+                                    object,
+                                    class,
+                                    v580,
+                                )
+                                .unwrap_or_else(|e| e);
+                            if st == NvStatus::OK {
+                                let _ =
+                                    nv_rs_core::rmapi::r620_translate::channel_alloc_580_cid_to_r620(
+                                        v580, params,
+                                    );
+                            }
+                            st
+                        }
+                    }
+                } else {
+                    session
+                        .engine
+                        .rm_alloc(
+                            &mut host,
+                            &mut ws.cmdq,
+                            &mut ws.msgq,
+                            &mut ws.scratch,
+                            &mut ws.tx_payload,
+                            &mut ws.rx_payload,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            params,
+                        )
+                        .unwrap_or_else(|e| e)
+                };
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
                     let _ = ws.legacy_objects.record(client, parent, object, class);
@@ -3192,7 +3237,10 @@ pub fn forward_escape(
                 status: 0,
             };
             #[cfg(not(nv_rs_edu_guest))]
-            if !ws.legacy_objects.has_slot_for(payload.client, payload.object) {
+            if !ws
+                .legacy_objects
+                .has_slot_for(payload.client, payload.object)
+            {
                 let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
                 wr_u32_le(top, 24, st.0);
                 return Some(st);
@@ -3701,7 +3749,8 @@ mod tests {
             GspAbiVersion::R620 => MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
             GspAbiVersion::R580 => GSP_PACKET_MAX_RPC_BYTES,
         };
-        let mut split = ContinuationSplitter::new(func_id, payload, start_seq, 0, max_body).unwrap();
+        let mut split =
+            ContinuationSplitter::new(func_id, payload, start_seq, 0, max_body).unwrap();
         let mut frame = [0u8; MSG_PAGE_BYTES];
         let mut first = true;
         while let Some((mut hdr, chunk)) = split.next_chunk() {

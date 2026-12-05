@@ -42,54 +42,77 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
     }
 }
 
+/// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
+const PROM_BASE: u64 = 0x30_0000;
+const PROM_BYTES: u32 = 0x10_0000;
+
+/// Reads PROM byte `off` through 32-bit BAR0 reads.
+#[inline(always)]
+fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
+    let w = rd32(PROM_BASE + u64::from(off & !3));
+    ((w >> ((off & 3) * 8)) & 0xff) as u8
+}
+
+/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
+/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable.
+fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if prom_u8(rd32, off) == 0xff
+            && prom_u8(rd32, off + 1) == 0xb8
+            && prom_u8(rd32, off + 2) == b'B'
+            && prom_u8(rd32, off + 3) == b'I'
+            && prom_u8(rd32, off + 4) == b'T'
+            && prom_u8(rd32, off + 5) == 0x00
+        {
+            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
+            let tok_sz = u32::from(prom_u8(rd32, off + 9));
+            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
+            if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
+                return None;
+            }
+            return Some((off, hdr_sz, tok_sz, tok_cnt));
+        }
+        off += 1;
+    }
+    None
+}
+
+/// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
+fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+    if tok_sz >= 8 {
+        u32::from_le_bytes([
+            prom_u8(rd32, p + 4),
+            prom_u8(rd32, p + 5),
+            prom_u8(rd32, p + 6),
+            prom_u8(rd32, p + 7),
+        ])
+    } else {
+        u32::from(u16::from_le_bytes([
+            prom_u8(rd32, p + 4),
+            prom_u8(rd32, p + 5),
+        ]))
+    }
+}
+
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
 /// at BAR0 `0x30_0000` without allocating a ROM buffer on the stack.
 #[inline(never)]
 pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, u8)> {
-    const PROM_BASE: u64 = 0x30_0000;
-    let mut rd_u8 = |off: u32| -> u8 {
-        let w = rd32(PROM_BASE + u64::from(off & !3));
-        ((w >> ((off & 3) * 8)) & 0xff) as u8
-    };
-    let mut bit_off: Option<u32> = None;
-    let mut off = 0u32;
-    while off + 12 <= 0x1000 {
-        if rd_u8(off) == 0xff
-            && rd_u8(off + 1) == 0xb8
-            && rd_u8(off + 2) == b'B'
-            && rd_u8(off + 3) == b'I'
-            && rd_u8(off + 4) == b'T'
-            && rd_u8(off + 5) == 0x00
-        {
-            bit_off = Some(off);
-            break;
-        }
-        off += 1;
-    }
-    let bit_off = bit_off?;
-    let hdr_sz = u32::from(rd_u8(bit_off + 8));
-    let tok_sz = u32::from(rd_u8(bit_off + 9));
-    let tok_cnt = u32::from(rd_u8(bit_off + 10));
-    if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-        return None;
-    }
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
     let mut i = 0u32;
     while i < tok_cnt {
         let p = bit_off + hdr_sz + i * tok_sz;
-        if rd_u8(p) == 0x42 {
-            let dptr = if tok_sz >= 8 {
-                u32::from_le_bytes([rd_u8(p + 4), rd_u8(p + 5), rd_u8(p + 6), rd_u8(p + 7)])
-            } else {
-                u32::from(u16::from_le_bytes([rd_u8(p + 4), rd_u8(p + 5)]))
-            };
+        if prom_u8(&mut rd32, p) == 0x42 {
+            let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
             if dptr < 0x10000 {
                 let bver = u32::from_le_bytes([
-                    rd_u8(dptr),
-                    rd_u8(dptr + 1),
-                    rd_u8(dptr + 2),
-                    rd_u8(dptr + 3),
+                    prom_u8(&mut rd32, dptr),
+                    prom_u8(&mut rd32, dptr + 1),
+                    prom_u8(&mut rd32, dptr + 2),
+                    prom_u8(&mut rd32, dptr + 3),
                 ]);
-                let oem = rd_u8(dptr + 4);
+                let oem = prom_u8(&mut rd32, dptr + 4);
                 if bver != 0 && bver != 0xffff_ffff {
                     return Some((bver, oem));
                 }
@@ -98,6 +121,71 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
         i += 1;
     }
     None
+}
+
+/// The VBIOS ECC gate of 580.178.04, read from the PROM BIT `'i'` (`0x69`) tokens: bit 0 of
+/// data byte `0x43`, as `Some(bit)`, or `None` where stock leaves the gate unset.
+///
+/// `_nv037435rm` visits every BIT token (loop counter against the header's token count,
+/// continue at `0x261250`) and handles each `'i'` token the same way [D]:
+/// - data version above 2: logged and skipped (`0x261a8c` -> `0x262c28`);
+/// - data version 2 with a size above `0x43`: `cmp ecx,0x43; jbe` at `0x26321f` falls
+///   through, OBJVBIOS+0x2c2 = 1 and OBJVBIOS+0x53c = unpacked slot 43 (`[r11+0xac]`), which
+///   is data byte `0x43` under every format with 20 or more trailing bytes;
+/// - data version 2 with a size of `0x43` or less, and versions 0/1: OBJVBIOS+0x53c = 0
+///   (`0x262e94`), OBJVBIOS+0x2c2 untouched.
+///
+/// +0x2c2 is written nowhere else in `_nv037435rm`, so it stays set once any `'i'` token set it,
+/// while +0x53c follows the last `'i'` token handled. With +0x2c2 set and bit 0 of +0x53c
+/// clear, on silicon (GPU+0x90e and GPU+0x4de2 clear), stock:
+/// - returns `NV_ERR_NOT_SUPPORTED` from `0x2080012f` (`_nv031075rm+0x8b6`) [D];
+/// - does not enable FB/L2 ECC in MemorySystem ECC init (`_nv044618rm`) [D];
+/// - does not load the InfoROM `EEN` object, id 0xf (`_nv037353rm`) [D].
+///
+/// A token whose data does not fit the PROM window is skipped, standing in for a failed
+/// unpack (`_nv060179rm` non-zero -> `0x261ba1` -> next token).
+///
+/// This repeats the BIT walk of `gpu::rom_bit` on purpose: that module parses a ROM image
+/// copied into a buffer, while this one reads the PROM through 32-bit BAR0 reads with no
+/// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
+#[inline(never)]
+pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    const TOKEN_INFO: u8 = 0x69;
+    const ECC_FLAGS_BYTE: u32 = 0x43;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    let mut gate_set = false;
+    let mut gate_bit = false;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_INFO {
+            continue;
+        }
+        let version = prom_u8(&mut rd32, p + 1);
+        if version > 2 {
+            continue;
+        }
+        let size = u32::from(u16::from_le_bytes([
+            prom_u8(&mut rd32, p + 2),
+            prom_u8(&mut rd32, p + 3),
+        ]));
+        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+        if dptr >= PROM_BYTES || size > PROM_BYTES - dptr {
+            continue;
+        }
+        if version == 2 && size > ECC_FLAGS_BYTE {
+            gate_set = true;
+            gate_bit = prom_u8(&mut rd32, dptr + ECC_FLAGS_BYTE) & 1 != 0;
+        } else {
+            gate_bit = false;
+        }
+    }
+    if gate_set {
+        Some(gate_bit)
+    } else {
+        None
+    }
 }
 
 /// 0x20800802 `NV2080_CTRL_CMD_BIOS_GET_INFO` (v1 converter, 16-byte top params +
@@ -1627,6 +1715,121 @@ mod tests {
             u32::from_le_bytes([nested[12], nested[13], nested[14], nested[15]]),
             0x01
         );
+    }
+
+    /// PROM with a BIT header at 0x1b0 holding one token `(id, version, size, ptr)` whose
+    /// data starts at 0x400 with byte 0x43 = `flags`.
+    fn prom_with_token(id: u8, version: u8, size: u16, flags: u8) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let s = size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[id, version, s[0], s[1], 0x00, 0x04]);
+        prom[0x400 + 0x43] = flags;
+        prom
+    }
+
+    fn prom_reader(prom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
+        move |addr| {
+            let off = (addr - 0x30_0000) as usize;
+            if off + 4 <= prom.len() {
+                u32::from_le_bytes([prom[off], prom[off + 1], prom[off + 2], prom[off + 3]])
+            } else {
+                0
+            }
+        }
+    }
+
+    /// `_nv037435rm`: `'i'` v2 with more than 0x43 data bytes sets the gate from byte 0x43;
+    /// anything else leaves it unset.
+    #[test]
+    fn read_prom_vbios_ecc_capable_follows_bit_info_v2_byte_0x43() {
+        let p = prom_with_token(b'i', 2, 0x44, 0xfe);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(false));
+        let p = prom_with_token(b'i', 2, 0x8b, 0x01);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
+        let p = prom_with_token(b'i', 2, 0x43, 0x00);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+        let p = prom_with_token(b'i', 1, 0x8b, 0x00);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+        let p = prom_with_token(b'B', 2, 0x8b, 0x00);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+        assert_eq!(read_prom_vbios_ecc_capable(|_| 0), None);
+    }
+
+    /// PROM with a BIT header at 0x1b0 and `tok_sz`-byte token entries
+    /// `(id, version, size, data pointer)`; byte 0x43 of the data at 0x400 is `0x01` and of
+    /// the data at 0x500 is `0xfe`.
+    fn prom_with_tokens(tok_sz: u8, tokens: &[(u8, u8, u16, u32)]) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = tok_sz;
+        prom[0x1ba] = tokens.len() as u8;
+        let mut p = 0x1bc;
+        for &(id, version, size, ptr) in tokens {
+            let s = size.to_le_bytes();
+            prom[p..p + 4].copy_from_slice(&[id, version, s[0], s[1]]);
+            let ptr = ptr.to_le_bytes();
+            let n = if tok_sz >= 8 { 4 } else { 2 };
+            prom[p + 4..p + 4 + n].copy_from_slice(&ptr[..n]);
+            p += usize::from(tok_sz);
+        }
+        prom[0x400 + 0x43] = 0x01;
+        prom[0x500 + 0x43] = 0xfe;
+        prom
+    }
+
+    /// 8-byte entries carry 32-bit pointers; an `'i'` token after other tokens is found;
+    /// data that does not fit the 1 MiB PROM window is skipped.
+    #[test]
+    fn read_prom_vbios_ecc_capable_entry_layouts_and_bounds() {
+        let p = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x500)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(false));
+        let p = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x400)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
+        let p = prom_with_tokens(
+            6,
+            &[
+                (b'B', 2, 0x2c, 0x23e),
+                (b'2', 1, 4, 0x300),
+                (b'i', 2, 0x8b, 0x500),
+            ],
+        );
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(false));
+        let p = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x10_0000 - 0x43)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+        let p = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x10_0000 - 0x44)]);
+        assert_eq!(
+            read_prom_vbios_ecc_capable(|a| {
+                if a == 0x30_0000 + 0x10_0000 - 4 {
+                    0x0100_0000
+                } else {
+                    prom_reader(&p)(a)
+                }
+            }),
+            Some(true)
+        );
+        let p = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x10_0000)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+    }
+
+    /// `_nv037435rm` visits every token: +0x2c2 stays set once a v2 `'i'` token above 0x43
+    /// bytes set it, +0x53c follows the last `'i'` token handled, version > 2 is skipped.
+    #[test]
+    fn read_prom_vbios_ecc_capable_follows_every_info_token() {
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x44, 0x400), (b'i', 2, 0x40, 0x400)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(false));
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x44, 0x400), (b'i', 1, 0x44, 0x400)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(false));
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x44, 0x500), (b'i', 2, 0x44, 0x400)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x44, 0x400), (b'i', 3, 0x44, 0x500)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x40, 0x400), (b'i', 3, 0x44, 0x500)]);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
     }
 
     #[test]

@@ -125,7 +125,7 @@ pub struct PmuUcodeDesc {
     pub compressed: u32,
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }

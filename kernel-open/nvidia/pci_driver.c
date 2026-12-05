@@ -9,6 +9,7 @@
 #include <linux/string.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "platform_driver.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -120,7 +121,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
-    dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
+    dev_info(&pdev->dev,
+             nv_rs_runtime_engines()
+                 ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
+                 : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
@@ -171,6 +175,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     if (!lost)
+        /* Wait for worker retirement before disabling PCI / entering D3hot:
+         * modeset suspend and USERD VMA revocation have already occurred, so
+         * entering D3hot with a live worker is unsafe and mid-teardown cannot
+         * be rolled back without first retiring the worker. */
         nv_rs_gpu_owner_runtime_stop(owner);
     else
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
@@ -358,14 +366,15 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): quiesce
- * runtime engines and clear Bus Master Enable so kexec/reboot cannot observe
- * stray GPU DMA writes into host memory. */
+/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): keep Bus
+ * Master enabled while the bounded runtime-worker stop cleanly unloads any
+ * active GSP session (which requires DMA for the unload RPC), then clear Bus
+ * Master Enable once the stop completes or its deadline expires. */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     pci_clear_master(pdev);
     udelay(1);
 }
@@ -374,14 +383,27 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    bool worker_stopped = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    /* Contain DMA immediately before waiting on the runtime worker, bound the
+     * wait so PCIe AER receives the recovery decision promptly, and reassert
+     * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
+    pci_clear_master(pdev);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        nv_rs_gpu_owner_runtime_stop(owner);
+        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
+    /* Refuse slot reset if the runtime worker did not retire before the
+     * deadline so the PCI core never resets the device while the worker can
+     * still issue MMIO or re-enable Bus Master. */
+    if (!worker_stopped) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: runtime worker did not retire during AER; disconnecting device\n");
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
@@ -396,8 +418,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
+    if (owner) {
+        /* Reclaim any runtime worker whose stop timed out during error_detected
+         * and retired while the PCIe slot was being reset. */
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+    }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
@@ -429,11 +455,20 @@ int nv_rs_pci_driver_register(void)
     error = nv_rs_gpu_owner_queue_init();
     if (error) return error;
     error = pci_register_driver(&nv_rs_driver);
-    if (error) nv_rs_gpu_owner_queue_destroy();
+    if (error) {
+        nv_rs_gpu_owner_queue_destroy();
+        return error;
+    }
+    error = nv_rs_platform_driver_register();
+    if (error) {
+        pci_unregister_driver(&nv_rs_driver);
+        nv_rs_gpu_owner_queue_destroy();
+    }
     return error;
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     /* External GPU leases pin the module. Base-only removal may queue cleanup
      * during exit; the owner queue waits for every pending timer/worker owner. */

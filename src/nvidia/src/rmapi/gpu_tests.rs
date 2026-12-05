@@ -1844,6 +1844,111 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
+/// Sends `0x2080012f` (`GPU_QUERY_ECC_STATUS`, 1464 bytes, zero-filled as libcuda does) to
+/// a fresh subdevice of the GPU described by `facts` and returns `(status, reply)`.
+fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts)) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let mut facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa1);
+    set(&mut facts);
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut params = std::vec![0u8; 1464];
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GPU_ECC_STATUS.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x2080012f` on a GPU whose VBIOS clears the ECC gate (#371).
+///
+/// 580.178.04 `_nv031075rm` returns `NV_ERR_NOT_SUPPORTED` (0x56) when OBJVBIOS+0x2c2 is set
+/// and bit 0 of OBJVBIOS+0x53c is clear (GPU+0x90e / GPU+0x4de2 clear on silicon), whatever
+/// the unit records hold [D]. Stock GP102 (GTX 1080 Ti) answers 0x56 [O] (#371, 580.196.07);
+/// on that board the earlier no-unit-enabled path of `_nv031075rm` (InfoROM object 0xf, not
+/// loaded when the gate is clear) would also end in 0x56, so the recording alone does not say
+/// which branch stock took.
+/// The GP102 case below sets `ecc_enabled` as master derived it on that board, so the reply
+/// must not depend on it.
+#[test]
+fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
+    // GP102 (#371 board, 10de:1b06), GP106, GM204.
+    for (boot0, device_id) in [
+        (0x1320_00a1u32, 0x1b06u16),
+        (0x1360_00a1, 0x1c03),
+        (0x1240_00a1, 0x13c2),
+    ] {
+        for ecc_enabled in [true, false] {
+            let (st, reply) = ecc_status_reply(boot0, device_id, |f| {
+                f.ecc_enabled = ecc_enabled;
+                f.vbios_ecc_capable = Some(false);
+            });
+            assert_eq!(st, 0x56, "boot0 {boot0:#x} ecc_enabled {ecc_enabled}");
+            assert!(reply.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+        }
+    }
+}
+
+/// Where the gate is unset (`None`, e.g. GV100, which does not read it here), set with bit 0
+/// (`Some(true)`), or the GPU is virtual, the prior reply is kept.
+#[test]
+fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
+    let units = [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
+    // GV100 with ECC on: six unit records `0x00010101`.
+    let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
+    assert_eq!(st, 0);
+    for off in units {
+        assert_eq!(word(&reply, off), 0x0001_0101, "GV100 unit at {off:#x}");
+    }
+    // GP100 board whose VBIOS sets the gate bit: unchanged.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 0), 0x0001_0101);
+    // A virtual GP102 is not answered from the gate: a VF's handler (`_nv057873rm`) never
+    // reads it [D]; the reply is this model's prior one.
+    let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(false);
+        f.props.is_virtual = true;
+    });
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 0), 0x0001_0101);
+    // GPU+0x90e (`simulation[3]`) or GPU+0x4de2 (`simulation[4]`) set: stock leaves the
+    // gate at `_nv031075rm+0x89a` (`jne +0x7ac`) [D], so the gate must not answer; the
+    // reply then is this model's prior one.
+    for idx in [3usize, 4] {
+        let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
+            f.ecc_enabled = true;
+            f.vbios_ecc_capable = Some(false);
+            f.props.simulation[idx] = true;
+        });
+        assert_eq!(st, 0, "simulation[{idx}]");
+        assert_eq!(word(&reply, 0), 0x0001_0101, "simulation[{idx}]");
+    }
+}
+
 #[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
@@ -2146,6 +2251,11 @@ fn nvml_complete_parity_controls() {
         u32::from_le_bytes(ginfo[16..20].try_into().unwrap()),
         0xd2c3
     );
+    // DMABUF_CAPABILITY (0x3d) is YES: nvdriver exports dma-bufs.
+    ginfo[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ginfo[4..8].copy_from_slice(&0x3du32.to_le_bytes());
+    assert_eq!(gpu_info_v2(&mut ginfo), status::OK);
+    assert_eq!(u32::from_le_bytes(ginfo[8..12].try_into().unwrap()), 1);
 
     // 4. 0x20801303 FB_GET_INFO_V2 indices 0x1d (BAR1 avail) & 0x33 (CC protected)
     let mut fb = [0u8; 1028];
@@ -3467,11 +3577,20 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 5. Multi-arch short name string (no hardcoded "GV100GL-A")
     let mut s = [0u8; 64];
-    assert_eq!(gpu_short_name_string(0x1400_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1400_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..9], b"GV100GL-A");
-    assert_eq!(gpu_short_name_string(0x1720_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1720_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"GA10x");
-    assert_eq!(gpu_short_name_string(0x1920_00a1, &mut s), status::OK);
+    assert_eq!(
+        gpu_short_name_string(&GpuFacts::new(0x1920_00a1, 0, 0, 0xa1), &mut s),
+        status::OK
+    );
     assert_eq!(&s[..5], b"AD10x");
 }
 
@@ -8253,6 +8372,122 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
     );
 }
 
+/// Both strings as stock 580.178.04 returns them on a physical Tesla P40.
+#[test]
+fn tesla_p40_name_strings_match_stock() {
+    use crate::rmapi::gpu::{gpu_name_string, gpu_short_name_string};
+
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11d9_10de, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&p40, &mut name), status::OK);
+    assert_eq!(&name[4..14], b"Tesla P40\0");
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&p40, &mut short), status::OK);
+    assert_eq!(&short[..10], b"GP102GL-A\0");
+
+    // TITAN Xp (0x1b02) resolves its stock product-table name; an unlisted GP102 ID
+    // falls back to the generic Pascal string while keeping the GP10x short name.
+    let titan_xp = GpuFacts::new(0x1320_00a1, 0x1b02_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&titan_xp, &mut name), status::OK);
+    assert_eq!(&name[4..20], b"NVIDIA TITAN Xp\0");
+
+    let unlisted = GpuFacts::new(0x1320_00a1, 0x1bff_10de, 0, 0xa1);
+    assert_eq!(gpu_name_string(&unlisted, &mut name), status::OK);
+    assert_eq!(&name[4..24], b"NVIDIA Pascal GP10x\0");
+    assert_eq!(gpu_short_name_string(&unlisted, &mut short), status::OK);
+    assert_eq!(&short[..6], b"GP10x\0");
+}
+
+/// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
+/// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
+/// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
+#[test]
+fn product_table_gpu_name_strings_resolve_stock_and_subsystem_names() {
+    use crate::rmapi::gpu::gpu_name_string;
+
+    let cases: &[(u32, u32, u32, &[u8])] = &[
+        // Ada Lovelace AD103: GeForce RTX 4070 Ti SUPER (#533)
+        (
+            0x1930_00a1,
+            0x2705_10de,
+            0,
+            b"NVIDIA GeForce RTX 4070 Ti SUPER",
+        ),
+        // Ada Lovelace AD102: GeForce RTX 4090
+        (0x1920_00a1, 0x2684_10de, 0, b"NVIDIA GeForce RTX 4090"),
+        // Volta CMP 100-210 12 GB (#399, CMP_UNLOCK_PRODUCTS fallback)
+        (
+            0x1400_00a1,
+            0x1df4_10de,
+            0,
+            b"NVIDIA CMP 100-210 (GV100 Unlocked)",
+        ),
+        // Subsystem-specific SKU: Tesla V100-SXM2-32GB-LS (subvendor 0x10de, subdevice 0x1308)
+        (
+            0x1400_00a1,
+            0x1db5_10de,
+            0x1308_10de,
+            b"Tesla V100-SXM2-32GB-LS",
+        ),
+        // Subsystem-specific SKU: GA107M RTX 3050 Laptop GPU
+        (
+            0x1770_00a1,
+            0x25a2_10de,
+            0x0b19_1028,
+            b"NVIDIA GeForce RTX 3050 Laptop GPU",
+        ),
+        // Blackwell GB202: GeForce RTX 5090
+        (0x1b20_00a1, 0x2b85_10de, 0, b"NVIDIA GeForce RTX 5090"),
+        // Unlisted Ada device falls back to architecture name
+        (0x1930_00a1, 0x27ff_10de, 0, b"NVIDIA Ada Lovelace AD10x"),
+    ];
+    for &(boot0, pci_dev, pci_sub, expected) in cases {
+        let gpu = GpuFacts::new(boot0, pci_dev, pci_sub, 0xa1);
+        let mut ascii = [0xaa_u8; 132];
+        ascii[..4].fill(0);
+        assert_eq!(gpu_name_string(&gpu, &mut ascii), status::OK);
+        let nul = ascii[4..].iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&ascii[4..4 + nul], expected);
+        assert!(ascii[4 + nul..].iter().all(|&b| b == 0));
+    }
+
+    // UTF-16LE encoding (flags == 1) for RTX 4070 Ti SUPER (0x2705)
+    let rtx4070tis = GpuFacts::new(0x1930_00a1, 0x2705_10de, 0, 0xa1);
+    let mut wide = [0xaa_u8; 132];
+    wide[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(gpu_name_string(&rtx4070tis, &mut wide), status::OK);
+    let expected = b"NVIDIA GeForce RTX 4070 Ti SUPER";
+    for (i, &b) in expected.iter().enumerate() {
+        assert_eq!(wide[4 + 2 * i], b);
+        assert_eq!(wide[4 + 2 * i + 1], 0);
+    }
+    assert_eq!(wide[4 + 2 * expected.len()], 0);
+    assert_eq!(wide[4 + 2 * expected.len() + 1], 0);
+}
+
+/// Both strings as stock 580.196.07 returns them on a GeForce GTX 1080 Ti
+/// (ASUS `1043:85f1`, VBIOS 86.02.39.00.54; userspace ioctl capture of `cuInit`
+/// and `nvidia-smi`, reported on #545).
+#[test]
+fn gtx_1080_ti_name_strings_match_stock() {
+    use crate::rmapi::gpu::{gpu_name_string, gpu_short_name_string};
+
+    let gtx1080ti = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x85f1_1043, 0xa1);
+    let mut name = [0xaau8; 132];
+    name[..4].fill(0);
+    assert_eq!(gpu_name_string(&gtx1080ti, &mut name), status::OK);
+    assert_eq!(&name[..4], &[0, 0, 0, 0]);
+    assert_eq!(&name[4..31], b"NVIDIA GeForce GTX 1080 Ti\0");
+    assert!(name[31..].iter().all(|&b| b == 0));
+
+    let mut short = [0xaau8; 64];
+    assert_eq!(gpu_short_name_string(&gtx1080ti, &mut short), status::OK);
+    assert_eq!(&short[..8], b"GP102-A\0");
+    assert!(short[8..].iter().all(|&b| b == 0));
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{
@@ -8301,7 +8536,7 @@ fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     );
 
     let mut short = [0u8; 64];
-    assert_eq!(gpu_short_name_string(facts.boot0, &mut short), status::OK);
+    assert_eq!(gpu_short_name_string(&facts, &mut short), status::OK);
     let snul = short.iter().position(|&b| b == 0).unwrap();
     assert_eq!(&short[..snul], b"GV11B");
 
@@ -8347,4 +8582,161 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
 
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(gv100.power_limit_mw, 300_000);
+}
+
+/// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
+/// with a caller-filled parameter block, and returns `(status, reply)`.
+fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
+    subdevice_control_on_gpu(boot0, device_id, false, cmd, params)
+}
+
+/// As `subdevice_control_on`, with the GPU's virtual flag (`GpuProps::is_virtual`, GPU+0xe00).
+fn subdevice_control_on_gpu(
+    boot0: u32,
+    device_id: u16,
+    is_virtual: bool,
+    cmd: u32,
+    mut params: Vec<u8>,
+) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    g.facts = Some(GpuFacts::new(
+        boot0,
+        (u32::from(device_id) << 16) | 0x10de,
+        0,
+        boot0 as u8,
+    ));
+    if let Some(f) = g.facts.as_mut() {
+        f.props.is_virtual = is_virtual;
+    }
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&cmd.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x20803001` / `0x20803002` on pre-GSP chips without a KernelNvlink child (#371).
+///
+/// 580.178.04 `_nv047202rm` (caps, reached through `_nv057428rm` -> Subdevice+0x1d0 =
+/// `_nv057429rm` on PF_MONOLITHIC) and `_nv057433rm` (status) read KernelNvlink at
+/// GPU+0x2320; when it is NULL caps clears +0x08..+0x30 and status clears +0x00..+0x04 and
+/// +0x08..+0x18, both return NV_OK, and every other byte of the copied-in block is left as
+/// the caller wrote it [A]. The child exists only where the chip's presence list
+/// (GPU+0x2e0, chosen by `_nv005978rm`) has class 0xce6818: GP100 (`_nv030448rm`) and
+/// GV100 (`_nv030452rm`) [A][E]. Stock GP102 status reply: status 0, all zero [O] (#371,
+/// recorded on 580.196.07).
+#[test]
+fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
+    const SENTINEL: u8 = 0xa5;
+    // (boot0, PCI device id): GM107, GM108, GM200, GM204, GM206, GP102, GP104, GP106,
+    // GP107, GP108.
+    let absent: [(u32, u16); 10] = [
+        (0x1170_00a2, 0x1380),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+    ];
+    for (boot0, device_id) in absent {
+        let (st, caps) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_CAPS, std::vec![SENTINEL; 48]);
+        assert_eq!(st, 0, "caps status, boot0 {boot0:#x}");
+        for (i, &b) in caps.iter().enumerate() {
+            let want = if (0x08..0x30).contains(&i) {
+                0
+            } else {
+                SENTINEL
+            };
+            assert_eq!(b, want, "caps byte {i:#x}, boot0 {boot0:#x}");
+        }
+        let (st, status) = subdevice_control_on(
+            boot0,
+            device_id,
+            CMD_NVLINK_STATUS,
+            std::vec![SENTINEL; 13344],
+        );
+        assert_eq!(st, 0, "status status, boot0 {boot0:#x}");
+        for (i, &b) in status.iter().enumerate() {
+            let cleared = i < 0x04 || (0x08..0x18).contains(&i);
+            let want = if cleared { 0 } else { SENTINEL };
+            assert_eq!(b, want, "status byte {i:#x}, boot0 {boot0:#x}");
+        }
+        // The #371 request: libcuda passes a zeroed block; stock answers all zero.
+        let (st, status) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 13344]);
+        assert_eq!(st, 0);
+        assert!(status.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
+    }
+
+    // GV100 keeps its KernelNvlink child: the existing reply (6-link mask 0x3f) is unchanged.
+    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
+    assert_eq!(st, 0);
+    assert_eq!(word(&caps, 0x00), 0x111f);
+    assert_eq!(word(&caps, 0x0c), 0x3f);
+    let (st, status) =
+        subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
+    assert_eq!(st, 0);
+    assert_eq!(word(&status, 0x00), 0x3f);
+}
+
+/// The no-KernelNvlink replies are derived only for a physical GPU (GPU+0xe00 clear; a VF
+/// installs `_nv057430rm` for caps and `_nv057433rm` takes its virtual branch) and only for the
+/// 580 status layout (13,344 B). A virtual GPU and an R620-sized (27,704 B) status request keep
+/// the prior GV100-shaped replies.
+#[test]
+fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
+    // GP102 (#371 board), GM204, GP108.
+    for (boot0, device_id) in [
+        (0x1320_00a1u32, 0x1b06u16),
+        (0x1240_00a1, 0x13c2),
+        (0x1380_00a1, 0x1d01),
+    ] {
+        let (st, caps) =
+            subdevice_control_on_gpu(boot0, device_id, true, CMD_NVLINK_CAPS, std::vec![0; 48]);
+        assert_eq!(st, 0);
+        assert_eq!(word(&caps, 0x00), 0x111f, "virtual caps, boot0 {boot0:#x}");
+        assert_eq!(word(&caps, 0x0c), 0x3f, "virtual caps, boot0 {boot0:#x}");
+        let (st, status) = subdevice_control_on_gpu(
+            boot0,
+            device_id,
+            true,
+            CMD_NVLINK_STATUS,
+            std::vec![0; 13344],
+        );
+        assert_eq!(st, 0);
+        assert_eq!(
+            word(&status, 0x00),
+            0x3f,
+            "virtual status, boot0 {boot0:#x}"
+        );
+        let (st, status) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 27_704]);
+        assert_eq!(st, 0);
+        assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
+    }
 }

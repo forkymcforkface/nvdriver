@@ -6272,6 +6272,12 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        match crate::gsp_route::zero_video(gpu, offset, bytes) {
+            Some(true) => return status::OK,
+            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+            None => {}
+        }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
             None => status::OK,

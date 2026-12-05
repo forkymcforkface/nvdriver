@@ -21,6 +21,10 @@
 #endif
 #include "pci_adapter.h"
 
+static int gsp_passthru = -1;
+module_param(gsp_passthru, int, 0444);
+MODULE_PARM_DESC(gsp_passthru, "GspSystemInfo.bIsPassthru: -1 = detect (default; x86 hypervisor flag, 0 on other architectures), 0 or 1 = force");
+
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
 MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga10x*.rs; 0 = gsp_bringup's own path (default: 1)");
@@ -147,14 +151,22 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
 #ifdef CONFIG_X86
     out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
 #endif
+    if (gsp_passthru >= 0)
+        out->is_passthru = gsp_passthru != 0;
     return 0;
 }
 
 /* Populate GspSystemInfo.acpiMethodData (0xa0..0x344) and bIsPrimary (0x380),
  * matching Linux nouveau r570_gsp_acpi_info / r570_gsp_set_system_info for
  * mobile/Optimus GPUs. */
+static int gsp_primary = -1;
+module_param(gsp_primary, int, 0444);
+MODULE_PARM_DESC(gsp_primary, "GspSystemInfo.bIsPrimary: -1 = detect (default), 0 or 1 = force");
+
 static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 {
+    if (gsp_primary >= 0)
+        return gsp_primary != 0;
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
     return video_is_primary_device(&pdev->dev);
 #else

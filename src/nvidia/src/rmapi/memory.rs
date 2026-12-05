@@ -3386,7 +3386,7 @@ impl<A: RmAlloc> Table<A> {
     /// Forgets the video memory range at `offset` that no object holds any more (the
     /// frames a channel kept for its USERD after their object was freed).
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
-        let mut released_scatter = 0u32;
+        let mut released = None;
         for i in 0..self.objects.len() {
             if let Some(object) = self.objects[i] {
                 if object.gpu == gpu && object.handle == 0 {
@@ -3401,15 +3401,18 @@ impl<A: RmAlloc> Table<A> {
                             self.obj_index.remove(object.client, object.handle, i);
                             self.video_cache_on_remove(object.gpu, object.backing);
                             if scatter_id != 0 {
-                                released_scatter = scatter_id;
+                                released = Some(object.backing);
                             }
                         }
                     }
                 }
             }
         }
-        if released_scatter != 0 {
-            self.free_scatter_id(released_scatter);
+        // A dma-buf export may still pin the chain; its unpin releases it then.
+        if let Some(backing) = released {
+            if !self.has_backing_ref(gpu, backing) {
+                self.release_video_scatter(backing);
+            }
         }
     }
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
@@ -4656,6 +4659,65 @@ mod tests {
         // Unpin both export pins and release the scatter chain.
         table.unpin_export(5, backing);
         assert!(table.has_backing_ref(5, backing));
+        table.unpin_export(5, backing);
+        assert!(!table.has_backing_ref(5, backing));
+        table.release_video_scatter(backing);
+        assert_eq!(table.scatter_segment_count(), 0);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
+    }
+
+    #[test]
+    fn video_orphan_drop_keeps_an_export_pinned_scatter_chain() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 5,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0040_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        let backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 0,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert!(table.pin_export(5, backing));
+
+        table.drop_video_orphan(5, granted.offset);
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.scatter_segment_count(), 2);
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+
         table.unpin_export(5, backing);
         assert!(!table.has_backing_ref(5, backing));
         table.release_video_scatter(backing);

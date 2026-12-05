@@ -114,10 +114,18 @@ impl GpuProperties {
         }
     }
 
+    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    pub const fn dma_bits_for_arch(arch: u32) -> u8 {
+        match arch {
+            0x150 => 40,
+            _ => 47,
+        }
+    }
+
     /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
-    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`>= 0x140`, or unknown `0`)
-    /// supports both.
+    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
+    /// GV11B Xavier, or unknown `0`) supports both.
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
@@ -129,6 +137,7 @@ impl GpuProperties {
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = true;
             }
+            0x140 | 0x150 => {}
             _ => {}
         }
         props
@@ -166,6 +175,50 @@ pub enum Protection {
     ReadWriteAtomic,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExternalHostMapFailure {
+    pub status: NvStatus,
+    pub stage: &'static core::ffi::CStr,
+    pub mapped_bytes: u64,
+}
+
+/// Map an aligned external host allocation one 4 KiB page at a time. Keep the
+/// original RM status and count only successful PTE writes on this GPU so callers
+/// can roll back `[base, base + failure.mapped_bytes)` and flush the GPU TLB.
+#[inline]
+pub fn map_external_host_pages(
+    length: u64,
+    mut page_dma: impl FnMut(u64) -> Option<u64>,
+    mut write_pte: impl FnMut(u64, u64) -> bool,
+) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_SIZE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
+    let mut done = 0;
+    while done < length {
+        let Some(dma) = page_dma(done / PAGE_SIZE_4K) else {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        };
+        if !write_pte(done, dma) {
+            return Err(ExternalHostMapFailure {
+                status: status::NO_MEMORY,
+                stage: c"host-pte",
+                mapped_bytes: done,
+            });
+        }
+        done += PAGE_SIZE_4K;
+    }
+    Ok(())
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -201,6 +254,8 @@ pub trait Backend {
     /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
     /// (see `channel_stop`).
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// The external map request needs a free bookkeeping slot on this GPU.
+    fn external_map_table_full(&mut self, _gpu: u8) {}
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -465,6 +520,11 @@ struct ExternalMap {
     gpu: u8,
     start: u64,
     end: u64,
+    /// nvidia_rs: the RM memory object mapped here (`hClient`, `hMemory`) and the offset in it of `start`,
+    /// for exporting a CUDA allocation as a dma-buf by its GPU virtual address.
+    client: u32,
+    object: u32,
+    offset: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -563,6 +623,32 @@ fn can_address(environment: &Environment, gpu: &GpuProperties, address: u64, siz
 }
 
 impl<const R: usize, const C: usize> VaSpace<R, C> {
+    /// nvidia_rs: see `KernelFile::external_object`.
+    /// One UVM map call maps the same RM memory on every GPU it names, so all GPUs' entries agree; if two GPUs'
+    /// mappings of the range name different memory, the address is ambiguous and nothing is returned.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        let last = va.checked_add(len.checked_sub(1)?)?;
+        let mut found = None;
+        for map in self
+            .maps
+            .iter()
+            .flatten()
+            .filter(|map| map.start <= va && last <= map.end)
+        {
+            let this = (
+                map.client,
+                map.object,
+                map.offset.checked_add(va - map.start)?,
+            );
+            match found {
+                None => found = Some(this),
+                Some(other) if other != this => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
     pub const fn new(flags: u64) -> Self {
         Self {
             flags,
@@ -1220,10 +1306,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
             if split_status != status::OK {
+                if split_status == status::NO_MEMORY {
+                    backend.external_map_table_full(gpu.id);
+                }
                 result = split_status;
                 break;
             }
             let Some(slot) = self.maps.iter().position(Option::is_none) else {
+                backend.external_map_table_full(gpu.id);
                 result = status::NO_MEMORY;
                 break;
             };
@@ -1235,6 +1325,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 gpu: gpu.id,
                 start: base,
                 end,
+                client: memory.client,
+                object: memory.object,
+                offset,
             });
             mapped |= 1 << gpu.id;
         }
@@ -1332,11 +1425,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     gpu: gpu_id,
                     start: map.start,
                     end: base - 1,
+                    ..map
                 });
                 self.maps[free_slot] = Some(ExternalMap {
                     gpu: gpu_id,
                     start: end + 1,
                     end: map.end,
+                    // saturating: a bogus offset from user space then fails the export's bounds check
+                    offset: map.offset.saturating_add(end + 1 - map.start),
+                    ..map
                 });
             } else if map.start < base {
                 // Trim right tail: keep [map.start, base - 1].
@@ -1345,6 +1442,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     gpu: gpu_id,
                     start: map.start,
                     end: base - 1,
+                    ..map
                 });
             } else if map.end > end {
                 // Trim left head: keep [end + 1, map.end].
@@ -1353,6 +1451,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     gpu: gpu_id,
                     start: end + 1,
                     end: map.end,
+                    offset: map.offset.saturating_add(end + 1 - map.start),
+                    ..map
                 });
             } else {
                 // Fully covered by [base, end].
@@ -2401,6 +2501,11 @@ impl<const R: usize, const C: usize> File<R, C> {
         Self::Uninitialized
     }
 
+    /// nvidia_rs: see `KernelFile::external_object`.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        self.va_space()?.external_object(va, len)
+    }
+
     pub fn va_space(&self) -> Option<&VaSpace<R, C>> {
         match self {
             Self::VaSpace(va_space) => Some(va_space),
@@ -2623,6 +2728,15 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             kind: 0,
             va_space: VaSpace::new(0),
         }
+    }
+
+    /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
+    /// `(hClient, hMemory, offset of va in it)`. None when this file is not a VA space or nothing covers it.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        if !self.is_va_space() {
+            return None;
+        }
+        self.va_space.external_object(va, len)
     }
 
     pub fn is_va_space(&self) -> bool {

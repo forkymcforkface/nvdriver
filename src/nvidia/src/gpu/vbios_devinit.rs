@@ -82,7 +82,7 @@ pub fn gp104_posted<I: RegisterIo>(io: &mut I) -> Option<bool> {
     (word != u32::MAX && word >> 20 != 0xbad).then_some(word & DEVINIT_COMPLETED_BIT != 0)
 }
 
-/// P4 first-open admission. Read the framebuffer geometry only after Devinit
+/// GP104 first-open admission. Read the framebuffer geometry only after Devinit
 /// has completed, under the same register lock used to start the adapter.
 pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {
     if !gp104_posted(io)? {

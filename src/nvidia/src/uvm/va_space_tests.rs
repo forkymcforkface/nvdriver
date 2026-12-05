@@ -156,6 +156,9 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn external_map_table_full(&mut self, gpu: u8) {
+        self.log.push(format!("external map table full gpu={gpu}"));
+    }
     fn map_external(
         &mut self,
         token: u64,
@@ -923,6 +926,121 @@ fn external_ranges_follow_uvm_create_external_range_and_uvm_free() {
     // A range without mappings is freed without GPU work.
     assert!(mock.log.is_empty());
     assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+}
+
+#[test]
+fn external_map_reports_table_exhaustion_only_for_bookkeeping() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            128 * PAGE_SIZE
+        ),
+        0
+    );
+    // First mapping contains three pages so a later interior remap needs a split slot.
+    assert_eq!(map(&mut file, &mut mock, base, 3 * PAGE_SIZE, &attrs, 1), 0);
+    for i in 3..66 {
+        assert_eq!(
+            map(
+                &mut file,
+                &mut mock,
+                base + i * PAGE_SIZE,
+                PAGE_SIZE,
+                &attrs,
+                1
+            ),
+            0
+        );
+    }
+    mock.taken();
+    for i in [66, 1] {
+        assert_eq!(
+            map(
+                &mut file,
+                &mut mock,
+                base + i * PAGE_SIZE,
+                PAGE_SIZE,
+                &attrs,
+                1
+            ),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(mock.taken(), ["external map table full gpu=0"]);
+    }
+    // Replacing a whole mapping frees one slot. A backend OOM must not claim table exhaustion.
+    mock.fail = Some(("map_external", status::NO_MEMORY));
+    assert_eq!(
+        map(&mut file, &mut mock, base, 3 * PAGE_SIZE, &attrs, 1),
+        status::NO_MEMORY.0
+    );
+    assert!(!mock.taken().iter().any(|msg| msg.contains("table full")));
+}
+
+#[test]
+fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
+    for page in [0, 2] {
+        let dma_failure =
+            map_external_host_pages(4 * PAGE_SIZE, |i| (i != page).then_some(i), |_, _| true);
+        assert_eq!(
+            dma_failure,
+            Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: page * PAGE_SIZE,
+            })
+        );
+        let pte_failure =
+            map_external_host_pages(4 * PAGE_SIZE, Some, |offset, _| offset != page * PAGE_SIZE);
+        assert_eq!(
+            pte_failure,
+            Err(ExternalHostMapFailure {
+                status: status::NO_MEMORY,
+                stage: c"host-pte",
+                mapped_bytes: page * PAGE_SIZE,
+            })
+        );
+    }
+    let mut visited = Vec::new();
+    assert_eq!(
+        map_external_host_pages(
+            2 * PAGE_SIZE,
+            |i| Some(17 + i),
+            |offset, dma| {
+                visited.push((offset, dma));
+                true
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(visited, [(0, 17), (PAGE_SIZE, 18)]);
+
+    // Unaligned lengths are rejected up front without touching any DMA or PTE callback.
+    let (mut touched_dma, mut touched_pte) = (false, false);
+    assert_eq!(
+        map_external_host_pages(
+            PAGE_SIZE + 1,
+            |_| {
+                touched_dma = true;
+                Some(0x1000)
+            },
+            |_, _| {
+                touched_pte = true;
+                true
+            }
+        ),
+        Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        })
+    );
+    assert!(!touched_dma && !touched_pte);
 }
 
 #[test]
@@ -3969,4 +4087,115 @@ fn pascal_system_wide_atomics_succeeds_while_volta_and_maxwell_return_not_suppor
             status::INVALID_DEVICE.0
         );
     }
+}
+
+#[test]
+fn gv11b_dma_bits_and_volta_properties() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x150), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x140), 47);
+    assert_eq!(
+        GpuProperties::dma_bits_for_arch((0x15b0_00a2u32 >> 20) & 0x1f0),
+        40
+    );
+    assert_eq!(
+        GpuProperties::dma_bits_for_arch((0x1400_00a1u32 >> 20) & 0x1f0),
+        47
+    );
+
+    let props = GpuProperties::for_arch(0, UUID_A, 0x150);
+    assert_eq!(props.va_bits, 49);
+    assert_eq!(props.max_channel_va, 1 << 40);
+    assert!(props.scoped_atomics_supported);
+    assert!(props.replayable_faults_supported);
+}
+
+/// nvidia_rs dma-buf export by GPU address: an external mapping remembers the RM memory object behind it.
+#[test]
+fn external_object_finds_the_rm_memory_of_a_mapped_range() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(file.external_object(0x2_0000_0000, 0x1000), None);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    // a range alone has no memory behind it
+    assert_eq!(file.external_object(0x2_0000_0000, 0x1000), None);
+    assert_eq!(
+        map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    // map() maps hClient 0xc1d00001 / hMemory 0x5c000052 at offset 0
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x40_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
+    assert_eq!(
+        file.external_object(0x2_0010_0000, 0x10_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x10_0000))
+    );
+    // past the end, outside, empty, overflowing
+    assert_eq!(file.external_object(0x2_003f_f000, 0x2000), None);
+    assert_eq!(file.external_object(0x1000, 0x1000), None);
+    assert_eq!(file.external_object(0x2_0000_0000, 0), None);
+    assert_eq!(file.external_object(u64::MAX - 0xfff, 0x2000), None);
+}
+
+/// A partial UVM_UNMAP_EXTERNAL splits a mapping (`uvm_ext_gpu_map_split`): each piece keeps the RM memory, and the
+/// piece after the hole starts further into it.
+#[test]
+fn external_object_follows_a_split_mapping() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    assert_eq!(
+        map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    // punch [+1 MiB, +2 MiB) out of the middle
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &0x2_0010_0000u64.to_le_bytes()),
+                (8, &0x10_0000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x10_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
+    assert_eq!(file.external_object(0x2_0010_0000, 0x1000), None);
+    assert_eq!(file.external_object(0x2_000f_f000, 0x2000), None);
+    assert_eq!(
+        file.external_object(0x2_0020_0000, 0x20_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x20_0000))
+    );
+    assert_eq!(
+        file.external_object(0x2_0030_0000, 0x1000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
+    );
 }

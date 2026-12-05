@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Bind-mount nvidia_rs device nodes onto standard /dev/nvidia* paths so
 # unmodified CUDA/NVML userspace tools (nvidia-smi, btop, llama.cpp, PyTorch)
 # work system-wide without a per-process mount namespace.
