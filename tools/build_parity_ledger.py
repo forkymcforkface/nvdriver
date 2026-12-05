@@ -426,9 +426,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         "nv_drm_grant_permission_ioctl": "NVIDIA_GRANT_PERMISSIONS",
         "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
     }
-    drm_partial_pending_rm_bridge = {
-        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM external DMA-BUF wrapper + attachment lifetime bridge)",
-    }
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
@@ -439,9 +436,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             ):
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in drm_partial_pending_rm_bridge:
-                status = "PARTIAL"
-                note = drm_partial_pending_rm_bridge[sym]
             else:
                 status = "PORTED"
                 note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as {macro}"

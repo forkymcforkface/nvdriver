@@ -1610,6 +1610,14 @@ static int kms_export_memory(struct nv_rs_kms_device *dev,
 	return 0;
 }
 
+extern int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+					     u32 gpu_id,
+					     const struct sg_table *sgt,
+					     u64 size,
+					     void (*release_fn)(void *),
+					     void *release_priv,
+					     struct module *release_owner);
+
 /* Exact 580.178.04 ExportMemory (`nv-modeset-kernel.o_binary`):
  * issues NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD (0x00003d05, 24 bytes). */
 static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
@@ -1634,6 +1642,62 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	memcpy(p + 0x10, &fd, 4);
 	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d05U, p, sizeof(p));
 	return (st == 0) ? 0 : -EINVAL;
+}
+
+/* Exact 580.178.04 GetSystemMemoryHandleFromSgt + ExportMemory + FreeMemory
+ * (`nvkms-kapi.c:1939-2013`, `nvidia-drm-gem-dma-buf.c:168-249`):
+ * wraps `sgt` in a temporary RM 0x0071 handle, binds it to RM export FD `fd`
+ * via 0x00003d05, and frees the temporary handle (the export FD pin keeps the
+ * DMA-BUF attachment alive until the FD and all imported RM handles close).
+ * Always consumes `(release_priv, release_owner)` on both success and error. */
+static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
+				    const struct sg_table *sgt, u64 size, u32 fd,
+				    void (*release_fn)(void *),
+				    void *release_priv,
+				    struct module *release_owner)
+{
+	u8 p[24];
+	u64 hid;
+	u32 slot, h_tmp, type_rm = 1U, h_dev = NV_KMS_H_DEVICE, st;
+	int ret;
+
+	if (!dev || !dev->h_client || !sgt || size == 0 || (size & (PAGE_SIZE - 1))) {
+		ret = -EINVAL;
+		goto err_release;
+	}
+
+	hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+	slot = (u32)(hid & 0xffffU);
+	h_tmp = NV_KMS_H_FB_MEM_BASE + slot;
+
+	ret = nv_rs_rmapi_register_external_sgt(dev->h_client, NV_KMS_H_DEVICE,
+						h_tmp, dev->gpu_id, sgt, size,
+						release_fn, release_priv,
+						release_owner);
+	if (ret != 0)
+		goto err_release;
+
+	/* Ownership of `(release_priv, release_owner)` is now held by `h_tmp`. */
+	memset(p, 0, sizeof(p));
+	memcpy(p + 0x00, &type_rm, 4);
+	memcpy(p + 0x04, &h_dev, 4);
+	memcpy(p + 0x08, &h_dev, 4);
+	memcpy(p + 0x0c, &h_tmp, 4);
+	memcpy(p + 0x10, &fd, 4);
+	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d05U, p, sizeof(p));
+
+	/* Always drop the temporary handle to avoid circular refcounting:
+	 * on success, the export FD holds the pin; on failure, freeing `h_tmp`
+	 * releases the backing and schedules `release_fn(release_priv)`. */
+	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_tmp);
+	return (st == 0) ? 0 : -EINVAL;
+
+err_release:
+	if (release_fn)
+		release_fn(release_priv);
+	if (release_owner)
+		module_put(release_owner);
+	return ret;
 }
 
 static void kms_free_memory(struct nv_rs_kms_device *dev,
@@ -2362,6 +2426,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->import_memory_fd        = kms_import_memory_fd;
 	out_ops->export_memory           = kms_export_memory;
 	out_ops->export_memory_fd        = kms_export_memory_fd;
+	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->enable_vblank           = kms_enable_vblank;

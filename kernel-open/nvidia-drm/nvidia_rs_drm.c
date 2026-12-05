@@ -1469,6 +1469,14 @@ out:
 	return ret;
 }
 
+static void nv_rs_drm_gem_ext_release(void *priv)
+{
+	struct drm_gem_object *obj = priv;
+
+	if (obj)
+		drm_gem_object_put(obj);
+}
+
 static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 						void *data,
 						struct drm_file *file_priv)
@@ -1477,10 +1485,15 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	struct drm_nvidia_gem_export_dmabuf_memory_params *p = data;
 	struct drm_gem_object *obj;
 	struct nv_rs_gem_object *nv_gem;
+	u32 export_fd = 0;
 	int idx, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
+	if (p->__pad != 0) {
+		drm_dev_exit(idx);
+		return -EINVAL;
+	}
 	obj = drm_gem_object_lookup(file_priv, p->handle);
 	if (!obj) {
 		drm_dev_exit(idx);
@@ -1492,28 +1505,33 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		goto out;
 	}
 	if (!p->nvkms_params_ptr || p->nvkms_params_size != sizeof(u32) ||
-	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl) {
+	    !nv_dev->kms_dev || !nv_gem->import_sgt || !nv_gem->import_sgt->sgl ||
+	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1))) {
 		ret = -EINVAL;
 		goto out;
 	}
-	{
-		u32 export_fd = 0;
-
-		if (copy_from_user(&export_fd,
-				   (void __user *)(uintptr_t)p->nvkms_params_ptr,
-				   sizeof(export_fd))) {
-			ret = -EFAULT;
-			goto out;
-		}
-		/*
-		 * Exporting an imported PRIME DMA-BUF to an RM export FD requires
-		 * wrapping the imported pages/scatterlist in an RM external-memory
-		 * object and retaining the DMA-BUF attachment independently of this
-		 * GEM handle's lifetime; return -EOPNOTSUPP until that bridge exists.
-		 */
-		(void)export_fd;
-		ret = -EOPNOTSUPP;
+	if (copy_from_user(&export_fd,
+			   (void __user *)(uintptr_t)p->nvkms_params_ptr,
+			   sizeof(export_fd))) {
+		ret = -EFAULT;
+		goto out;
 	}
+	if (!nv_kms.export_dmabuf_sgt_fd) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	drm_gem_object_get(obj);
+	ret = nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev,
+					  nv_gem->import_sgt,
+					  obj->size,
+					  export_fd,
+					  nv_rs_drm_gem_ext_release,
+					  obj,
+					  THIS_MODULE);
 out:
 	drm_gem_object_put(obj);
 	drm_dev_exit(idx);

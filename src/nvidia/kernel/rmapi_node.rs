@@ -688,6 +688,32 @@ pub(crate) unsafe fn register_modeset_video_mem(
     }
 }
 
+/// Registers an externally backed `0x71` (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`) `UserPages`
+/// object (e.g. an imported PRIME DMA-BUF scatterlist) in `RMAPI_NODE_PTR` so `0x3d05` /
+/// `0x3d06` (`EXPORT_OBJECT_TO_FD` / `IMPORT_OBJECT_FROM_FD`) share its backing and pin its
+/// lifetime until the export FD and all imported RM handles are released.
+///
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_reg_ext_user_pages(
+    client: u32,
+    device: u32,
+    handle: u32,
+    gpu_id: u32,
+    token: u64,
+    bytes: u64,
+) -> u32 {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() {
+            return 0x56;
+        }
+        (&mut *RMAPI_NODE_PTR)
+            .register_external_user_pages(client, device, handle, gpu_id, token, bytes)
+            .0
+    }
+}
+
 /// Returns `true` when `(client, handle)` is a physically contiguous `0x40` video allocation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> bool {
@@ -1249,8 +1275,12 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_object(client, object);
-            let _ = (&mut *ptr).classes.remove_entry(client, object);
+            (&mut *ptr).free_native_subtree(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                client,
+                object,
+            );
         }
     }
 }
@@ -2790,6 +2820,8 @@ pub struct RmapiGpu {
     pub revision: u8,
     /// PMC_BOOT_0 as the PCI probe read it.
     pub boot0: u32,
+    /// PCI class code (`pdev->class`: base, sub, programming interface).
+    pub pci_class: u32,
 }
 
 /// One buffer the C side writes to user memory after `nv_rs_rmapi_execute`.
@@ -2891,6 +2923,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
                     gpu.revision,
                 );
+                facts.pci_class = gpu.pci_class;
                 facts.bars = Some(PciBars {
                     bar0: gpu.bar0,
                     bar0_size: gpu.bar0_size,
@@ -3591,7 +3624,33 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     return;
                 }
             }
-            if crate::gsp_bringup::any_active_session()
+            if escape == 0x57 && top.len() >= 60 {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
+                    if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
+                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && crate::gsp_bringup::has_session_for(m.gpu)
+                    {
+                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
+                        return;
+                    }
+                }
+            }
+            let local_mem_free = escape == 0x29
+                && top.len() >= 12
+                && (&*node)
+                    .classes
+                    .memory
+                    .find(
+                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
+                    )
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
+            if !local_mem_free
+                && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params) {
@@ -3767,7 +3826,33 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
             // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
             // never misroute Pre-GSP escapes into a GSP-RM session (#127).
-            if crate::gsp_bringup::any_active_session()
+            if escape == 0x57 && top.len() >= 60 {
+                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
+                    if (&*node).server.client_owner(h_client) == Some(owner)
+                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && crate::gsp_bringup::has_session_for(m.gpu)
+                    {
+                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
+                        return 0;
+                    }
+                }
+            }
+            let local_mem_free = escape == 0x29
+                && top.len() >= 12
+                && (&*node)
+                    .classes
+                    .memory
+                    .find(
+                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
+                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
+                    )
+                    .is_some_and(|m| {
+                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                    });
+            if !local_mem_free
+                && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params_slice) {

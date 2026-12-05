@@ -2801,6 +2801,8 @@ pub fn forward_escape(
                                 session.remove_subdevice(client, obj);
                                 unsafe { crate::rmapi_node::on_gsp_object_free(client, obj) };
                             });
+                        // Also drop local RM/modeset registrations that were not tracked in `legacy_objects`.
+                        unsafe { crate::rmapi_node::on_gsp_object_free(client, object) };
                     }
                 }
                 res if is_ambiguous_rm_control_result(res) => {

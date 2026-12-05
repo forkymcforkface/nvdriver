@@ -3381,6 +3381,67 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .unwrap_or(entry.instance))
     }
 
+    /// Mirrors a forwarded GSP-RM `0x0080` device (recorded only in `self.classes` by
+    /// `on_gsp_legacy_object_alloc`) into `self.server` so `import_resource` and `RM_FREE`
+    /// accept `device` as a valid parent.
+    fn ensure_server_device(&mut self, caller: &Caller, client: u32, device: u32) -> NvStatus {
+        if self.server.resource_meta(client, device).is_none()
+            && self
+                .classes
+                .find(client, device)
+                .is_some_and(|e| e.kind == Kind::Device)
+        {
+            let mut dev_h = device;
+            if let Err(st) = self
+                .server
+                .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
+            {
+                return st;
+            }
+        }
+        status::OK
+    }
+
+    /// Recursively frees `(client, object)` and any locally registered child handles (such as
+    /// imported `0x0071` `UserPages` objects) from `self.server`, `self.classes`, and
+    /// `self.classes.memory`, releasing any orphaned OS backings through `os`.
+    pub fn free_native_subtree(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        object: u32,
+    ) {
+        self.gpu_nice.remove_object(client, object);
+        if self.server.resource_meta(client, object).is_some() {
+            if let Some(owner) = self.server.client_owner(client) {
+                let caller = Caller {
+                    owner,
+                    pid: 0,
+                    admin: true,
+                    gpu_access: u32::MAX,
+                    pinned: false,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let _ = self.server.free(&caller, client, object, &mut bound);
+                return;
+            }
+        }
+        let _ = self.classes.remove_entry(client, object);
+        if let Some(mem) = self.classes.memory.remove(client, object) {
+            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                self.classes.memory.release_video_scatter(mem.backing);
+                memory::release(&mem, os);
+            }
+        }
+    }
+
     /// Registers an externally allocated VRAM range (e.g. `nvidia_rs_modeset.ko` KMS scanout
     /// buffer) under `(client, device, handle)` as a `duped` `0x0040` (`NV01_MEMORY_LOCAL_USER`)
     /// video memory object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06` (`IMPORT_OBJECT_FROM_FD`)
@@ -3406,6 +3467,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
+        let st = self.ensure_server_device(&caller, client, device);
+        if st != status::OK {
+            return st;
+        }
         let mut h = handle;
         if let Err(st) = self.server.import_resource(
             &caller,
@@ -3435,6 +3500,98 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 },
                 p2p: 0,
                 duped: true,
+            })
+            .is_err()
+        {
+            self.server.remove_resource(client, h);
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        if self
+            .classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: h,
+                parent: device,
+                kind: Kind::Memory,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .is_err()
+        {
+            let _ = self.classes.memory.remove(client, h);
+            self.server.remove_resource(client, h);
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        status::OK
+    }
+
+    /// Registers externally backed system/DMA pages (e.g. an imported PRIME DMA-BUF
+    /// scatterlist wrapped by `nvidia_rs_drm.ko` for `DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY`)
+    /// under `(client, device, handle)` as a `0x0071` (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`)
+    /// `Backing::UserPages` object so `0x3d05` (`EXPORT_OBJECT_TO_FD`) / `0x3d06`
+    /// (`IMPORT_OBJECT_FROM_FD`) share its backing and pin its lifetime until both the export FD
+    /// and all imported RM handles are released.
+    pub fn register_external_user_pages(
+        &mut self,
+        client: u32,
+        device: u32,
+        handle: u32,
+        gpu_id: u32,
+        token: memory::OsToken,
+        bytes: u64,
+    ) -> NvStatus {
+        if bytes == 0 || (bytes & 0xfff) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(owner) = self.server.client_owner(client) else {
+            return status::INVALID_CLIENT;
+        };
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let st = self.ensure_server_device(&caller, client, device);
+        if st != status::OK {
+            return st;
+        }
+        let mut h = handle;
+        if let Err(st) = self.server.import_resource(
+            &caller,
+            client,
+            device,
+            &mut h,
+            memory::CLASS_OS_DESCRIPTOR,
+            0xb3dacd,
+            false,
+        ) {
+            return st;
+        }
+        if self
+            .classes
+            .memory
+            .insert(memory::Object {
+                client,
+                handle: h,
+                gpu: gpu_id,
+                size: bytes,
+                backing: Backing::UserPages {
+                    lock: token,
+                    pages: token,
+                    writable: true,
+                },
+                p2p: 0,
+                duped: false,
             })
             .is_err()
         {
@@ -3576,6 +3733,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(exp) = self.exports.slots[slot_idx] else {
             return Err(status::INVALID_PARAMETER);
         };
+        let st = self.ensure_server_device(caller, dst_client, dst_parent);
+        if st != status::OK {
+            return Err(st);
+        }
         let obj = self.server.import_resource(
             caller,
             dst_client,
@@ -3596,6 +3757,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mem.handle = obj.handle;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
+                self.server.remove_resource(obj.client, obj.handle);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
@@ -3604,6 +3766,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         dup_entry.handle = obj.handle;
         dup_entry.parent = obj.parent;
         if self.classes.insert_entry(dup_entry).is_err() {
+            if exp.mem.is_some() {
+                let _ = self.classes.memory.remove(obj.client, obj.handle);
+            }
+            self.server.remove_resource(obj.client, obj.handle);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
@@ -4937,6 +5103,325 @@ mod version_negotiation_tests {
         assert_eq!(
             ControlNode::<8, 64>::prepare_alloc_stateless(true, &short),
             (0, 0)
+        );
+    }
+
+    #[test]
+    fn external_user_pages_export_import_lifetime() {
+        use crate::rmapi::memory::{MappingContext, NoOs, OsToken};
+
+        struct TrackOs {
+            export_fd: i32,
+            export_owner: u64,
+            unlocked: [u64; 4],
+            unlocked_len: usize,
+        }
+        impl OsMemory for TrackOs {
+            fn alloc_pages(
+                &mut self,
+                gpu: u32,
+                count: u64,
+                page: u64,
+                contiguous: bool,
+                cache: u32,
+                node: i32,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+            }
+            fn free_pages(
+                &mut self,
+                gpu: u32,
+                pages: OsToken,
+                count: u64,
+                contiguous: bool,
+                cache: u32,
+            ) {
+                NoOs.free_pages(gpu, pages, count, contiguous, cache)
+            }
+            fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
+                NoOs.kernel_map(gpu, pages, size)
+            }
+            fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
+                NoOs.kernel_unmap(gpu, pages)
+            }
+            fn user_map(
+                &mut self,
+                pages: OsToken,
+                page_index: u64,
+                page_offset: u32,
+                size: u64,
+                protection: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(pages, page_index, page_offset, size, protection)
+            }
+            fn user_unmap(&mut self, pages: OsToken, address: u64) {
+                NoOs.user_unmap(pages, address)
+            }
+            fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
+                NoOs.match_offset(pages, address)
+            }
+            fn add_context(&mut self, context: &MappingContext) -> NvStatus {
+                NoOs.add_context(context)
+            }
+            fn lock_user_pages(
+                &mut self,
+                address: u64,
+                count: u64,
+                writable: bool,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.lock_user_pages(address, count, writable)
+            }
+            fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
+                if self.unlocked_len < self.unlocked.len() {
+                    self.unlocked[self.unlocked_len] = lock;
+                    self.unlocked_len += 1;
+                }
+            }
+            fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
+                NoOs.lookup_user_io(address, count)
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                lock: OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<OsToken, NvStatus> {
+                Ok(lock)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
+                NoOs.reserve_page_tables(gpu, base, size)
+            }
+            fn flush_gpu_cache(&mut self, gpu: u32) {
+                NoOs.flush_gpu_cache(gpu)
+            }
+            fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+                if fd == self.export_fd {
+                    Some(self.export_owner)
+                } else {
+                    None
+                }
+            }
+            fn map_video(
+                &mut self,
+                gpu: u32,
+                offset: u64,
+                length: u64,
+                descriptor: i32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.map_video(gpu, offset, length, descriptor)
+            }
+            fn unmap_video(&mut self, gpu: u32, address: u64) {
+                NoOs.unmap_video(gpu, address)
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = TrackOs {
+            export_fd: 42,
+            export_owner: 0xFD42,
+            unlocked: [0; 4],
+            unlocked_len: 0,
+        };
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+
+        let kms_owner = 0x1001;
+        let peer_owner = 0x2002;
+        let kms_client = 0xc1d0_0001u32;
+        let peer_client = 0xc1d0_0002u32;
+        let h_tmp = 0x1000_0001;
+        let h_imp = 0x2000_0001;
+
+        let caller_for = |owner: u64| Caller {
+            owner,
+            pid: 1,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        alloc_root(&mut node, kms_owner, kms_client);
+        let h_dev = alloc_device(&mut node, kms_owner, kms_client);
+        alloc_root(&mut node, peer_owner, peer_client);
+        let peer_dev = alloc_device(&mut node, peer_owner, peer_client);
+
+        // Validation checks.
+        assert_eq!(
+            node.register_external_user_pages(kms_client, h_dev, h_tmp, 0, 0xCAFE, 0),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            node.register_external_user_pages(kms_client, h_dev, h_tmp, 0, 0xCAFE, 123),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            node.register_external_user_pages(0xDEAD, h_dev, h_tmp, 0, 0xCAFE, 0x2000),
+            status::INVALID_CLIENT
+        );
+
+        // Register external DMA-BUF user pages under temporary handle h_tmp.
+        assert_eq!(
+            node.register_external_user_pages(kms_client, h_dev, h_tmp, 0, 0xCAFE, 0x2000),
+            status::OK
+        );
+
+        // Export h_tmp to export FD 42 via 0x00003d05.
+        let mut exp_top = [0u8; 32];
+        set_word(&mut exp_top, 0, kms_client);
+        set_word(&mut exp_top, 4, kms_client);
+        set_word(&mut exp_top, 8, CMD_OS_UNIX_EXPORT_OBJECT_TO_FD);
+        set_quad(&mut exp_top, 16, 0x1000);
+        set_word(&mut exp_top, 24, 24);
+        let mut exp_params = [0u8; 24];
+        set_word(&mut exp_params, 0, 1); // NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM
+        set_word(&mut exp_params, 4, h_dev);
+        set_word(&mut exp_params, 8, h_dev);
+        set_word(&mut exp_params, 12, h_tmp);
+        set_word(&mut exp_params, 16, 42);
+        let exp_call = Call {
+            caller: caller_for(kms_owner),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &exp_call,
+                &mut exp_top,
+                &mut exp_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&exp_top, 28), status::OK.0);
+
+        // Free temporary handle h_tmp: export FD pin must keep OsToken(0xCAFE) alive.
+        let mut free_top = [0u8; 16];
+        set_word(&mut free_top, 0, kms_client);
+        set_word(&mut free_top, 4, h_dev);
+        set_word(&mut free_top, 8, h_tmp);
+        let free_call = Call {
+            caller: caller_for(kms_owner),
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &free_call,
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&free_top, 12), status::OK.0);
+        assert_eq!(
+            os.unlocked_len, 0,
+            "export FD must keep external backing pinned"
+        );
+
+        // Peer imports from FD 42 via 0x00003d06.
+        let mut imp_top = [0u8; 32];
+        set_word(&mut imp_top, 0, peer_client);
+        set_word(&mut imp_top, 4, peer_client);
+        set_word(&mut imp_top, 8, CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD);
+        set_quad(&mut imp_top, 16, 0x1000);
+        set_word(&mut imp_top, 24, 20);
+        let mut imp_params = [0u8; 20];
+        set_word(&mut imp_params, 0, 42);
+        set_word(&mut imp_params, 4, 1);
+        set_word(&mut imp_params, 12, peer_dev);
+        set_word(&mut imp_params, 16, h_imp);
+        let imp_call = Call {
+            caller: caller_for(peer_owner),
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &imp_call,
+                &mut imp_top,
+                &mut imp_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&imp_top, 28), status::OK.0);
+
+        // Close export FD: imported peer handle h_imp must still keep OsToken(0xCAFE) alive.
+        let export_owner = os.export_owner;
+        node.close_full(&mut os, &mut eng, export_owner);
+        assert_eq!(
+            os.unlocked_len, 0,
+            "imported RM handle must keep external backing pinned"
+        );
+
+        // Free peer's imported handle: last reference drops -> unlock_user_pages called once.
+        let mut free_imp = [0u8; 16];
+        set_word(&mut free_imp, 0, peer_client);
+        set_word(&mut free_imp, 4, peer_dev);
+        set_word(&mut free_imp, 8, h_imp);
+        let free_imp_call = Call {
+            caller: caller_for(peer_owner),
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &free_imp_call,
+                &mut free_imp,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&free_imp, 12), status::OK.0);
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[0xCAFE]);
+
+        // Forwarded GSP-RM device (recorded only in `classes` via
+        // `on_gsp_legacy_object_alloc`, absent from `server`) must also be accepted
+        // as a valid parent when registering external DMA-BUF user pages.
+        let gsp_owner = 0x3003;
+        let gsp_client = 0xc1d0_0003u32;
+        let gsp_dev = 0x0080_0099u32;
+        let gsp_tmp = 0x1000_0099u32;
+        alloc_root(&mut node, gsp_owner, gsp_client);
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client: gsp_client,
+                handle: gsp_dev,
+                parent: gsp_client,
+                kind: Kind::Device,
+                gpu_id: 0,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        assert_eq!(
+            node.register_external_user_pages(gsp_client, gsp_dev, gsp_tmp, 0, 0xBEEF, 0x1000),
+            status::OK
         );
     }
 }

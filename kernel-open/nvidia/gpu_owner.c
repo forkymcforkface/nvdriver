@@ -365,7 +365,7 @@ u32 nv_rs_v100_p0_volt_uv(void) {
  * observed on one card, not yet REA-confirmed. */
 static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
-MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
@@ -675,11 +675,14 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
-    wait_event_timeout(owner->runtime_wq,
-                       READ_ONCE(owner->runtime_stop_req) ||
-                           READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
-                       msecs_to_jiffies(1000));
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) so idle nvidia_rs_rtN
+     * workers do not inflate system load average by +1 per GPU or appear as D-state
+     * tasks while retaining identical wake_up() and signal-ignoring semantics. */
+    wait_event_idle_timeout(owner->runtime_wq,
+                            READ_ONCE(owner->runtime_stop_req) ||
+                                READ_ONCE(owner->runtime_gr_reset_req) ||
+                                READ_ONCE(owner->runtime_hshub_req),
+                            msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;

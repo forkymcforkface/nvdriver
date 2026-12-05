@@ -72,6 +72,7 @@ struct nv_rs_rmapi_gpu {
     u16 subsystem_vendor, subsystem;
     u8 revision;
     u32 boot0;
+    u32 pci_class;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 extern size_t nv_rs_rmapi_state_size(void);
@@ -679,12 +680,41 @@ struct nv_rs_rmapi_dma_map {
     bool sg_mapped;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
+struct nv_rs_ext_release_work {
+    struct work_struct work;
+    void (*release_fn)(void *priv);
+    void *release_priv;
+    struct module *release_owner;
+};
+
+static struct workqueue_struct *nv_rs_ext_release_wq;
+
+static void nv_rs_ext_release_work_fn(struct work_struct *work)
+{
+    struct nv_rs_ext_release_work *rel =
+        container_of(work, struct nv_rs_ext_release_work, work);
+    void (*fn)(void *) = rel->release_fn;
+    void *priv = rel->release_priv;
+    struct module *owner = rel->release_owner;
+
+    kfree(rel);
+    if (fn)
+        fn(priv);
+    if (owner)
+        module_put(owner);
+}
+
 struct nv_rs_rmapi_alloc {
     u64 token, count;
     u32 cache;
     bool contiguous;
     bool user_pinned;
     bool writable;
+    /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
+     * exported via DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY). `pages[]` has 0 entries;
+     * GPU DMA lookups read `external_dma_addrs[]` directly and final teardown defers
+     * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
+    bool external_dma;
     /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
      * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
      * original's for either type, and the pages get their write-back attribute back before they are freed or
@@ -698,6 +728,9 @@ struct nv_rs_rmapi_alloc {
      * (nv_rs_rmapi_pin_scan). */
     struct nv_rs_rmapi_alloc **sources;
     u64 source_count;
+    u32 external_gpu_id;
+    u64 *external_dma_addrs;
+    struct nv_rs_ext_release_work *external_rel_work;
     void *kernel;
     struct page *pages[];
 };
@@ -2042,6 +2075,21 @@ static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 coun
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
+    if (alloc->external_dma) {
+        struct nv_rs_ext_release_work *rel = alloc->external_rel_work;
+
+        alloc->external_rel_work = NULL;
+        kvfree(alloc->external_dma_addrs);
+        alloc->external_dma_addrs = NULL;
+        kvfree(alloc);
+        if (rel) {
+            if (nv_rs_ext_release_wq)
+                queue_work(nv_rs_ext_release_wq, &rel->work);
+            else
+                nv_rs_ext_release_work_fn(&rel->work);
+        }
+        return;
+    }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
@@ -2296,6 +2344,145 @@ void nv_rs_rmapi_os_unlock_user_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
 
+#ifndef NV_RS_PCI_TEST_EDU
+extern u32 nv_rs_rmapi_reg_ext_user_pages(u32 client, u32 device, u32 handle,
+                                          u32 gpu_id, u64 token, u64 bytes);
+
+/*
+ * Wraps an already-DMA-mapped scatterlist (e.g. an imported PRIME DMA-BUF from
+ * `nvidia_rs_drm.ko`) in an RM `0x0071` (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`)
+ * `UserPages` handle so `0x00003d05` / `0x00003d06` (`EXPORT_OBJECT_TO_FD` /
+ * `IMPORT_OBJECT_FROM_FD`) share its backing and pin its lifetime until the
+ * export FD and all imported RM handles are released.
+ *
+ * Ownership contract:
+ *  - Returns 0: ownership of `(release_fn, release_priv, release_owner)` has
+ *    transferred to the RM memory object; `release_fn(release_priv)` followed
+ *    by `module_put(release_owner)` will run on `nv_rs_ext_release_wq` when
+ *    the last RM reference drops.
+ *  - Returns negative errno: caller retains ownership and must release them.
+ */
+int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+                                      u32 gpu_id, const struct sg_table *sgt,
+                                      u64 size, void (*release_fn)(void *),
+                                      void *release_priv,
+                                      struct module *release_owner);
+int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+                                      u32 gpu_id, const struct sg_table *sgt,
+                                      u64 size, void (*release_fn)(void *),
+                                      void *release_priv,
+                                      struct module *release_owner)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_ext_release_work *rel_work = NULL;
+    struct scatterlist *sg;
+    u64 *dma_addrs;
+    u64 count, page = 0, pool, tok = 0, dma_limit;
+    unsigned int i;
+    u32 rm_st;
+    bool ok;
+
+    if (!sgt || !sgt->sgl || size == 0 || (size & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    /* The addresses go into GPU PTEs verbatim: anything past the GPU's DMA
+     * width (40 bits on GV11B) would be truncated by the MMU. */
+    dma_limit = DMA_BIT_MASK(nv_rs_rmapi_gpu_dma_bits(gpu_id));
+    count = size >> PAGE_SHIFT;
+    if (count == 0 || count > (u64)UINT_MAX)
+        return -EINVAL;
+
+    pool = nv_rs_sysmem_pool_len();
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_can_admit(count, true, pool,
+                                   nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ok)
+        return -ENOMEM;
+
+    dma_addrs = kvmalloc_array(count, sizeof(*dma_addrs), GFP_KERNEL);
+    if (!dma_addrs)
+        return -ENOMEM;
+
+    for_each_sgtable_dma_sg(sgt, sg, i) {
+        dma_addr_t addr = sg_dma_address(sg);
+        unsigned int len = sg_dma_len(sg);
+        u64 off;
+
+        if ((addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1)) ||
+            (len && ((u64)addr > dma_limit ||
+                     (u64)len - 1 > dma_limit - (u64)addr))) {
+            kvfree(dma_addrs);
+            return -EINVAL;
+        }
+        for (off = 0; off < (u64)len; off += PAGE_SIZE) {
+            if (page >= count) {
+                kvfree(dma_addrs);
+                return -EINVAL;
+            }
+            dma_addrs[page++] = (u64)addr + off;
+        }
+    }
+    if (page != count) {
+        kvfree(dma_addrs);
+        return -EINVAL;
+    }
+
+    if (release_fn || release_owner) {
+        rel_work = kzalloc(sizeof(*rel_work), GFP_KERNEL);
+        if (!rel_work) {
+            kvfree(dma_addrs);
+            return -ENOMEM;
+        }
+        INIT_WORK(&rel_work->work, nv_rs_ext_release_work_fn);
+        rel_work->release_fn = release_fn;
+        rel_work->release_priv = release_priv;
+        rel_work->release_owner = release_owner;
+    }
+
+    alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL);
+    if (!alloc) {
+        kfree(rel_work);
+        kvfree(dma_addrs);
+        return -ENOMEM;
+    }
+    alloc->count = count;
+    alloc->user_pinned = true;
+    alloc->writable = true;
+    alloc->external_dma = true;
+    alloc->external_gpu_id = gpu_id;
+    alloc->external_dma_addrs = dma_addrs;
+    alloc->external_rel_work = rel_work;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_insert(alloc, count, true, &tok);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ok) {
+        kfree(rel_work);
+        kvfree(dma_addrs);
+        kvfree(alloc);
+        return -ENOMEM;
+    }
+    alloc->token = tok;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    rm_st = nv_rs_rmapi_reg_ext_user_pages(client, device, handle, gpu_id,
+                                           tok, size);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (rm_st != 0) {
+        /* Detach release work before destroying so caller retains ownership. */
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        alloc->external_rel_work = NULL;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        kfree(rel_work);
+        nv_rs_rmapi_os_unlock_user_pages(tok);
+        return (rm_st == NV_RS_STATUS_NO_MEMORY) ? -ENOMEM : -EINVAL;
+    }
+    return 0;
+}
+EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
+#endif
+
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
  * runs of more than one page are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
@@ -2438,7 +2625,7 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || size > alloc->count << PAGE_SHIFT) {
+    if (!alloc || alloc->external_dma || size > alloc->count << PAGE_SHIFT) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!alloc->kernel) {
         alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
@@ -2555,6 +2742,8 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc || !phys || page_index >= alloc->count)
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    else if (alloc->external_dma)
+        *phys = alloc->external_dma_addrs[page_index];
     else
         *phys = (u64)page_to_phys(alloc->pages[page_index]);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2584,6 +2773,19 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         if (dev)
             put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (alloc->external_dma) {
+        if (gpu_id != alloc->external_gpu_id) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
+        *dma_out = alloc->external_dma_addrs[page_index];
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (dev)
+            put_device(dev);
+        return 0;
     }
     if (!dev) {
         *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
@@ -2658,7 +2860,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
@@ -2667,6 +2869,20 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         if (dev)
             put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (alloc->external_dma) {
+        if (gpu_id != alloc->external_gpu_id) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_INVALID_ARGUMENT;
+        }
+        for (i = 0; i < count; i++)
+            dmas_out[i] = alloc->external_dma_addrs[start_page + i];
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (dev)
+            put_device(dev);
+        return 0;
     }
     if (!dev) {
         for (i = 0; i < count; i++)
@@ -2735,7 +2951,7 @@ u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *add
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || !address || page_index >= alloc->count || page_offset >= PAGE_SIZE)
+    if (!alloc || alloc->external_dma || !address || page_index >= alloc->count || page_offset >= PAGE_SIZE)
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     else
         *address = (u64)page_to_phys(alloc->pages[page_index]) + page_offset;
@@ -2752,11 +2968,13 @@ u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    for (index = 0; alloc && page_index && index < alloc->count; index++) {
-        if ((u64)page_to_phys(alloc->pages[index]) == address) {
-            *page_index = index;
-            rc = 0;
-            break;
+    if (alloc && !alloc->external_dma && page_index) {
+        for (index = 0; index < alloc->count; index++) {
+            if ((u64)page_to_phys(alloc->pages[index]) == address) {
+                *page_index = index;
+                rc = 0;
+                break;
+            }
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2784,7 +3002,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
         int rc = 0;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         alloc = nv_rs_rmapi_alloc_find(token);
-        if (!alloc || page_index >= alloc->count) {
+        if (!alloc || alloc->external_dma || page_index >= alloc->count) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             status = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
@@ -4661,7 +4879,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         return rc;
     }
     alloc = (struct nv_rs_rmapi_alloc *)mapping.alloc_ptr;
-    if (!alloc || mapping.page_index + pages > alloc->count)
+    if (!alloc || alloc->external_dma || mapping.page_index + pages > alloc->count)
         return -ERANGE;
     if (!(mapping.protection & 2)) {
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
@@ -4822,6 +5040,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .bar2 = desc->bar2, .bar2_size = desc->bar2_size,
         .subsystem_vendor = desc->subsystem_vendor, .subsystem = desc->subsystem,
         .revision = desc->revision, .boot0 = desc->boot0,
+        .pci_class = desc->pci_class,
     };
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
@@ -5001,6 +5220,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .subsystem_vendor = pdev->subsystem_vendor,
         .subsystem = pdev->subsystem_device,
         .revision = pdev->revision,
+        .pci_class = pdev->class,
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
@@ -5357,8 +5577,15 @@ int nv_rs_rmapi_node_init(void)
     state = kvzalloc(nv_rs_rmapi_state_size(), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
+    nv_rs_ext_release_wq = alloc_workqueue("nv_rs_ext_rel", WQ_UNBOUND, 0);
+    if (!nv_rs_ext_release_wq) {
+        kvfree(state);
+        return -ENOMEM;
+    }
     result = nv_rs_rmapi_init(state);
     if (result) {
+        destroy_workqueue(nv_rs_ext_release_wq);
+        nv_rs_ext_release_wq = NULL;
         kvfree(state);
         return result;
     }
@@ -5394,6 +5621,10 @@ int nv_rs_rmapi_node_init(void)
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
         nv_rs_rmapi_state = NULL;
+        if (nv_rs_ext_release_wq) {
+            destroy_workqueue(nv_rs_ext_release_wq);
+            nv_rs_ext_release_wq = NULL;
+        }
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -5509,6 +5740,10 @@ void nv_rs_rmapi_node_exit(void)
         while ((rem = nv_rs_alloc_reg_pop_any()) != NULL)
             nv_rs_rmapi_alloc_destroy(rem);
         nv_rs_alloc_reg_release_storage();
+    }
+    if (nv_rs_ext_release_wq) {
+        destroy_workqueue(nv_rs_ext_release_wq);
+        nv_rs_ext_release_wq = NULL;
     }
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
