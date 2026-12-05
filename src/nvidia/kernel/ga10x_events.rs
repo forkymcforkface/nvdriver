@@ -27,8 +27,8 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
-use nv_rs_core::gpu::{ga10x_gsp as fw, gp104_nonstall, gv100::nonstall, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{ga10x_gsp as fw, gp104_nonstall, gv100::nonstall, registers::RegisterIo};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -1114,7 +1114,11 @@ impl RegisterIo for IrqRegisters {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
-        if rc == 0 { Ok(()) } else { Err(NvStatus(0xf)) }
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(NvStatus(0xf))
+        }
     }
 }
 
@@ -1135,7 +1139,9 @@ impl Gv100 {
 
     fn service_deferred(&self) {
         let Some(sources) = &self.p4 else { return };
-        if !self.deferred.load(Ordering::Acquire) { return; }
+        if !self.deferred.load(Ordering::Acquire) {
+            return;
+        }
         self.with_p4_lock(|io| {
             if self.deferred.swap(false, Ordering::AcqRel) && self.on.load(Ordering::Acquire) {
                 let mut events = 0;
@@ -1147,7 +1153,8 @@ impl Gv100 {
     }
 
     fn rearm(&self) {
-        if self.p4.is_none() || unsafe { nv_rs_irq_mode(self.owner.load(Ordering::Acquire)) } == MSI {
+        if self.p4.is_none() || unsafe { nv_rs_irq_mode(self.owner.load(Ordering::Acquire)) } == MSI
+        {
             wr(self.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
     }
@@ -1217,8 +1224,10 @@ impl Gv100 {
                     if self.deferred.load(Ordering::Acquire) {
                         return true;
                     }
-                    if self.on.load(Ordering::Acquire) && gp104_nonstall::pending(io, sources) == Ok(true)
-                        && nonstall::set_enabled(io, true, false).is_ok() {
+                    if self.on.load(Ordering::Acquire)
+                        && gp104_nonstall::pending(io, sources) == Ok(true)
+                        && nonstall::set_enabled(io, true, false).is_ok()
+                    {
                         self.deferred.store(true, Ordering::Release);
                         return true;
                     }
@@ -1473,13 +1482,19 @@ static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
 
 /// The V100 at `pci`'s entry (made when new), its non-stall bits read again.
 #[inline(never)]
-fn gv100_entry(pci: *mut c_void, gpu: u32, p4: Option<&gp104_nonstall::Sources>) -> Option<&'static mut Gv100> {
+fn gv100_entry(
+    pci: *mut c_void,
+    gpu: u32,
+    p4: Option<&gp104_nonstall::Sources>,
+) -> Option<&'static mut Gv100> {
     for cell in GV100.0.iter() {
         let raw = cell.get();
         if unsafe { (*raw).pci.load(Ordering::Acquire) } == pci {
             // P4 rearm uses its previously bound generation directly. A second
             // bind cannot change a live callback or acquire a foreign owner.
-            if p4.is_some() { return None; }
+            if p4.is_some() {
+                return None;
+            }
             let e = unsafe { &mut *raw };
             e.gpu.store(gpu, Ordering::Release);
             e.configure(p4);
@@ -1488,7 +1503,8 @@ fn gv100_entry(pci: *mut c_void, gpu: u32, p4: Option<&gp104_nonstall::Sources>)
     }
     for cell in GV100.0.iter() {
         let raw = cell.get();
-        if unsafe { &(*raw).pci }.compare_exchange(
+        if unsafe { &(*raw).pci }
+            .compare_exchange(
                 core::ptr::null_mut(),
                 pci,
                 Ordering::AcqRel,

@@ -9,7 +9,6 @@ use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
-use nv_rs_core::mmu::gv100::PdbAperture;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
@@ -27,6 +26,7 @@ use nv_rs_core::gpu::thermal_power::{
     ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
+use nv_rs_core::mmu::gv100::PdbAperture;
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
@@ -748,7 +748,12 @@ impl LiveEngine {
                         unsafe { nv_rs_irq_arm(raw) }
                     } else {
                         unsafe {
-                            crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, Some(&memory.notifications))
+                            crate::ga10x_events::gv100_alone(
+                                raw,
+                                self.pci,
+                                self.gpu_id,
+                                Some(&memory.notifications),
+                            )
                         }
                     };
                     if rc == 0 {
@@ -772,7 +777,8 @@ impl LiveEngine {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
                 && r#gen != 0
-                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, None) } == 0
+                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, None) }
+                    == 0
             {
                 self.irq_handle = raw;
             }
@@ -909,7 +915,10 @@ impl LiveEngine {
                 alignment: align,
                 small_pages: true,
             };
-            return memory.bar2.allocate(req).map(|allocation| allocation.address);
+            return memory
+                .bar2
+                .allocate(req)
+                .map(|allocation| allocation.address);
         }
         let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
         if next < self.vram_floor {
@@ -3538,13 +3547,17 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
-        self.num_channels = p4_memory.as_ref().map_or(profile.max_channels, |memory| memory.channels);
+        self.num_channels = p4_memory
+            .as_ref()
+            .map_or(profile.max_channels, |memory| memory.channels);
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.p4_memory = p4_memory;
         if let Some(memory) = &self.p4_memory {
-            let Some(binding) = memory.userd else { return self.abort_legacy_activation(-19); };
+            let Some(binding) = memory.userd else {
+                return self.abort_legacy_activation(-19);
+            };
             self.pascal_userd_bar1 = Some(PascalUserdBar1 {
                 data: binding.data.address,
                 bytes: binding.data.bytes,
@@ -3597,7 +3610,11 @@ impl LiveEngine {
         // A P4 internal-heap failure cannot reuse an address from a prior open.
         let allocate = |engine: &mut Self, bytes: u64| {
             let address = engine.alloc_vram(bytes, 0x1000);
-            if address.is_none() && engine.p4_memory.is_some() { Err(-12) } else { Ok(address) }
+            if address.is_none() && engine.p4_memory.is_some() {
+                Err(-12)
+            } else {
+                Ok(address)
+            }
         };
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
@@ -5038,8 +5055,20 @@ impl LiveEnginePool {
             return Ok(());
         }
         self.retire_legacy_bar1(gpu_id, pci)?;
-        let engine = self.engines.iter_mut().find(|e| !e.active && !e.has_pascal_userd_bar1()).ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed, p4_memory)
+        let engine = self
+            .engines
+            .iter_mut()
+            .find(|e| !e.active && !e.has_pascal_userd_bar1())
+            .ok_or(-28)?;
+        engine.activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            vram_bytes,
+            vram_probed,
+            p4_memory,
+        )
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -5052,7 +5081,8 @@ impl LiveEnginePool {
         // check that the old BAR1 registers have already been restored.
         if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
             engine.pci = pci;
-            let restored = engine.pascal_userd_registers_restored() && engine.flush_pascal_framebuffer().is_ok();
+            let restored = engine.pascal_userd_registers_restored()
+                && engine.flush_pascal_framebuffer().is_ok();
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);

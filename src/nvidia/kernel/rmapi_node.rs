@@ -2089,7 +2089,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     total_vram: u64,
     vram_probed: bool,
     fifo_userd_aperture: Option<nv_rs_core::mmu::ramin::Aperture>,
-    p4_framebuffer: Option<(u32, nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry)>,
+    p4_framebuffer: Option<(
+        u32,
+        nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    )>,
     p4_memory: Option<crate::p4_framebuffer::Framebuffer>,
 ) -> Result<(), i32> {
     unsafe {
@@ -2108,9 +2111,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let publish_regions = match (&p4_memory, engines.by_gpu(gpu_id)) {
-            (Some(memory), None) => Some(node.classes.memory
-                .prepare_framebuffer_regions(gpu_id, memory.client, memory.protected)
-                .map_err(|status| if status == nv_rs_core::rmapi::status::NO_MEMORY { -12 } else { -16 })?),
+            (Some(memory), None) => Some(
+                node.classes
+                    .memory
+                    .prepare_framebuffer_regions(gpu_id, memory.client, memory.protected)
+                    .map_err(|status| {
+                        if status == nv_rs_core::rmapi::status::NO_MEMORY {
+                            -12
+                        } else {
+                            -16
+                        }
+                    })?,
+            ),
             _ => None,
         };
         engines.activate_legacy(

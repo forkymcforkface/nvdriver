@@ -1,8 +1,8 @@
 //! Cold GP104 framebuffer BAR2 and its per-adapter CPU mapping.
 use super::{
-    PRAMIN_WINDOW_REGISTER, UnavailableDiagnostics, configure_timeout_with, initialize_timeout,
-    nv_rs_bringup_note, nv_rs_gpu_first_open, nv_rs_pci_bar2_map, nv_rs_pci_bar2_read32,
-    nv_rs_pci_bar2_unmap, nv_rs_pci_bar2_write32, status_errno,
+    configure_timeout_with, initialize_timeout, nv_rs_bringup_note, nv_rs_gpu_first_open,
+    nv_rs_pci_bar2_map, nv_rs_pci_bar2_read32, nv_rs_pci_bar2_unmap, nv_rs_pci_bar2_write32,
+    status_errno, UnavailableDiagnostics, PRAMIN_WINDOW_REGISTER,
 };
 use crate::{
     clock::LinuxClock,
@@ -234,11 +234,7 @@ impl Bar2 {
         Ok(Self { plan, test })
     }
 
-    fn bind(
-        &self,
-        lease: &GpuLease,
-        guard: &mut LockedGpuRegisters,
-    ) -> Result<Bound, i32> {
+    fn bind(&self, lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Bound, i32> {
         if !guard.matches_gpu(lease) || lease.identity()? != (0x13, 4) || lease.device()? != 0x1bb3
         {
             return Err(-19);
@@ -377,19 +373,6 @@ impl Bound {
             return Err(-16);
         }
         Ok(storage)
-    }
-
-    pub(crate) fn with_ready<R>(
-        &mut self,
-        lease: &GpuLease,
-        guard: &mut LockedGpuRegisters,
-        body: impl FnOnce(&mut Io<'_, '_>, &Plan, &mut Aperture) -> Result<R, i32>,
-    ) -> Result<R, i32> {
-        let mut storage = self.ready(lease, guard)?;
-        let space = unsafe { storage.as_mut() };
-        with_io(lease, guard, false, |io| {
-            body(io, &space.plan, &mut space.aperture)
-        })
     }
 
     pub(crate) fn init_bar1(

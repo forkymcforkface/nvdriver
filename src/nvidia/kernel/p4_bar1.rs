@@ -7,7 +7,7 @@ use crate::{
 use core::{ffi::c_void, mem};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
-    fifo::{USERD_BYTES, load},
+    fifo::{load, USERD_BYTES},
     mmu::{
         bar1_setup as bar1,
         bar2_setup::{self, Io as _},

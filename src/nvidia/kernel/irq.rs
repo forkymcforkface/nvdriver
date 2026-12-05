@@ -354,7 +354,11 @@ impl LinuxIrq {
         let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
         #[cfg(nv_rs_edu_guest)]
         let status = unsafe { nv_rs_irq_close(raw.as_ptr()) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status)
+        }
     }
     pub fn vectors(&self) -> u32 {
         self.raw

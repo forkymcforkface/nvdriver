@@ -2052,7 +2052,13 @@ fn prepare_p4_framebuffer(
     let inputs = crate::p4_firmware::WprInputs::read(&mut guard)?;
     drop(guard);
     let (mut guard, mut memory) = crate::p4_framebuffer::Framebuffer::stage(
-        layout, heap.get(), bound, pack, inputs, lease, registry(b"RmNumFifos"),
+        layout,
+        heap.get(),
+        bound,
+        pack,
+        inputs,
+        lease,
+        registry(b"RmNumFifos"),
     )?;
     memory.notifications.lockless = registry(b"RMProcessNonStallIntrInLocklessIsr") != Some(0);
     memory.bar2.adopt_heap(lease, &mut guard, heap)?;
@@ -2431,20 +2437,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     };
     let mut guard = unsafe { lease.lock_register_io() }?;
     #[cfg(not(nv_rs_edu_guest))]
-    if p4_runtime && guard.p4_bar2().is_some() { return Err(-16); }
+    if p4_runtime && guard.p4_bar2().is_some() {
+        return Err(-16);
+    }
     #[cfg(not(nv_rs_edu_guest))]
     let p4_framebuffer = if p4 {
         use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
-        let firmware = match runtime_pack {
-            Some(pack) => Ok(pack),
-            None => legacy_fw.as_ref().map_err(|error| error.errno()),
-        };
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, firmware)?;
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?;
         if p4_runtime {
             let ram_type = crate::devinit_bringup::gp104_framebuffer_ram_type(&mut guard)?;
             // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
-            let geometry = Gp104FramebufferGeometry::read(&mut guard, ram_type, 0)
-                .map_err(status_errno)?;
+            let geometry =
+                Gp104FramebufferGeometry::read(&mut guard, ram_type, 0).map_err(status_errno)?;
             Some((ram_type, geometry))
         } else {
             None
@@ -2466,17 +2470,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if !p4 && runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
-        crate::devinit_bringup::gp104_runtime_vram(
-            &mut guard, lease.device()?, legacy_fw.as_ref().map_err(|error| error.errno()),
-        )?
+    let posted_vram = if !p4
+        && runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+    {
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
         None
     };
     let probed_vram_bytes = if p4 {
         Some(nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?)
     } else {
-        posted_vram.or_else(|| nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok()))
+        posted_vram.or_else(|| {
+            nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+        })
     };
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
@@ -2488,7 +2495,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     let (fifo_userd_aperture, mut p4_memory) = if let Some(pack) = runtime_pack {
         let (ram_type, geometry) = p4_framebuffer.ok_or(-19)?;
-        let (next, aperture, memory) = prepare_p4_framebuffer(lease, guard, pack, ram_type, geometry.fbio_count, effective_vram_limit_mb(pci))?;
+        let (next, aperture, memory) = prepare_p4_framebuffer(
+            lease,
+            guard,
+            pack,
+            ram_type,
+            geometry.fbio_count,
+            effective_vram_limit_mb(pci),
+        )?;
         guard = next;
         (Some(aperture), Some(memory))
     } else {

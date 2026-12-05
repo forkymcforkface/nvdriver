@@ -114,7 +114,8 @@ impl P4Registration {
                 self.0.store(false, Ordering::Release);
             }
         }
-        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| -16)?;
         let _busy = Release(&self.busy);
         // The open lease excludes removal. Only this open holds the slot.
@@ -789,7 +790,11 @@ impl LockedGpuRegisters {
     }
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn p4_bar2(&self) -> Option<NonNull<c_void>> {
-        unsafe { (&*(*self.registers.gpu.raw.as_ptr()).p4_bar2.get()).as_ref().map(|owner| owner.storage) }
+        unsafe {
+            (&*(*self.registers.gpu.raw.as_ptr()).p4_bar2.get())
+                .as_ref()
+                .map(|owner| owner.storage)
+        }
     }
     /// The original BAR2 owner remains valid until its PCI mapping is unmapped
     /// under this guard or after the removed device drains DMA.

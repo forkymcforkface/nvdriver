@@ -77,7 +77,13 @@ impl Framebuffer {
         let firmware = Staged::new(pack, heap, inputs)?;
         let pmu = gp104::reserve_pmu(heap).map_err(|_| -28)?;
         let mut guard = unsafe { lease.lock_register_io() }?;
-        let (channels, notifications) = bound.init_fifo(lease, &mut guard, heap, layout.runlist_aperture, channel_limit)?;
+        let (channels, notifications) = bound.init_fifo(
+            lease,
+            &mut guard,
+            heap,
+            layout.runlist_aperture,
+            channel_limit,
+        )?;
         let state = storage.pointer.cast::<State>().as_ptr();
         // State owns both allocations in Staged. Install every field before a reference or
         // destructor can observe this storage. Allocation and staging have already succeeded.

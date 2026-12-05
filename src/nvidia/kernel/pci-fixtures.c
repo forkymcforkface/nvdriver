@@ -126,6 +126,16 @@ int main(void){
  pci_disable_device(&p);clean(&p);
  CHECK(fixture_pci_module_refs==0);
 
+ /* A mapped P4 BAR2 also requires a drain without a retained Devinit lease. */
+ p=initial();p.device=0x1bb3;p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ CHECK(!nv_rs_pci_bar2_map(lease,4096));
+ CHECK(!nv_rs_pci_bus_master(lease,true));
+ nv_rs_pci_mark_removed(lease);
+ CHECK(!p.master&&lease->devinit_dma_drained);
+ p.driver=&other;pci_set_master(&p);
+ nv_rs_pci_put(lease);clean(&p);CHECK(p.master);
+
  /* A rebinding probe owns the device lock. It can drain the old binding
   * before BAR setup, even though the unbound worker cannot take that lock. */
  p=initial();p.pcie=true;p.pending_timeout=true;

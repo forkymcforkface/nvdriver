@@ -5457,8 +5457,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
         let node = &mut *(node as *mut Node);
         let _ = poll_semsurf_waiters_and_queue(node, Some(gpu));
         let events = &node.classes.events;
-        let p4 = node.gpus.facts(gpu).is_some_and(|facts|
-            facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]));
+        let p4 = node.gpus.facts(gpu).is_some_and(|facts| {
+            facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _])
+        });
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {

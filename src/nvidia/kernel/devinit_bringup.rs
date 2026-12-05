@@ -309,7 +309,7 @@ impl acr_unload::Services for DevinitIo<'_> {
     }
 }
 
-fn devinit_inputs(gp104: bool) -> acr_unload::Inputs {
+fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -326,7 +326,7 @@ fn devinit_inputs(gp104: bool) -> acr_unload::Inputs {
         gpu_252c: 0,
         // _nv028520rm skips ICD halt when byte_3b6 is set and Devinit is not
         // yet complete (0x2240c bit 1 == 0), which is always true here.
-        gpu_97c: !gp104,
+        gpu_97c: false,
         gpu_4de4: false,
         gpu_e00: 0,
         gpu_997: false,
@@ -334,19 +334,15 @@ fn devinit_inputs(gp104: bool) -> acr_unload::Inputs {
         pmu_9a2: false,
         pmu_state: 0,
         gpu_1e70_108: false,
-        lpwr_234: gp104,
+        lpwr_234: true,
         memory_8ccf: false,
         vbios_2d8: false,
         clock: clock_gating::Inputs {
-            gpu_22c8: Some(if gp104 {
-                clock_gating::Object22c8 {
-                    ptr_11c0: false,
-                    byte_269: false,
-                    byte_280: false,
-                    child_11d8: None,
-                }
-            } else {
-                providers::GV100_OBJECT_22C8
+            gpu_22c8: Some(clock_gating::Object22c8 {
+                ptr_11c0: false,
+                byte_269: false,
+                byte_280: false,
+                child_11d8: None,
             }),
             gpu_6d41: false,
         },
@@ -537,7 +533,40 @@ pub(crate) fn cold_post_if_needed(
         }
     }
 
-    let inputs = devinit_inputs(false);
+    let inputs = acr_unload::Inputs {
+        acr: acr_unload::AcrBytes::GV100,
+        gpu: GpuFlags {
+            byte_915: true,
+            byte_917: false,
+            byte_918: false,
+            byte_919: false,
+            byte_926: false,
+        },
+        gpu_91d: false,
+        gpu_69e4: 0,
+        gpu_22c0_1eb: false,
+        gpu_914: false,
+        gpu_252c: 0,
+        // _nv028520rm skips ICD halt when byte_3b6 is set and Devinit is not
+        // yet complete (0x2240c bit 1 == 0), which is always true here.
+        gpu_97c: true,
+        gpu_4de4: false,
+        gpu_e00: 0,
+        gpu_997: false,
+        mc_present: true,
+        pmu_9a2: false,
+        pmu_state: 0,
+        gpu_1e70_108: false,
+        lpwr_234: false,
+        memory_8ccf: false,
+        vbios_2d8: false,
+        clock: clock_gating::Inputs {
+            gpu_22c8: Some(providers::GV100_OBJECT_22C8),
+            gpu_6d41: false,
+        },
+        stale: [0; 5],
+        max_imem_words: MAX_IMEM_WORDS,
+    };
     let mut flcn_state = acr_unload::PmuFalcon {
         byte_3a7: false,
         byte_3aa: false,
@@ -638,7 +667,7 @@ fn run_gp104_devinit(
         word_f60: acr_unload::NO_IMAGE,
         ..acr_unload::PmuState::default()
     };
-    let inputs = devinit_inputs(true);
+    let inputs = gp104_devinit_inputs();
     let result = acr_unload::gp104_devinit_on_pmu(
         &mut io,
         pack,
@@ -782,7 +811,7 @@ fn gp104_cold_post(
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
     device: u16,
-    firmware: Result<&LoadedPack, i32>,
+    firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
@@ -809,7 +838,10 @@ pub(crate) fn gp104_runtime_vram(
     }
     let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
     if !posted || progress == DevinitProgress::LaunchIncomplete {
-        let firmware = firmware?;
+        let firmware = firmware.as_ref().map_err(|e| match e {
+            crate::firmware_pack::Error::Request(status) => *status,
+            crate::firmware_pack::Error::Format(_) => -22,
+        })?;
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, prom.as_slice())?;
     } else {

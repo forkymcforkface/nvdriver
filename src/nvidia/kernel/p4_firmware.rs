@@ -6,7 +6,9 @@ use crate::{
 use core::{mem, slice};
 use nv_rs_core::{
     gpu::{
-        acr_load, firmware_unpack::Workspace, nvdec_hs_run as falcon,
+        acr_load,
+        firmware_unpack::Workspace,
+        nvdec_hs_run as falcon,
         wpr_blob::{self, Gp104Regions, ImageBuffer},
     },
     mmu::placement,
@@ -100,7 +102,12 @@ impl Staged {
     }
 
     pub(crate) fn description(&self) -> &wpr_blob::Composed {
-        unsafe { self.description.pointer.cast::<wpr_blob::Composed>().as_ref() }
+        unsafe {
+            self.description
+                .pointer
+                .cast::<wpr_blob::Composed>()
+                .as_ref()
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

@@ -196,13 +196,9 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     if (!p) return;
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
-    needs_drain = p->devinit_dma_retained;
-#ifndef NV_RS_PCI_HOST_FIXTURE
-    needs_drain |= p->bar2 && p->pdev->device == 0x1bb3;
-#endif
+    needs_drain = p->devinit_dma_retained || (p->bar2 && p->pdev->device == 0x1bb3);
     /* Record quiescence while this binding still owns the function. */
-    if (needs_drain &&
-        !p->devinit_dma_drained &&
+    if (needs_drain && !p->devinit_dma_drained &&
         !pci_dev_is_disconnected(p->pdev)) {
         int error = nv_rs_pci_quiesce_dma_locked(p);
         WRITE_ONCE(p->devinit_dma_drained, !error);

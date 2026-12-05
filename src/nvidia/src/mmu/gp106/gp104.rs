@@ -53,51 +53,13 @@ pub fn instance_locations(mut registry: impl FnMut(&[u8]) -> Option<u32>) -> Ins
 
 /// Values that the cold memory region setup uses after POST, before creating
 /// firmware and FIFO buffers. Registry values come from this PCI function.
-pub fn cold(
-    io: &mut (impl RegisterIo + gr_level::FuseDiagnostics),
-    ram_type: u32,
-    memory_units: u32,
-    client_limit_mb: u32,
-    registry: impl FnMut(&[u8]) -> Option<u32>,
-) -> Result<Cold, NvStatus> {
-    let mut result = None;
-    cold_with(
-        io,
-        ram_type,
-        memory_units,
-        client_limit_mb,
-        registry,
-        |cold| result.insert(cold),
-    )?;
-    result.ok_or(status::INVALID_STATE)
-}
-
-/// Place the layout directly in its owner's storage during kernel bring-up.
 pub fn cold_into<'a>(
     io: &mut (impl RegisterIo + gr_level::FuseDiagnostics),
     ram_type: u32,
     memory_units: u32,
     client_limit_mb: u32,
-    registry: impl FnMut(&[u8]) -> Option<u32>,
-    output: &'a mut MaybeUninit<Cold>,
-) -> Result<&'a mut Cold, NvStatus> {
-    cold_with(
-        io,
-        ram_type,
-        memory_units,
-        client_limit_mb,
-        registry,
-        |cold| output.write(cold),
-    )
-}
-
-fn cold_with<'a>(
-    io: &mut (impl RegisterIo + gr_level::FuseDiagnostics),
-    ram_type: u32,
-    memory_units: u32,
-    client_limit_mb: u32,
     mut registry: impl FnMut(&[u8]) -> Option<u32>,
-    place: impl FnOnce(Cold) -> &'a mut Cold,
+    output: &'a mut MaybeUninit<Cold>,
 ) -> Result<&'a mut Cold, NvStatus> {
     let bus = gr_init::read_bus_geometry(|address| io.read32(address))?;
     let attribute = gp104_cold_attribute_buffer_bytes(&bus, &mut registry);
@@ -169,7 +131,7 @@ fn cold_with<'a>(
     };
     let mut table = p::RegionTable::<4>::new();
     let cold = super::prepare_table_with(inputs, &mut table, true, policy, |layout| {
-        place(Cold {
+        output.write(Cold {
             layout,
             client: None,
             dummy_page_bytes: 0,
@@ -217,14 +179,6 @@ impl Cold {
     /// _nv044447rm allocates the comptag store before the two _nv029562rm
     /// dummy pages. GP104's KernelBus+1c0 _nv039578rm needs no flush page.
     /// The BAR2 test page is released before the first WPR request.
-    pub fn heap_with_bar2_test<const N: usize>(
-        &self,
-    ) -> Result<(p::InternalHeap<N>, p::Allocation), p::Error> {
-        let mut heap = p::InternalHeap::empty();
-        let test = self.initialize_heap_with_bar2_test(&mut heap)?;
-        Ok((heap, test))
-    }
-
     pub fn initialize_heap_with_bar2_test<const N: usize>(
         &self,
         heap: &mut p::InternalHeap<N>,

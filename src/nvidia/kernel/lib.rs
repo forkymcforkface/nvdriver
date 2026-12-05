@@ -1,14 +1,6 @@
 //! Copied-buffer FFI for the isolated nvidia-rsctl control device.
 #![cfg_attr(not(feature = "host"), no_std)]
 mod acr_bringup;
-#[cfg(not(nv_rs_edu_guest))]
-mod p4_firmware;
-#[cfg(not(nv_rs_edu_guest))]
-mod p4_framebuffer;
-#[cfg(not(nv_rs_edu_guest))]
-mod p4_fifo;
-#[cfg(not(nv_rs_edu_guest))]
-mod p4_bar1_io;
 mod adapter_start;
 mod bar1_bringup;
 #[allow(dead_code)]
@@ -91,6 +83,14 @@ mod native_channel;
 #[allow(dead_code)]
 mod native_program;
 mod nvdec_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_bar1_io;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_fifo;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_firmware;
+#[cfg(not(nv_rs_edu_guest))]
+mod p4_framebuffer;
 #[allow(dead_code)]
 mod page_tables;
 #[allow(dead_code)]
