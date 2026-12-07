@@ -212,6 +212,22 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    legacy_outputs = {
+        family: arguments.out.parent / f"{family}.fw"
+        for family in LEGACY_FAMILY_BUNDLES
+        if arguments.family in (family, "all")
+    }
+    outputs = dict(legacy_outputs)
+    if arguments.family in ("gv100", "all"):
+        outputs.update(gv100=arguments.out, manifest=arguments.manifest)
+    destinations = {}
+    for name, path in outputs.items():
+        destination = path.resolve()
+        for previous, other in destinations.items():
+            if destination == other or destination in other.parents or other in destination.parents:
+                raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
+        destinations[name] = destination
+
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
@@ -334,7 +350,7 @@ def main(argv=None) -> int:
     }
     manifest_text = json.dumps(manifest, indent=1) + "\n"
 
-    def build_legacy_pack(family_name):
+    def build_legacy_pack(family_name, out_path):
         fam_records = []
         fam_seen = {}
         for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
@@ -349,7 +365,6 @@ def main(argv=None) -> int:
         if family_name == "gp104-runtime":
             fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
         blob = pack_container(fam_records)
-        out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
@@ -369,11 +384,8 @@ def main(argv=None) -> int:
             _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
-    if arguments.family == "all":
-        for fam in LEGACY_FAMILY_BUNDLES:
-            build_legacy_pack(fam)
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        build_legacy_pack(arguments.family)
+    for family, path in legacy_outputs.items():
+        build_legacy_pack(family, path)
     return 0
 
 

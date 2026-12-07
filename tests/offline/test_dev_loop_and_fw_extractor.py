@@ -111,6 +111,26 @@ class TestBindDevNodesArguments(unittest.TestCase):
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
+    def test_all_rejects_conflicting_pack_and_manifest_paths_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for out, manifest in (("gp104-runtime.fw", "gv100.json"),
+                                  ("custom.fw", "gp100.fw"), ("custom.fw", "custom.fw")):
+                with self.subTest(out=out, manifest=manifest):
+                    pack = root / out
+                    pack.write_bytes(b"existing pack")
+                    proc = subprocess.run(
+                        [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                         "--family", "all", "--out", str(pack), "--manifest", str(root / manifest),
+                         "--rm-object", str(root / "missing-object")],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("output path conflict", proc.stderr)
+                    self.assertEqual(pack.read_bytes(), b"existing pack")
+                    self.assertEqual(list(root.iterdir()), [pack])
+                    pack.unlink()
+
     def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):
         spec = importlib.util.spec_from_file_location(
             "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
