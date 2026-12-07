@@ -181,8 +181,12 @@ In a matched H.264 API trace, the archive created the CUDA context, opened an
 encoder session and retrieved its preset. Encoder initialization then returned
 `NV_ENC_ERR_GENERIC` (20) before frame submission. Stock returned zero and
 encoded four frames. The archived guest reached its deadline during cleanup.
-The IPC backport at `d6547032` has separate stock and Rust export probes
-after its full repository gate, 5.15 module audit and device-free preflights.
+The IPC backport at `d6547032` (local branch `p4-archive-ipc-export`) passed
+all 36 repository gates, its forced-IBT headless Linux 5.15 module audit,
+and both device-free preflights. In new matched physical runs, stock and Rust
+each created a context, exported a memory handle and an event handle, and
+unloaded cleanly. Both exports returned zero. Child import and use require
+an independent process and were outside this probe.
 
 At 23:21 UTC, the freshness check caught a new series of upstream merges.
 Revision `d827dfe4` includes 20 commits after the physically tested

@@ -783,6 +783,66 @@
           "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
         }
       }
+    },
+    "share_policy_backport": {
+      "source": "d654703231c9676d52de74085134dd589c66f9ad",
+      "local_branch": "p4-archive-ipc-export",
+      "base": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+      "upstream_backports": [
+        "5e6e6f52",
+        "061dd525"
+      ],
+      "regression_fixture": "d6547032",
+      "repository_gate": {
+        "passed": 36,
+        "workspace_tests": 1473,
+        "focused_share_policy_tests": 3
+      },
+      "tested_guest_module_sha256": "e4c6c13d582c416448044ac6ca5761736a2255a33a24dbc426ec092ff0d0eda6",
+      "guest_kernel": "5.15.0-204-generic",
+      "build_scope": "Headless kernel module (CONFIG_DRM=).",
+      "scope": "In-process export of CUDA device memory and an interprocess event. This probe does not open the handles in a child.",
+      "upstream_checked_before_physical_arms": "d827dfe4a1eebffacdd91ac5072e6fe05adb65ac",
+      "forced_ibt": {
+        "passed": true,
+        "ibt_gate_enforced": true,
+        "largest_stack": 1016,
+        "data_relocations_to_code": 331,
+        "unresolved_code_targets": 0,
+        "data_relocation_targets_without_endbr": 0
+      },
+      "stock": {
+        "calls": {
+          "cuCtxCreate_v2": 0,
+          "cuMemAlloc_v2": 0,
+          "cuEventCreate": 0,
+          "cuIpcGetMemHandle": 0,
+          "cuIpcGetEventHandle": 0,
+          "cuEventDestroy_v2": 0,
+          "cuMemFree_v2": 0,
+          "cuCtxDestroy_v2": 0
+        },
+        "serial_sha256": "caa5624df45ce4b08786e73b5d94f19e06e1b89c683248c1f937c23d193526a4",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "calls": {
+          "cuCtxCreate_v2": 0,
+          "cuMemAlloc_v2": 0,
+          "cuEventCreate": 0,
+          "cuIpcGetMemHandle": 0,
+          "cuIpcGetEventHandle": 0,
+          "cuEventDestroy_v2": 0,
+          "cuMemFree_v2": 0,
+          "cuCtxDestroy_v2": 0
+        },
+        "serial_sha256": "9dea35767812f75c3a836835855f74ab371a2ff23b2bfc28a725bb1f388fe462",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      }
     }
   },
   "branch_comparison": {
