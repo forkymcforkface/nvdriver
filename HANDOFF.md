@@ -177,8 +177,10 @@ reached the 30-second workload deadline for each codec. Its kernel reported
 runlist waits with the pending bit still set. Both guest cleanups reported
 busy device mounts. QEMU released the card and both host health checks passed.
 
-The next archive checks use separate, serialized 3 GiB guests. An H.264
-probe records entry and return for CUDA context creation and NVENC calls.
+In a matched H.264 API trace, the archive created the CUDA context, opened an
+encoder session and retrieved its preset. Encoder initialization then returned
+`NV_ENC_ERR_GENERIC` (20) before frame submission. Stock returned zero and
+encoded four frames. The archived guest reached its deadline during cleanup.
 The IPC backport at `d6547032` has separate stock and Rust export probes
 after its full repository gate, 5.15 module audit and device-free preflights.
 

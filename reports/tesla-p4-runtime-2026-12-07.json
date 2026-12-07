@@ -720,7 +720,69 @@
           }
         }
       },
-      "interpretation": "The archive recorded pending runlist bits while the video process was live. The trace does not locate the first stalled codec API call. The initial H.264 stock invocation rejected --pci-bdf in an older probe; only captures from the BDF-aware probe are compared."
+      "interpretation": "Both original video workload runs reached their deadline on the archived Rust driver. In the instrumented H.264 pair, encoder session open and preset selection returned success on both. Initialization returned NV_ENC_ERR_GENERIC (20) on Rust after three runlist waits, before a frame was submitted. Stock initialized and encoded four frames. The failed HEVC pair did not trace individual API calls. The earlier incompatible probe was excluded from these comparisons.",
+      "h264_api_capture": {
+        "probe_sha256": "098a14f39f6dfd02fa2ee50248c178c6080ecfc32a4c5a128ea117e229e57654",
+        "stock_580_api_table": {
+          "entry": "NvEncodeAPICreateInstance",
+          "initializer_slot_byte_offset": "0x60",
+          "initializer_wrapper_offset": "0x36370",
+          "library_sha256": "2a860b7fda50bb9eef572c5ea1495c5040d0741c1113e833f7881103d3c32bb3",
+          "rea_evidence": "ev_9f05ef678d4d14ece354337bdea160947751336c8a1887021c09df15d5339733"
+        },
+        "stock": {
+          "serial_sha256": "e075906ff36c2922ea1bbaa2d6be608ee351986106ff534ff98415b35899e179",
+          "calls": [
+            "P4_VIDEO_BEGIN cuCtxCreate_v2",
+            "P4_VIDEO_END cuCtxCreate_v2 rc=0",
+            "P4_VIDEO_BEGIN nvEncOpenEncodeSessionEx",
+            "P4_VIDEO_END nvEncOpenEncodeSessionEx rc=0",
+            "P4_VIDEO_BEGIN nvEncGetEncodePresetConfigEx",
+            "P4_VIDEO_END nvEncGetEncodePresetConfigEx rc=0",
+            "P4_VIDEO_BEGIN nvEncInitializeEncoder",
+            "P4_VIDEO_END nvEncInitializeEncoder rc=0",
+            "P4_VIDEO_BEGIN nvEncEncodePicture",
+            "P4_VIDEO_END nvEncEncodePicture rc=0",
+            "P4_VIDEO_BEGIN nvEncLockBitstream",
+            "P4_VIDEO_END nvEncLockBitstream rc=0",
+            "P4_VIDEO_BEGIN nvEncEncodePicture",
+            "P4_VIDEO_END nvEncEncodePicture rc=0",
+            "P4_VIDEO_BEGIN nvEncLockBitstream",
+            "P4_VIDEO_END nvEncLockBitstream rc=0",
+            "P4_VIDEO_BEGIN nvEncEncodePicture",
+            "P4_VIDEO_END nvEncEncodePicture rc=0",
+            "P4_VIDEO_BEGIN nvEncLockBitstream",
+            "P4_VIDEO_END nvEncLockBitstream rc=0",
+            "P4_VIDEO_BEGIN nvEncEncodePicture",
+            "P4_VIDEO_END nvEncEncodePicture rc=0",
+            "P4_VIDEO_BEGIN nvEncLockBitstream",
+            "P4_VIDEO_END nvEncLockBitstream rc=0",
+            "P4_VIDEO_BEGIN nvEncDestroyEncoder",
+            "P4_VIDEO_END nvEncDestroyEncoder"
+          ],
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "rust": {
+          "serial_sha256": "39813b2a208737efd493e8e948c334760ad5de5977a327f0f8325ad217dc8f0a",
+          "calls": [
+            "P4_VIDEO_BEGIN cuCtxCreate_v2",
+            "P4_VIDEO_END cuCtxCreate_v2 rc=0",
+            "P4_VIDEO_BEGIN nvEncOpenEncodeSessionEx",
+            "P4_VIDEO_END nvEncOpenEncodeSessionEx rc=0",
+            "P4_VIDEO_BEGIN nvEncGetEncodePresetConfigEx",
+            "P4_VIDEO_END nvEncGetEncodePresetConfigEx rc=0",
+            "P4_VIDEO_BEGIN nvEncInitializeEncoder",
+            "P4_VIDEO_END nvEncInitializeEncoder rc=20",
+            "P4_VIDEO_BEGIN nvEncDestroyEncoder",
+            "P4_VIDEO_END nvEncDestroyEncoder"
+          ],
+          "guest_exit": 137,
+          "teardown_exit": 1,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        }
+      }
     }
   },
   "branch_comparison": {
