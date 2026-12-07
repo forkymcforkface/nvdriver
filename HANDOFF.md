@@ -44,6 +44,25 @@ unchanged image passed a new no-device KVM preflight. This build is the
 reference for comparing the failing Rust first open and for testing coverage
 beyond the two seeded kernels.
 
+Physical replay is staged on the same endpoint. The matched image
+`ed904fc30fd3` passed stock and diagnostic Rust preflights in KVM. It
+checks the kernel module and both firmware hashes inside the Rust guest.
+Diagnostic module `cf07cd83ca48` adds entry and errno notes to the current
+first-open path. Its forced-IBT 5.15 audit and unload preflight passed.
+The test sequence checks the stock workload first and records the first Rust
+error with its teardown in `target/p4-acceptance/physical-*/serial.log`.
+The archived control uses the unmodified December 4 image for the seeded
+smoke, and image `65a83c11a09f` with the original module and firmware for
+the larger matched workload. The P4 stays on VFIO between guests.
+
+The new stock control passed every workload and teardown. On the diagnostic
+Rust run, both NVML first-open attempts completed Devinit, VRAM sizing,
+placement, heap initialization and BAR2 test-page reservation. The first
+failing boundary was `p4_bar2::Bar2::open`, note `50340115 ffffffa1`
+(`-95/EOPNOTSUPP`). NVML exited 6. Unbind and unload succeeded, the VFIO
+group was free, and taint stayed 12289. The trace digest is recorded in
+`reports/tesla-p4-runtime-2026-12-07.json`.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**

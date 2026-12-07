@@ -46,5 +46,31 @@
     "P4_STEP_END drm-rmmod rc=0"
   ],
   "teardown_exit": 0,
-  "guest_exit": 6
+  "guest_exit": 6,
+  "bar2_diagnostic": {
+    "driver_source": "ae20b773dc2b6ddbac968c1f22cce7b8164b7a8a",
+    "patch_sha256": "878ea6d4299e1f7273f177f09b6517e7c01ba6caa0257e7f32bfe8cdf61c6cfe",
+    "module_sha256": "cf07cd83ca4841d8a26bbd6e1568b088bd5da07b78e0dc9d79f0b0c9c83541ce",
+    "initramfs_sha256": "ed904fc30fd3469b3d8c79a49e8f632164a269de7f99f8060a67cbe6aafe4608",
+    "serial_sha256": "940e30cb996fef6b6b6b9c9504b21ab3924d85310691b1a539d273f60b1bfbf9",
+    "validation": {
+      "gate_steps_passed": 40,
+      "workspace_tests_passed": 1969,
+      "focused_gp104_tests_passed": 13,
+      "forced_ibt_targets": 527
+    },
+    "physical_stock_acceptance_passed": true,
+    "physical_stock_teardown_exit": 0,
+    "last_success": "BAR2 test-page reservation after constructing GP104 framebuffer placement and the heap",
+    "first_failure": {
+      "function": "p4_bar2::Bar2::open",
+      "note": "50340115 ffffffa1",
+      "errno": -95,
+      "name": "EOPNOTSUPP"
+    },
+    "first_open_attempts": 2,
+    "nvml_exit": 6,
+    "teardown_exit": 0,
+    "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+  }
 }
