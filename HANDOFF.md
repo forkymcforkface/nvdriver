@@ -184,6 +184,13 @@ encoded four frames. The archived guest reached its deadline during cleanup.
 The IPC backport at `d6547032` has separate stock and Rust export probes
 after its full repository gate, 5.15 module audit and device-free preflights.
 
+At 23:21 UTC, the freshness check caught a new series of upstream merges.
+Revision `d827dfe4` includes 20 commits after the physically tested
+`b0b396a2`. They include a framebuffer-size fix and an installer fix for
+missing pre-GSP packs. Upstream still lacks the signed Pascal runtime from
+the December 4 VM. The local installer keeps its two P4-specific packs in the
+missing-family check. All five installer tests passed in an isolated namespace.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

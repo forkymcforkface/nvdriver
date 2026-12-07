@@ -965,6 +965,18 @@
           ]
         }
       }
+    },
+    "subsequent_upstream_review": {
+      "tip": "d827dfe4a1eebffacdd91ac5072e6fe05adb65ac",
+      "commits_since_b0b396a2": 20,
+      "p4_relevant_changes": {
+        "87e13d96": "Report framebuffer RAM size in KiB for FB_GET_INFO_V2 index 0x07.",
+        "88658ecb": "The installer checks each pre-GSP firmware family. Previously an existing gv100.fw could suppress extraction of a missing gp10x.fw.",
+        "1fd51d44": "Use the allocation bitmap for paired channel/group IDs.",
+        "d827dfe4": "Index the global fallback RM control table."
+      },
+      "archived_signed_runtime_present": false,
+      "pure_upstream_5_15_module_sha256": "550de85b9bba2dd6309bddc034998c43abe06cd79b8300e487286925c46e77b2"
     }
   }
 }
