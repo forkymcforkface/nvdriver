@@ -9,7 +9,8 @@ step() {
     label=$1; limit=$2; shift 2
     printf 'P4_STEP_BEGIN %s\n' "$label"
     rc=0
-    timeout -k 2 "$limit" "$@" || rc=$?
+    # Kill the whole process group, including CUDA IPC and worker children.
+    /bin/p4-timeout --signal=KILL "$limit" "$@" || rc=$?
     printf 'P4_STEP_END %s rc=%s\n' "$label" "$rc"
     return "$rc"
 }
@@ -19,10 +20,24 @@ load_stock() {
     step stock-uvm-insmod 10 insmod /lab/modules/nvidia-uvm.ko
 }
 
+verify_rust_input() {
+    digest=$(tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p")
+    if [ "${#digest}" -ne 64 ] || [ -n "$(printf '%s' "$digest" | tr -d '0-9a-f')" ]; then
+        printf 'Missing or invalid digest for %s\n' "$2" >&2
+        return 1
+    fi
+    printf '%s  %s\n' "$digest" "$2" | sha256sum -c -
+}
+
 load_rust() {
-    mkdir -p /lib/firmware/nvidia-rs/580.178.04
-    cp /lab/firmware/gp104-*.fw /lib/firmware/nvidia-rs/580.178.04/
-    step rust-insmod 25 insmod /accept/guest/modules/nvidia_rs.ko "$@" \
+    module=/accept/guest/modules/nvidia_rs.ko
+    firmware_dir=/lib/firmware/nvidia-rs/580.178.04
+    mkdir -p "$firmware_dir"
+    cp /lab/firmware/gp104-devinit.fw /lab/firmware/gp104-runtime.fw "$firmware_dir/"
+    verify_rust_input p4_devinit_sha256 "$firmware_dir/gp104-devinit.fw"
+    verify_rust_input p4_runtime_sha256 "$firmware_dir/gp104-runtime.fw"
+    verify_rust_input p4_rust_sha256 "$module"
+    step rust-insmod 25 insmod "$module" "$@" \
         runtime_engines=1 bringup=0 open_trace=1 driver_version=580.178.04
     params=/sys/module/nvidia_rs/parameters
     runtime=$(cat "$params/runtime_engines")

@@ -9,6 +9,20 @@ if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256"; then
     echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
     exit 1
 fi
+
+manifest_digest() {
+    local manifest=$1 path=$2 digest
+    digest=$(awk -v path="$path" 'NF == 2 && $2 == path {print $1}' "$manifest")
+    if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+        printf 'Expected one SHA-256 for %s in %s\n' "$path" "$manifest" >&2
+        return 1
+    fi
+    printf '%s' "$digest"
+}
+
+rust_digest=$(manifest_digest "$accept/guest/rust-module.sha256" target/p4-acceptance/guest/modules/nvidia_rs.ko)
+devinit_digest=$(manifest_digest "$guest/inputs.sha256" target/p4-validation/guest-share/firmware/gp104-devinit.fw)
+runtime_digest=$(manifest_digest "$guest/inputs.sha256" target/p4-validation/guest-share/firmware/gp104-runtime.fw)
 case "$mode" in
     preflight-stock|preflight-rust)
         test "$#" -eq 1
@@ -54,9 +68,11 @@ PYTHON
         ;;
     *) exit 2 ;;
 esac
-console=
+rust_args=
 case "$mode" in
-    preflight-rust|rust) console=" loglevel=8" ;;
+    preflight-rust|rust)
+        rust_args=" loglevel=8 p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest p4_runtime_sha256=$runtime_digest"
+        ;;
 esac
 mkdir -p "$guest/log"
 log=$(mktemp "$guest/log/$mode.XXXXXX.log")
@@ -69,7 +85,7 @@ timeout -k 5 330 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" \
     -bios "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
     -kernel "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     -initrd "$guest/initramfs.cpio.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$mode$console" \
+    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$mode$rust_args" \
     -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" \
     -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" \
     "${vfio[@]}" 2>&1 | tee -a "$log"
@@ -79,7 +95,7 @@ if [ "${results[0]}" -ne 0 ] || [ "${results[1]}" -ne 0 ]; then
     printf 'QEMU exit %s, serial recorder exit %s. See %s\n' "${results[@]}" "$log" >&2
     exit 1
 fi
-if ! grep -q '^P4_TEARDOWN_EXIT=0' "$log" || ! grep -q '^P4_GUEST_EXIT=0' "$log"; then
+if ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$log" || ! grep -Eq $'^P4_GUEST_EXIT=0\r?$' "$log"; then
     printf 'Guest or teardown failed. Last recorded steps from %s\n' "$log" >&2
     grep -E '^P4_(MODE|STEP|TEARDOWN_EXIT|GUEST_EXIT)' "$log" | tail -12 >&2
     exit 1

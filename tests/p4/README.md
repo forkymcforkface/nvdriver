@@ -55,7 +55,7 @@ records the matched guest run, invocation results, and input and output hashes.
 
 With the existing 5.15.0-204 guest assets in `target/p4-validation`, stage the
 IBT-audited Rust module and its manifest in `target/p4-acceptance/guest`, and
-build the matched initramfs. To build and test a candidate without replacing
+build the matched initramfs with GNU coreutils `timeout` available on the host. To build and test a candidate without replacing
 the active image, supply the same separate output directory to both scripts.
 
 ```sh
@@ -68,7 +68,10 @@ tests/p4/run_matched_guest.sh preflight-rust
 The preflight runs attach no GPU. Both verify writable POSIX shared memory,
 child re-execution through `/proc/self/exe`, and CUDA userspace loader
 dependencies. The Rust arm also verifies the driver version and the module
-parameters `runtime_engines=1 bringup=0 open_trace=1`. The Rust guest sends kernel
+parameters `runtime_engines=1 bringup=0 open_trace=1`. The Rust guest checks the
+loaded module and firmware paths against the host manifests before loading the
+module. Guest workload deadlines terminate the command's process group so the
+CUDA IPC subprocesses stop before teardown. The Rust guest sends kernel
 info messages to the VM serial console as they are emitted. Positive bring-up levels select
 diagnostic staging and disable persistent Pascal runtime.
 

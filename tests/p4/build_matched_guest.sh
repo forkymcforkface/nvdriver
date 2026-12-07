@@ -6,6 +6,11 @@ accept=target/p4-acceptance
 legacy=target/p4-validation
 guest=${P4_GUEST_DIR:-"$accept/guest"}
 base="$legacy/matched-vmfs"
+timeout_program=$(command -v timeout)
+if [[ $("$timeout_program" --version) != "timeout (GNU coreutils)"* ]]; then
+    echo "GNU coreutils timeout is required to bound guest process groups" >&2
+    exit 1
+fi
 
 # Stage in a fresh directory so BusyBox links or probes from a previous build
 # cannot survive into the image. Publish only after the complete cpio is ready.
@@ -15,6 +20,7 @@ trap 'rm -rf -- "$stage"' EXIT
 cp -a "$base/." "$stage/"
 mkdir -p "$stage/accept"
 install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
+install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
 find "$stage" -exec touch -h -d '@0' {} +
 (
