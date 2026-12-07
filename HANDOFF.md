@@ -6,6 +6,15 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
+At upstream `b0b396a2`, the physical P4 reports 7,680 MiB with the matching
+12-record GP10x firmware. CUDA initializes and selects the card, then waits
+in `cuCtxCreate_v2`. The December 4 VM used the separate Pascal runtime at
+`2843f0c0`. On the same P4 that branch ran both seeded kernels and matched
+stock on the LLM workload. Its IPC memory export and video checks failed.
+The tested revisions do not establish a recent upstream CUDA regression.
+The paired results and firmware hashes are in
+[`tesla-p4-runtime-2026-12-07.json`](reports/tesla-p4-runtime-2026-12-07.json).
+
 The P4 validation target on `server` is `0000:01:00.0` (10de:1bb3).
 At preflight it was bound to host stock 580.196.07, with taint 12289 and
 no blocked NVIDIA tasks. Its direct upstream bridge `0000:00:01.0` stays
@@ -167,6 +176,11 @@ Stock encoded and decoded all four in H.264 and HEVC. The archived Rust build
 reached the 30-second workload deadline for each codec. Its kernel reported
 runlist waits with the pending bit still set. Both guest cleanups reported
 busy device mounts. QEMU released the card and both host health checks passed.
+
+The next archive checks use separate, serialized 3 GiB guests. An H.264
+probe records entry and return for CUDA context creation and NVENC calls.
+The IPC backport at `d6547032` has separate stock and Rust export probes
+after its full repository gate, 5.15 module audit and device-free preflights.
 
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
