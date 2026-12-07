@@ -233,6 +233,12 @@ def main(argv=None) -> int:
             f"kernel object not found: {arguments.rm_object}\n"
             "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
         )
+    if not arguments.check:
+        source_path = arguments.rm_object.resolve()
+        for name, destination in destinations.items():
+            if (source_path in destination.parents or destination in source_path.parents
+                    or (destination.exists() and destination.samefile(source_path))):
+                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
     source = arguments.rm_object.read_bytes()
     if hashlib.sha256(source).hexdigest() != DIGEST:
         raise SystemExit("the kernel object is not the 580.178.04 build this list was recovered from")

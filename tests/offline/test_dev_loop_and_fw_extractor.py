@@ -131,6 +131,29 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     self.assertEqual(list(root.iterdir()), [pack])
                     pack.unlink()
 
+    def test_all_rejects_implied_output_alias_of_rm_source(self):
+        for alias in ("direct", "symlink", "hardlink"):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                implied = root / "gp104-runtime.fw"
+                source = implied if alias == "direct" else root / "rm-object"
+                source.write_bytes(b"source")
+                if alias == "symlink":
+                    implied.symlink_to(source)
+                if alias == "hardlink":
+                    implied.hardlink_to(source)
+                before = set(root.iterdir())
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                     "--family", "all", "--out", str(root / "gv100.fw"),
+                     "--manifest", str(root / "manifest.json"), "--rm-object", str(source)],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("RM source", proc.stderr)
+                self.assertEqual(set(root.iterdir()), before)
+                self.assertEqual(source.read_bytes(), b"source")
+
     def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):
         spec = importlib.util.spec_from_file_location(
             "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
