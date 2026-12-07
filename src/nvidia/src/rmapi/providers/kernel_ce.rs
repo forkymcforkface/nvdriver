@@ -52,7 +52,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 ];
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
-fn register_unreadable(word: u32) -> bool {
+pub(crate) fn register_unreadable(word: u32) -> bool {
     word == u32::MAX || word >> 20 == 0xbad
 }
 
@@ -73,7 +73,9 @@ impl Gp104Topology {
     pub(crate) fn caps(self, instance: u32, config: u32) -> u16 {
         // Callers enumerate GP104's six class-bearing CE descriptors.
         let graphics = self.graphics & (1 << instance) != 0;
-        let shared = graphics && config & 8u32.rotate_left(instance * 8) != 0;
+        // Each of the two GRCE selectors has a shared flag in bit 3 of its byte.
+        let shared =
+            graphics && instance < GRCE_COUNT as u32 && config & (8 << (instance * 8)) != 0;
         let selected = config & 7 == instance || (config >> 8) & 7 == instance;
         0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
     }
@@ -88,6 +90,10 @@ impl Gp104Topology {
     ) -> Result<Self, crate::mmu::engine_discovery::Error> {
         use crate::mmu::engine_discovery::{Error, Profile};
         table.read_into_for(io, crate::gpu::RuntimeVariant::PfMonolithic, Profile::Gp104)?;
+        let masks = &table.runlist_masks[..usize::from(table.pbdma_count)];
+        if masks.is_empty() || masks.iter().copied().any(register_unreadable) {
+            return Err(Error::NoPbdma);
+        }
         let mut graphics_runlist = None;
         let mut copy_runlists = [None; 6];
         for row in table.engines_for(Profile::Gp104) {
@@ -99,9 +105,6 @@ impl Gp104Topology {
             {
                 slot.get_or_insert(row.runlist);
             }
-        }
-        if table.pbdma_count == 0 {
-            return Err(Error::NoPbdma);
         }
         let mut topology = Self {
             present: 0,
@@ -382,8 +385,7 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     // By reference: iterating the table by value copies it with a memcpy call, which the
     // kernel build of this crate does not link.
     for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid
-            || !class_db::records_for_arch(arch, stage).any(|(_, engine)| engine == *descriptor)
+        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
         {
             continue;
         }
@@ -401,6 +403,35 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tegra194_keeps_the_legacy_video_engine_list() {
+        let mut block = [0xa5; ENGINES_BYTES];
+        assert_eq!(
+            engines_for_arch([0x150, 0, 0], Stage::Constructed, &mut block),
+            status::OK
+        );
+        let count = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+        let ids = &block[4..4 + 4 * count];
+        for id in [0x13u32, 0x1b, 0x1c, 0x1d] {
+            assert!(ids.as_chunks::<4>().0.contains(&id.to_le_bytes()));
+        }
+    }
+
+    #[test]
+    fn gp104_shared_flags_only_apply_to_the_two_grce_selectors() {
+        let topology = Gp104Topology {
+            present: 0x3f,
+            graphics: 0x3f,
+        };
+        // Both selectors point at CE5. Set bit 3 in all four bytes.
+        let config = 0x0808_0d0d;
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| topology.caps(i, config)),
+            [0x3e3, 0x3e3, 0x3e1, 0x3e1, 0x3e1, 0x3e3]
+        );
+        assert_eq!(topology.caps(5, 0x0808_0c0c), 0x3e1);
+    }
+
     #[test]
     fn traced_board_stubs_only_the_last_engine() {
         // First reads of the physical transcript of 0000:b3:00.0.

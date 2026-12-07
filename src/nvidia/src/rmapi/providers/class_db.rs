@@ -126,10 +126,13 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     }
 }
 
-fn stage_records(
-    descriptors: &'static [(u32, u32)],
-    stage: Stage,
-) -> impl Iterator<Item = (u32, u32)> {
+/// Raw engine ownership in attach order, after the stage's engine deletions.
+pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    let descriptors = if matches!(arch, [0x130, 4, _]) {
+        super::class_db_gp104::DESCRIPTORS
+    } else {
+        &DESCRIPTORS
+    };
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
     })
@@ -137,18 +140,13 @@ fn stage_records(
 
 /// The database records in order: `_nv030181rm`, then the deletions of the stage.
 pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    stage_records(&DESCRIPTORS, stage)
+    stage_records([0x140, 0, 0], stage)
 }
 
 /// The original GP104 table already includes both copy classes with their own engine sets.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     let gp104 = matches!(arch, [0x130, 4, _]);
-    let descriptors = if gp104 {
-        super::class_db_gp104::DESCRIPTORS
-    } else {
-        &DESCRIPTORS
-    };
-    let base = stage_records(descriptors, stage).filter_map(move |(class, engine)| {
+    let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
         let mapped = if gp104 {
             class
         } else {
