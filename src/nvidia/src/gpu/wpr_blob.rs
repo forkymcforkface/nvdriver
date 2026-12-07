@@ -706,15 +706,21 @@ impl<T: AsMut<[u8]> + ?Sized> ImageBuffer for T {
 /// Contiguous framebuffer allocations held until the P4 has retired both images.
 #[must_use = "keep the reservations with their heap until retirement completes"]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Gp104Regions {
+pub struct Gp104Regions<'heap, const N: usize> {
+    heap: &'heap mut placement::InternalHeap<N>,
     primary: placement::Allocation,
     shadow: placement::Allocation,
     pending: u8,
 }
 
-impl Gp104Regions {
-    fn new(primary: placement::Allocation, shadow: placement::Allocation) -> Self {
+impl<'heap, const N: usize> Gp104Regions<'heap, N> {
+    fn new(
+        heap: &'heap mut placement::InternalHeap<N>,
+        primary: placement::Allocation,
+        shadow: placement::Allocation,
+    ) -> Self {
         Self {
+            heap,
             primary,
             shadow,
             pending: 2,
@@ -735,16 +741,13 @@ impl Gp104Regions {
     /// originating heap. On Capacity the owner must retain this object and
     /// retry when free-list space becomes available. A successful release is
     /// recorded before attempting the next grant, even across retries.
-    pub fn release<const N: usize>(
-        &mut self,
-        heap: &mut placement::InternalHeap<N>,
-    ) -> Result<(), placement::Error> {
+    pub fn release(&mut self) -> Result<(), placement::Error> {
         if self.pending == 2 {
-            heap.release(self.shadow)?;
+            self.heap.release(self.shadow)?;
             self.pending = 1;
         }
         if self.pending == 1 {
-            heap.release(self.primary)?;
+            self.heap.release(self.primary)?;
             self.pending = 0;
         }
         Ok(())
@@ -754,15 +757,15 @@ impl Gp104Regions {
 /// Reserve both regions from the internal framebuffer heap for the selected
 /// signed clients. Boot descriptors use the granted primary address. Publish
 /// the allocations only after the image is complete.
-pub fn stage_gp104<const N: usize>(
-    heap: &mut placement::InternalHeap<N>,
+pub fn stage_gp104<'heap, const N: usize>(
+    heap: &'heap mut placement::InternalHeap<N>,
     pack: &Pack<'_>,
     inputs: &Inputs,
     workspace: &mut Workspace,
     scratch: &mut [u8],
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
-) -> Result<Gp104Regions, Error> {
+) -> Result<Gp104Regions<'heap, N>, Error> {
     let mut regions = None;
     let mut build = Build {
         inputs,
@@ -781,19 +784,22 @@ pub fn stage_gp104<const N: usize>(
                     return Err(Error::Placement(error));
                 }
             };
-            regions = Some(Gp104Regions::new(primary, shadow));
+            regions = Some((primary, shadow));
             Ok(primary.address)
         },
     };
     if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
-        if let Some(mut regions) = regions {
+        if let Some((primary, shadow)) = regions {
             // No other allocator can use the borrowed heap during composition.
             // Reverse the grants to restore its original free ranges.
-            regions.release(heap).map_err(Error::Placement)?;
+            Gp104Regions::new(heap, primary, shadow)
+                .release()
+                .map_err(Error::Placement)?;
         }
         return Err(error);
     }
-    regions.ok_or(Error::Clients)
+    let (primary, shadow) = regions.ok_or(Error::Clients)?;
+    Ok(Gp104Regions::new(heap, primary, shadow))
 }
 
 #[inline(never)]

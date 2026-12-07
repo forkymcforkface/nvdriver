@@ -556,24 +556,25 @@ fn gp104_release_retries_only_pending_grants() {
     let separator = heap.allocate(page).unwrap();
     let shadow = heap.allocate(page).unwrap();
     let lower = heap.allocate(page).unwrap();
-    let mut regions = Gp104Regions::new(primary, shadow);
+    let mut regions = Gp104Regions::new(&mut heap, primary, shadow);
 
     // The only free range is below both images, separated by a live page.
-    assert_eq!(regions.release(&mut heap), Err(placement::Error::Capacity));
-    heap.release(lower).unwrap();
+    assert_eq!(regions.release(), Err(placement::Error::Capacity));
+    regions.heap.release(lower).unwrap();
     // Shadow now joins the free range; primary still needs a second slot.
-    assert_eq!(regions.release(&mut heap), Err(placement::Error::Capacity));
-    let reused_shadow = heap.allocate(page).unwrap();
+    assert_eq!(regions.release(), Err(placement::Error::Capacity));
+    let reused_shadow = regions.heap.allocate(page).unwrap();
     assert_eq!(reused_shadow, shadow);
-    let below = heap
+    let below = regions
+        .heap
         .allocate(placement::Request {
             size: 0x2000,
             ..page
         })
         .unwrap();
-    regions.release(&mut heap).unwrap();
-    assert_eq!(heap.allocate(page).unwrap(), primary);
-    regions.release(&mut heap).unwrap();
+    regions.release().unwrap();
+    assert_eq!(regions.heap.allocate(page).unwrap(), primary);
+    regions.release().unwrap();
     assert!(heap.free_ranges().is_empty());
     heap.release(reused_shadow).unwrap();
     heap.release(separator).unwrap();
@@ -611,31 +612,39 @@ fn gp104_images_match_the_original_for_both_nvdec_selections() {
         let primary = 0x1_defe_0000;
         let region_bytes = 0xe0000;
         let end = primary + region_bytes;
-        let mut stage = |heap: &mut crate::mmu::placement::InternalHeap<4>| {
+        let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
+        let before = heap;
+        assert_eq!(
             super::stage_gp104(
-                heap,
+                &mut heap,
                 &pack,
                 &inputs,
                 &mut workspace,
                 &mut scratch,
                 &mut image,
                 &mut composed,
-            )
-        };
-        let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
-        let before = heap;
-        assert_eq!(
-            stage(&mut heap),
+            ),
             Err(Error::Placement(crate::mmu::placement::Error::NoSpace))
         );
         assert_eq!(heap, before);
         heap.initialize(primary - region_bytes, end).unwrap();
-        let regions = stage(&mut heap).unwrap();
+        let mut regions = super::stage_gp104(
+            &mut heap,
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        )
+        .unwrap();
         assert_eq!(regions.primary_address(), primary);
         assert_eq!(regions.shadow_address(), primary - region_bytes);
         assert_eq!(regions.primary.bytes, region_bytes);
         assert_eq!(regions.shadow.bytes, region_bytes);
-        assert!(heap.free_ranges().is_empty());
+        assert!(regions.heap.free_ranges().is_empty());
+        regions.release().unwrap();
+        assert_eq!(heap.free_ranges(), &[(primary - region_bytes, end)]);
         assert_eq!(composed.count, 5);
         let (used, tail) = image.split_at(composed.total_bytes as usize);
         assert_eq!(sha256(used), digest);
