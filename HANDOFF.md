@@ -31,6 +31,19 @@ Evidence is in `target/p4-acceptance/`, including `pci-handoff-kernel.log`,
 
 At 20:38 UTC the corrected stock guest passed the CUDA parity suite, LLM workload, H.264 and HEVC encode/decode, and clean teardown. Both seeded launches and the SM 6.1 smoke passed. The Rust replay uses persistent runtime mode (runtime_engines=1, bringup=0) and the same workload binaries. On this physical replay the 34-record pack loaded and Devinit returned zero. NVML then returned 6. Both unbind and module removal completed successfully. See `reports/tesla-p4-runtime-2026-12-07.json`.
 
+The December 4 physical reference for the **Rust** CUDA smoke is the
+combined Pascal runtime revision `2843f0c087151389c0c364cb8af72fdc64e97d9c`.
+Its Q35/KVM guest used Linux 5.15.0-204 and 580.178.04 userspace.
+In one cold boot it completed POST, reported 7,680 MiB, returned all 64
+expected words for each seed, destroyed both contexts, unbound the device
+and unloaded the module. The archived guest image SHA-256 starts with
+`7c87e4b306b8` and the module with `e84707c248e7`. The source and serial log
+are in `nvme/p4-split.37xEoF/combined/` under the server's experiment archive.
+On December 7 the archived files passed their original hash checks and the
+unchanged image passed a new no-device KVM preflight. This build is the
+reference for comparing the failing Rust first open and for testing coverage
+beyond the two seeded kernels.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
