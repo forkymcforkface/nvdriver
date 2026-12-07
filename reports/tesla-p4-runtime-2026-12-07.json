@@ -420,6 +420,27 @@
       "nvml": "NVIDIA Pascal GP10x, 580.178.04, 16384 MiB",
       "post": "00000000",
       "guest_exit": 1
+    },
+    "upstream_project_records": {
+      "gp104_devinit": {
+        "pull_request": 547,
+        "commit": "034d12a8d6c21d12824a1f223c5182cd2589781b",
+        "merged_at": "2026-12-05T01:03:00Z",
+        "url": "https://github.com/nvdriver/nvdriver/pull/547"
+      },
+      "pascal_cuda_runtime": {
+        "pull_request": 545,
+        "observed_state_2026_12_07": "open",
+        "url": "https://github.com/nvdriver/nvdriver/pull/545"
+      },
+      "external_p4_report": {
+        "issue": 586,
+        "revision": "f3838d692dfe",
+        "guest_userspace": "580.196.07",
+        "setup": "The host firmware posted the P4 before passthrough to a q35/OVMF guest.",
+        "observed": "Bring-up stages 0\u20139 and nvidia-smi passed. CUDA hung after the first UVM call.",
+        "url": "https://github.com/nvdriver/nvdriver/issues/586"
+      }
     }
   }
 }
