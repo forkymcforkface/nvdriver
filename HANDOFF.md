@@ -84,6 +84,17 @@ BOOT to slot 0x1f. The earlier hardware failure was on the preceding
 driver revision. The repaired production module still needs physical
 verification.
 
+The repaired production module, built from `d8de6929` for Linux 5.15.0-204,
+has SHA-256 `3aefa0f51717f650870d44869575e93498a6a82d2593041bc5d0cc81d44c7567`.
+All 41 repository gates passed with the upstream pin checked live before
+each step. The workspace passed 2,008 tests, the GP104 suite passed 15, and
+all 595 forced-IBT code targets resolved. The original-instruction oracle
+executed 80 GP104 BOOT/HAL bindings. The repaired stock/Rust guests both
+passed their no-device preflights. The matched harness now uses the
+archived 15-second first-open deadline. It previously killed NVML before
+the archived driver reached stage 3. Physical verification of the repaired
+module remains pending after the recorded stop.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
