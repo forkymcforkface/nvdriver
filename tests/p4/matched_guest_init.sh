@@ -34,6 +34,9 @@ load_rust() {
     firmware_dir=/lib/firmware/nvidia-rs/580.178.04
     mkdir -p "$firmware_dir"
     cp /lab/firmware/gp104-devinit.fw /lab/firmware/gp104-runtime.fw "$firmware_dir/"
+    if [ -f /etc/p4-gp10x.sha256 ]; then
+        (cd / && sha256sum -c /etc/p4-gp10x.sha256)
+    fi
     verify_rust_input p4_devinit_sha256 "$firmware_dir/gp104-devinit.fw"
     verify_rust_input p4_runtime_sha256 "$firmware_dir/gp104-runtime.fw"
     if [ -f /etc/p4-gp104-linux-firmware.sha256 ]; then

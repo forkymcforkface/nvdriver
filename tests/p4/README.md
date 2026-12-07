@@ -100,3 +100,11 @@ For a driver that requests individual GP104 firmware files, set
 guest. The builder follows distribution firmware symlinks and verifies all
 20 ACR, GR, SEC2 and NVDEC files against the archived physical run's hashes.
 The Rust guest repeats that verification before inserting the module.
+
+To compare unmodified upstream on a cold P4, build the guest with the original
+580.178.04 `nv-kernel.o_binary`. The builder looks under
+`target/p4-validation/stock-580/kernel/nvidia/` or accepts the path in
+`P4_GP10X_RM_OBJECT`. It extracts and verifies the 12-record `gp10x.fw`
+used by upstream Devinit. The older 10-record pack gives NVML exit 6 on this
+card. The driver-specific `gp104-devinit.fw` and `gp104-runtime.fw` inputs
+are still checked separately.

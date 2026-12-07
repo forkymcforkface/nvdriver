@@ -23,6 +23,19 @@ install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
 install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/cuda_context_probe.c -ldl -o "$stage/bin/p4-context"
+rm_object=${P4_GP10X_RM_OBJECT:-${NV_RS_580_BINARY:-}}
+if [[ -z "$rm_object" && -f "$legacy/stock-580/kernel/nvidia/nv-kernel.o_binary" ]]; then
+    rm_object="$legacy/stock-580/kernel/nvidia/nv-kernel.o_binary"
+fi
+if [[ -n "$rm_object" ]]; then
+    pack=lib/firmware/nvidia-rs/580.178.04/gp10x.fw
+    mkdir -p "$stage/${pack%/*}" "$stage/etc"
+    python3 tools/extract_gv100_firmware.py --family gp10x --rm-object "$rm_object" \
+        --out "$stage/$pack"
+    printf '%s  %s\n' 078a9f46aea99e144f9c1a3820ffb63673e0e24bfe800e5e745baf21f079b360 \
+        "$pack" >"$stage/etc/p4-gp10x.sha256"
+    (cd "$stage" && sha256sum -c etc/p4-gp10x.sha256)
+fi
 if [[ -n ${P4_GP104_FIRMWARE_DIR:-} ]]; then
     raw="$stage/lib/firmware/nvidia/gp104"
     while read -r digest file; do
