@@ -115,7 +115,7 @@ main() {
                     ;;
                 preflight-rust) load_rust pci_target= ;;
             esac
-            for payload in /lab/bin/nvidia-smi /lab/bin/native-hello /accept/bin/p4_smoke /accept/bin/cuda_parity_suite /accept/bin/cuda_llm_engine_parity /accept/bin/cuda_nvdec_nvenc_archived; do
+            for payload in /bin/p4-context /lab/bin/nvidia-smi /lab/bin/native-hello /accept/bin/p4_smoke /accept/bin/cuda_parity_suite /accept/bin/cuda_llm_engine_parity /accept/bin/cuda_nvdec_nvenc_archived; do
                 step loaders 30 /lib64/ld-linux-x86-64.so.2 --list "$payload"
             done
             for library in /lab/lib/libcuda.so.1 /lab/lib/libnvidia-ptxjitcompiler.so.1 \
@@ -163,6 +163,11 @@ main() {
     fi
     test "$(basename "$(readlink "/sys/bus/pci/devices/$bdf/driver")")" = "$driver"
     step nvidia-smi 15 /lab/bin/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+    if grep -qw p4_context_only=1 /proc/cmdline; then
+        step cuda-context 30 /bin/p4-context "$bdf"
+        echo P4_CONTEXT_PASS
+        return
+    fi
     for seed in 317735713 3630928240; do
         step "native-hello-$seed" 30 /lab/bin/native-hello /accept/bin/native_hello.sm61.cubin "$bdf" "$seed"
     done

@@ -22,6 +22,7 @@ mkdir -p "$stage/accept"
 install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
 install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
+"${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/cuda_context_probe.c -ldl -o "$stage/bin/p4-context"
 find "$stage" -exec touch -h -d '@0' {} +
 (
     cd "$stage"
@@ -32,7 +33,7 @@ find "$stage" -exec touch -h -d '@0' {} +
 mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
 sha256sum \
-    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c \
+    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c \
     "$guest/initramfs.cpio.gz" \
     "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \

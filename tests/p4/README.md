@@ -86,3 +86,11 @@ and tears down cleanly. Each run writes its verified inputs and serial output
 to a unique log under the selected guest directory. A guest pass records
 successful workload execution for that arm. Compare its output digests to the
 matched baseline before claiming parity.
+
+For a bounded CUDA context diagnostic, use `context-stock` and `context-rust`
+with the same guest build, VFIO endpoint and host prerequisites as the full
+matrix. Each guest records entry and return from CUDA initialization, device
+lookup by PCI address, context creation and destruction. The last entry
+without a return identifies the API that reached the 30-second deadline.
+A successful diagnostic emits `P4_CONTEXT_PASS`. The full matrix emits
+`P4_ACCEPTANCE_PASS`.
