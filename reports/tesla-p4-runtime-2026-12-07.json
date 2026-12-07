@@ -1060,6 +1060,21 @@
             "installer_sha256": "4d4dffc82b3f198919a512f81bdd04d1907d009c5755aa9e4415e0d69acf75e3"
           }
         }
+      },
+      "test_build_regression": {
+        "upstream_commit": "7c5777b4",
+        "observed_in": "d827dfe4",
+        "diagnostic": "Rust E0425 on two VIRTUAL_EDID references in cfg(test) nvkms::modes::tests::impossible_indices_leave_output_untouched.",
+        "affected": [
+          "all-target Clippy",
+          "workspace test compilation"
+        ],
+        "local_test_only_fix": "e24ea63a",
+        "corrected_checks": [
+          "all-target Clippy",
+          "nvkms::modes::tests::impossible_indices_leave_output_untouched"
+        ],
+        "production_5_15_module_built_from_unmodified_upstream": true
       }
     }
   }
