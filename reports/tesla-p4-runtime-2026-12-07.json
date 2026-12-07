@@ -564,6 +564,163 @@
         "kv_cache_digest": "0xd87f2a9bd2c19a6f",
         "mp_allreduce_digest": "0x0000000000000000"
       }
+    },
+    "scoped_video": {
+      "deadline_seconds": 30,
+      "matching_probe_sha256": "5e7f1b1b3dfb71954e564f1961e61991092fc1317746f2c5495fdd76707cdd4f",
+      "capture": {
+        "h264": {
+          "stock": {
+            "serial_sha256": "609c4847212947e0aaf32ef6bea8ce7bcf89f2352bfb18c3b8a3d5b0aef5f648",
+            "video_exit": 0,
+            "guest_exit": 0,
+            "teardown_exit": 0,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+            "result": {
+              "passed": true,
+              "codec": "h264",
+              "device": "Tesla P4",
+              "pci_bdf": "0000:01:00.0",
+              "selection": "explicit_bdf",
+              "nvenc": {
+                "open_rc": 0,
+                "preset_rc": 0,
+                "init_rc": 0,
+                "inbuf_rc": 0,
+                "bsbuf_rc": 0,
+                "err_rc": 0,
+                "frames": 4,
+                "bitstream_bytes": 7968,
+                "bitstream_hash": "99a9bcff0644602a"
+              },
+              "nvdec": {
+                "parser_rc": 0,
+                "parse_rc": 0,
+                "eos_rc": 0,
+                "last_err": 0,
+                "seq_count": 1,
+                "dec_count": 4,
+                "disp_count": 4,
+                "w": 256,
+                "h": 256,
+                "yuv_bytes": 393216,
+                "yuv_hash": "6f6d951ec8669c51",
+                "first_y": [
+                  32,
+                  32,
+                  32,
+                  33,
+                  33,
+                  33,
+                  34,
+                  35
+                ]
+              }
+            }
+          },
+          "rust": {
+            "serial_sha256": "5036b6b1db3bea93f0be5b98315444d4dcea2e3c1c40d2c921214f781194c9bc",
+            "video_exit": 137,
+            "guest_exit": 137,
+            "teardown_exit": 1,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+            "runlist_wait_timeouts_before_workload_deadline": [
+              {
+                "runlist": 5,
+                "pending_register": "0x00100008"
+              },
+              {
+                "runlist": 2,
+                "pending_register": "0x00100000"
+              },
+              {
+                "runlist": 4,
+                "pending_register": "0x00100000"
+              },
+              {
+                "runlist": 0,
+                "pending_register": "0x00100008"
+              }
+            ]
+          }
+        },
+        "hevc": {
+          "stock": {
+            "serial_sha256": "75700f47f981632bcc8908c39477f5bd58297bad5af8cb85d0828e611c449825",
+            "video_exit": 0,
+            "guest_exit": 0,
+            "teardown_exit": 0,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+            "result": {
+              "passed": true,
+              "codec": "hevc",
+              "device": "Tesla P4",
+              "pci_bdf": "0000:01:00.0",
+              "selection": "explicit_bdf",
+              "nvenc": {
+                "open_rc": 0,
+                "preset_rc": 0,
+                "init_rc": 0,
+                "inbuf_rc": 0,
+                "bsbuf_rc": 0,
+                "err_rc": 0,
+                "frames": 4,
+                "bitstream_bytes": 15639,
+                "bitstream_hash": "eaa211769a4c85cf"
+              },
+              "nvdec": {
+                "parser_rc": 0,
+                "parse_rc": 0,
+                "eos_rc": 0,
+                "last_err": 0,
+                "seq_count": 1,
+                "dec_count": 4,
+                "disp_count": 4,
+                "w": 256,
+                "h": 256,
+                "yuv_bytes": 393216,
+                "yuv_hash": "87d6520c3070f9df",
+                "first_y": [
+                  32,
+                  32,
+                  32,
+                  33,
+                  33,
+                  34,
+                  34,
+                  35
+                ]
+              }
+            }
+          },
+          "rust": {
+            "serial_sha256": "987bd6dceefb32f032811bffd6e94f5fb426a330870f326b9f1b11d6903f37ba",
+            "video_exit": 137,
+            "guest_exit": 137,
+            "teardown_exit": 1,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+            "runlist_wait_timeouts_before_workload_deadline": [
+              {
+                "runlist": 5,
+                "pending_register": "0x00100008"
+              },
+              {
+                "runlist": 2,
+                "pending_register": "0x00100000"
+              },
+              {
+                "runlist": 4,
+                "pending_register": "0x00100000"
+              },
+              {
+                "runlist": 0,
+                "pending_register": "0x00100008"
+              }
+            ]
+          }
+        }
+      },
+      "interpretation": "The archive recorded pending runlist bits while the video process was live. The trace does not locate the first stalled codec API call. The initial H.264 stock invocation rejected --pci-bdf in an older probe; only captures from the BDF-aware probe are compared."
     }
   },
   "branch_comparison": {
