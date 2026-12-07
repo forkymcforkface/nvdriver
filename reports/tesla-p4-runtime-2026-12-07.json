@@ -504,6 +504,66 @@
       },
       "upstream_fix": "5e6e6f52",
       "first_6gib_stock_attempt": "Host ran out of RAM during QEMU startup before the guest produced any device result. The host logged QEMU and two Chromium processes killed by the OOM killer. Subsequent diagnostics used serialized 3 GiB guests and host memory headroom checks."
+    },
+    "scoped_llm": {
+      "stock": {
+        "serial_sha256": "3d220518491e18c373222554ab294c90c7efc3889bb25ec9e0a0e31c64cd0646",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "f33aeaecb8f3758cd67463356f7215fcf48ca7bdb334838243e6906212c66792",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "identical_workload_result": {
+        "passed": true,
+        "workload": "nvcc_llama_4layer_llm_engine_parity",
+        "device_count": 1,
+        "tp_gpus": 1,
+        "mp_p2p_links_enabled": 0,
+        "mp_all_gpus_synced": true,
+        "generated_tokens": [
+          1974,
+          332,
+          1239,
+          1952,
+          2028,
+          1601,
+          267,
+          37,
+          1402,
+          1911,
+          264,
+          583,
+          708,
+          1559,
+          397,
+          1945,
+          361,
+          1559,
+          397,
+          842,
+          769,
+          822,
+          1914,
+          73,
+          1963,
+          506,
+          802,
+          1744,
+          1728,
+          1829,
+          949,
+          2028
+        ],
+        "prefill_logits_digest": "0x57281b2dc7c256a1",
+        "decode_logits_digest": "0x34c34a51d50cc470",
+        "kv_cache_digest": "0xd87f2a9bd2c19a6f",
+        "mp_allreduce_digest": "0x0000000000000000"
+      }
     }
   },
   "branch_comparison": {

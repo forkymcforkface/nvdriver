@@ -158,6 +158,10 @@ stock diagnostic was killed during QEMU startup by host OOM, which also killed
 two Chromium processes. Subsequent diagnostics use serialized 3 GiB guests and
 check RAM headroom. The P4 remains on VFIO for maintenance.
 
+The separate four-layer LLM test also completed on stock and archived Rust
+on this P4. All 32 generated tokens, the prefill and decode logits digests,
+and the KV-cache digest matched. Both guests unloaded cleanly.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
