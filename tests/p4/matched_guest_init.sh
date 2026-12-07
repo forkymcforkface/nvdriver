@@ -162,7 +162,7 @@ main() {
         driver=nvidia_rs
     fi
     test "$(basename "$(readlink "/sys/bus/pci/devices/$bdf/driver")")" = "$driver"
-    step nvidia-smi 10 /lab/bin/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+    step nvidia-smi 15 /lab/bin/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
     for seed in 317735713 3630928240; do
         step "native-hello-$seed" 30 /lab/bin/native-hello /accept/bin/native_hello.sm61.cubin "$bdf" "$seed"
     done

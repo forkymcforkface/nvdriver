@@ -72,7 +72,7 @@ run_step() {
 }
 
 run_workloads() {
-    run_step nvidia-smi 10 "${P4_NVIDIA_SMI:-/usr/bin/nvidia-smi}" \
+    run_step nvidia-smi 15 "${P4_NVIDIA_SMI:-/usr/bin/nvidia-smi}" \
         --query-gpu=name,driver_version,memory.total --format=csv,noheader || return "$?"
     run_step SMOKE 30 "$smoke" || return "$?"
     if "$matrix"; then

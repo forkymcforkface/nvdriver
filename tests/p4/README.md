@@ -42,8 +42,9 @@ For a matched Rust replay, use the same payloads and library paths with
 `--driver rust` and a separate results directory. Use `P4_PAYLOAD_DIR` with the
 guest-visible path if the host build used a custom staging directory.
 
-Each GPU command runs in the foreground with its own deadline. The wrapper
-prints its exit status and stops at the first failure or timeout. Output
+Each GPU command runs in the foreground with its own deadline. The 15-second
+NVIDIA-SMI deadline covers cold first open. The wrapper prints each step’s
+exit status and stops at the first failure or timeout. Output
 digests appear on the guest serial console. The codec runs write Annex B
 bitstreams and tightly packed decoded NV12 frames to `P4_RESULTS_DIR`, which
 defaults to `/tmp/p4-matrix` inside the guest. Use a directory on the repo mount
