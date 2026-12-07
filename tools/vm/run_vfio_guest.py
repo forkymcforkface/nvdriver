@@ -20,6 +20,7 @@ import lzma
 import os
 import re
 import shlex
+import stat
 import shutil
 import subprocess
 import sys
@@ -101,26 +102,41 @@ def pci_slot_prefix(bdf: str) -> str:
     return bdf.rsplit(".", 1)[0]
 
 
-def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
+def validate_iommu_group(bdf: str, members: Sequence[str], *, devices: Path | None = None) -> List[str]:
     """Validates an IOMMU group for VFIO passthrough.
 
     Accepts either a single-device group (`[bdf]`) or a consumer multifunction GPU
     group where every member shares the exact same `domain:bus:slot` prefix (e.g.,
     `.0` GPU + `.1` HDA audio + `.2` USB-C + `.3` UCSI). Rejects any group containing
-    unrelated PCI devices.
+    unrelated PCI devices. A verified direct upstream bridge with only this endpoint
+    stays bound to the host and is excluded from the list of functions to transfer.
     """
     ordered = sorted(set(members))
     if bdf not in ordered:
         raise RuntimeError(f"{bdf} not present in IOMMU group members: {ordered}")
     slot = pci_slot_prefix(bdf)
     foreign = [m for m in ordered if pci_slot_prefix(m) != slot]
+    if devices is not None and len(ordered) == 2 and len(foreign) == 1:
+        endpoint = (devices / bdf).resolve(strict=True)
+        bridge = (devices / foreign[0]).resolve(strict=True)
+        if (
+            endpoint.parent == bridge
+            and (bridge / "class").read_text().strip() == "0x060400"
+            and (bridge / "driver").resolve().name == "pcieport"
+            and list(bridge.glob("????:??:??.?")) == [endpoint]
+        ):
+            return [bdf]
     if foreign:
         raise RuntimeError(f"{bdf} IOMMU group is not isolated (unrelated devices: {foreign}, all: {ordered})")
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), *, devices: set[int] | None = None
+) -> List[Tuple[int, str, str]]:
+    """Return holder PID, command, and descriptor for the specified character devices.
+
+    If devices is omitted, report paths beginning with /dev/nvidia for inventory.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -167,15 +183,26 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                 ) from exc
             for fd in fds:
                 try:
-                    target = os.readlink(fd)
+                    if devices is None:
+                        target = os.readlink(fd)
+                        matches = target.startswith("/dev/nvidia")
+                    else:
+                        # Following procfs' magic link returns the open file's device
+                        # number even when its pathname and inode belong to another mount.
+                        info = fd.stat()
+                        matches = stat.S_ISCHR(info.st_mode) and info.st_rdev in devices
+                        if matches:
+                            major = os.major(info.st_rdev)
+                            minor = os.minor(info.st_rdev)
+                            target = f"{fd} (device {major}:{minor})"
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError as exc:
                     raise RuntimeError(
-                        f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
+                        f"Incomplete /dev/nvidia* holder scan: cannot inspect {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if matches:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text().strip()
@@ -247,12 +274,57 @@ def target_gpu_dev_nodes(
     if len(gpu_dirs) == 1 and target_info is not None:
         for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
             add_node(dev_root / shared)
-    elif not minor_found and not gpu_dirs and dev_root.exists():
+    elif not minor_found and gpu_dirs:
+        raise RuntimeError(f"cannot resolve NVIDIA device minor for {bdf}")
+    elif not minor_found and dev_root.exists():
         # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
         for p in sorted(dev_root.glob("nvidia*")):
             add_node(p)
 
     return nodes
+
+
+def scan_gpu_clients(bdf: str, dev_root: Path, proc_root: Path, sys_root: Path) -> int:
+    """Privileged worker. Exit 42 only after a complete scan confirms no holders."""
+    try:
+        nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
+        devices = set()
+        for node in nodes:
+            info = Path(node).stat()
+            if not stat.S_ISCHR(info.st_mode):
+                raise RuntimeError(f"{node} is not a character device")
+            devices.add(info.st_rdev)
+        if not devices:
+            raise RuntimeError(f"cannot identify device numbers for {bdf}")
+        holders = find_nvidia_dev_holders(proc_root, devices=devices)
+    except (OSError, RuntimeError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if holders:
+        for pid, comm, target in holders:
+            print(f"{pid} {comm} {target}")
+        return 0
+
+    # A mapping can keep the device open after the process closes its last FD.
+    # Keep fuser's mapping check in the privileged worker as a second check.
+    try:
+        result = subprocess.run(
+            ["fuser", "-v", "--", *nodes], text=True, capture_output=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"cannot check GPU mappings with fuser: {exc}", file=sys.stderr)
+        return 2
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    if result.returncode == 0:
+        return 0
+    # fuser also uses status 1 for fatal errors. Only a silent status 1 is clean.
+    if result.returncode == 1 and not (result.stdout or result.stderr):
+        return 42
+    print(f"incomplete GPU mapping scan: fuser exited with status {result.returncode}", file=sys.stderr)
+    return 2
 
 
 def check_no_active_gpu_clients(
@@ -261,34 +333,13 @@ def check_no_active_gpu_clients(
     proc_root: Path = Path("/proc"),
     sys_root: Path = Path("/sys"),
 ) -> None:
-    """Refuse to unbind a GPU from stock nvidia while host clients hold its device nodes.
-
-    Stock nvidia.ko's nv_pci_remove() waits indefinitely while nvl->usage_count != 0.
-    Checking the target GPU's resolved `/dev/nvidia<minor>` and DRI nodes prevents hanging
-    unbind without blocking on clients attached to a different GPU on multi-GPU hosts.
-    """
-    nodes = target_gpu_dev_nodes(bdf, dev_root=dev_root, proc_root=proc_root, sys_root=sys_root)
-    if not nodes:
-        return
-    is_root = os.geteuid() == 0
-    if is_root:
-        cmd = ["fuser", "-v", *nodes]
-        clean_rc = 1
-    else:
-        # Run fuser as root so other users' GPU processes cannot be hidden by /proc permissions.
-        # Map fuser's exit code 1 ("no processes found") to sentinel 42 so a sudo failure (which
-        # also exits 1) can never be mistaken for an idle GPU.
-        cmd = [
-            "sudo",
-            "-n",
-            "--",
-            "sh",
-            "-c",
-            'fuser -v "$@"; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; elif [ "$rc" -eq 1 ]; then exit 42; else exit "$rc"; fi',
-            "fuser-check",
-            *nodes,
-        ]
-        clean_rc = 42
+    """Refuse stock detach while a process on the host holds a target GPU node."""
+    cmd = [
+        sys.executable, "-I", str(Path(__file__).resolve()), "--scan-gpu-clients",
+        bdf, str(dev_root), str(proc_root), str(sys_root),
+    ]
+    if os.geteuid() != 0:
+        cmd = ["sudo", "-n", "--", *cmd]
     try:
         res = subprocess.run(
             cmd,
@@ -304,7 +355,7 @@ def check_no_active_gpu_clients(
         raise RuntimeError(
             f"refusing to unbind {bdf} from stock nvidia while processes hold GPU nodes:\n{detail}"
         )
-    if res.returncode != clean_rc:
+    if res.returncode != 42:
         detail = (res.stdout + res.stderr).strip()
         raise RuntimeError(
             f"cannot guarantee complete GPU client visibility before unbinding {bdf} "
@@ -326,7 +377,9 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    members = validate_iommu_group(
+        bdf, [p.name for p in iommu_dir.iterdir()], devices=Path("/sys/bus/pci/devices")
+    )
 
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
@@ -800,6 +853,26 @@ def run_self_check() -> int:
     except RuntimeError:
         pass
 
+    with tempfile.TemporaryDirectory() as tmp:
+        devices = Path(tmp) / "devices"
+        devices.mkdir()
+        bridge = Path(tmp) / "0000:00:01.0"
+        endpoint = bridge / "0000:01:00.0"
+        endpoint.mkdir(parents=True)
+        (bridge / "class").write_text("0x060400\n")
+        (bridge / "driver").symlink_to(Path(tmp) / "pcieport")
+        for dev in (endpoint, bridge):
+            (devices / dev.name).symlink_to(dev)
+        group = [endpoint.name, bridge.name]
+        _check(validate_iommu_group(endpoint.name, group, devices=devices) == [endpoint.name],
+               "bind only the endpoint behind its direct bridge")
+        (bridge / "0000:01:01.0").mkdir()
+        try:
+            validate_iommu_group(endpoint.name, group, devices=devices)
+            raise AssertionError("expected another endpoint under the bridge to fail")
+        except RuntimeError:
+            pass
+
     # 2. QEMU vfio-pci device argument generation with --rombar-off and --romfile.
     _check(build_vfio_device_arg("0000:01:00.0", "rp0") == "vfio-pci,host=0000:01:00.0,bus=rp0", "basic vfio arg")
     _check(
@@ -1069,4 +1142,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 6 and sys.argv[1] == "--scan-gpu-clients":
+        if os.geteuid() != 0:
+            raise SystemExit("GPU client scan requires root")
+        raise SystemExit(scan_gpu_clients(sys.argv[2], *(Path(arg) for arg in sys.argv[3:])))
     raise SystemExit(main())

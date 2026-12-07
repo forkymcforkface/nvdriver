@@ -2,14 +2,18 @@
 """Offline unit tests for tools/vm/run_vfio_guest.py helpers."""
 from __future__ import annotations
 
+import contextlib
 import gzip
+import io
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -106,67 +110,112 @@ class TestVfioGuestHelpers(unittest.TestCase):
             (g0 / "information").write_text("Model: GPU0\nDevice Minor: \t 0\n")
             (g1 / "information").write_text("Model: GPU1\nDevice Minor: \t 1\n")
 
-            held: set[str] = set()
+            worker = proc / "1234/task/1235/fd"
+            worker.mkdir(parents=True)
+            (proc / "1234/comm").write_text("container-python")
+            container_node = root / "private-dev/renamed"
+            container_node.parent.mkdir()
+            container_node.write_bytes(b"")
+            handle = worker / "8"
+            handle.symlink_to(container_node)
+            assert node0.stat().st_ino != container_node.stat().st_ino
 
-            def fake_fuser(cmd, **_kwargs):
-                self.assertEqual(cmd[:2], ["fuser", "-v"])
-                busy = [n for n in cmd[2:] if n in held]
-                if busy:
-                    return subprocess.CompletedProcess(cmd, 0, "1234", f"{busy[0]}: 1234")
-                return subprocess.CompletedProcess(cmd, 1, "", "")
+            identities = {node0: (195, 0), node1: (195, 1), ctl: (195, 255),
+                          card0: (226, 0), card1: (226, 1)}
+            original_stat = Path.stat
 
-            with (
-                mock.patch.object(vfio.os, "geteuid", return_value=0),
-                mock.patch.object(vfio.subprocess, "run", side_effect=fake_fuser),
+            def stat_device(path, **kwargs):
+                info = original_stat(path, **kwargs)
+                target = path.resolve() if path == handle else path
+                if target in identities:
+                    return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(*identities[target]))
+                return info
+
+            with mock.patch.object(Path, "stat", stat_device), mock.patch.object(
+                vfio.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")
             ):
-                # Another GPU's client holding nvidia1 + nvidiactl must NOT block idle GPU 0.
-                held.update({str(node1.resolve()), str(ctl.resolve())})
-                vfio.check_no_active_gpu_clients(
-                    "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                )
+                for key, expected in (((195, 1), 42), ((195, 255), 42),
+                                      ((195, 0), 0), ((226, 0), 0)):
+                    with self.subTest(identity=key):
+                        identities[container_node] = key
+                        with contextlib.redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(vfio.scan_gpu_clients("0000:01:00.0", dev, proc, sysfs), expected)
+                        if expected == 0:
+                            self.assertIn("1234 container-python", output.getvalue())
+                            self.assertIn("task/1235/fd/8", output.getvalue())
 
-                # Active holder on target GPU's nvidia0 -> RuntimeError.
-                held.clear()
-                held.add(str(node0.resolve()))
-                with self.assertRaises(RuntimeError) as ctx:
-                    vfio.check_no_active_gpu_clients(
-                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                    )
-                self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
-
-                # Active holder on target GPU's DRI card -> RuntimeError.
-                held.clear()
-                held.add(str(card0.resolve()))
-                with self.assertRaises(RuntimeError):
-                    vfio.check_no_active_gpu_clients(
-                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                    )
-
-                # Closed -> allowed.
-                held.clear()
-                vfio.check_no_active_gpu_clients(
-                    "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                )
-
-                # Single-GPU host: shared nvidiactl holder blocks unbind of the sole GPU.
                 (g1 / "information").unlink()
                 g1.rmdir()
-                held.add(str(ctl.resolve()))
-                with self.assertRaises(RuntimeError):
-                    vfio.check_no_active_gpu_clients(
-                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                    )
+                identities[container_node] = 195, 255
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(vfio.scan_gpu_clients("0000:01:00.0", dev, proc, sysfs), 0)
 
-            # Unexpected fuser error -> fail closed.
-            fake_err = subprocess.CompletedProcess(["fuser"], 2, "", "fuser failed")
-            with (
-                mock.patch.object(vfio.os, "geteuid", return_value=0),
-                mock.patch.object(vfio.subprocess, "run", return_value=fake_err),
-            ):
-                with self.assertRaises(RuntimeError):
-                    vfio.check_no_active_gpu_clients(
-                        "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
-                    )
+                container_node.unlink()
+                self.assertEqual(vfio.scan_gpu_clients("0000:01:00.0", dev, proc, sysfs), 42)
+                container_node.write_bytes(b"")
+
+                def unreadable(path, **kwargs):
+                    if path == handle:
+                        raise PermissionError("denied by procfs")
+                    return stat_device(path, **kwargs)
+
+                with mock.patch.object(Path, "stat", unreadable), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(vfio.scan_gpu_clients("0000:01:00.0", dev, proc, sysfs), 2)
+                    self.assertIn("cannot inspect", stderr.getvalue())
+
+    def test_scan_gpu_clients_checks_mappings_after_clean_fd_scan(self) -> None:
+        bdf = "0000:01:00.0"
+        node = "/fixture/dev/nvidia0"
+        char_device = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(195, 0))
+        with (
+            mock.patch.object(vfio, "target_gpu_dev_nodes", return_value=[node]),
+            mock.patch.object(Path, "stat", return_value=char_device),
+            mock.patch.object(vfio, "find_nvidia_dev_holders", return_value=[]),
+            mock.patch.object(vfio.subprocess, "run") as run,
+        ):
+            def scan() -> int:
+                return vfio.scan_gpu_clients(bdf, Path("/fixture/dev"), Path("/fixture/proc"), Path("/fixture/sys"))
+
+            run.return_value = subprocess.CompletedProcess([], 0, "1234", "nvidia0:  m  python3\n")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(scan(), 0)
+                self.assertIn("1234", stdout.getvalue())
+                self.assertIn("python3", stderr.getvalue())
+            run.assert_called_once_with(
+                ["fuser", "-v", "--", node], text=True, capture_output=True, timeout=10, check=False
+            )
+
+            run.return_value = subprocess.CompletedProcess([], 1, "", "")
+            self.assertEqual(scan(), 42)
+
+            for code in (1, 3):
+                with self.subTest(code=code), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    run.return_value = subprocess.CompletedProcess([], code, "", "Permission denied\n")
+                    self.assertEqual(scan(), 2)
+                    self.assertIn("Permission denied", stderr.getvalue())
+
+            for error in (FileNotFoundError("fuser unavailable"), subprocess.TimeoutExpired([], 10)):
+                with self.subTest(error=error), contextlib.redirect_stderr(io.StringIO()):
+                    run.side_effect = error
+                    self.assertEqual(scan(), 2)
+
+    def test_check_no_active_gpu_clients_root_worker_status(self) -> None:
+        with mock.patch.object(vfio.os, "geteuid", return_value=0):
+            for status in (0, 2, 42):
+                with self.subTest(status=status), mock.patch.object(
+                    vfio.subprocess, "run", return_value=subprocess.CompletedProcess([], status, "stdout", "stderr")
+                ) as run:
+                    if status == 42:
+                        vfio.check_no_active_gpu_clients("0000:01:00.0")
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            vfio.check_no_active_gpu_clients("0000:01:00.0")
+                    self.assertEqual(run.call_args.args[0][0], sys.executable)
+                    self.assertIn("--scan-gpu-clients", run.call_args.args[0])
+                    self.assertEqual(run.call_args.kwargs["timeout"], 15)
+            with mock.patch.object(vfio.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 15)):
+                with self.assertRaisesRegex(RuntimeError, "cannot verify active clients"):
+                    vfio.check_no_active_gpu_clients("0000:01:00.0")
 
     def test_check_no_active_gpu_clients_requires_privileged_visibility_for_non_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -191,9 +240,10 @@ class TestVfioGuestHelpers(unittest.TestCase):
                             "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                         )
                     self.assertIn("complete GPU client visibility", str(ctx.exception))
-                    self.assertEqual(mrun.call_args.args[0][:2], ["sudo", "-n"])
+                    self.assertEqual(mrun.call_args.args[0][:5], ["sudo", "-n", "--", sys.executable, "-I"])
+                    self.assertIn("--scan-gpu-clients", mrun.call_args.args[0])
 
-                # Privileged fuser finds active holder -> exit 0 -> RuntimeError.
+                # Privileged scanner finds active holder -> exit 0 -> RuntimeError.
                 sudo_busy = subprocess.CompletedProcess(["sudo"], 0, "1234", "nvidia0: 1234")
                 with mock.patch.object(vfio.subprocess, "run", return_value=sudo_busy):
                     with self.assertRaises(RuntimeError) as ctx:
@@ -202,7 +252,7 @@ class TestVfioGuestHelpers(unittest.TestCase):
                         )
                     self.assertIn("refusing to unbind", str(ctx.exception))
 
-                # Privileged fuser confirms zero holders -> sentinel exit 42 -> allowed.
+                # Privileged scanner confirms zero holders -> sentinel exit 42 -> allowed.
                 sudo_idle = subprocess.CompletedProcess(["sudo"], 42, "", "")
                 with mock.patch.object(vfio.subprocess, "run", return_value=sudo_idle):
                     vfio.check_no_active_gpu_clients(
