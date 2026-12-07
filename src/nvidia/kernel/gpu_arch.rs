@@ -37,9 +37,12 @@ impl GpuArchOwner {
             return Err(-11);
         }
         let image = Architecture::prepare_image(base, key).map_err(|_| -95)?;
-        let hal = LegacyHal::gv100(
-            NonZeroU64::new(base.get().checked_add(0x100).ok_or(-75)?).ok_or(-75)?,
-        )
+        let hal_base = NonZeroU64::new(base.get().checked_add(0x100).ok_or(-75)?).ok_or(-75)?;
+        let hal = if image.hal_index() == 0x1f {
+            LegacyHal::selected(hal_base, image.hal_index())
+        } else {
+            LegacyHal::gv100(hal_base)
+        }
         .map_err(|_| -95)?;
         let pointer = NonNull::new(
             unsafe { nv_rs_clock_store_alloc(mem::size_of::<Inner>()) }.cast::<Inner>(),

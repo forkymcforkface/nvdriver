@@ -222,6 +222,69 @@ fn architecture_cache_seals_shutdown_and_retains_live_clients_without_aliasing()
 }
 
 #[test]
+fn gp104_owner_binds_the_original_registered_hal_before_mmio() {
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    unsafe {
+        fixture_process(true);
+        fixture_failure(0);
+        let base = NonZeroU64::new(0x24030000).unwrap();
+        let mut architectures = pf_software::ArchitectureRegistry::<1>::new(base);
+        let boot0 = 0x134000a1;
+        let boot42 = 0x134a1000;
+        let profile = Profile::from_normal_pci(&PciSelection {
+            boot42,
+            boot4: 0,
+            virtualization_8f020: None,
+            linux_is_virtfn: false,
+        })
+        .unwrap();
+        let architecture = architectures
+            .get_or_create(nv_rs_core::gpu::gpu_arch::Key {
+                architecture: profile.architecture,
+                implementation: profile.implementation,
+                hidrev: profile.hidrev,
+                tegra_type: profile.tegra_type,
+            })
+            .unwrap();
+        // Original _nv054023rm registers slot 31 and publishes this setup table.
+        architecture
+            .with_legacy_hal(|hal| {
+                assert_eq!(hal.index(), 31);
+                assert_eq!(hal.setup_labels(), &[0x0617_6580, 0x0617_69a0]);
+                assert_eq!(
+                    u64::from_le_bytes(hal.image()[0x48..0x50].try_into().unwrap()),
+                    0x0113_b430
+                );
+            })
+            .unwrap();
+        let mut owner = pf_software::PfSoftware::construct_with_architecture(
+            profile,
+            &identity(),
+            NonZeroU64::new(0x24000000).unwrap(),
+            architecture,
+        )
+        .unwrap_or_else(|_| panic!("GP104 PF"));
+        // The original _nv030179rm GP104 row records status 0 and these stores.
+        assert_eq!(owner.bind_legacy_boot(boot0, boot42, 0), Ok(nv_rs_abi::NvStatus::OK));
+        owner
+            .with_image(|image| {
+                let word = |offset| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap());
+                assert_eq!(word(0xde0), boot0);
+                assert_eq!(word(0xde4), boot42);
+                assert_eq!(word(0x9e8), 31);
+                assert_eq!(
+                    u64::from_le_bytes(image[0x1e68..0x1e70].try_into().unwrap()),
+                    0x24030100
+                );
+            })
+            .unwrap();
+        owner.close().unwrap();
+        architectures.close().unwrap();
+        assert_eq!(fixture_live(), 0);
+    }
+}
+
+#[test]
 fn actual_boot_hal_and_primary_register_aperture_bind_owned_mapping_without_mmio() {
     let _lock = FIXTURE_LOCK.lock().unwrap();
     unsafe {

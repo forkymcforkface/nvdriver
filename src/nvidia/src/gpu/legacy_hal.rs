@@ -10,6 +10,10 @@ use nv_rs_abi::NvStatus;
 
 include!("legacy_hal_data.rs");
 
+// Original _nv054023rm registers GP104 with these setup methods.
+const GP104_SETUP_IDENTITY: u64 = 0x0113_b430;
+const GP104_SETUP: [u64; 2] = [0x0617_6580, 0x0617_69a0];
+
 pub trait Io {
     fn store_gpu(&mut self, offset: u16, width: u8, value: u64) -> Result<(), NvStatus>;
 }
@@ -26,11 +30,13 @@ impl LegacyHal {
     pub fn gv100(base: NonZeroU64) -> Result<Self, NvStatus> {
         Self::selected(base, 0x23)
     }
-    /// Shared original006656 root metadata, with an actually registered HAL.
+    /// Shared original _nv006656rm root metadata for the selected HAL.
     pub fn selected(base: NonZeroU64, index: u32) -> Result<Self, NvStatus> {
-        if !matches!(index, 0x20 | 0x23) {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+        let setup = match index {
+            0x1f => GP104_SETUP_IDENTITY,
+            0x20 | 0x23 => SETUP_IDENTITY,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
         base.get().checked_add(0x50).ok_or(NvStatus(0x40))?;
         let mut object = Self {
             base,
@@ -43,7 +49,7 @@ impl LegacyHal {
             (0x10, base.get() + 8),
             (0x38, base.get() + 8),
             (0x40, base.get()),
-            (0x48, SETUP_IDENTITY),
+            (0x48, setup),
         ] {
             object.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -63,7 +69,11 @@ impl LegacyHal {
     }
 
     pub fn setup_labels(&self) -> &'static [u64; 2] {
-        &SETUP
+        if self.index == 0x1f {
+            &GP104_SETUP
+        } else {
+            &SETUP
+        }
     }
 
     pub fn interface_labels(&self) -> &'static [u64; 205] {
