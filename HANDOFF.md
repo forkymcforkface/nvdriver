@@ -4,6 +4,33 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## Tesla P4 physical validation, 2026-12-07
+
+The P4 validation target on `server` is `0000:01:00.0` (10de:1bb3).
+At preflight it was bound to host stock 580.196.07, with taint 12289 and
+no blocked NVIDIA tasks. Its direct upstream bridge `0000:00:01.0` stays
+bound to `pcieport`. The reference guest uses 580.178.04 on Linux
+5.15.0-204-generic. The candidate driver source is `ae20b773`.
+All 40 validation steps and 13 focused GP104 tests passed. Both guest arms
+passed their no-device preflights. The staged 5.15 Rust module SHA-256 is
+`11ac9f2f1ae1f997428780e3dcf1ab8e2ebb116f98fb19160eacff7e424198e2`.
+The physical host-stock baseline reported 7,680 MiB and 32 C.
+
+At 20:27 UTC the authorized host unbind timed out. Stock logged a non-zero
+usage count. The endpoint's driver link disappeared while the sysfs writer
+remained inside removal. Host `fuser` returned no holders, but inspection
+of process FDs by character-device number found both Plex Media Server and
+Browser Cast's Xvfb holding 195:0 in their containers. Both containers
+stopped with user approval. Stock finished removing the P4 at 20:30 UTC
+and the endpoint transferred to VFIO with the bridge still on pcieport.
+The stock guest then passed NVML, both native CUDA seeds and the SM 6.1
+smoke. Its first failure was IPC event creation (205). The guest unloaded
+cleanly. The card is on VFIO and both services are stopped.
+Evidence is in `target/p4-acceptance/`, including `pci-handoff-kernel.log`,
+`pci-handoff-holders.json`, and `validation-final.log`.
+
+At 20:38 UTC the corrected stock guest passed the CUDA parity suite, LLM workload, H.264 and HEVC encode/decode, and clean teardown. Both seeded launches and the SM 6.1 smoke passed. The Rust replay uses persistent runtime mode (runtime_engines=1, bringup=0) and the same workload binaries. On this physical replay the 34-record pack loaded and Devinit returned zero. NVML then returned 6. Both unbind and module removal completed successfully. See `reports/tesla-p4-runtime-2026-12-07.json`.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**

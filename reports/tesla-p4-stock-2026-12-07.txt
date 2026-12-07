@@ -1,0 +1,41 @@
+Physical Tesla P4 / stock 580.178.04 / Linux 5.15.0-204-generic
+VFIO guest serial excerpt, in capture order.
+Full serial SHA-256 7fe2c7987d9a3ed25930d890b8e87dd355067be4625e0071f63cd44d7493f72c
+
+P4_STEP_BEGIN drm-insmod
+P4_STEP_END drm-insmod rc=0
+P4_MODE=stock KERNEL=5.15.0-204-generic BDF=0000:01:00.0
+P4_STEP_BEGIN stock-insmod
+P4_STEP_END stock-insmod rc=0
+P4_STEP_BEGIN stock-uvm-insmod
+P4_STEP_END stock-uvm-insmod rc=0
+P4_STEP_BEGIN nvidia-smi
+Tesla P4, 580.178.04, 7680 MiB
+P4_STEP_END nvidia-smi rc=0
+P4_STEP_BEGIN native-hello-317735713
+{"passed":true,"driver_api_version":13000,"seed":317735713,"verified_words":64,"context_destroyed":true}
+P4_STEP_END native-hello-317735713 rc=0
+P4_STEP_BEGIN native-hello-3630928240
+{"passed":true,"driver_api_version":13000,"seed":3630928240,"verified_words":64,"context_destroyed":true}
+P4_STEP_END native-hello-3630928240 rc=0
+P4_STEP_BEGIN cuda-smoke
+SMOKE: devices=1
+SMOKE: gpu="Tesla P4" cc=6.1 smem_per_block=49152 memclock=3003 MHz buswidth=256
+SMOKE: totalGlobalMem=7599 MiB
+SMOKE: driver_api=13000 runtime=11080
+SMOKE: vadd n=1048576 mismatches=0 time=1.399 ms (9.0 GB/s)
+SMOKE: sgemm 256x256 time=0.634 ms 52.93 GFLOPS expect=256 got=256
+SMOKE: PASS
+P4_STEP_END cuda-smoke rc=0
+P4_STEP_BEGIN cuda-parity
+FAIL cuEventCreate(&ipc_ev, 0x2 | 0x4 ): status=205
+{"passed":false,"failed_call":"cuEventCreate(&ipc_ev, 0x2 | 0x4 )","status":205}
+P4_STEP_END cuda-parity rc=1
+P4_STEP_BEGIN stock-uvm-rmmod
+P4_STEP_END stock-uvm-rmmod rc=0
+P4_STEP_BEGIN stock-rmmod
+P4_STEP_END stock-rmmod rc=0
+P4_STEP_BEGIN drm-rmmod
+P4_STEP_END drm-rmmod rc=0
+P4_TEARDOWN_EXIT=0
+P4_GUEST_EXIT=1
