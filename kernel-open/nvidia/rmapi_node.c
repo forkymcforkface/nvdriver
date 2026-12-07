@@ -129,6 +129,12 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
+extern const char *nv_rs_ga10x_gsp_rm(void);
+#endif
+/* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
+static char nv_rs_profile_version[32];
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
@@ -726,6 +732,9 @@ bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr, u64 *out_charge);
 void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
 u64 nv_rs_alloc_reg_total_pages(void);
 void *nv_rs_alloc_reg_pop_any(u64 *out_charge);
+/* Forgets a record with its pages still allocated: a device may still write them (a retired RUSD buffer), so
+ * neither its objects nor the node-exit drain may free them. Under nv_rs_rmapi_alloc_lock. */
+void *nv_rs_alloc_reg_abandon(u64 token);
 void nv_rs_alloc_reg_release_storage(void);
 void *nv_rs_dma_reg_find(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 bool nv_rs_dma_reg_insert(void *alloc_ptr, u32 gpu_id, void *dev_ptr, void *dm_ptr);
@@ -1082,7 +1091,8 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
         mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (len == 0 || ver[0] == '\0')
-        strscpy(ver, (gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
+        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
+                sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -1960,9 +1970,10 @@ void nv_rs_rmapi_kvfree(void *ptr)
 
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
-u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out);
+u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out);
 u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
+void nv_rs_rmapi_os_abandon_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
@@ -3286,10 +3297,11 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
+/* The RM User Shared Data buffer of `count` pages (gpuCreateRusdMemory_IMPL), one DMA-coherent range GSP-RM writes
+ * and userspace reads through mmap (dma_mmap_coherent), so neither needs a sync. */
+u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out)
 {
-    const u64 count = 4;
-    const size_t bytes = count << PAGE_SHIFT;
+    size_t bytes;
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm;
     struct device *dev;
@@ -3299,8 +3311,9 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 *token_out, u64 *dma_out)
     bool ok;
     int attempt;
 
-    if (!token_out || !dma_out)
+    if (!token_out || !dma_out || !count || count > 16)
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    bytes = count << PAGE_SHIFT;
     *token_out = 0;
     *dma_out = 0;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
@@ -3415,6 +3428,24 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token)
     ptr = nv_rs_alloc_reg_retain(token);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return ptr ? 0 : NV_RS_STATUS_INVALID_ARGUMENT;
+}
+
+void nv_rs_rmapi_os_abandon_pages(u64 token)
+{
+    void *alloc;
+    u64 maps = 0;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_alloc_reg_abandon(token);
+    /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
+     * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
+     * buffers while the GPU may still write through them. */
+    while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
+        maps++;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (alloc)
+        pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
+                token, maps);
 }
 
 void nv_rs_rmapi_os_release_retained(u64 token)
@@ -6831,6 +6862,36 @@ int nv_rs_rmapi_node_init(void)
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
+        /* the interface first: with driver_version=auto the reported version follows it (the profile's release);
+         * the EDU guest build has no GA10x adapter and keeps the 580 interface */
+#ifndef NV_RS_PCI_TEST_EDU
+        {
+            const char *want = nv_rs_ga10x_gsp_rm();
+            u32 open_items = 0;
+            int sel = nv_rs_profile_select((const u8 *)want, strlen(want), (u8 *)nv_rs_profile_version,
+                                           sizeof(nv_rs_profile_version), &open_items);
+
+            if (sel == 1 || sel == 2)
+                pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n", want, nv_rs_profile_version);
+            if (sel == 2)
+                pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_ga10x.bin, ucodes_ga10x.bin) is not "
+                        "installed; the first open of an AD10x GPU fails until it is\n",
+                        nv_rs_profile_version, nv_rs_profile_version);
+            if ((sel == 1 || sel == 2) && open_items)
+                pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
+                        nv_rs_profile_version, open_items, nv_rs_profile_version);
+            else if (sel == -1)
+                pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "
+                        "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "
+                        "driver version follows driver_version (auto: the booted GSP-RM release). To add a profile, follow \"Adding a "
+                        "release\" in docs/DRIVER_PROFILES.md\n", want);
+            else if (sel == -2)
+                pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
+                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); GA10x keeps GSP-RM firmware "
+                        "580.178.04 (580.196.07 with driver_version=580.196.07), and the reported driver version "
+                        "follows driver_version (auto: the booted GSP-RM release)\n");
+        }
+#endif
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
         nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
                                        driver_version ? strlen(driver_version) : 0);
