@@ -199,6 +199,227 @@
         "module_unload_exit": 0
       },
       "observation": "Both drivers passed initialization and the requested BDF lookup. The CUDA API call cuCtxCreate_v2 reached its deadline on Rust. At sequence 346 the GPU_QUERY_ECC_STATUS reply differed. At sequences 347 through 375 Rust returned success for MC_SERVICE_INTERRUPTS. Stock continued into another ECC query and context setup. The recorded status and ordering alone do not establish the cause of the wait."
+    },
+    "channel_fence_samples": {
+      "driver_source": "d8de6929a68ebdae73a8c278e5fc054a343be1f2",
+      "libcuda_version": "580.178.04",
+      "interrupt_service_stack_libcuda_return_offsets": [
+        "0x48bc88",
+        "0x495acc",
+        "0x473db3",
+        "0x22c12a",
+        "0x21f551",
+        "0x22a897",
+        "0x26cd32"
+      ],
+      "stock": {
+        "serial_sha256": "0d9d87b98dcbc1950b2adc79c082b6872f4412dd2a95720972d77ee022f822c1",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "c69b5ccb8d07c8a8cf5495ea77f414e86ab9f60baa395bcee58c9e0603e547cf",
+        "guest_exit": 137,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "samples_by_interrupt_service_call": {
+          "1": {
+            "release_packets": {
+              "ce": 8,
+              "compute": 8
+            },
+            "completion_words": {
+              "0": 16
+            }
+          },
+          "8": {
+            "release_packets": {
+              "ce": 8,
+              "compute": 8
+            },
+            "completion_words": {
+              "0": 16
+            }
+          },
+          "20": {
+            "release_packets": {
+              "ce": 8,
+              "compute": 8
+            },
+            "completion_words": {
+              "0": 16
+            }
+          }
+        }
+      }
+    }
+  },
+  "archive_extended_matrix": {
+    "driver_source": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+    "upstream_checked": "b0b396a21449c4989e32aeb90d5b7345f59837c0",
+    "module_sha256": "e84707c248e7704b5b1d7ef94971cc2ba4c6e54ec4b1c519e561003f9d26b293",
+    "guest_initramfs_sha256": "e583ea4bca73de1623d0fc1d840b4a256cdc4ec0a2348715192e0a741ec9d3d5",
+    "nvml_deadline_seconds": 15,
+    "stock": {
+      "serial_sha256": "e085e0e3790c642017c5702c68d4224c26527c6e5a944bb37362356880814192",
+      "guest_exit": 0,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "native_seeds": [
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 317735713,
+          "verified_words": 64,
+          "context_destroyed": true
+        },
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 3630928240,
+          "verified_words": 64,
+          "context_destroyed": true
+        }
+      ],
+      "vector_add_and_sgemm_passed": true,
+      "cuda_parity": {
+        "passed": true,
+        "passed_checks": [
+          "memset_ok",
+          "h2d_d2h_ok",
+          "d2d_16m_ok",
+          "zerocopy_ok",
+          "meminfo_64m_ok",
+          "memcpy2d_ok",
+          "shmem_atomic_ok",
+          "pitch_async_ok",
+          "wmma_shfl_ok",
+          "cublas_ok",
+          "cufft_ok",
+          "curand_ok",
+          "cublaslt_ok",
+          "mp_ok",
+          "ptr_attr_ok",
+          "event_query_ok",
+          "host_func_ok",
+          "host_reg_ok",
+          "addr_range_ok",
+          "ctx_func_attr_ok",
+          "uvm_managed_ok",
+          "global_sym_ok",
+          "tex2d_ok",
+          "surf3d_ok",
+          "stream_memop_ok",
+          "graph_mem_ok",
+          "mp_ipc_ok",
+          "ipc_event_ok",
+          "cufft2d_ok",
+          "graph_child_ok",
+          "multi_ctx_ok",
+          "nvrtc_ok",
+          "cusparse_ok",
+          "cusolver_ok",
+          "ctx_stack_ok",
+          "ctx2_ok",
+          "primary_ctx_ok"
+        ],
+        "failed_checks": []
+      },
+      "llm_started": true
+    },
+    "rust": {
+      "serial_sha256": "44cb1807283742baefb7f8497ac458107707c8ced6082284a8fbb0aa87359e7b",
+      "guest_exit": 137,
+      "teardown_exit": 1,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "native_seeds": [
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 317735713,
+          "verified_words": 64,
+          "context_destroyed": true
+        },
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 3630928240,
+          "verified_words": 64,
+          "context_destroyed": true
+        }
+      ],
+      "vector_add_and_sgemm_passed": true,
+      "cuda_parity": {
+        "passed": false,
+        "passed_checks": [
+          "memset_ok",
+          "h2d_d2h_ok",
+          "d2d_16m_ok",
+          "zerocopy_ok",
+          "meminfo_64m_ok",
+          "memcpy2d_ok",
+          "shmem_atomic_ok",
+          "pitch_async_ok",
+          "wmma_shfl_ok",
+          "cublas_ok",
+          "cufft_ok",
+          "curand_ok",
+          "cublaslt_ok",
+          "mp_ok",
+          "ptr_attr_ok",
+          "event_query_ok",
+          "host_func_ok",
+          "host_reg_ok",
+          "addr_range_ok",
+          "ctx_func_attr_ok",
+          "uvm_managed_ok",
+          "global_sym_ok",
+          "tex2d_ok",
+          "surf3d_ok",
+          "stream_memop_ok",
+          "graph_mem_ok",
+          "cufft2d_ok",
+          "graph_child_ok",
+          "multi_ctx_ok",
+          "nvrtc_ok",
+          "cusparse_ok",
+          "cusolver_ok",
+          "ctx_stack_ok",
+          "ctx2_ok",
+          "primary_ctx_ok"
+        ],
+        "failed_checks": [
+          "mp_ipc_ok",
+          "ipc_event_ok"
+        ]
+      },
+      "llm_started": false,
+      "ipc_export_cuda_status": {
+        "memory": 1,
+        "event": 0
+      }
+    }
+  },
+  "branch_comparison": {
+    "archived_working_runtime": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+    "production_candidate": "d8de6929a68ebdae73a8c278e5fc054a343be1f2",
+    "upstream_tip": "b0b396a21449c4989e32aeb90d5b7345f59837c0",
+    "common_ancestor_archive_and_upstream": "1f97fe0223e00ac799d1bdb15ba14b07860d3c34",
+    "archived_branch_commits_outside_upstream": 34,
+    "upstream_commits_outside_archive": 199,
+    "archived_signed_runtime_path": "src/nvidia/kernel/gp107_firmware.rs",
+    "archived_signed_runtime_present_at_upstream_tip": false,
+    "upstream_tip_paths": [
+      "docs/PARITY_LEDGER.md",
+      "reports/parity_ledger_580.json"
+    ],
+    "previous_unmodified_upstream_hardware": {
+      "revision": "5879d3b33b13a10df22b403927027ca7c19111af",
+      "physical_date": "2026-12-04",
+      "nvml": "NVIDIA Pascal GP10x, 580.178.04, 16384 MiB",
+      "post": "00000000",
+      "guest_exit": 1
     }
   }
 }

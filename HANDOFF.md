@@ -115,6 +115,27 @@ unbind and both module removals returned zero, QEMU exited, and the host
 confirmed a free VFIO group and unchanged taint. The trace digests and
 guest results are in `reports/tesla-p4-runtime-2026-12-07.json`.
 
+The archived driver at `2843f0c0` also passed both native seeds, vector add,
+SGEMM, device copies, and the cuBLAS, cuBLASLt, cuFFT and cuRAND workload
+checks in the expanded VM on the same P4. IPC memory handle export returned
+CUDA error 1. Event handle export returned zero. The suite skipped the child
+import, reported both IPC checks false and reached its 60-second deadline.
+Stock passed the entire matrix. Both guests released the card.
+
+A production `d8de6929` diagnostic sampled the CUDA wait at interrupt-service
+calls 1, 8 and 20. Each sample contained 16 submitted CE or compute semaphore
+release packets and 16 zero completion words for target 1. The working archive
+advanced after eight service calls. GPU consumption of these submissions still
+needs measurement. The P4 context-only probe is available in the matched guest
+runner as `context-stock` and `context-rust`.
+
+The archive and current upstream `b0b396a2` diverged at `1f97fe02`. Upstream
+lacks 34 archive commits, including the GP104 signed graphics runtime used by
+the physical passing build. The latest upstream commit changes only the parity
+ledger. A December 4 run of plain upstream `5879d3b3` already failed its
+physical POST check and reported 16,384 MiB on this P4. Attribution of a
+release regression requires a passing and failing pair on upstream's history.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
