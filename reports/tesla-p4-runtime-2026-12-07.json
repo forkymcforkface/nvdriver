@@ -399,6 +399,111 @@
         "memory": 1,
         "event": 0
       }
+    },
+    "scoped_ipc_exports": {
+      "stock": {
+        "serial_sha256": "421941a2e072ccf8b82e59a7c5d8895f711da24fba819593cf1bda016e2d30bf",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "guest_steps": [
+          "P4_STEP_END shm-reexec rc=0",
+          "P4_STEP_END drm-insmod rc=0",
+          "P4_STEP_END stock-insmod rc=0",
+          "P4_STEP_END stock-uvm-insmod rc=0",
+          "P4_STEP_END nvidia-smi rc=0",
+          "P4_CONTEXT_BEGIN libcuda.dlopen trace_bytes=0",
+          "P4_CONTEXT_END libcuda.dlopen rc=0 trace_bytes=0",
+          "P4_CONTEXT_BEGIN cuInit trace_bytes=0",
+          "P4_CONTEXT_END cuInit rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId trace_bytes=338928",
+          "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId trace_bytes=338928",
+          "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuCtxCreate_v2 trace_bytes=338928",
+          "P4_CONTEXT_END cuCtxCreate_v2 rc=0 trace_bytes=733114",
+          "P4_CONTEXT_BEGIN cuMemAlloc_v2 trace_bytes=733114",
+          "P4_CONTEXT_END cuMemAlloc_v2 rc=0 trace_bytes=740866",
+          "P4_CONTEXT_BEGIN cuEventCreate trace_bytes=740866",
+          "P4_CONTEXT_END cuEventCreate rc=0 trace_bytes=748018",
+          "P4_CONTEXT_BEGIN cuIpcGetMemHandle trace_bytes=748018",
+          "P4_CONTEXT_END cuIpcGetMemHandle rc=0 trace_bytes=748394",
+          "P4_CONTEXT_BEGIN cuIpcGetEventHandle trace_bytes=748394",
+          "P4_CONTEXT_END cuIpcGetEventHandle rc=0 trace_bytes=748394",
+          "P4_CONTEXT_BEGIN cuEventDestroy_v2 trace_bytes=748394",
+          "P4_CONTEXT_END cuEventDestroy_v2 rc=0 trace_bytes=748394",
+          "P4_CONTEXT_BEGIN cuMemFree_v2 trace_bytes=748394",
+          "P4_CONTEXT_END cuMemFree_v2 rc=0 trace_bytes=752492",
+          "P4_CONTEXT_BEGIN cuCtxDestroy_v2 trace_bytes=752492",
+          "P4_CONTEXT_END cuCtxDestroy_v2 rc=0 trace_bytes=966570",
+          "P4_STEP_END ipc rc=0",
+          "P4_STEP_END stock-uvm-rmmod rc=0",
+          "P4_STEP_END stock-rmmod rc=0",
+          "P4_STEP_END drm-rmmod rc=0"
+        ],
+        "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+        "busy_guest_mounts": []
+      },
+      "rust": {
+        "serial_sha256": "e43c9285d8d5b28bf164b8f60f96c399b1bece1fcac83f4f64334d8c9b5ee4ae",
+        "guest_exit": 1,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "guest_steps": [
+          "P4_STEP_END shm-reexec rc=0",
+          "P4_STEP_END drm-insmod rc=0",
+          "P4_STEP_END rust-insmod rc=0",
+          "P4_STEP_END nvidia-smi rc=0",
+          "P4_CONTEXT_BEGIN libcuda.dlopen trace_bytes=0",
+          "P4_CONTEXT_END libcuda.dlopen rc=0 trace_bytes=0",
+          "P4_CONTEXT_BEGIN cuInit trace_bytes=0",
+          "P4_CONTEXT_END cuInit rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId trace_bytes=338928",
+          "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId trace_bytes=3[   10.822470] nvidia_rs 0000:01:00.0: streaming DMA mask raised to 47 bits (DMA leases and the coherent mask stay at 32)",
+          "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0 trace_bytes=338928",
+          "P4_CONTEXT_BEGIN cuCtxCreate_v2 trace_bytes=338928",
+          "P4_CONTEXT_END cuCtxCreate_v2 rc=0 trace_bytes=736922",
+          "P4_CONTEXT_BEGIN cuMemAlloc_v2 trace_bytes=736922",
+          "P4_CONTEXT_END cuMemAlloc_v2 rc=0 trace_bytes=744674",
+          "P4_CONTEXT_BEGIN cuEventCreate trace_bytes=744674",
+          "P4_CONTEXT_END cuEventCreate rc=0 trace_bytes=751826",
+          "P4_CONTEXT_BEGIN cuIpcGetMemHandle trace_bytes=751826",
+          "P4_CONTEXT_END cuIpcGetMemHandle rc=1 trace_bytes=752202",
+          "P4_CONTEXT_BEGIN cuIpcGetEventHandle trace_bytes=752202",
+          "P4_CONTEXT_END cuIpcGetEventHandle rc=0 trace_bytes=752202",
+          "P4_CONTEXT_BEGIN cuEventDestroy_v2 trace_bytes=752202",
+          "P4_CONTEXT_END cuEventDestroy_v2 rc=0 trace_bytes=752202",
+          "P4_CONTEXT_BEGIN cuMemFree_v2 trace_bytes=752202",
+          "P4_CONTEXT_END cuMemFree_v2 rc=0 trace_bytes=756300",
+          "P4_CONTEXT_BEGIN cuCtxDestroy_v2 trace_bytes=756300",
+          "P4_CONTEXT_END cuCtxDestroy_v2 rc=0 trace_bytes=969878",
+          "P4_STEP_END ipc rc=1",
+          "P4_STEP_END rust-unbind rc=0",
+          "P4_STEP_END rust-rmmod rc=0",
+          "P4_STEP_END drm-rmmod rc=0"
+        ],
+        "nvml": null,
+        "busy_guest_mounts": []
+      },
+      "rm_share_escape": "0x35",
+      "policy": {
+        "type": 1,
+        "action": 0,
+        "access_mask": 1
+      },
+      "stock_rm_status": 0,
+      "rust_rm_status": 31,
+      "memory_export_cuda_status": {
+        "stock": 0,
+        "rust": 1
+      },
+      "event_export_cuda_status": {
+        "stock": 0,
+        "rust": 0
+      },
+      "upstream_fix": "5e6e6f52",
+      "first_6gib_stock_attempt": "Host ran out of RAM during QEMU startup before the guest produced any device result. The host logged QEMU and two Chromium processes killed by the OOM killer. Subsequent diagnostics used serialized 3 GiB guests and host memory headroom checks."
     }
   },
   "branch_comparison": {
@@ -440,6 +545,146 @@
         "setup": "The host firmware posted the P4 before passthrough to a q35/OVMF guest.",
         "observed": "Bring-up stages 0\u20139 and nvidia-smi passed. CUDA hung after the first UVM call.",
         "url": "https://github.com/nvdriver/nvdriver/issues/586"
+      }
+    },
+    "physical_upstream_control": {
+      "driver_source": "b0b396a21449c4989e32aeb90d5b7345f59837c0",
+      "driver_module_sha256": "0a288945508e6236d64dc2dc40f96855366104ebe7642ef52e169d8b4e3456a9",
+      "guest_kernel": "5.15.0-204-generic",
+      "guest_memory_mib": 3072,
+      "gate": {
+        "tests_passed": 2003,
+        "steps_passed": 41,
+        "gate_revision": "df4ef7566e7720f8951b4ac562a1a17aead362ca",
+        "changed_from_driver_source": [
+          "docs/PARITY_LEDGER.md",
+          "reports/parity_ledger_580.json"
+        ],
+        "reference_inputs": "Strict ledger regenerated from the pinned original 580 headers, kernel objects and userspace. The 620 header oracle used its own 620.70.06 checkout.",
+        "log_sha256": "deae226434720b887f7640bd922def4d1b93128ab8ce580c734b6d243e1731f4"
+      },
+      "archived_firmware_control": {
+        "gp10x_sha256": "f6c9c31d6321b3474c9bf54868ff8633d4143e671df880a70cfdbb16b02088c8",
+        "records": 10,
+        "stock": {
+          "serial_sha256": "5c597b4c79644ccb580b43ae1b9df2d2e39e753de66440fc7f89926e5a5a95f3",
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+          "guest_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END stock-insmod rc=0",
+            "P4_STEP_END stock-uvm-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_CONTEXT_END cuCtxCreate_v2 rc=0",
+            "P4_CONTEXT_BEGIN cuCtxDestroy_v2",
+            "P4_CONTEXT_END cuCtxDestroy_v2 rc=0",
+            "P4_STEP_END cuda-context rc=0",
+            "P4_STEP_END native-kernel rc=0",
+            "P4_STEP_END stock-uvm-rmmod rc=0",
+            "P4_STEP_END stock-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "busy_guest_mounts": []
+        },
+        "rust": {
+          "serial_sha256": "b423917ceec3932774dc6ba28b98cc2130b9d44d1ff3d890cd687cb1803ddc57",
+          "guest_exit": 6,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+          "guest_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END rust-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=6",
+            "P4_STEP_END rust-unbind rc=0",
+            "P4_STEP_END rust-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "nvml": "No devices were found",
+          "busy_guest_mounts": []
+        }
+      },
+      "canonical_firmware_control": {
+        "gp10x_sha256": "078a9f46aea99e144f9c1a3820ffb63673e0e24bfe800e5e745baf21f079b360",
+        "records": 12,
+        "bytes": 135831,
+        "generator": "tools/extract_gv100_firmware.py --family gp10x",
+        "original_rm_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+        "stock": {
+          "serial_sha256": "bad1a73c73bd4fbe5e8c218b30c7910c61ad37b29b1c1b772eb822d59ce38821",
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+          "guest_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END stock-insmod rc=0",
+            "P4_STEP_END stock-uvm-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_CONTEXT_END cuCtxCreate_v2 rc=0",
+            "P4_CONTEXT_BEGIN cuCtxDestroy_v2",
+            "P4_CONTEXT_END cuCtxDestroy_v2 rc=0",
+            "P4_STEP_END cuda-context rc=0",
+            "P4_STEP_END native-kernel rc=0",
+            "P4_STEP_END stock-uvm-rmmod rc=0",
+            "P4_STEP_END stock-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "busy_guest_mounts": []
+        },
+        "rust": {
+          "serial_sha256": "d3a5e344c0105d8a58377adc655090e089a94cbff107c3b401025668e0d17d1f",
+          "guest_exit": 137,
+          "teardown_exit": 1,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+          "guest_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END rust-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_STEP_END cuda-context rc=137",
+            "P4_STEP_END rust-unbind rc=0",
+            "P4_STEP_END rust-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "busy_guest_mounts": [
+            "/dev/nvidia-uvm",
+            "/dev/nvidia0",
+            "/dev/nvidiactl"
+          ]
+        }
       }
     }
   }
