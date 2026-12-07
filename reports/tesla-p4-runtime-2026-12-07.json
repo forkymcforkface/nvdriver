@@ -782,6 +782,17 @@
           "teardown_exit": 1,
           "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
         }
+      },
+      "archived_path_analysis": {
+        "source": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+        "observed_route_notes": [
+          "0x4c470010",
+          "0x4c470011",
+          "0x4c470012",
+          "0x4c470035"
+        ],
+        "source_inspection": "The observed GP104 signed-runtime branch returns from adapter_start before the generic pmu_bringup path. The only call to runtime_nvenc_boot_all is in that generic path.",
+        "remaining_attribution": "The available traces do not distinguish an uninitialized encoder from incorrect engine-to-runlist assignment. A register with the pending bit set identifies the list, but it does not identify an encoder engine or establishing cause."
       }
     },
     "share_policy_backport": {
