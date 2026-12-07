@@ -92,8 +92,28 @@ all 595 forced-IBT code targets resolved. The original-instruction oracle
 executed 80 GP104 BOOT/HAL bindings. The repaired stock/Rust guests both
 passed their no-device preflights. The matched harness now uses the
 archived 15-second first-open deadline. It previously killed NVML before
-the archived driver reached stage 3. Physical verification of the repaired
-module remains pending after the recorded stop.
+the archived driver reached stage 3. The subsequent physical run is recorded below.
+
+A fresh stock control passed CUDA, LLM, H.264 and HEVC with clean teardown.
+The repaired Rust module then passed physical cold first-open, reached stage 3
+and returned `Tesla P4, 580.178.04, 7680 MiB` through NVML. The first seeded
+CUDA workload (317735713) reached its 30-second deadline before it reported
+a result. Both guests exited their teardown paths successfully. The host
+remained at taint 12289 with its VFIO group free. The upstream tip immediately
+before each launch was `b0b396a2`, a parity-ledger-only update. The production
+run establishes physical first-open with the HAL repair. Subsequent CUDA
+investigation uses matched userspace call and ioctl records.
+
+A matched context-only capture on the same card passed CUDA initialization
+and BDF lookup in both guests. Stock created and destroyed a context and
+completed 613 ioctls. On Rust, `cuCtxCreate_v2` reached its deadline.
+All 376 recorded ioctls returned. At sequence 346 the ECC response differed,
+then Rust made 29 interrupt-service calls while stock advanced to its next
+ECC query and context setup. The cause of the userspace wait is still open.
+The Rust guest reported a busy `/dev/nvidiactl` mount during cleanup. GPU
+unbind and both module removals returned zero, QEMU exited, and the host
+confirmed a free VFIO group and unchanged taint. The trace digests and
+guest results are in `reports/tesla-p4-runtime-2026-12-07.json`.
 
 ## 0. Latest status (2026-12-01 19:46 UTC)
 

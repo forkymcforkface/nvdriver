@@ -147,6 +147,58 @@
       "stock": "73666e82fd82f2051da6410fd355d9deb616fc27662ccd0ce4a4c6b25e67c6b1",
       "rust": "94782fb63aaef17b9c62e42a8d1885dabaea2ad22e9c954997e9d1d92d4e0950"
     },
-    "physical_replay": "pending after archived expanded-workload guest timeout and failed teardown"
+    "physical_replay": {
+      "upstream_checked": "b0b396a21449c4989e32aeb90d5b7345f59837c0",
+      "stock": {
+        "serial_sha256": "a9fc25d905836600e290eae09aa43fc337e28efb897552432a3de41d4e6029e9",
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "guest_exit": 0,
+        "teardown_exit": 0
+      },
+      "rust": {
+        "serial_sha256": "b8a0bf936780c18a00a5e738fb25e3f5034db9003c690a624a446aa970c86067",
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "guest_exit": 137,
+        "teardown_exit": 0,
+        "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+        "first_open_stage": 3,
+        "first_seed": 317735713,
+        "first_seed_exit": 137,
+        "first_seed_deadline_seconds": 30
+      }
+    },
+    "context_only_physical_replay": {
+      "reviewed_upstream": "b0b396a21449c4989e32aeb90d5b7345f59837c0",
+      "module_source": "d8de6929a68ebdae73a8c278e5fc054a343be1f2",
+      "initramfs_sha256": "38d38e706036be05ae2372284854f9d71f3a0798b9fcefeb11a684b32bc8b514",
+      "stock": {
+        "serial_sha256": "98b6be460fc7fce8529f5f95c0fbef0e504ffd0d0f32e2f80860fd5bd3ba564a",
+        "ioctl_trace_sha256": "bade28782020e4549fe5c193c6d0b9c2ad94a19272e71c523287b778c03eb050",
+        "completed_ioctls": 613,
+        "pending_ioctls": 0,
+        "context_created": true,
+        "context_destroyed": true,
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "50f1e7422bd6b04f7250e57aebcbd966a7b9264b4e5d8601122d07f2957f48f1",
+        "ioctl_trace_sha256": "82edf9014cad29073052f4fd762175bfd5ed4367c2efc82f1a6624221b253d8a",
+        "completed_ioctls": 376,
+        "pending_ioctls": 0,
+        "context_created": false,
+        "context_destroyed": false,
+        "guest_exit": 137,
+        "teardown_exit": 1,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "busy_guest_mounts": [
+          "/dev/nvidiactl"
+        ],
+        "driver_unbind_exit": 0,
+        "module_unload_exit": 0
+      },
+      "observation": "Both drivers passed initialization and the requested BDF lookup. The CUDA API call cuCtxCreate_v2 reached its deadline on Rust. At sequence 346 the GPU_QUERY_ECC_STATUS reply differed. At sequences 347 through 375 Rust returned success for MC_SERVICE_INTERRUPTS. Stock continued into another ECC query and context setup. The recorded status and ordering alone do not establish the cause of the wait."
+    }
   }
 }
