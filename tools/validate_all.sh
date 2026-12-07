@@ -64,7 +64,9 @@ if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
 else
     echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
 fi
-optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
+# The strict ledger reads 580 headers from OPEN_GPU_ROOT. Allow the 620
+# oracle to use its matching source tree in the same validation run.
+optional_step gsp_620_headers env OPEN_GPU_ROOT="${NV_RS_OPEN_GPU_620_ROOT:-${OPEN_GPU_ROOT:-}}" python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
 skip_step() {
     local name=$1 reason=$2

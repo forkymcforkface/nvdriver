@@ -21,6 +21,9 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+OPEN_GPU_580_VERSION = "580.178.04"
+OPEN_GPU_620_VERSION = "620.70.06"
+RPC_ENUM_PATH = pathlib.Path("src/nvidia/inc/kernel/vgpu/rpc_global_enums.h")
 
 # (code, name, escape_rs_ident_or_none, exclusion_reason_or_none)
 NV_ESCAPES = [
@@ -979,38 +982,19 @@ def audit_rm_classes() -> list[dict]:
     return entries
 
 
-def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
-    """Enumerate GSP-RM RPC functions and async events from rpc_global_enums.h under
-    --open-gpu-root (tagging 620.x additions separately from 580.178.04), plus R620 framing."""
-    rpc_h_path = open_gpu_root / "src" / "nvidia" / "inc" / "kernel" / "vgpu" / "rpc_global_enums.h"
-    if not rpc_h_path.exists():
-        raise RuntimeError(f"Missing rpc_global_enums.h under --open-gpu-root: {rpc_h_path}")
-    rpc_h = rpc_h_path.read_text()
+def open_gpu_version(root: pathlib.Path) -> str | None:
+    version_path = root / "version.mk"
+    if not version_path.is_file():
+        return None
+    match = re.search(
+        r"^NVIDIA_VERSION[ \t]*=[ \t]*(\S+)", version_path.read_text(), re.M
+    )
+    return match.group(1) if match else None
 
-    # Collect bare-metal GSP-RM (IS_GSP_CLIENT) RPC names from OpenRM rpc.c + kernel_gsp*.c
-    rpc_c_path = open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "vgpu" / "rpc.c"
-    gsp_dir = open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp"
-    if not rpc_c_path.exists() or not gsp_dir.exists():
-        raise RuntimeError(
-            f"Missing OpenRM GSP RPC sources under --open-gpu-root: {rpc_c_path}, {gsp_dir}"
-        )
-    rpc_c = rpc_c_path.read_text(errors="ignore")
-    gsp_client_rpcs: set[str] = set()
-    for fn in re.split(r"\n(?=NV_STATUS\s+rpc\w+)", rpc_c):
-        m_all = re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", fn)
-        if not m_all:
-            continue
-        if (
-            "IS_GSP_CLIENT" in fn
-            or "GSP_SET_SYSTEM_INFO" in fn
-            or "GSP_RM_" in fn
-            or "GET_GSP_STATIC_INFO" in fn
-        ):
-            gsp_client_rpcs.update(m_all)
-    for p in gsp_dir.rglob("*.c"):
-        for name in re.findall(r"NV_VGPU_MSG_FUNCTION_(\w+)", p.read_text(errors="ignore")):
-            if name not in ("NUM_FUNCTIONS", "NOP"):
-                gsp_client_rpcs.add(name)
+
+def audit_gsp_rm_rpcs(open_gpu_620_root: pathlib.Path) -> list[dict]:
+    """Inventory GSP wire codec IDs from the OpenRM 620.70.06 enum table."""
+    rpc_h = (open_gpu_620_root / RPC_ENUM_PATH).read_text()
 
     our_gsp_files = [
         ROOT / "src" / "nvidia" / "src" / "gpu" / "ga10x_gsp.rs",
@@ -1051,56 +1035,66 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
             used_ev_ids[val] = name
 
     entries = []
-    # 1. All X(UNIT, RPC, VAL) functions (580.178.04: 0..=227; 620.x additions: >= 228)
+    # Preserve historical ID prefixes. The evidence field identifies the release.
     for unit, name, val_s, tail in re.findall(
         r"^\s*X\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)(.*)$", rpc_h, re.M
     ):
         val = int(val_s)
         prefix = "r620_rpc" if val >= 228 else "rpc"
-        if val in used_fn_ids:
+        if name == "NUM_FUNCTIONS":
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = "Release-specific enum boundary marker. No executable wire operation."
+        elif used_fn_ids.get(val) == name:
             status = "PORTED"
             rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
             verif = "cargo test gpu::gsp_rpc_codec::tests::all_rpc_functions_encode_decode_roundtrip"
-            note = f"GSP-RM RPC {val} ({name}) wired in wire codec + dispatch ({used_fn_ids[val]})"
+            note = f"Wire codec covers rpc ID {val} ({name})."
         else:
             status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"GSP-RM RPC {val} ({name}) missing from gsp_rpc_codec.rs"
+            note = f"Wire codec has no matching rpc ID {val} ({name}) in gsp_rpc_codec.rs."
         entries.append(
             {
                 "id": f"{prefix}:{val}:NV_VGPU_MSG_FUNCTION_{name}",
                 "domain": "gsp_rm_rpcs",
                 "status": status,
-                "stock_evidence": f"open-gpu-kernel-modules/src/nvidia/inc/kernel/vgpu/rpc_global_enums.h (X({unit}, {name}, {val}))",
+                "stock_evidence": f"OpenRM {OPEN_GPU_620_VERSION}:{RPC_ENUM_PATH} (X({unit}, {name}, {val}))",
                 "rust_location": rust_loc,
                 "verification": verif,
                 "note": note,
             }
         )
 
-    # 2. All E(EVENT, VAL) async events (580.178.04: <= 0x1023; 620.x additions: >= 0x1024)
+    # Async events use the same historical prefix convention.
     for name, val_s, tail in re.findall(
         r"^\s*E\s*\(\s*(\w+)\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\)(.*)$", rpc_h, re.M
     ):
         val = int(val_s, 0)
         prefix = "r620_event" if val >= 0x1024 else "event"
-        if val in used_ev_ids:
+        if name == "NUM_EVENTS":
+            status = "INTENTIONALLY_EXCLUDED"
+            rust_loc = None
+            verif = None
+            note = "Release-specific enum boundary marker. No executable wire operation."
+        elif used_ev_ids.get(val) == name:
             status = "PORTED"
             rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
             verif = "cargo test gpu::gsp_rpc_codec::tests::all_async_events_decode_and_classify"
-            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in gsp_rpc_codec::decode_async_event"
+            note = f"Wire codec covers event ID {val:#x} ({name})."
         else:
             status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"GSP-RM async event 0x{val:x} ({name}) missing from gsp_rpc_codec.rs"
+            note = f"Wire codec has no matching event ID {val:#x} ({name}) in gsp_rpc_codec.rs."
         entries.append(
             {
                 "id": f"{prefix}:0x{val:x}:NV_VGPU_MSG_EVENT_{name}",
                 "domain": "gsp_rm_rpcs",
                 "status": status,
-                "stock_evidence": f"open-gpu-kernel-modules/src/nvidia/inc/kernel/vgpu/rpc_global_enums.h (E({name}, 0x{val:x}))",
+                "stock_evidence": f"OpenRM {OPEN_GPU_620_VERSION}:{RPC_ENUM_PATH} (E({name}, {val:#x}))",
                 "rust_location": rust_loc,
                 "verification": verif,
                 "note": note,
@@ -1327,7 +1321,11 @@ def render_markdown(report: dict) -> str:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
         "",
-        "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules, OpenRM 580.178.04 headers, and host `libcuda.so.1` / `libnvidia-ml.so.1`.",
+        "Generated using stock 580.178.04 modules, userspace libraries, and OpenRM headers. The GSP wire inventory uses the OpenRM 620.70.06 enum table.",
+        "",
+        "To regenerate, set `OPEN_GPU_ROOT` to the OpenRM `580.178.04` checkout and `NV_RS_OPEN_GPU_620_ROOT` to `620.70.06`. Point `NV_RS_STOCK_KMODS_DIR`, `NV_RS_LIBCUDA`, and `NV_RS_LIBNVML` to the stock 580.178.04 artifacts and run `python3 tools/build_parity_ledger.py --strict`.",
+        "",
+        "The GSP rows record codec coverage for the 620.70.06 enum table. Handler behavior, identifiers specific to other releases, and execution on hardware require separate evidence.",
         "",
         "| Domain | PORTED | PARTIAL | MISSING | INTENTIONALLY_EXCLUDED |",
         "|---|---:|---:|---:|---:|",
@@ -1386,6 +1384,14 @@ def parse_args() -> argparse.Namespace:
         help="Path to open-gpu-kernel-modules checkout containing SDK ctrl & NVKMS headers",
     )
     ap.add_argument(
+        "--open-gpu-620-root",
+        type=pathlib.Path,
+        default=pathlib.Path(
+            os.environ.get("NV_RS_OPEN_GPU_620_ROOT") or str(ROOT / "target" / "open-gpu-620.70.06")
+        ),
+        help="Path to the OpenRM 620.70.06 checkout for the R620 GSP wire inventory",
+    )
+    ap.add_argument(
         "--libcuda",
         type=pathlib.Path,
         default=pathlib.Path(
@@ -1426,18 +1432,7 @@ def main() -> int:
         ("stock nvidia-drm.ko", args.stock_dir / "nvidia-drm.ko"),
         ("stock nvidia-modeset.ko", args.stock_dir / "nvidia-modeset.ko"),
         ("open-gpu ctrl headers", open_gpu_ctrl),
-        (
-            "open-gpu rpc_global_enums.h",
-            args.open_gpu_root / "src" / "nvidia" / "inc" / "kernel" / "vgpu" / "rpc_global_enums.h",
-        ),
-        (
-            "open-gpu rpc.c",
-            args.open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "vgpu" / "rpc.c",
-        ),
-        (
-            "open-gpu GSP sources",
-            args.open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp",
-        ),
+        ("OpenRM 620 RPC enums", args.open_gpu_620_root / RPC_ENUM_PATH),
         ("libcuda.so.1", args.libcuda),
         ("libnvidia-ml.so.1", args.libnvml),
     ]
@@ -1447,6 +1442,18 @@ def main() -> int:
         for item in missing_inputs:
             print(f"  - {item}", file=sys.stderr)
         return 2
+
+    for root, expected in (
+        (args.open_gpu_root, OPEN_GPU_580_VERSION),
+        (args.open_gpu_620_root, OPEN_GPU_620_VERSION),
+    ):
+        version = open_gpu_version(root)
+        if version != expected:
+            print(
+                f"ERROR: expected OpenRM {expected} at {root}, found {version or 'no version.mk release'}",
+                file=sys.stderr,
+            )
+            return 2
 
     dispatched_cmds = collect_dispatched_rm_controls()
     raw_entries = (
@@ -1460,7 +1467,7 @@ def main() -> int:
             args.libnvml,
         )
         + audit_rm_classes()
-        + audit_gsp_rm_rpcs(args.open_gpu_root)
+        + audit_gsp_rm_rpcs(args.open_gpu_620_root)
         + audit_uvm(args.stock_dir)
         + audit_uvm_620()
         + audit_drm(args.stock_dir)
@@ -1501,7 +1508,8 @@ def main() -> int:
             return 3
 
     report = {
-        "reference_driver": "580.178.04",
+        "reference_driver": OPEN_GPU_580_VERSION,
+        "openrm_releases": {"baseline": OPEN_GPU_580_VERSION, "r620_gsp": OPEN_GPU_620_VERSION},
         "subsystem_owners": [
             {"subsystem": s, "owner": o, "scope": sc} for s, o, sc in SUBSYSTEM_OWNERS
         ],
