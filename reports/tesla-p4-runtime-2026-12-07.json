@@ -72,5 +72,54 @@
     "nvml_exit": 6,
     "teardown_exit": 0,
     "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+  },
+  "archived_pascal_reference": {
+    "driver_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+    "module_sha256": "e84707c248e7704b5b1d7ef94971cc2ba4c6e54ec4b1c519e561003f9d26b293",
+    "upstream_before_each_physical_launch": "b0b7ff9c5033677e065a250af04b03ff410817a4",
+    "unchanged_archived_vm": {
+      "initramfs_sha256": "7c87e4b306b8230638087990e222ce226933db9c87a033ebe47e2f6046759bf2",
+      "serial_sha256": "ec79c511750dbee435583fbd858580d43ebceecf6a3969d430b8252ef6285094",
+      "before_first_open": "POST=0 RANGE=0",
+      "after_first_open": "POST=2 RANGE=40000208",
+      "nvml_exit": 0,
+      "cuda_runs": [
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 317735713,
+          "verified_words": 64,
+          "context_destroyed": true
+        },
+        {
+          "passed": true,
+          "driver_api_version": 13000,
+          "seed": 3630928240,
+          "verified_words": 64,
+          "context_destroyed": true
+        }
+      ],
+      "driver_unbound": true,
+      "module_unloaded": true,
+      "guest_exit": 0
+    },
+    "expanded_matched_vm": {
+      "initramfs_sha256": "65a83c11a09f0f7ada03eb406b401384013bb901f6c2882f738fb8531208a816",
+      "stock_full_suite_passed": true,
+      "stock_serial_sha256": "fd550098d969330206746405baa5cb6edf66fc6a2103a315ad5b174523c26929",
+      "replacement_serial_sha256": "ce60c0ad077196516d18e19d67b8c9c3ea5c22084fc449e7a98afd8f0c5bb46d",
+      "nvml_deadline_seconds": 10,
+      "nvml_exit": 137,
+      "cuda_started": false,
+      "busy_guest_mounts": [
+        "/dev/nvidia0",
+        "/dev/nvidiactl"
+      ],
+      "driver_unbind_exit": 0,
+      "module_unload_exit": 0,
+      "teardown_exit": 1,
+      "guest_exit": 137,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+    }
   }
 }

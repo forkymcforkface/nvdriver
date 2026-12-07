@@ -63,6 +63,27 @@ failing boundary was `p4_bar2::Bar2::open`, note `50340115 ffffffa1`
 group was free, and taint stayed 12289. The trace digest is recorded in
 `reports/tesla-p4-runtime-2026-12-07.json`.
 
+At 21:16 UTC the unchanged December 4 guest passed the two seeded CUDA
+runs again on the same physical P4, with cold POST, 7,680 MiB, unbind and
+unload. The expanded matched guest with the archived module passed on its
+stock arm. Its Rust arm timed out in `nvidia-smi` (10 s, exit 137). Both
+`/dev/nvidia0` and `/dev/nvidiactl` guest bind mounts were still busy during
+cleanup. PCI unbind and module unload succeeded, but the guest correctly
+reported teardown failure. Physical testing stopped. Host taint stayed at
+12289, no blocked NVIDIA tasks were found, and the VFIO group was free.
+Both services remain stopped for P4 maintenance.
+
+Upstream `b0b7ff9c` was integrated in `8fb20966`. The user requires a
+fresh upstream check before **each new test**. Compare
+`git ls-remote --exit-code upstream refs/heads/master` with the reviewed
+upstream SHA, record the UTC time, live SHA and candidate revision, then
+launch the test. If upstream advances, fetch and review the difference
+first. Keep pinned historical-control results labeled by their original
+revision. Current P4 fix `c1fd668c` binds the GP104 HAL owner selected by
+BOOT to slot 0x1f. The earlier hardware failure was on the preceding
+driver revision. The repaired production module still needs physical
+verification.
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
