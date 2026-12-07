@@ -10,7 +10,7 @@
 //! reaches through `_nv016931rm`, with the boot descriptor of `_nv028607rm`
 //! and the image copy of `_nv028571rm`. Header fields, placement and the boot
 //! descriptor are in `lsf_entry`; this module orders the clients, writes the
-//! caller's buffer and selects the GV100 records.
+//! caller's buffer and selects the GV100 or GP104 firmware records.
 //!
 //! Compared with the original instructions over client subsets, owner and
 //! lazy-bootstrap settings, signature states, region addresses, DMEM sizes,
