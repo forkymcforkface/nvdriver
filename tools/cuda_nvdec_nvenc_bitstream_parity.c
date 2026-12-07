@@ -34,6 +34,7 @@
 #define FRAME_W 256u
 #define FRAME_H 256u
 #define NUM_FRAMES 4u
+#define NV12_FRAME_BYTES (FRAME_W * (FRAME_H + FRAME_H / 2))
 
 /* ---------------- FNV-1a 64-bit hash ---------------- */
 static uint64_t fnv1a_init(void) { return 0xcbf29ce484222325ULL; }
@@ -425,6 +426,7 @@ typedef struct {
     int last_err;
     uint64_t yuv_hash;
     uint64_t yuv_bytes;
+    FILE *output;
     uint8_t  first_y_sample[8];
 } DecodeState;
 
@@ -516,13 +518,15 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
-    /* Hash only the active W x (H * 3 / 2) NV12 pixels (row-by-row, pitch-independent) */
-    for (unsigned int y = 0; y < st->height; y++) {
-        st->yuv_hash = fnv1a_update(st->yuv_hash, host + (size_t)y * pitch, st->width);
-        st->yuv_bytes += st->width;
-    }
-    for (unsigned int y = 0; y < st->height / 2; y++) {
-        st->yuv_hash = fnv1a_update(st->yuv_hash, host + (size_t)(st->height + y) * pitch, st->width);
+    /* Hash and optionally save the active NV12 pixels without pitch padding. */
+    for (size_t y = 0; y < plane_h; y++) {
+        const uint8_t *row = host + y * pitch;
+        if (st->output && fwrite(row, st->width, 1, st->output) != 1) {
+            free(host);
+            st->last_err = -5;
+            return 0;
+        }
+        st->yuv_hash = fnv1a_update(st->yuv_hash, row, st->width);
         st->yuv_bytes += st->width;
     }
     if (st->disp_count == 0 && st->width >= 8) {
@@ -554,17 +558,41 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
 }
 
 int main(int argc, char **argv) {
+    static uint8_t archived_frames[NUM_FRAMES][NV12_FRAME_BYTES];
     int use_hevc = 0;
-    if (argc == 2 && strcmp(argv[1], "--hevc") == 0) {
+    if (argc == 2 && strcmp(argv[1], "--write-input") == 0) {
+        for (uint32_t i = 0; i < NUM_FRAMES; i++) {
+            fill_synthetic_nv12(archived_frames[i], FRAME_W, FRAME_W, FRAME_H, i);
+            if (fwrite(archived_frames[i], NV12_FRAME_BYTES, 1, stdout) != 1)
+                return 1;
+        }
+        return fflush(stdout) != 0;
+    } else if (argc == 2 && strcmp(argv[1], "--hevc") == 0) {
         use_hevc = 1;
     } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--hevc]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--hevc | --write-input]\n", argv[0]);
         return 2;
     }
     NV_GUID codec_guid = use_hevc ? GUID_CODEC_HEVC : GUID_CODEC_H264;
     int cuvid_codec = use_hevc ? CUDA_VIDEO_CODEC_HEVC : CUDA_VIDEO_CODEC_H264;
     const char *codec_name = use_hevc ? "hevc" : "h264";
     int passed = 1;
+
+    const char *archive_path = getenv("P4_VIDEO_INPUT");
+    if (archive_path) {
+        FILE *archive = fopen(archive_path, "rb");
+        if (!archive) {
+            perror(archive_path);
+            return 2;
+        }
+        int read_ok = fread(archived_frames, sizeof(archived_frames), 1, archive) == 1 &&
+                      fgetc(archive) == EOF && !ferror(archive);
+        if (fclose(archive) != 0 || !read_ok) {
+            fprintf(stderr, "Expected exactly %zu bytes of NV12 input in %s\n",
+                    sizeof(archived_frames), archive_path);
+            return 2;
+        }
+    }
 
     /* 1. CUDA Init */
     void *libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
@@ -705,7 +733,14 @@ int main(int argc, char **argv) {
                                 enc_err_rc = 8; /* NV_ENC_ERR_INVALID_PARAM */
                                 break;
                             }
-                            fill_synthetic_nv12((uint8_t *)lib.bufferDataPtr, lib.pitch, FRAME_W, FRAME_H, i);
+                            if (archive_path) {
+                                for (size_t row = 0; row < FRAME_H + FRAME_H / 2; row++) {
+                                    memcpy((uint8_t *)lib.bufferDataPtr + row * lib.pitch,
+                                           archived_frames[i] + row * FRAME_W, FRAME_W);
+                                }
+                            } else {
+                                fill_synthetic_nv12(lib.bufferDataPtr, lib.pitch, FRAME_W, FRAME_H, i);
+                            }
                             st = p_unlockIn(enc, cib.inputBuffer);
                             if (st != 0) { enc_err_rc = st; break; }
 
@@ -778,11 +813,34 @@ int main(int argc, char **argv) {
         passed = 0;
     }
 
-    /* 3. NVDEC Real Hardware H.264 Decode of the NVENC bitstream */
+    const char *bitstream_path = getenv("P4_VIDEO_BITSTREAM");
+    if (bitstream_path && bs_len) {
+        FILE *bitstream = fopen(bitstream_path, "wb");
+        if (!bitstream) {
+            perror(bitstream_path);
+            passed = 0;
+        } else {
+            int write_ok = fwrite(bs_data, bs_len, 1, bitstream) == 1;
+            if (fclose(bitstream) != 0 || !write_ok) {
+                fprintf(stderr, "Could not save bitstream to %s\n", bitstream_path);
+                passed = 0;
+            }
+        }
+    }
+
+    /* 3. NVDEC Real Hardware Decode of the NVENC bitstream */
     void *libcuvid = dlopen("libnvcuvid.so.1", RTLD_NOW);
     DecodeState dst;
     memset(&dst, 0, sizeof(dst));
     dst.yuv_hash = fnv1a_init();
+    const char *decoded_path = getenv("P4_VIDEO_DECODED");
+    if (decoded_path) {
+        dst.output = fopen(decoded_path, "wb");
+        if (!dst.output) {
+            perror(decoded_path);
+            passed = 0;
+        }
+    }
     int parser_create_rc = -1, parse_rc = -1, parse_eos_rc = -1;
 
     if (libcuvid && bs_data && bs_len > 0) {
@@ -836,6 +894,10 @@ int main(int argc, char **argv) {
         passed = 0;
     }
 
+    if (dst.output && fclose(dst.output) != 0) {
+        fprintf(stderr, "Could not save decoded frames to %s\n", decoded_path);
+        passed = 0;
+    }
     free(bs_data);
     p_cuCtxDestroy(ctx);
 

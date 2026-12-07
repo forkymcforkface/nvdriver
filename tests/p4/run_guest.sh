@@ -1,26 +1,55 @@
 #!/bin/sh
-# Guest-side wrapper: stage optional /proc/driver/nvidia version/registry nodes, dump
-# nvdriver's telemetry surface, then run the sm_61 CUDA smoke test.
-#
-# Host-side setup before launching via tools/vm/run_vfio_guest.py:
-#   1. Build the sm_61 smoke binary (static cudart so it uses host /usr libcuda.so.1):
-#        mkdir -p target/p4
-#        nvcc -arch=sm_61 --cudart=static tests/p4/p4_smoke.cu -o target/p4/p4_smoke
-#   2. (Optional) Capture stock /proc/driver/nvidia/{version,registry} from a stock host
-#      or --driver stock VM run if you want matching version/registry files staged:
-#        mkdir -p target/p4/procdriver-files
-#        cp /proc/driver/nvidia/version /proc/driver/nvidia/registry target/p4/procdriver-files/
-#   3. Run inside the VFIO guest:
-#        python3 tools/vm/run_vfio_guest.py --bdf <PCI_BDF> --driver rust --cmd /repo/tests/p4/run_guest.sh
+# Guest invocation and payload setup are documented in tests/p4/README.md.
+matrix=false
+if [ "${1:-}" = "--matrix" ]; then
+    matrix=true
+    shift
+fi
+if [ "$#" -gt 1 ]; then
+    echo "Usage: $0 [--matrix] [guest PCI BDF]" >&2
+    exit 2
+fi
+gpu_bdf=${1:-0000:01:00.0}
+proc_driver=/proc/driver/nvidia
+payload_dir=${P4_PAYLOAD_DIR:-/repo/target/p4-acceptance/bin}
+smoke=$payload_dir/p4_smoke
+if ! "$matrix" && [ -z "${P4_PAYLOAD_DIR:-}" ] && [ ! -x "$smoke" ]; then
+    smoke=/repo/target/p4/p4_smoke
+fi
+if [ ! -x "$smoke" ]; then
+    echo "SMOKE: FAIL missing executable $smoke. Build it with sh tests/p4/build_payloads.sh." >&2
+    exit 1
+fi
+
+if "$matrix"; then
+    video_input=$payload_dir/inputs/synthetic-256x256-4frames.nv12
+    results=${P4_RESULTS_DIR:-/tmp/p4-matrix}
+    for name in cuda_parity_suite cuda_llm_engine_parity cuda_nvdec_nvenc_archived; do
+        if [ ! -x "$payload_dir/$name" ]; then
+            echo "P4 MATRIX: missing executable $payload_dir/$name" >&2
+            exit 1
+        fi
+    done
+    for path in "$payload_dir/native_hello.sm61.cubin" "$video_input"; do
+        if [ ! -r "$path" ]; then
+            echo "P4 MATRIX: missing input $path" >&2
+            exit 1
+        fi
+    done
+    mkdir -p "$results" || exit 1
+    LD_LIBRARY_PATH="$payload_dir/lib-video${P4_CUDA_LIBRARY_PATH:+:$P4_CUDA_LIBRARY_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH
+fi
+
 for f in /repo/target/p4/procdriver-files/*; do
     [ -e "$f" ] || continue
     cp -f "$f" /tmp/proc_driver/nvidia/ 2>/dev/null || true
 done
 
 echo "--- EVIDENCE: procdriver tree ---"
-ls /tmp/proc_driver/nvidia/ 2>/dev/null
+ls "$proc_driver/" 2>/dev/null
 echo "--- EVIDENCE: per-gpu information ---"
-cat "/tmp/proc_driver/nvidia/gpus/0000:01:00.0/information" 2>/dev/null || echo "(no information file)"
+cat "$proc_driver/gpus/$gpu_bdf/information" 2>/dev/null || echo "(no information file)"
 echo "--- EVIDENCE: /dev/nvidia* ---"
 ls -l /dev/nvidia* 2>/dev/null | head -10
 echo "--- EVIDENCE: hwmon (name=nvdriver) ---"
@@ -31,18 +60,36 @@ for h in /sys/class/hwmon/hwmon*; do
 done
 echo "--- EVIDENCE: module params in use ---"
 cat /sys/module/nvidia_rs/parameters/driver_version 2>/dev/null
-echo "--- EVIDENCE: nvidia-smi ---"
-/usr/bin/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>&1 | head -4
+run_step() {
+    step=$1
+    seconds=$2
+    shift 2
+    echo "--- $step ---"
+    timeout -k 2 "$seconds" "$@"
+    status=$?
+    printf 'P4_STEP %s status=%s\n' "$step" "$status"
+    return "$status"
+}
 
-echo "--- SMOKE ---"
-if [ ! -x /repo/target/p4/p4_smoke ]; then
-    echo "SMOKE: FAIL missing /repo/target/p4/p4_smoke"
-    echo "Build on host first: mkdir -p target/p4 && nvcc -arch=sm_61 --cudart=static tests/p4/p4_smoke.cu -o target/p4/p4_smoke"
-    exit 1
-fi
-/repo/target/p4/p4_smoke
-RC=$?
+run_workloads() {
+    run_step nvidia-smi 10 "${P4_NVIDIA_SMI:-/usr/bin/nvidia-smi}" \
+        --query-gpu=name,driver_version,memory.total --format=csv,noheader || return "$?"
+    run_step SMOKE 30 "$smoke" || return "$?"
+    if "$matrix"; then
+        run_step cuda-parity-suite 60 "$payload_dir/cuda_parity_suite" \
+            "$payload_dir/native_hello.sm61.cubin" "$gpu_bdf" || return "$?"
+        run_step cuda-llm-engine 90 "$payload_dir/cuda_llm_engine_parity" || return "$?"
+        P4_VIDEO_INPUT="$video_input" P4_VIDEO_BITSTREAM="$results/encoded.h264" \
+            P4_VIDEO_DECODED="$results/decoded-h264.nv12" \
+            run_step nvenc-nvdec-h264 45 "$payload_dir/cuda_nvdec_nvenc_archived" || return "$?"
+        P4_VIDEO_INPUT="$video_input" P4_VIDEO_BITSTREAM="$results/encoded.hevc" \
+            P4_VIDEO_DECODED="$results/decoded-hevc.nv12" \
+            run_step nvenc-nvdec-hevc 45 "$payload_dir/cuda_nvdec_nvenc_archived" --hevc || return "$?"
+    fi
+}
 
-echo "--- nvidia_rs dmesg ---"
-dmesg | grep -iE "nvidia_rs|bringup|acr|pmu|xid" | tail -40
-exit $RC
+run_workloads
+rc=$?
+echo "--- NVIDIA dmesg ---"
+dmesg | grep -iE "nvidia_rs|NVRM|bringup|acr|pmu|xid" | tail -40
+exit "$rc"

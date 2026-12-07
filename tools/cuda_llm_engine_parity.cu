@@ -31,6 +31,14 @@ static constexpr int DECODE_LEN  = 32;
 static constexpr int MP_BATCH    = 2;
 static constexpr int MAX_GPUS    = 8;
 
+#ifdef NV_RS_PASCAL_PAYLOAD
+static constexpr cublasGemmAlgo_t GEMM_ALGO = CUBLAS_GEMM_DEFAULT;
+static constexpr cublasMath_t GEMM_MATH = CUBLAS_DEFAULT_MATH;
+#else
+static constexpr cublasGemmAlgo_t GEMM_ALGO = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+static constexpr cublasMath_t GEMM_MATH = CUBLAS_TENSOR_OP_MATH;
+#endif
+
 #define CHECK_CUDA(expr) do { \
     cudaError_t _err = (expr); \
     if (_err != cudaSuccess) { \
@@ -369,7 +377,7 @@ static void gemm_rm_f16_to_f32(
         &beta,
         C, CUDA_R_32F, N,
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        GEMM_ALGO
     ));
 }
 
@@ -431,7 +439,7 @@ static void alloc_shard(ModelShard &m, int dev_id, int local_heads, int local_ff
     m.max_batch = max_batch;
 
     CHECK_CUBLAS(cublasCreate(&m.cublas));
-    CHECK_CUBLAS(cublasSetMathMode(m.cublas, CUBLAS_TENSOR_OP_MATH));
+    CHECK_CUBLAS(cublasSetMathMode(m.cublas, GEMM_MATH));
 
     CHECK_CUDA(cudaMalloc(&m.embed, (size_t)VOCAB * D_MODEL * sizeof(__half)));
     CHECK_CUDA(cudaMalloc(&m.rms_final, (size_t)D_MODEL * sizeof(float)));
