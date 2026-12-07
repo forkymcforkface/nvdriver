@@ -23,6 +23,14 @@ install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
 install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/cuda_context_probe.c -ldl -o "$stage/bin/p4-context"
+if [[ -n ${P4_GP104_FIRMWARE_DIR:-} ]]; then
+    raw="$stage/lib/firmware/nvidia/gp104"
+    while read -r digest file; do
+        install -D -m 0644 "$P4_GP104_FIRMWARE_DIR/$file" "$raw/$file"
+    done < tests/p4/gp104-linux-firmware.sha256
+    install -D -m 0644 tests/p4/gp104-linux-firmware.sha256 "$stage/etc/p4-gp104-linux-firmware.sha256"
+    (cd "$raw" && sha256sum -c -) < tests/p4/gp104-linux-firmware.sha256
+fi
 find "$stage" -exec touch -h -d '@0' {} +
 (
     cd "$stage"
@@ -33,7 +41,7 @@ find "$stage" -exec touch -h -d '@0' {} +
 mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
 sha256sum \
-    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c \
+    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c tests/p4/gp104-linux-firmware.sha256 \
     "$guest/initramfs.cpio.gz" \
     "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \

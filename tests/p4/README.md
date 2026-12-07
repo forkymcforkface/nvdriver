@@ -94,3 +94,9 @@ lookup by PCI address, context creation and destruction. The last entry
 without a return identifies the API that reached the 30-second deadline.
 A successful diagnostic emits `P4_CONTEXT_PASS`. The full matrix emits
 `P4_ACCEPTANCE_PASS`.
+
+For a driver that requests individual GP104 firmware files, set
+`P4_GP104_FIRMWARE_DIR=/lib/firmware/nvidia/gp104` when building the matched
+guest. The builder follows distribution firmware symlinks and verifies all
+20 ACR, GR, SEC2 and NVDEC files against the archived physical run's hashes.
+The Rust guest repeats that verification before inserting the module.

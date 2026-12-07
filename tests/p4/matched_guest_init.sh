@@ -36,6 +36,9 @@ load_rust() {
     cp /lab/firmware/gp104-devinit.fw /lab/firmware/gp104-runtime.fw "$firmware_dir/"
     verify_rust_input p4_devinit_sha256 "$firmware_dir/gp104-devinit.fw"
     verify_rust_input p4_runtime_sha256 "$firmware_dir/gp104-runtime.fw"
+    if [ -f /etc/p4-gp104-linux-firmware.sha256 ]; then
+        (cd /lib/firmware/nvidia/gp104 && sha256sum -c /etc/p4-gp104-linux-firmware.sha256)
+    fi
     verify_rust_input p4_rust_sha256 "$module"
     step rust-insmod 25 insmod "$module" "$@" \
         runtime_engines=1 bringup=0 open_trace=1 driver_version=580.178.04
