@@ -179,6 +179,11 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
+    pub fn display_fused_off(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -1071,6 +1076,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(
                 nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                    | nv_rs_core::gpu::chip_arch::ArchFamily::Ada
                     | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
             )
         );
@@ -1565,12 +1571,19 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     })();
     match r {
         Ok(p) => {
+            // Capture the booted firmware version before publishing the slot as ACTIVE so
+            // concurrent removal cannot free `p` or `(*p).gsp` prior to the dereference.
+            let booted_ver = unsafe { (*(*p).gsp).booted_driver_version() };
             slot.pci_token.store(pci as usize, Ordering::Relaxed);
             slot.dsn.store(cur_dsn, Ordering::Relaxed);
             slot.dma_leaked.store(false, Ordering::Relaxed);
             slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state.store(ACTIVE, Ordering::Release);
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
