@@ -24,7 +24,9 @@ python3 tools/vm/run_vfio_guest.py --bdf <host-BDF> --driver rust \
 ```
 
 Pass `--matrix` to opt into the CUDA API and library suite, four-layer LLM,
-and H.264 and HEVC hardware encode/decode after the smoke test. The guest needs
+and H.264 and HEVC hardware encode/decode after the smoke test. Both codec
+steps use the explicit guest PCI BDF. Rebuild the staged codec binary before
+running either matrix so it accepts `--pci-bdf`. The guest needs
 the matching 580.178.04 driver userspace and CUDA 11.8 libraries visible to the
 dynamic loader. The CUDA IPC event check needs a writable POSIX shared memory
 filesystem mounted at `/dev/shm`. `P4_CUDA_LIBRARY_PATH` prepends additional

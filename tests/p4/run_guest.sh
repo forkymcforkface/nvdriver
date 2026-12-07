@@ -81,10 +81,10 @@ run_workloads() {
         run_step cuda-llm-engine 90 "$payload_dir/cuda_llm_engine_parity" || return "$?"
         P4_VIDEO_INPUT="$video_input" P4_VIDEO_BITSTREAM="$results/encoded.h264" \
             P4_VIDEO_DECODED="$results/decoded-h264.nv12" \
-            run_step nvenc-nvdec-h264 45 "$payload_dir/cuda_nvdec_nvenc_archived" || return "$?"
+            run_step nvenc-nvdec-h264 45 "$payload_dir/cuda_nvdec_nvenc_archived" --pci-bdf "$gpu_bdf" || return "$?"
         P4_VIDEO_INPUT="$video_input" P4_VIDEO_BITSTREAM="$results/encoded.hevc" \
             P4_VIDEO_DECODED="$results/decoded-hevc.nv12" \
-            run_step nvenc-nvdec-hevc 45 "$payload_dir/cuda_nvdec_nvenc_archived" --hevc || return "$?"
+            run_step nvenc-nvdec-hevc 45 "$payload_dir/cuda_nvdec_nvenc_archived" --pci-bdf "$gpu_bdf" --hevc || return "$?"
     fi
 }
 

@@ -172,8 +172,8 @@ main() {
     export P4_VIDEO_INPUT=/accept/bin/inputs/synthetic-256x256-4frames.nv12
     for codec in h264 hevc; do
         export P4_VIDEO_BITSTREAM="/tmp/$codec.annexb" P4_VIDEO_DECODED="/tmp/$codec.nv12"
-        set --
-        [ "$codec" = h264 ] || set -- --hevc
+        set -- --pci-bdf "$bdf"
+        [ "$codec" = h264 ] || set -- "$@" --hevc
         step "video-$codec" 30 /accept/bin/cuda_nvdec_nvenc_archived "$@"
         sha256sum "$P4_VIDEO_BITSTREAM" "$P4_VIDEO_DECODED"
         echo "P4_BITSTREAM_BEGIN $codec"
