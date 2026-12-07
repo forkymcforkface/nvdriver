@@ -545,6 +545,42 @@ fn read_firmware() -> Vec<u8> {
 }
 
 #[test]
+fn gp104_release_retries_only_pending_grants() {
+    let mut heap = placement::InternalHeap::<1>::new(0, 0x5000).unwrap();
+    let page = placement::Request {
+        size: 0x1000,
+        alignment: 0x1000,
+        small_pages: true,
+    };
+    let primary = heap.allocate(page).unwrap();
+    let separator = heap.allocate(page).unwrap();
+    let shadow = heap.allocate(page).unwrap();
+    let lower = heap.allocate(page).unwrap();
+    let mut regions = Gp104Regions::new(primary, shadow);
+
+    // The only free range is below both images, separated by a live page.
+    assert_eq!(regions.release(&mut heap), Err(placement::Error::Capacity));
+    heap.release(lower).unwrap();
+    // Shadow now joins the free range; primary still needs a second slot.
+    assert_eq!(regions.release(&mut heap), Err(placement::Error::Capacity));
+    let reused_shadow = heap.allocate(page).unwrap();
+    assert_eq!(reused_shadow, shadow);
+    let below = heap
+        .allocate(placement::Request {
+            size: 0x2000,
+            ..page
+        })
+        .unwrap();
+    regions.release(&mut heap).unwrap();
+    assert_eq!(heap.allocate(page).unwrap(), primary);
+    regions.release(&mut heap).unwrap();
+    assert!(heap.free_ranges().is_empty());
+    heap.release(reused_shadow).unwrap();
+    heap.release(separator).unwrap();
+    heap.release(below).unwrap();
+}
+
+#[test]
 #[ignore = "requires the GP104 runtime firmware container"]
 fn gp104_images_match_the_original_for_both_nvdec_selections() {
     let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
@@ -595,8 +631,8 @@ fn gp104_images_match_the_original_for_both_nvdec_selections() {
         assert_eq!(heap, before);
         heap.initialize(primary - region_bytes, end).unwrap();
         let regions = stage(&mut heap).unwrap();
-        assert_eq!(regions.primary.address, primary);
-        assert_eq!(regions.shadow.address, primary - region_bytes);
+        assert_eq!(regions.primary_address(), primary);
+        assert_eq!(regions.shadow_address(), primary - region_bytes);
         assert_eq!(regions.primary.bytes, region_bytes);
         assert_eq!(regions.shadow.bytes, region_bytes);
         assert!(heap.free_ranges().is_empty());

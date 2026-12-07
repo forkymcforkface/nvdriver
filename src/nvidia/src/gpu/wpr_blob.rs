@@ -704,10 +704,51 @@ impl<T: AsMut<[u8]> + ?Sized> ImageBuffer for T {
 }
 
 /// Contiguous framebuffer allocations held until the P4 has retired both images.
+#[must_use = "keep the reservations with their heap until retirement completes"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Gp104Regions {
-    pub primary: placement::Allocation,
-    pub shadow: placement::Allocation,
+    primary: placement::Allocation,
+    shadow: placement::Allocation,
+    pending: u8,
+}
+
+impl Gp104Regions {
+    fn new(primary: placement::Allocation, shadow: placement::Allocation) -> Self {
+        Self {
+            primary,
+            shadow,
+            pending: 2,
+        }
+    }
+
+    /// Address used by the primary boot descriptors during staging.
+    pub fn primary_address(&self) -> u64 {
+        self.primary.address
+    }
+
+    /// Address of the shadow image during staging.
+    pub fn shadow_address(&self) -> u64 {
+        self.shadow.address
+    }
+
+    /// After cancellation or hardware retirement, return the grants to their
+    /// originating heap. On Capacity the owner must retain this object and
+    /// retry when free-list space becomes available. A successful release is
+    /// recorded before attempting the next grant, even across retries.
+    pub fn release<const N: usize>(
+        &mut self,
+        heap: &mut placement::InternalHeap<N>,
+    ) -> Result<(), placement::Error> {
+        if self.pending == 2 {
+            heap.release(self.shadow)?;
+            self.pending = 1;
+        }
+        if self.pending == 1 {
+            heap.release(self.primary)?;
+            self.pending = 0;
+        }
+        Ok(())
+    }
 }
 
 /// Reserve both regions from the internal framebuffer heap for the selected
@@ -740,16 +781,15 @@ pub fn stage_gp104<const N: usize>(
                     return Err(Error::Placement(error));
                 }
             };
-            regions = Some(Gp104Regions { primary, shadow });
+            regions = Some(Gp104Regions::new(primary, shadow));
             Ok(primary.address)
         },
     };
     if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
-        if let Some(regions) = regions {
+        if let Some(mut regions) = regions {
             // No other allocator can use the borrowed heap during composition.
             // Reverse the grants to restore its original free ranges.
-            heap.release(regions.shadow).map_err(Error::Placement)?;
-            heap.release(regions.primary).map_err(Error::Placement)?;
+            regions.release(heap).map_err(Error::Placement)?;
         }
         return Err(error);
     }
