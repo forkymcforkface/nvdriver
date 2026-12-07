@@ -194,6 +194,9 @@ Revision `d827dfe4` includes 20 commits after the physically tested
 missing pre-GSP packs. Upstream still lacks the signed Pascal runtime from
 the December 4 VM. The local installer keeps its two P4-specific packs in the
 missing-family check. All five installer tests passed in an isolated namespace.
+The same upstream fixture failed on the parent of `88658ecb` and passed on
+the fix. With only the Volta pack staged, the old installer skipped all
+extraction calls. The single-pack guard dated to `3ada318d` on December 1.
 
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
