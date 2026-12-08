@@ -8691,7 +8691,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn attach_gp104_media(&mut self, request: channel::Gp104MediaRequest) -> Result<(), NvStatus> {
-        if let Some(binding) = self.classes.gp104_media.iter().flatten().find(|binding| {
+        if let Some(binding) = self.classes.gp104_media.iter_mut().flatten().find(|binding| {
             binding.request.gpu == request.gpu
                 && binding.request.group == request.group
                 && binding.request.descriptor == request.descriptor
@@ -8702,15 +8702,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if !binding.confirmed {
                 return Err(status::INVALID_STATE);
             }
-            return self
-                .engine
-                .gp104_media_attach(
-                    &request,
-                    self.os,
-                    binding.reservation.pdb,
-                    binding.reservation.address,
-                )
-                .map_err(|error| error.status);
+            let result = self.engine.gp104_media_attach(
+                &request, self.os, binding.reservation.pdb, binding.reservation.address,
+            );
+            return result.map_err(|error| {
+                if error.retained_va.is_some() {
+                    binding.confirmed = false;
+                }
+                error.status
+            });
         }
         let slot = self
             .classes
@@ -8751,8 +8751,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn retire_gp104_media(&mut self, client: u32, channel: u32, descriptor: Option<u32>) -> bool {
+        let mut retired = true;
         for slot in 0..self.classes.gp104_media.len() {
-            let Some(binding) = self.classes.gp104_media[slot].as_ref() else {
+            let Some(binding) = self.classes.gp104_media[slot].as_mut() else {
                 continue;
             };
             let request = &binding.request;
@@ -8772,13 +8773,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
                 .is_err()
             {
-                return false;
+                // The failure could be a partial withdrawal. Keep the
+                // reservation and reject further publication until a retry
+                // confirms the original mapping and RAMFC are retired.
+                binding.confirmed = false;
+                retired = false;
+                continue;
             }
             if let Some(binding) = self.classes.gp104_media.clear_slot(slot) {
                 self.classes.release_gp104_media_va(binding.reservation);
             }
         }
-        true
+        retired
     }
 
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
