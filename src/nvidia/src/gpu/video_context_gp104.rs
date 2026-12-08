@@ -436,13 +436,20 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadState {
+    Unloaded,
+    ClassesQueried,
+    Loaded,
+}
+
 /// State of one of GP104's two MSENC Falcons. The caller accounts for Falcon
 /// attach, load and unload independently of per-channel contexts.
 pub struct Gp104EncoderOwner<B> {
     instance: u8,
     layout: Gp104ContextLayout,
     classes: Option<B>,
-    classes_queried: bool,
+    state: LoadState,
     active_contexts: u32,
 }
 
@@ -470,7 +477,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
                 placements,
             },
             classes: None,
-            classes_queried: false,
+            state: LoadState::Unloaded,
             active_contexts: 0,
         })
     }
@@ -485,7 +492,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         allocate_words: impl FnOnce(usize) -> Option<B>,
     ) -> Result<(), NvStatus> {
         use crate::rmapi::providers::class_db::registered_classes;
-        if self.classes_queried {
+        if self.state != LoadState::Unloaded {
             return Err(NvStatus::STATE_IN_USE);
         }
         let engine = self.engine_key();
@@ -504,7 +511,21 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             }
             self.classes = Some(buffer);
         }
-        self.classes_queried = true;
+        self.state = LoadState::ClassesQueried;
+        Ok(())
+    }
+
+    /// The common loader sets Falcon+0x584 only after the selected boot method
+    /// succeeds. A failed start leaves the class allocation owned for unload.
+    pub fn finish_load(
+        &mut self,
+        start: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if self.state != LoadState::ClassesQueried {
+            return Err(INVALID_STATE);
+        }
+        start()?;
+        self.state = LoadState::Loaded;
         Ok(())
     }
 
@@ -513,7 +534,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.classes = None;
-        self.classes_queried = false;
+        self.state = LoadState::Unloaded;
         Ok(())
     }
 
@@ -531,7 +552,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         fixed_context: bool,
     ) -> Result<(), NvStatus> {
         let channel = channel.ok_or(INVALID_CHANNEL)?;
-        if !self.classes_queried {
+        if self.state != LoadState::Loaded {
             return Err(INVALID_STATE);
         }
         if !self
@@ -750,11 +771,16 @@ mod tests {
             }),
             Err(crate::rmapi::status::NO_MEMORY)
         );
-        assert!(!owner.classes_queried);
+        assert_eq!(owner.state, LoadState::Unloaded);
         owner
             .load_registered_classes(records(), &[], |count| Some(std::vec![0; count]))
             .unwrap();
         assert_eq!(owner.classes.as_deref(), Some(&[CLASS][..]));
+        assert_eq!(owner.finish_load(|| Err(TIMEOUT)), Err(TIMEOUT));
+        assert_eq!(
+            owner.allocate(&mut Memory::default(), Some(CHANNEL), CLASS, false),
+            Err(INVALID_STATE)
+        );
         assert_eq!(
             owner.load_registered_classes(records(), &[], |_| panic!()),
             Err(NvStatus::STATE_IN_USE)
@@ -763,7 +789,8 @@ mod tests {
         owner
             .load_registered_classes(records(), &[CLASS], |_| panic!())
             .unwrap();
-        assert!(owner.classes_queried && owner.classes.is_none());
+        assert!(owner.classes.is_none());
+        owner.finish_load(|| Ok(())).unwrap();
         assert_eq!(
             owner.allocate(&mut Memory::default(), Some(CHANNEL), CLASS, false),
             Err(INVALID_OBJECT)
@@ -799,6 +826,7 @@ mod tests {
                     Some(std::vec![0u32; count])
                 })
                 .unwrap();
+            owner.finish_load(|| Ok(())).unwrap();
             assert_eq!(
                 owner.allocate(&mut memory, Some(CHANNEL), 0xc3b7, false),
                 Err(INVALID_OBJECT)

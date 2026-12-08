@@ -63,6 +63,20 @@ def check_falcon_class_load():
         written = b"" if fail else b"".join(struct.pack("<I", item) for item in expected)
         assert original.cpu.mem_read(buffer, 32) == written.ljust(32, b"\xa5")
 
+    # The class array is filled before reset/start is dispatched. Inject a
+    # failing bootstrap service; the original keeps the allocation but
+    # never sets its loaded flag.
+    original.cpu.mem_write(gpu + 0x934, b"\0")
+    original.cpu.mem_write(falcon + 0x3b7, b"\0")
+    original.wq(falcon + 0x60, original.by_name["_nv028555rm"])
+    original.wq(falcon + 0x128, original.by_name["_nv028679rm"])
+    hook("_nv052687rm", lambda args: buffer)
+    hook("_nv028679rm", lambda args: 0)  # reset is a void callback
+    hook("_nv028391rm", lambda args: 0x65)
+    assert original.call("_nv028572rm", gpu, falcon, 0) == 0x65
+    assert original.d(falcon + 0x5f8) == 1 and original.q(falcon + 0x600) == buffer
+    assert original.d(buffer) == 0xc2b7 and original.cpu.mem_read(falcon + 0x584, 1)[0] == 0
+
 
 def main():
     # Distinct zeroed fixture objects in the existing relocated ELF harness.
@@ -185,7 +199,7 @@ def main():
 
     check_falcon_class_load()
     print(json.dumps({"original_sha256": original.DIGEST, "slots": slots, "firmware": firmware,
-                      "cases": cases, "falcon_class_load_cases": 7}, indent=2))
+                      "cases": cases, "falcon_class_load_cases": 8}, indent=2))
 
 
 if __name__ == "__main__":

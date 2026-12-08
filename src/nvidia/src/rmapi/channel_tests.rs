@@ -6235,6 +6235,7 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
             Some(vec![0u32; count])
         })
         .unwrap();
+    owner.finish_load(|| Ok(())).unwrap();
     for _ in 0..2 {
         let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
         owner
