@@ -3094,20 +3094,15 @@ impl LiveEngine {
 
     fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> Result<(), i32> {
         for _ in 0..50_000 {
-            if self.read_pascal_register_checked(reg)? & mask == 0 {
+            let Some(value) = self.read_pascal_register(reg as u32) else {
+                return Err(-5);
+            };
+            if value & mask == 0 {
                 return Ok(());
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
         Err(-110)
-    }
-
-    fn read_pascal_register_checked(&self, reg: u64) -> Result<u32, i32> {
-        let value = self.read_bar0(reg)?;
-        if value == u32::MAX || value >> 20 == 0xbad {
-            return Err(-5);
-        }
-        Ok(value)
     }
 
     #[inline(never)]
@@ -3377,7 +3372,7 @@ impl LiveEngine {
                 DisableChannels(index) => {
                     if let Some(&ch) = self.tracked_channels.as_slice().get(index) {
                         let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                        let cur = self.read_pascal_register_checked(reg)?;
+                        let cur = self.read_pascal_register(reg as u32).ok_or(-5)?;
                         self.write_pascal_register(reg, cur | 0x800)?;
                         DisableChannels(index + 1)
                     } else {
@@ -3399,7 +3394,7 @@ impl LiveEngine {
                     PreemptTsg(index + 1)
                 }
                 DisableScheduling => {
-                    let sched = self.read_pascal_register_checked(SCHED_DISABLE_REG)?;
+                    let sched = self.read_pascal_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
                     self.write_pascal_register(SCHED_DISABLE_REG, sched | self.used_runlists)?;
                     SubmitRunlist(0)
                 }
@@ -3430,7 +3425,7 @@ impl LiveEngine {
                     RestoreScheduling
                 }
                 RestoreScheduling => {
-                    let sched = self.read_pascal_register_checked(SCHED_DISABLE_REG)?;
+                    let sched = self.read_pascal_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
                     self.write_pascal_register(SCHED_DISABLE_REG, sched & !self.used_runlists)?;
                     UnbindChannels(0)
                 }
@@ -3438,7 +3433,7 @@ impl LiveEngine {
                     if let Some(&ch) = self.tracked_channels.as_slice().get(index) {
                         let reg = CCSR_BASE + 8 * u64::from(ch);
                         self.write_pascal_register(reg, 0)?;
-                        if self.read_pascal_register_checked(reg)? != 0 {
+                        if self.read_pascal_register(reg as u32).ok_or(-5)? != 0 {
                             return Err(-5);
                         }
                         UnbindChannels(index + 1)
@@ -3776,7 +3771,8 @@ impl LiveEngine {
     }
 
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
-        self.read_pascal_register_checked(u64::from(reg)).ok()
+        self.read_pci_checked(u64::from(reg))
+            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
     }
 
     fn flush_pascal_bar1(&self) -> Result<(), i32> {
