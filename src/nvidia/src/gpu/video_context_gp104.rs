@@ -443,6 +443,25 @@ enum LoadState {
     Loaded,
 }
 
+/// Authorization emitted only after the selected engine's firmware has finished
+/// loading and its retained class list contains the requested class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gp104ReadyMedia {
+    descriptor: u32,
+    class: u32,
+    layout: Gp104ContextLayout,
+}
+
+impl Gp104ReadyMedia {
+    pub fn descriptor(self) -> u32 {
+        self.descriptor
+    }
+
+    pub fn class(self) -> u32 {
+        self.class
+    }
+}
+
 /// State of one of GP104's two MSENC Falcons. The caller accounts for Falcon
 /// attach, load and unload independently of per-channel contexts.
 pub struct Gp104EncoderOwner<B> {
@@ -540,6 +559,17 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
 
     pub fn engine_key(&self) -> u32 {
         0xe97b_6c00 | u32::from(self.instance)
+    }
+
+    /// Produce an admission token tied to the retained original class and layout.
+    /// The runtime must drain all channel contexts before unloading this owner.
+    pub fn ready_media(&self, class: u32) -> Option<Gp104ReadyMedia> {
+        if self.state != LoadState::Loaded
+            || !self.classes.as_ref().is_some_and(|classes| classes.as_ref().contains(&class))
+        {
+            return None;
+        }
+        Some(Gp104ReadyMedia { descriptor: self.engine_key(), class, layout: self.layout })
     }
 
     /// _nv028380rm validates the attached owner and class, then constructs,
