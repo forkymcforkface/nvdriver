@@ -2478,7 +2478,7 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> bool {
+fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
@@ -2489,6 +2489,7 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> bool {
     unsafe {
         loop {
             match nv_rs_runtime_park_wait(pci) {
+                0 => return Ok(()),
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
@@ -2497,8 +2498,9 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> bool {
                     }
                 }
                 3 => nv_rs_runtime_hshub_complete(pci, -95),
-                5 => return false,
-                _ => return true,
+                5 => return Err(-19),
+                error if error < 0 => return Err(error),
+                _ => {}
             }
         }
     }
@@ -2545,9 +2547,12 @@ fn serve_gp107_runtime(
             };
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let stopped = park_legacy_runtime(pci);
-        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
-            .map_err(Gp107RuntimeError::Uncertain)
+        let parked = park_legacy_runtime(pci);
+        // Stop returns with RM API held. Revocation before readiness leaves
+        // it held as well. Checked teardown balances it and skips GPU MMIO
+        // on revocation, allowing the signed owner to quarantine its backing.
+        let stopped = crate::rmapi_node::deactivate_runtime_checked(pci, parked.is_err());
+        parked.and(stopped).map_err(Gp107RuntimeError::Uncertain)
     }
 }
 
@@ -3039,13 +3044,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    rc => {
-                        if rc < 0 {
-                            park_err = Some(rc);
-                        }
+                    5 => {
+                        park_err = Some(-19);
                         break;
                     }
+                    rc if rc < 0 => {
+                        park_err = Some(rc);
+                        break;
+                    }
+                    _ => {}
                 }
+            }
+            if let Some(error) = park_err {
+                // Revocation leaves the API guard balanced, but hardware is
+                // no longer accessible. Withdraw the runtime without MMIO.
+                let _ = crate::rmapi_node::deactivate_runtime_checked(pci, true);
+                return Err(error);
             }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
@@ -3085,11 +3099,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err.or(park_err) {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            let stopped = crate::rmapi_node::deactivate_runtime_checked(pci, false);
+            return restore_err.map_or(stopped, Err);
         }
     }
 
