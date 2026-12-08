@@ -19,7 +19,7 @@ static void retire(void *owner)
 {
     assert(owner == expected_retired);
     assert(requested_handlers == 0);
-    assert(allocated_vectors == 1 && module_refs == 1);
+    assert(allocated_vectors == 1 && module_refs == expected_retired->pinned_module);
     assert(expected_retired->pci->refs == 2);
     retire_calls++;
 }
@@ -169,5 +169,51 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 24 ? 0 : 1;
+ runtime_kthread = true;
+ choose_mode = PCI_IRQ_MSI;
+ vector_result = 1;
+ pci.pdev.is_p4 = true;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq) && !module_refs);
+ assert(!(attempt_flags[0] & PCI_IRQ_LEGACY));
+ masks = c.masks;
+ expected_retired = irq;
+ pci.suspend_revoked = true;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
+ assert(handlers[0].thread(100, handlers[0].cookie) == IRQ_NONE);
+ c.mask_error = -EIO;
+ assert(!nv_rs_irq_close_notify(irq, retire));
+ assert(c.masks == masks && retire_calls == 2);
+ assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ tests++;
+
+ reset();
+ runtime_kthread = true;
+ pci.suspend_revoked = false;
+ assert(nv_rs_irq_register_cold_pci(&pci, 0, 0, true, true, &irq) == -EOPNOTSUPP);
+ assert(!irq && !attempt_count && !requested_handlers && !module_refs && pci.refs == 1);
+ tests++;
+
+ reset();
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_register_cold_pci(&pci, 0, 0, true, true, &irq));
+ assert(irq && requested_handlers == 1 && module_refs == 1);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_bind(irq, &ops, &c) && !nv_rs_irq_arm(irq));
+ pci.suspend_revoked = true;
+ expected_retired = irq;
+ command_readback = 0xffff;
+ assert(nv_rs_irq_close_notify(irq, retire) == -EIO);
+ command_readback = 0;
+ assert(nv_rs_irq_close_notify(irq, retire) == -EIO);
+ assert(requested_handlers == 1 && retire_calls == 2 && module_refs == 1);
+ command_readback = PCI_COMMAND_INTX_DISABLE;
+ assert(!nv_rs_irq_close_notify(irq, retire));
+ assert(retire_calls == 3 && intx_disabled == 3 && !disables && pci.refs == 1);
+ tests++;
+
+ reset();
+ return tests == 27 ? 0 : 1;
 }

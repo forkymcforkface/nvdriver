@@ -6510,6 +6510,7 @@ unsafe fn gpu_events(node: *mut core::ffi::c_void, gpu: u32, mask: u32, remainin
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
+        let p4 = node.gpus.facts(gpu).is_some_and(|facts| facts.is_tesla_p4());
         let mut kcb_ring_full = false;
         if let Some(g) = ga10x::get(gpu) {
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
@@ -6716,7 +6717,13 @@ unsafe fn gpu_events(node: *mut core::ffi::c_void, gpu: u32, mask: u32, remainin
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
             // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
             // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired_bits = if nidx == 0x23 {
+            let fired_bits = if p4 {
+                let Some(slot) = nv_rs_core::gpu::gp104_nonstall::event_slot(nidx) else {
+                    continue;
+                };
+                registered += 1;
+                mask & (1 << slot)
+            } else if nidx == 0x23 {
                 registered += 1;
                 engine_nonstall_mask
             } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
@@ -6951,12 +6958,15 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
 
 /// Flushes MMU TLBs on every active GSP-RM GPU (for broadcast `gpu_id == 0` flushes on
 /// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
-pub(crate) fn ga10x_flush_all() {
+pub(crate) fn ga10x_flush_all() -> bool {
+    let mut confirmed = true;
     ga10x::each_active(|g| {
         if g.mem.tlb_invalidate(0).is_err() {
+            confirmed = false;
             crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
         }
     });
+    confirmed
 }
 
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its

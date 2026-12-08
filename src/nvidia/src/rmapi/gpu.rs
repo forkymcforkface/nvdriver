@@ -51,6 +51,7 @@
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
 use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
+use crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -2684,6 +2685,10 @@ pub struct GpuFacts {
     pub ce: CeState,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
+    /// Framebuffer RAM technology reported by FB_GET_INFO_V2.
+    pub fb_ram_type: u32,
+    /// Framebuffer topology read during GP104 physical-function startup.
+    pub gp104_fb_geometry: Option<Gp104FramebufferGeometry>,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2938,6 +2943,10 @@ impl Default for GpuProps {
 }
 
 impl GpuFacts {
+    pub fn is_tesla_p4(&self) -> bool {
+        self.pci_device_id == 0x1bb3_10de && matches!(self.arch(), [0x130, 4, _])
+    }
+
     /// Architecture-appropriate baseline `(base_gpc_khz, boost_gpc_khz, mclk_khz)` defaults
     /// for Pre-GSP families when no live PMU/PLL reading has overridden them (#141).
     /// A zero `mclk_khz` means the memory clock is unknown until a live reading arrives.
@@ -2987,6 +2996,8 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             gp104_topology: None,
+            fb_ram_type: FB_RAM_TYPE_HBM2,
+            gp104_fb_geometry: None,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -3721,6 +3732,8 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const FB_RAM_TYPE_HBM2: u32 = crate::gpu::gddr5x_timings::DramType::Hbm2.nv2080_ram_type();
+
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
 pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
     fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
@@ -3799,6 +3812,16 @@ fn fb_info_index_val(
 fn fb_topology_for_gpu(gpu: &GpuFacts, fb_geo: Option<FbGeometry>) -> Option<FbTopology> {
     if let Some(topo) = gpu.fb_topology {
         Some(topo)
+    } else if let Some(geometry) = gpu.gp104_fb_geometry {
+        Some(fb_topology_from_geometry(FbGeometry {
+            bus_width: geometry.bus_width_bits,
+            ram_type: gpu.fb_ram_type,
+            fbp_count: geometry.fbp_count,
+            fbp_mask: geometry.fbp_mask,
+            l2_cache_bytes: geometry.l2_bytes,
+            ltc_count: geometry.ltc_count,
+            lts_count: geometry.lts_count,
+        }))
     } else if gpu.is_ga10x() {
         // Without board-specific GPU/GSP topology (`gpu.fb_topology`), return `None`
         // (so topology queries return `NOT_SUPPORTED`) rather than guessing full-die defaults
@@ -8431,10 +8454,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
-        let allow_sysmem_userd = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv11b());
+        let architecture = self.gpus.facts(device.gpu_id).map(GpuFacts::arch);
         let parent_is_group = self
             .classes
             .find(object.client, object.parent)
@@ -8461,9 +8481,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 va_mode: device.va_mode,
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
-                allow_sysmem_userd,
+                architecture,
                 owner: channel::IsolationId(owner),
                 userd_owner: channel::UserdFileOwner(scope.caller.owner),
+                file_owner_of: scope.owner_of,
                 params,
                 internal: scope.internal,
             },
@@ -8621,6 +8642,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
+        let gpus = &*self.gpus;
         // Objects that implement INotifier (Subdevice, Channel, EngineObject, and display/sync BinaryApi).
         let source = |handle: u32| {
             let entry = entries
@@ -8628,6 +8650,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .flatten()
                 .find(|entry| entry.client == client && entry.handle == handle)?;
             let kind = match entry.kind {
+                Kind::Subdevice if gpus.facts(entry.gpu_id).is_some_and(GpuFacts::is_tesla_p4) => {
+                    event::Source::SubdeviceOsNonstall
+                }
                 Kind::Subdevice => event::Source::Subdevice,
                 Kind::Channel | Kind::EngineObject | Kind::BinaryApi => event::Source::Notifier,
                 Kind::Memory if entry.is_notifier => event::Source::Notifier,
@@ -10857,6 +10882,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                status::NOT_SUPPORTED
+            }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
@@ -11468,6 +11501,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {

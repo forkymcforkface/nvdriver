@@ -56,6 +56,11 @@ pub struct Route {
 }
 
 impl Route {
+    pub const EMPTY: Self = Self {
+        engine: Engine(0),
+        pmc: 0,
+    };
+
     /// The stall vector chosen for a device engine by its own interrupt HAL.
     /// The original invalid vector `u32::MAX` yields a zero mask.
     pub fn device(engine: Engine, stall_vector: u32, uses_leaf_tree: bool) -> Self {
@@ -137,6 +142,7 @@ const FIXED: [Route; 15] = [
 /// actual rows from this GPU's engine discovery for the handler's lifetime.
 pub struct StallRoutes<'a> {
     device: &'a [Route],
+    pascal: bool,
 }
 
 fn stall_vector(records: &[EngineRecord], descriptor: u32, bound: u32) -> Result<u32, NvStatus> {
@@ -158,7 +164,18 @@ fn stall_vector(records: &[EngineRecord], descriptor: u32, bound: u32) -> Result
 
 impl<'a> StallRoutes<'a> {
     pub fn new(device: &'a [Route]) -> Self {
-        Self { device }
+        Self {
+            device,
+            pascal: false,
+        }
+    }
+
+    /// GP104 binds _nv037646rm, which omits GV100's engines 0x31 and 0x32.
+    pub fn gp104(device: &'a [Route]) -> Self {
+        Self {
+            device,
+            pascal: true,
+        }
     }
 
     /// Construct the dynamic suffix from the initialized GV100 FIFO cache.
@@ -191,7 +208,10 @@ impl<'a> StallRoutes<'a> {
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = &Route> {
-        FIXED.iter().chain(self.device)
+        FIXED
+            .iter()
+            .filter(|r| !self.pascal || !matches!(r.engine.0, 0x31 | 0x32))
+            .chain(self.device)
     }
 
     /// _nv037524rm keeps every engine sharing an asserted PMC bit.

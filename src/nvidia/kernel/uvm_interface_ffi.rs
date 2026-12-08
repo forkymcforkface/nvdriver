@@ -588,7 +588,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
                         if gpu_id != 0 {
-                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+                            use nv_rs_core::mmu::gv100::PdbAperture;
+                            let aperture = if vidmem_aperture {
+                                PdbAperture::Video
+                            } else {
+                                PdbAperture::SystemCoherent
+                            };
+                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address, aperture);
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
@@ -1200,10 +1206,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     Err(_) => None,
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -1220,10 +1226,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface

@@ -1,4 +1,5 @@
 #define NV_RS_PCI_HOST_FIXTURE
+#define NV_RS_PCI_TEST_REMOVAL_DMA
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 static struct pci_driver own={"nvidia_rs"},other={"nvidia"};
@@ -7,6 +8,72 @@ static unsigned int checks;
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
+static struct nv_rs_rmapi_dma_map *retired_rm;
+static struct device *retired_uvm_dev;
+static u64 retired_uvm_generation;
+static u32 retired_uvm_head;
+static unsigned int rm_releases, uvm_releases;
+
+void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head)
+{
+    retired_rm = head;
+    rm_releases++;
+}
+
+void nv_rs_uvm_finish_gpu_dma(struct device *dev, u64 generation, u32 head)
+{
+    retired_uvm_dev = dev;
+    retired_uvm_generation = generation;
+    retired_uvm_head = head;
+    uvm_releases++;
+}
+
+static void check_p4_removal_dma(bool disconnect)
+{
+    struct pci_dev p = initial();
+    struct nv_rs_pci *old, *successor;
+    struct nv_rs_rmapi_dma_map *rm = (void *)&p;
+    unsigned int before = rm_releases;
+
+    p.device = 0x1bb3;
+    p.pcie = true;
+    p.pending_timeout = true;
+    CHECK(!nv_rs_pci_open(&p, &old));
+    nv_rs_pci_retain_removal_dma(old, rm, 73, 41);
+    CHECK(!nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 1);
+    nv_rs_pci_mark_removed(old);
+    p.driver = NULL;
+    CHECK(!nv_rs_pci_finish_removal_dma(old));
+    CHECK(rm_releases == before && uvm_releases == before);
+    CHECK(p.region && old->rm_dma_head == rm && old->uvm_dma_head == 41);
+
+    if (disconnect) {
+        p.disconnected = true;
+    } else {
+        p.pending_timeout = false;
+        p.driver = &own;
+        p.dev.locked = true;
+        CHECK(nv_rs_pci_open(&p, &successor) == -EAGAIN && !successor);
+        CHECK(rm_releases == before && uvm_releases == before);
+    }
+    CHECK(nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 0);
+    CHECK(rm_releases == before + 1 && uvm_releases == before + 1);
+    CHECK(retired_rm == rm && retired_uvm_dev == &p.dev);
+    CHECK(retired_uvm_generation == 73 && retired_uvm_head == 41);
+    CHECK(nv_rs_pci_finish_removal_dma(old));
+    CHECK(rm_releases == before + 1 && uvm_releases == before + 1);
+    nv_rs_pci_put(old);
+    clean(&p);
+    if (!disconnect) {
+        CHECK(!nv_rs_pci_open(&p, &successor));
+        CHECK(nv_rs_pci_finish_removal_dma(successor));
+        CHECK(rm_releases == before + 1 && uvm_releases == before + 1);
+        nv_rs_pci_mark_removed(successor);
+        nv_rs_pci_put(successor);
+        clean(&p);
+    }
+}
+
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -96,6 +163,9 @@ int main(void){
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(NULL, 4, 0xdeadbeef) == -EINVAL);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 1, 0xdeadbeef) == -EINVAL);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0xdeadbeef) == -EIO);
+ v = 0x12345678;
+ CHECK(nv_rs_pci_read32_unless_suspend_revoked(lease, 4, &v) == -EIO);
+ CHECK(v == 0x12345678);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  unsigned int ready_calls = 0;
  u32 shared_wptr = 0x11223344u;
@@ -131,6 +201,7 @@ int main(void){
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, true) == NV_RS_PM_DISABLED_EAGAIN);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
  CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
+ CHECK(!nv_rs_pci_read32_unless_suspend_revoked(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==0);
@@ -198,6 +269,28 @@ int main(void){
  pci_disable_device(&p);clean(&p);
  CHECK(fixture_pci_module_refs==0);
 
+ /* A mapped P4 BAR2 must retry a failed drain without a retained Devinit lease. */
+ p=initial();p.device=0x1bb3;p.pcie=true;p.pending_timeout=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ CHECK(!nv_rs_pci_bar2_map(lease,4096));
+ CHECK(!nv_rs_pci_bus_master(lease,true));
+ nv_rs_pci_mark_removed(lease);
+ CHECK(!p.master&&!lease->removed_dma_drained);
+ p.pending_timeout=false;p.driver=NULL;
+ CHECK(!nv_rs_pci_drain_removed_dma(lease)&&!p.master&&lease->removed_dma_drained);
+ p.driver=&other;pci_set_master(&p);
+ nv_rs_pci_put(lease);clean(&p);CHECK(p.master);
+
+ /* Even a failed BAR2 drain must not write MASTER after ownership changes. */
+ p=initial();p.device=0x1bb3;p.pcie=true;p.pending_timeout=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ CHECK(!nv_rs_pci_bar2_map(lease,4096));
+ CHECK(!nv_rs_pci_bus_master(lease,true));
+ nv_rs_pci_mark_removed(lease);
+ CHECK(!p.master&&!lease->removed_dma_drained);
+ p.driver=&other;pci_set_master(&p);
+ nv_rs_pci_put(lease);clean(&p);CHECK(p.master);
+
  /* A rebinding probe owns the device lock. It can drain the old binding
   * before BAR setup, even though the unbound worker cannot take that lock. */
  p=initial();p.pcie=true;p.pending_timeout=true;
@@ -241,5 +334,11 @@ int main(void){
  p.disconnected=true;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* Raw generation zero is live; widening keeps the final generation distinct. */
+ CHECK(nv_rs_uvm_generation_tag(0)==1);
+ CHECK(nv_rs_uvm_generation_tag(1)==2);
+ CHECK(nv_rs_uvm_generation_tag(UINT32_MAX)==UINT64_C(0x100000000));
+ check_p4_removal_dma(false);
+ check_p4_removal_dma(true);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

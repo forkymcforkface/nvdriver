@@ -31,13 +31,20 @@ struct nv_rs_irq {
     bool armed, lines_enabled, pinned_module;
     struct nv_rs_irq_vector vectors[];
 };
+static bool p4_irq_revoked(struct nv_rs_irq *owner)
+{
+    return nv_rs_pci_is_tesla_p4(owner->pdev) &&
+           nv_rs_pci_is_suspend_dma_revoked(owner->pci);
+}
+
 static irqreturn_t nv_rs_irq_top(int number, void *cookie)
 {
     struct nv_rs_irq_vector *v = cookie;
     struct nv_rs_irq *owner = v->owner;
     unsigned int result;
     (void)number;
-    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci))
+    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci) ||
+        p4_irq_revoked(owner))
         return IRQ_NONE;
     result = owner->ops.top(owner->context, v->index);
     if (result == NV_RS_IRQ_HANDLED) return IRQ_HANDLED;
@@ -49,7 +56,8 @@ static irqreturn_t nv_rs_irq_thread(int number, void *cookie)
     struct nv_rs_irq_vector *v = cookie;
     struct nv_rs_irq *owner = v->owner;
     (void)number;
-    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci)) return IRQ_NONE;
+    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci) ||
+        p4_irq_revoked(owner)) return IRQ_NONE;
     owner->ops.thread(owner->context, v->index);
     return IRQ_HANDLED;
 }
@@ -107,6 +115,12 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
     if (!nv_rs_pci_get(pci)) return -ENODEV;
     if (nv_rs_pci_is_removed(pci)) { error = -ENODEV; goto fail_lease; }
     pin_module = !nv_rs_is_runtime_kthread();
+    if (!pin_module && nv_rs_pci_is_tesla_p4(to_pci_dev(nv_rs_pci_device(pci)))) {
+        /* A persistent worker can outlive all open files. A shared INTx
+         * source cannot be isolated if the endpoint loses config access. */
+        allowed &= ~NV_RS_IRQ_INTX;
+        if (!allowed) { error = -EOPNOTSUPP; goto fail_lease; }
+    }
     if (pin_module && !try_module_get(THIS_MODULE)) { error = -ENODEV; goto fail_lease; }
     owner = kzalloc(sizeof(*owner) + max_vectors * sizeof(owner->vectors[0]), GFP_KERNEL);
     if (!owner) { error = -ENOMEM; goto fail_module; }
@@ -299,7 +313,20 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     int error = 0;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
-    if (hardware_live && owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
+    if (owner->armed && owner->mode == NV_RS_IRQ_INTX &&
+        nv_rs_pci_is_tesla_p4(owner->pdev) &&
+        (!hardware_live || p4_irq_revoked(owner) || nv_rs_pci_is_removed(owner->pci))) {
+        u16 command;
+
+        /* Short-lived shared registrations already hold a module reference.
+         * Keep it and the handler if config space cannot confirm the mask. */
+        pci_intx(owner->pdev, 0);
+        if (pci_read_config_word(owner->pdev, PCI_COMMAND, &command) ||
+            command == 0xffff || !(command & PCI_COMMAND_INTX_DISABLE)) {
+            error = -EIO;
+            goto done;
+        }
+    } else if (hardware_live && owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error) goto done;
     }
@@ -365,7 +392,9 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
 }
 int nv_rs_irq_close_notify(struct nv_rs_irq *owner, void (*retire)(void *))
 {
-    return irq_close(owner, true, retire);
+    bool lost_p4 = owner && p4_irq_revoked(owner);
+
+    return irq_close(owner, !lost_p4, retire);
 }
 int nv_rs_irq_close(struct nv_rs_irq *owner)
 {

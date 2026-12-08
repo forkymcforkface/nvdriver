@@ -61,6 +61,8 @@ pub struct OsEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Subdevice,
+    /// A subdevice whose nonstall dispatcher can signal only OS event records.
+    SubdeviceOsNonstall,
     /// Another object that implements `INotifier` (a channel, an engine object).
     Notifier,
 }
@@ -364,10 +366,17 @@ impl<A: RmAlloc> Table<A> {
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
-            if kind != Source::Subdevice {
+            if kind == Source::Notifier {
                 return status::INVALID_ARGUMENT;
             }
-            if !nonstall_engine_exists(notify_index & NOTIFY_INDEX_MASK) {
+            let index = notify_index & NOTIFY_INDEX_MASK;
+            let supported = match kind {
+                Source::SubdeviceOsNonstall => {
+                    callback_fn == 0 && crate::gpu::gp104_nonstall::event_slot(index).is_some()
+                }
+                _ => nonstall_engine_exists(index),
+            };
+            if !supported {
                 return status::NOT_SUPPORTED;
             }
         }
@@ -409,6 +418,88 @@ impl<A: RmAlloc> Table<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_only_nonstall_source_rejects_kernel_callbacks_before_publication() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut record = [0; ESCAPE_BYTES];
+        put(&mut record, 0, 1);
+        put(&mut record, 8, 10);
+        table.alloc_os_event(1, &mut record).unwrap();
+        for (index, (source, class, notify, data, expected)) in [
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK,
+                23,
+                1,
+                status::OK,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::OK,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut params = [0; PARAMS];
+            put(&mut params, 4, 2);
+            put(&mut params, 12, notify);
+            params[16..24].copy_from_slice(&u64::to_le_bytes(data));
+            let handle = 100 + index as u32;
+            let result = table.construct(
+                &mut Request {
+                    client: 1,
+                    handle,
+                    class,
+                    kernel: true,
+                    kernel_cb_ex: Some((1, 2)),
+                    params: &mut params,
+                },
+                &|_| Some((source, 0)),
+            );
+            assert_eq!(result, expected);
+            assert_eq!(table.event(1, handle).is_some(), expected == status::OK);
+        }
+    }
 
     #[test]
     fn alloc_os_event_serial_wraps_safely_skipping_zero_and_active() {

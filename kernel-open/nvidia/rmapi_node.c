@@ -606,6 +606,7 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
+    bool dma_retiring;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
@@ -809,7 +810,7 @@ bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr
                             void **out_dm_ptr, bool *out_needs_sync);
 void *nv_rs_dma_reg_remove(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
-void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
+void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr, void **out_alloc);
 void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void *ctx), void *ctx);
 
 struct nv_rs_rmapi_dma_map {
@@ -859,6 +860,7 @@ struct nv_rs_rmapi_dma_map {
      * `pending_owner_alloc` stays alive with valid `pages[]` until unlinked. */
     struct list_head pending_unmap_node;
     struct nv_rs_rmapi_alloc *pending_owner_alloc;
+    struct nv_rs_rmapi_dma_map *retirement_next;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_ext_release_work {
@@ -890,6 +892,9 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool contiguous;
     bool user_pinned;
+    bool dma_destroy_deferred;
+    u32 dma_retirement_refs;
+    u64 dma_destroy_charge;
     bool writable;
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
      * exported via DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY). `pages[]` has 0 entries;
@@ -2097,8 +2102,8 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
-u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie);
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 bar1_base, u64 offset, u64 length,
+                                   s32 descriptor, u64 owner, u32 block, u64 *address, u64 *cookie);
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
@@ -2156,23 +2161,30 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     return dev;
 }
 
-static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+u64 nv_rs_rmapi_gpu_device_generation(u32 gpu_id, const struct device *dev)
 {
     unsigned long flags;
-    bool live = false;
+    u64 generation = 0;
     int i;
 
+    if (!dev)
+        return 0;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        if (nv_rs_rmapi_gpu_nodes[i].live &&
+        if (nv_rs_rmapi_gpu_nodes[i].live && !nv_rs_rmapi_gpu_nodes[i].dma_retiring &&
             nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
             nv_rs_rmapi_gpu_nodes[i].dev == dev) {
-            live = true;
+            generation = nv_rs_uvm_generation_tag(nv_rs_rmapi_gpu_nodes[i].generation);
             break;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    return live;
+    return generation;
+}
+
+static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+{
+    return nv_rs_rmapi_gpu_device_generation(gpu_id, dev) != 0;
 }
 
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id)
@@ -2624,7 +2636,7 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         bool publish = false;
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        dm = nv_rs_dma_reg_pop_for_dev(dev);
+        dm = nv_rs_dma_reg_pop_for_dev(dev, NULL);
         if (dm) {
             has_map = nv_rs_rmapi_dma_map_has_mappings(dm);
             alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
@@ -2683,6 +2695,63 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         } else {
             nv_rs_rmapi_dma_map_free_unmapped(dm);
         }
+    }
+}
+
+/* Call with the allocation lock held, from the same critical section
+ * that closed DMA admission. Move the mappings off the live registry
+ * before final allocation release or dma-buf unpin can see them. */
+static struct nv_rs_rmapi_dma_map *nv_rs_rmapi_hold_gpu_dma(struct device *dev)
+{
+    struct nv_rs_rmapi_dma_map *head = NULL, *dm;
+    void *owner;
+
+    while ((dm = nv_rs_dma_reg_pop_for_dev(dev, &owner))) {
+        struct nv_rs_rmapi_alloc *alloc = owner;
+
+        alloc->dma_retirement_refs++;
+        dm->pending_owner_alloc = alloc;
+        dm->retirement_next = head;
+        head = dm;
+        if (nv_rs_rmapi_dma_map_has_mappings(dm)) {
+            list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
+            nv_rs_rmapi_total_pending_dma_unmaps++;
+        }
+    }
+    return head;
+}
+
+void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head)
+{
+    while (head) {
+        struct nv_rs_rmapi_dma_map *dm = head;
+        struct nv_rs_rmapi_alloc *alloc = dm->pending_owner_alloc;
+        bool kick_events = false;
+        bool destroy;
+        u64 charge;
+
+        head = dm->retirement_next;
+        if (nv_rs_rmapi_dma_map_has_mappings(dm)) {
+            nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            list_del_init(&dm->pending_unmap_node);
+            nv_rs_rmapi_total_pending_dma_unmaps--;
+            if (nv_rs_rmapi_pending_unmap_had_busy) {
+                nv_rs_rmapi_pending_unmap_had_busy = false;
+                kick_events = true;
+            }
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            nv_rs_rmapi_pending_unmap_wake(kick_events);
+        }
+        nv_rs_rmapi_dma_map_free_unmapped(dm);
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        alloc->dma_retirement_refs--;
+        destroy = alloc->dma_retirement_refs == 0 && alloc->dma_destroy_deferred;
+        charge = alloc->dma_destroy_charge;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (destroy)
+            nv_rs_rmapi_alloc_destroy(alloc, charge);
     }
 }
 
@@ -2762,6 +2831,14 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (alloc->dma_retirement_refs) {
+        alloc->dma_destroy_deferred = true;
+        alloc->dma_destroy_charge = charge;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     /* Read the PFN-index charge only after all DMA maps are unpublished so a concurrent
      * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
     sorted_charge = alloc->sorted_pfns_charge;
@@ -6072,6 +6149,14 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
             put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
+    /* Externally mapped addresses already belong to their importer.
+     * Also check them on P4, where DMA closes before the node is removed. */
+    if (dev && (!alloc->external_dma || (dev_is_pci(dev) && nv_rs_pci_is_tesla_p4(to_pci_dev(dev)))) &&
+        !nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
     if (alloc->external_dma) {
         if (gpu_id != alloc->external_gpu_id) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -6089,11 +6174,6 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
-    }
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        put_device(dev);
-        return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
@@ -6420,6 +6500,14 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
+    /* Externally mapped addresses already belong to their importer.
+     * Also check them on P4, where DMA closes before the node is removed. */
+    if (dev && (!alloc->external_dma || (dev_is_pci(dev) && nv_rs_pci_is_tesla_p4(to_pci_dev(dev)))) &&
+        !nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
     if (alloc->external_dma) {
         if (gpu_id != alloc->external_gpu_id) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -6439,11 +6527,6 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             dmas_out[i] = (u64)page_to_phys(alloc->pages[start_page + i]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
-    }
-    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev)) {
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        put_device(dev);
-        return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
@@ -7040,7 +7123,8 @@ bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner)
     return available;
 }
 
-static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, u32 gpu_id)
+static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, u32 gpu_id,
+                                              bool *uncached)
 {
     struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
     unsigned long flags;
@@ -7049,22 +7133,27 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     live = node->live && node->generation == context->generation &&
         node->gpu_id == gpu_id && node->userd_runtime_live;
+    if (live && uncached)
+        *uncached = node->pdev && node->pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
+            node->device_id == 0x1bb3 && ((node->boot0 >> 20) & 0x1ff) == 0x134;
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     return live;
 }
 
-u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie)
+u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 bar1_base, u64 offset, u64 length,
+                                   s32 descriptor, u64 owner, u32 block, u64 *address, u64 *cookie)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
     struct file *target;
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
+    bool p4;
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
-        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        !IS_ALIGNED(bar1_base, PAGE_SIZE) || offset < bar1_base ||
+        ((offset - bar1_base) >> PAGE_SHIFT) != block)
         return status;
     target = fget(descriptor);
     if (!target)
@@ -7083,7 +7172,7 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
         goto put;
 
     mutex_lock(&nv_rs_rmapi_userd_lock);
-    if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
+    if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id, &p4))
         goto unlock;
     if (context->userd_pgoff) {
         /* The same file and live generation were validated above. The whole
@@ -7091,14 +7180,23 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
          * A cookie undergoing a zap cannot be reused. */
         if (!context->userd_map_refs || context->userd_map_refs == U32_MAX ||
             context->userd_control != source->file ||
-            context->userd_gpu_id != gpu_id || context->userd_block != block) {
+            context->userd_gpu_id != gpu_id || context->userd_block != block)
             goto unlock;
-        } else {
-            context->userd_map_refs++;
-            *address = user_addr;
-            *cookie = context->userd_pgoff;
-            status = 0;
+        if (p4) {
+            struct nv_rs_file_map_record mapping;
+            bool same_page;
+
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            same_page = nv_rs_file_map_get(context->owner, &mapping) &&
+                mapping.is_io && mapping.io_phys == io_phys && mapping.io_bytes == PAGE_SIZE;
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (!same_page)
+                goto unlock;
         }
+        context->userd_map_refs++;
+        *address = user_addr;
+        *cookie = context->userd_pgoff;
+        status = 0;
     } else if (nv_rs_rmapi_userd_last_pgoff < (MAX_LFS_FILESIZE >> PAGE_SHIFT) - 1 &&
                nv_rs_userd_block_available_locked(gpu_id, block, owner)) {
         int rc;
@@ -8743,10 +8841,10 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
 #endif
 }
 
-static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
+static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context, bool *uncached)
 {
     return context->userd_map_refs &&
-        nv_rs_rmapi_userd_admitted_locked(context, context->userd_gpu_id);
+        nv_rs_rmapi_userd_admitted_locked(context, context->userd_gpu_id, uncached);
 }
 
 static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
@@ -8759,7 +8857,7 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
 
     /* Revocation marks the cookie dead under this lock, then zaps unlocked. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
-    if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
+    if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context, NULL)) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         found = nv_rs_file_map_get(context->owner, &mapping);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -8808,7 +8906,9 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
      * publish its VMA after a zap; its immutable old key then faults closed. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
     if (context->userd_file) {
-        if (!nv_rs_rmapi_userd_live_locked(context)) {
+        bool uncached;
+
+        if (!nv_rs_rmapi_userd_live_locked(context, &uncached)) {
             mutex_unlock(&nv_rs_rmapi_userd_lock);
             return -ENODEV;
         }
@@ -8818,7 +8918,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         }
         vma->vm_pgoff = context->userd_pgoff;
         mutex_unlock(&nv_rs_rmapi_userd_lock);
-        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        if (uncached)
+            vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+        else
+            vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
         vma->vm_ops = &nv_rs_rmapi_userd_vm_operations;
         return 0;
@@ -9187,6 +9290,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
+        node->dma_retiring = false;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -9387,20 +9491,48 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
  * working as files (their clients are freed at release), but the GPU is gone from the
  * table, its devices are freed here and new opens fail. */
 /* pdev is NULL for a platform GPU, which exports no dma-buf (it has no GSP-RM). */
-static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev)
+static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct pci_dev *pdev,
+                                            struct nv_rs_gpu_owner *remove_owner)
 {
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_pci *pci = NULL;
+    struct nv_rs_rmapi_dma_map *rm_dma = NULL;
+    u64 dma_generation = 0;
+    u32 uvm_dma = 0;
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
     u32 generation = 0;
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool dma_quiesced = true;
+    bool p4 = nv_rs_pci_is_tesla_p4(pdev);
     int minor;
     if (!nv_rs_rmapi_state)
         return;
+    if (p4) {
+        /* PCI remove holds the binding's owner (and its PCI lease) through
+         * this call and hands it to the same owner's removal retry. */
+        pci = nv_rs_gpu_owner_pci_get(remove_owner);
+        mutex_lock(&nv_rs_rmapi_lock);
+        minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
+        if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+            struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+            unsigned long flags;
+
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+            node->dma_retiring = true;
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+            dma_generation = nv_rs_uvm_generation_tag(node->generation);
+            rm_dma = nv_rs_rmapi_hold_gpu_dma(&pdev->dev);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            uvm_dma = nv_rs_uvm_hold_gpu_dma(&pdev->dev, dma_generation);
+        }
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
     /* Revoke the dma-bufs over this GPU before the device and BAR1 go, and refuse new ones until
      * it is gone. The importers are waited for without nv_rs_rmapi_lock; the pins, and those of
      * dma-bufs released meanwhile, are dropped under it. */
@@ -9458,17 +9590,34 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
+    if (p4)
+        owner = remove_owner;
     if (owner) {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
+        if (p4 && (stop_err || nv_rs_gpu_owner_runtime_quarantined(owner)))
+            dma_quiesced = nv_rs_pci_quiesce_retained_dma(pci) == 0;
+    }
+    if (p4 && dma_generation) {
+        if (dma_quiesced) {
+            nv_rs_rmapi_finish_gpu_dma(rm_dma);
+            nv_rs_uvm_finish_gpu_dma(&pdev->dev, dma_generation, uvm_dma);
+        } else {
+            nv_rs_pci_retain_removal_dma(pci, rm_dma, dma_generation, uvm_dma);
+            dev_err(&pdev->dev, "nvidia_rs: retaining GP104 DMA mappings after an unverified stop\n");
+        }
     }
     if (dev) {
-        nv_rs_rmapi_allocs_unmap_dev(dev);
-        nv_rs_uvm_unmap_gpu_dev(dev);
+        if (dma_quiesced) {
+            nv_rs_rmapi_allocs_unmap_dev(dev);
+            if (!p4)
+                nv_rs_uvm_unmap_gpu_dev(dev);
+        }
         put_device(dev);
     }
+    nv_rs_pci_put(pci);
     if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
         if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
@@ -9490,13 +9639,13 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
-    nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL);
+    nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
 }
 
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     nv_rs_rmapi_node_gpu_remove_dev(pci_domain_nr(pdev->bus), pdev->bus->number,
-                                    PCI_SLOT(pdev->devfn), pdev);
+                                    PCI_SLOT(pdev->devfn), pdev, owner);
 }
 
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);

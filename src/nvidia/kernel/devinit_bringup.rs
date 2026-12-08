@@ -849,3 +849,39 @@ pub(crate) fn gp104_runtime_vram(
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4FramebufferFacts {
+    pub(crate) ram_type: u32,
+    pub(crate) geometry: nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    pub(crate) vbios_clocks: Option<nv_rs_core::rmapi::nvml_ctrl::VbiosP0Clocks>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp104_framebuffer_facts(
+    guard: &mut LockedGpuRegisters,
+) -> Result<P4FramebufferFacts, i32> {
+    use nv_rs_core::{gpu::gp104_framebuffer::Gp104FramebufferGeometry, rmapi::nvml_ctrl};
+
+    let prom = capture_gp104_prom(guard)?;
+    let bytes = prom.as_slice();
+    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(bytes, guard).map_err(|_| -5)?;
+    // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
+    let geometry = Gp104FramebufferGeometry::read(guard, ram_type)
+        .map_err(crate::adapter_start::status_errno)?;
+    // Use the same readable PROM as BIT RAM decoding. The later signed-client
+    // startup must not make properties depend on another BAR0 PROM read.
+    let vbios_clocks = nvml_ctrl::read_prom_vbios_p0_clocks(|address| {
+        address
+            .checked_sub(u64::from(rom::PROM_BASE))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| bytes.get(offset..)?.first_chunk::<4>())
+            .map_or(u32::MAX, |word| u32::from_le_bytes(*word))
+    });
+    Ok(P4FramebufferFacts {
+        ram_type,
+        geometry,
+        vbios_clocks,
+    })
+}

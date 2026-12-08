@@ -25,7 +25,8 @@ fn assignments(input: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 }
 
 fn digit(byte: u8) -> Option<u32> {
-    match byte.to_ascii_lowercase() {
+    let byte = byte.to_ascii_lowercase();
+    match byte {
         b'0'..=b'9' => Some(u32::from(byte - b'0')),
         b'a'..=b'f' => Some(u32::from(byte - b'a') + 10),
         _ => None,
@@ -109,19 +110,40 @@ pub fn startup_msi(parameter: u32, global: &[u8], per_device: &[u8], device: Pci
             value = number(&mut bytes(option).peekable(), 0).0;
         }
     }
+    device_dword(KEY, per_device, device).unwrap_or(value)
+}
+
+fn device_dword(key: &[u8], options: &[u8], device: PciAddress) -> Option<u32> {
     let mut matches_device = false;
-    for (name, option) in assignments(per_device) {
+    let mut value = None;
+    for (name, option) in assignments(options) {
         if bytes(name).eq(b"pci".iter().copied()) {
             matches_device = pci_address(option) == Some(device);
-        } else if matches_device
-            && bytes(name)
-                .map(|byte| byte.to_ascii_lowercase())
-                .eq(b"enablemsi".iter().copied())
-        {
-            value = number(&mut bytes(option).peekable(), 0).0;
+        } else if matches_device && matches_key(name, key) {
+            value = Some(number(&mut bytes(option).peekable(), 0).0);
         }
     }
     value
+}
+
+fn matches_key(name: &[u8], key: &[u8]) -> bool {
+    bytes(name)
+        .map(|b| b.to_ascii_lowercase())
+        .eq(key.iter().map(u8::to_ascii_lowercase))
+}
+
+pub fn registry_dword(
+    key: &[u8],
+    global: &[u8],
+    per_device: &[u8],
+    device: PciAddress,
+) -> Option<u32> {
+    device_dword(key, per_device, device).or_else(|| {
+        assignments(global)
+            .filter(|(name, _)| matches_key(name, key))
+            .map(|(_, value)| number(&mut bytes(value).peekable(), 0).0)
+            .last()
+    })
 }
 
 pub trait Io {
@@ -172,6 +194,17 @@ mod tests {
         slot: 0,
         function: 0,
     };
+
+    #[test]
+    fn uppercase_registry_hex_matches_its_lowercase_form() {
+        for value in [b"RmNumFifos=0xA", b"RmNumFifos=0xa"] {
+            assert_eq!(registry_dword(b"RmNumFifos", value, b"", DEVICE), Some(10));
+        }
+        assert_eq!(
+            startup_msi(0, b"", b"pci=0000:1A:00.0;EnableMSI=0XCD", DEVICE),
+            0xcd
+        );
+    }
 
     #[test]
     fn global_named_parameter_and_pci_registry_have_original_precedence() {

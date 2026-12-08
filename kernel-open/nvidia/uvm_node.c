@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/swiotlb.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
@@ -47,7 +48,8 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
-extern void nv_rs_uvm_drain_deferred_frees(void);
+extern bool nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_retire_gpu_roots(struct device *dev, u64 generation, bool dma_quiesced);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
@@ -64,21 +66,28 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+static void nv_rs_uvm_drain_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
+static bool nv_rs_uvm_drains_stopping;
+
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
+    bool pending;
+
     (void)work;
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_drain_deferred_frees();
+    pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    if (pending && !READ_ONCE(nv_rs_uvm_drains_stopping))
+        schedule_delayed_work(&nv_rs_uvm_drain_work, msecs_to_jiffies(50));
 }
-
-static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
 
 void nv_rs_uvm_schedule_deferred_drain(void)
 {
-    schedule_work(&nv_rs_uvm_drain_work);
+    if (!READ_ONCE(nv_rs_uvm_drains_stopping))
+        schedule_delayed_work(&nv_rs_uvm_drain_work, 0);
 }
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -109,6 +118,23 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
+void nv_rs_uvm_sort_channel_resources(void *base, size_t count, size_t stride,
+                                      size_t alignment_offset);
+
+static int nv_rs_uvm_compare_resource_alignment(const void *a, const void *b, const void *priv)
+{
+    size_t offset = *(const size_t *)priv;
+    u64 left = *(const u64 *)((const u8 *)a + offset);
+    u64 right = *(const u64 *)((const u8 *)b + offset);
+
+    return (left < right) - (left > right);
+}
+
+void nv_rs_uvm_sort_channel_resources(void *base, size_t count, size_t stride,
+                                      size_t alignment_offset)
+{
+    sort_r(base, count, stride, nv_rs_uvm_compare_resource_alignment, NULL, &alignment_offset);
+}
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -363,7 +389,10 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     }
 
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
+    if (nv_rs_rmapi_gpu_device_generation(gpu_id, dev))
+        rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
+    else
+        rc = -ENODEV;
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     if (rc == 0)
         return (u64)dma;
@@ -394,16 +423,10 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+static void nv_rs_uvm_unmap_detached_dma(u32 dead_head)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
-    u32 dead_head;
 
-    if (!dev)
-        return;
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    dead_head = nv_rs_uvm_dma_detach_dev(dev);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     while (dead_head) {
         bool found;
 
@@ -416,6 +439,45 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         put_page(rec.page);
         put_device(rec.dev);
     }
+}
+
+static u32 nv_rs_uvm_detach_gpu_dma(struct device *dev)
+{
+    u32 dead_head;
+
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    dead_head = nv_rs_uvm_dma_detach_dev(dev);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    return dead_head;
+}
+
+/* The caller holds the RM lock and has closed the GPU's DMA admission. */
+u32 nv_rs_uvm_hold_gpu_dma(struct device *dev, u64 generation)
+{
+    u32 dead_head;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    dead_head = nv_rs_uvm_detach_gpu_dma(dev);
+    nv_rs_uvm_retire_gpu_roots(dev, generation, false);
+    mutex_unlock(&nv_rs_uvm_lock);
+    return dead_head;
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    if (dev)
+        nv_rs_uvm_unmap_detached_dma(nv_rs_uvm_detach_gpu_dma(dev));
+}
+
+void nv_rs_uvm_finish_gpu_dma(struct device *dev, u64 generation, u32 dead_head)
+{
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_retire_gpu_roots(dev, generation, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+
+    nv_rs_uvm_unmap_detached_dma(dead_head);
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
@@ -767,8 +829,10 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status;
 
+    WRITE_ONCE(nv_rs_uvm_drains_stopping, false);
+    status = misc_register(&nv_rs_uvm_device);
     if (status)
         return status;
 
@@ -811,12 +875,13 @@ void nv_rs_uvm_node_exit(void)
     }
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
-    cancel_work_sync(&nv_rs_uvm_drain_work);
+    WRITE_ONCE(nv_rs_uvm_drains_stopping, true);
+    cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
-    cancel_work_sync(&nv_rs_uvm_drain_work);
+    cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
 }

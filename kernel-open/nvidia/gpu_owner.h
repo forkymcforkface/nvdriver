@@ -83,6 +83,16 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+enum nv_rs_gp107_quarantine {
+    NV_RS_GP107_QUARANTINE_NONE = 0,
+    NV_RS_GP107_QUARANTINE_PENDING_SCRUB = 1,
+    NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME = 2,
+};
+u32 nv_rs_gp107_quarantine_state(struct nv_rs_pci *pci);
+u32 nv_rs_gpu_owner_gp107_quarantine_state(struct nv_rs_gpu_owner *owner);
+void nv_rs_gp107_forget_pending_scrub(struct device *dev);
+bool nv_rs_gpu_owner_runtime_quarantined(struct nv_rs_gpu_owner *owner);
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);

@@ -683,6 +683,13 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     return owner;
 }
 
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
 static void nv_rs_runtime_publish_ready_cb(void *ctx)
 {
     struct nv_rs_gpu_owner *owner = ctx;
@@ -888,10 +895,23 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
+u32 nv_rs_gpu_owner_gp107_quarantine_state(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner || !nv_rs_pci_is_tesla_p4(nv_rs_pci_pdev(owner->pci)))
+        return NV_RS_GP107_QUARANTINE_NONE;
+    return nv_rs_gp107_quarantine_state(owner->pci);
+}
+
+bool nv_rs_gpu_owner_runtime_quarantined(struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_owner_gp107_quarantine_state(owner) != NV_RS_GP107_QUARANTINE_NONE;
+}
+
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_pci *pci;
     struct task_struct *task;
+    bool p4;
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
@@ -904,12 +924,27 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    p4 = nv_rs_pci_is_tesla_p4(nv_rs_pci_pdev(pci));
+    if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
+               nv_rs_gp107_quarantine_state(pci) == NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME)) {
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    /* AER sets this before stopping the worker under runtime_lock. Keep
+     * P4 startup closed after that worker has stopped and until AER resumes. */
+    if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
+               nv_rs_gp107_quarantine_state(pci) == NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1234,7 +1269,9 @@ static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
     if (owner->retiring_dma) {
-        if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+        bool runtime_dma_done = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
+
+        if (!nv_rs_pci_finish_removal_dma(owner->pci) || !runtime_dma_done) {
             schedule_retry(owner);
             return;
         }
@@ -1346,6 +1383,8 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
 {
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    if (nv_rs_gpu_owner_runtime_quarantined(owner))
+        return -EBUSY;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -1439,6 +1478,8 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner)
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
+    bool runtime_dma_done;
+
     if (!owner)
         return;
     nv_rs_gpu_mark_removed(owner->gpu);
@@ -1470,7 +1511,8 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
-    if (!nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci))) {
+    runtime_dma_done = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
+    if (!nv_rs_pci_finish_removal_dma(owner->pci) || !runtime_dma_done) {
         owner->retiring_dma = true;
         schedule_retry(owner);
     } else {

@@ -1953,6 +1953,7 @@ mod tests {
                 0x4_0000_0000,
             )
             .unwrap();
+        assert_eq!(gen0, 0, "the first live PCI slot generation is valid zero");
         assert!(ledger.is_live_gen(0, gen0));
         assert!(!ledger.is_live_gen(0, gen0 + 1));
         assert_eq!(

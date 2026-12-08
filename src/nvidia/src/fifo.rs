@@ -37,6 +37,28 @@ pub struct RamfcParameters {
     /// an interchangeable value. None preserves existing220/224 words.
     pub method_buffer: Option<u64>,
 }
+impl RamfcParameters {
+    pub(crate) fn valid(&self) -> bool {
+        self.channel_id < 4096
+            && self.veid < 64
+            && self.default_device < 32
+            && self.gpfifo_entries.is_power_of_two()
+    }
+
+    pub(crate) fn gp_base_hi(&self) -> u32 {
+        ((self.gpfifo_va >> 32) as u32 & 0xff) | (self.gpfifo_entries.trailing_zeros() << 16)
+    }
+
+    pub(crate) fn subdevice_word(&self) -> u32 {
+        let mask = if self.device_mask == 0 {
+            1 << self.default_device
+        } else {
+            self.device_mask
+        };
+        0x30000000 | (mask & 0xfff)
+    }
+}
+
 /// Narrow required software-timeslice registration, engine metadata lookup and
 /// actual system-memory publication flush used by028300. No whole constructor
 /// delegate; every RAMFC byte mutation below is concrete.
@@ -65,7 +87,7 @@ fn service(result: Result<NvStatus, NvStatus>) -> Result<NvStatus, Error> {
 }
 /// Exact028157 mantissa/exponent reduction used by selected027984 acquire
 /// timeout policy. Inputs are an unsigned64 duration and16/4-bit field widths.
-fn acquire_word(p: RamfcParameters) -> u32 {
+pub(crate) fn acquire_word(p: RamfcParameters) -> u32 {
     if p.acquire_timeout_ms == 0 && !p.acquire_timeout_enabled {
         return 0x7ffff902;
     }
@@ -90,29 +112,15 @@ pub fn initialize_ramfc(
     p: RamfcParameters,
     services: &mut impl RamfcServices,
 ) -> Result<RamfcCompletion, Error> {
-    if memory.len() < 0x228
-        || p.channel_id >= 4096
-        || p.veid >= 64
-        || p.default_device >= 32
-        || !p.gpfifo_entries.is_power_of_two()
-    {
+    if memory.len() < 0x228 || !p.valid() {
         return Err(Error::Argument);
     }
     memory[..0x200].fill(0);
     put(memory, 0x48, p.gpfifo_va as u32);
-    put(
-        memory,
-        0x4c,
-        ((p.gpfifo_va >> 32) as u32 & 0xff) | (p.gpfifo_entries.trailing_zeros() << 16),
-    );
+    put(memory, 0x4c, p.gp_base_hi());
     put(memory, 0x10, 0xface);
     put(memory, 0x84, 0x20400000);
-    let mask = if p.device_mask == 0 {
-        1u32 << p.default_device
-    } else {
-        p.device_mask
-    };
-    put(memory, 0x94, 0x30000000 | (mask & 0xfff));
+    put(memory, 0x94, p.subdevice_word());
     put(memory, 0x30, acquire_word(p));
     let timeslice_status = service(services.register_timeslice())?;
     //028021 logs/ignores an executed registration error, then still writes f8.

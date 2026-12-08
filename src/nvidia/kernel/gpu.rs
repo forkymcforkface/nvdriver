@@ -19,6 +19,11 @@ unsafe extern "C" {
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read32_unless_suspend_revoked(
+        pci: *mut c_void,
+        offset: u64,
+        value: *mut u32,
+    ) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -62,6 +67,69 @@ impl PciIdentity {
         ((self.domain as u64) << 32) | ((self.bus as u64) << 8) | self.slot as u64
     }
 }
+/// Retain Linux's handler and PCI reference while hardware masking is uncertain.
+/// The PCI owner outlives all open attempts and callback teardown.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4IrqOwner {
+    pub(crate) raw: NonNull<c_void>,
+    pub(crate) close: unsafe fn(NonNull<c_void>) -> Result<(), i32>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4Registration {
+    busy: core::sync::atomic::AtomicBool,
+    slot: core::cell::UnsafeCell<Option<P4IrqOwner>>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl P4Registration {
+    pub(crate) const fn new() -> Self {
+        Self {
+            busy: core::sync::atomic::AtomicBool::new(false),
+            slot: core::cell::UnsafeCell::new(None),
+        }
+    }
+
+    fn close(slot: &mut Option<P4IrqOwner>) -> Result<(), i32> {
+        if let Some(registration) = slot {
+            unsafe { (registration.close)(registration.raw)? };
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_removed(&mut self) -> Result<(), i32> {
+        Self::close(self.slot.get_mut())
+    }
+
+    pub(crate) fn while_open<T>(
+        &self,
+        register: impl FnOnce() -> Result<P4IrqOwner, i32>,
+        run: impl FnOnce(NonNull<c_void>) -> T,
+    ) -> Result<T, i32> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| -16)?;
+        let _busy = Release(&self.busy);
+        // The open lease excludes removal. Only this open holds the slot.
+        let slot = unsafe { &mut *self.slot.get() };
+        Self::close(slot)?;
+        let registration = register()?;
+        let raw = registration.raw;
+        *slot = Some(registration);
+        let result = run(raw);
+        Self::close(slot)?;
+        Ok(result)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevinitProgress {
     Fresh,
@@ -98,6 +166,8 @@ pub struct KernelGpu {
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    p4_irq: P4Registration,
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
@@ -449,6 +519,11 @@ pub struct GpuLease {
     pinned_module: bool,
 }
 impl GpuLease {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn p4_irq(&self) -> &P4Registration {
+        unsafe { &(*self.raw.as_ptr()).p4_irq }
+    }
+
     /// # Safety
     /// The caller retains this exact same-GPU operation guard and does not
     /// expose or recursively borrow the software cell. The descriptor owns its
@@ -977,6 +1052,20 @@ impl LockedGpuRegisters {
     pub fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
         self.registers.write(offset, value)
     }
+    pub fn read_unless_suspend_revoked(&mut self, offset: u32) -> Result<u32, i32> {
+        if self.registers.gpu.removed() {
+            return Err(-19);
+        }
+        let mut value = 0;
+        let status = unsafe {
+            nv_rs_pci_read32_unless_suspend_revoked(self.pci_token(), u64::from(offset), &mut value)
+        };
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(status)
+        }
+    }
     pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
         self.registers.write_unless_suspend_revoked(offset, value)
     }
@@ -1158,6 +1247,8 @@ impl KernelGpu {
                 pci_identity: None,
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
+                #[cfg(not(nv_rs_edu_guest))]
+                p4_irq: P4Registration::new(),
                 gp100_hbm_baseline: AtomicU32::new(0),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
@@ -1210,6 +1301,8 @@ impl KernelGpu {
             let pending_volt = self.retained_gv100_pmu_volt.take();
             handoff_gv100_recovery_at_removal(self.gv100_owner_gen, pending_p0, pending_volt);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        self.p4_irq.close_removed()?;
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
@@ -1282,6 +1375,8 @@ impl KernelGpu {
             );
             ptr::write(ptr::addr_of_mut!((*storage).pci_dsn), self.pci_dsn);
             ptr::write(ptr::addr_of_mut!((*storage).software), self.software);
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::write(ptr::addr_of_mut!((*storage).p4_irq), self.p4_irq);
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,

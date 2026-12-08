@@ -327,6 +327,14 @@ pub trait Backend {
             Err(result) => Ok(result),
         }
     }
+    /// The signed P4 backend follows the stock kernel's resource tie order.
+    fn sort_channel_resources(
+        &mut self,
+        _gpu_va_space: u64,
+        _resources: &mut [ChannelResource],
+    ) -> bool {
+        false
+    }
     /// `uvm_user_channel_map_resources` for one buffer: `GetChannelResourcePtes` and the
     /// page-table writes at `va`.
     fn map_channel_resource(
@@ -1374,7 +1382,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
@@ -1383,13 +1391,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        // An unconfirmed unmap keeps the remaining backing with this root.
+        // File teardown still drops its bookkeeping and processes the other GPUs.
+        if !keep
+            && self
+                .unmap_maps_within(backend, gpu, Some(token), 0, u64::MAX)
+                .is_err()
+        {
+            keep = true;
+        }
+        if keep {
+            let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+            self.remove_maps(first, last);
+        }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
-                    if !keep {
-                        backend.unmap_sked_reflected(token, range.start, length)?;
+                    if !keep
+                        && backend
+                            .unmap_sked_reflected(token, range.start, length)
+                            .is_err()
+                    {
+                        keep = true;
                     }
                     *owner = None;
                 }
@@ -1873,10 +1897,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if count > 0 && range_invalid(base, length, PAGE_SIZE) {
             result = status::INVALID_ADDRESS;
         }
-        // get_rm_channel_resources: page-size alignment and rounding, then descending
-        // alignment. The module sorts with the kernel's sort(); the order it leaves equal
-        // alignments in is not reproduced here (insertion sort), which only decides which
-        // VA inside the caller's window a buffer receives.
+        // get_rm_channel_resources rounds to the mapping page size before sorting.
         let resources = &mut info.resources[..count];
         for resource in resources.iter_mut() {
             resource.alignment = resource.alignment.max(resource.page_size);
@@ -1884,12 +1905,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
             }
         }
-        for sorted in 1..count {
-            let mut position = sorted;
-            while position > 0 && resources[position - 1].alignment < resources[position].alignment
-            {
-                resources.swap(position - 1, position);
-                position -= 1;
+        if !backend.sort_channel_resources(token, resources) {
+            for sorted in 1..resources.len() {
+                let mut position = sorted;
+                while position > 0
+                    && resources[position - 1].alignment < resources[position].alignment
+                {
+                    resources.swap(position - 1, position);
+                    position -= 1;
+                }
             }
         }
         // uvm_register_channel_under_write.

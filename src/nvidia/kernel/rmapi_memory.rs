@@ -130,6 +130,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
         gpu_id: u32,
+        bar1_base: u64,
         offset: u64,
         length: u64,
         descriptor: i32,
@@ -485,7 +486,7 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block)
+        let (bar1_base, offset) = super::pascal_userd_mapping(gpu, address, length, block)
             .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
@@ -493,6 +494,7 @@ impl OsMemory for KernelOs {
         match unsafe {
             nv_rs_rmapi_os_map_pascal_userd(
                 gpu,
+                bar1_base,
                 offset,
                 length,
                 descriptor,
@@ -1358,9 +1360,18 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+    dev_ptr: *mut c_void,
+    out_alloc: *mut *mut c_void,
+) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    let record = DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize);
+    if let Some(rec) = &record {
+        if !out_alloc.is_null() {
+            unsafe { out_alloc.write(rec.alloc_ptr as *mut c_void) };
+        }
+    }
+    retire_dma_record(record)
 }
 
 #[unsafe(no_mangle)]

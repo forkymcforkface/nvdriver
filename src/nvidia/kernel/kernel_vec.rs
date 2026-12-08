@@ -227,6 +227,25 @@ impl<T, H: Heap> KernelVec<T, H> {
         Some(idx)
     }
 
+    /// Appends an all-zero value without materializing a temporary on the stack.
+    ///
+    /// # Safety
+    /// An all-zero bit pattern must be a valid value of `T`.
+    #[inline(never)]
+    pub unsafe fn push_zeroed(&mut self) -> Option<usize> {
+        if !self.reserve_one() {
+            return None;
+        }
+        let index = self.len;
+        // SAFETY: reserve_one established space for a new element.
+        let dest = unsafe { self.ptr.add(index) }.cast::<u8>();
+        for byte in 0..mem::size_of::<T>() {
+            unsafe { ptr::write_volatile(dest.add(byte), 0) };
+        }
+        self.len += 1;
+        Some(index)
+    }
+
     /// Resets the logical length to 0 while keeping the allocated backing buffer and capacity.
     /// Caller is responsible for releasing any resources owned by elements first.
     #[inline]

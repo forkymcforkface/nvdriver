@@ -15,6 +15,7 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_tesla_p4(const struct pci_dev *pdev);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
@@ -55,6 +56,10 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+struct nv_rs_rmapi_dma_map;
+void nv_rs_pci_retain_removal_dma(struct nv_rs_pci *pci, struct nv_rs_rmapi_dma_map *rm_head,
+                                  u64 generation, u32 uvm_head);
+bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner
@@ -84,7 +89,8 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
                                         u64 flags, u32 count);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
-/* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+/* BAR0 32-bit MMIO serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* Execute a non-sleeping callback under p->access iff the PCI lease is neither
  * removed (-ENODEV) nor suspend-DMA-revoked (-EIO). */

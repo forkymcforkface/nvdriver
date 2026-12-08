@@ -2770,12 +2770,23 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(therm[40..44].try_into().unwrap()), 34);
 
-    // 0x20801303 BAR1 + CC protected memory + BANK_SWIZZLE_ALIGNMENT indices
+    // 0x20801303 uses the RAM type cached by the memory system.
+    let facts = node.gpus.facts_mut(gpu_id).unwrap();
+    facts.fb_ram_type = 8;
+    facts.gp104_fb_geometry = Some(crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry {
+        bus_width_bits: 256,
+        fbp_count: 4,
+        fbp_mask: 0xf,
+        l2_bytes: 2 << 20,
+        ltc_count: 8,
+        lts_count: 16,
+    });
     let mut fb = [0u8; 1028];
-    fb[0..4].copy_from_slice(&3u32.to_le_bytes());
+    fb[0..4].copy_from_slice(&4u32.to_le_bytes());
     fb[4..8].copy_from_slice(&5u32.to_le_bytes()); // BAR1_SIZE
     fb[12..16].copy_from_slice(&0x1du32.to_le_bytes()); // BAR1_AVAIL_SIZE
     fb[20..24].copy_from_slice(&0x30u32.to_le_bytes()); // CC protected mem
+    fb[28..32].copy_from_slice(&0xdu32.to_le_bytes()); // RAM type
     assert_eq!(ctrl(&mut node, CMD_FB_INFO_V2, &mut fb), 0);
     assert_eq!(
         u32::from_le_bytes(fb[8..12].try_into().unwrap()),
@@ -2786,6 +2797,7 @@ fn nvml_client_escapes_and_rm_controls() {
         0x1ff_f800
     );
     assert_eq!(u32::from_le_bytes(fb[24..28].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(fb[32..36].try_into().unwrap()), 8);
     // Index 0x06 is BANK_SWIZZLE_ALIGNMENT, NOT BAR1_AVAIL_SIZE: unsupported without provider.
     let mut fb_swizzle = [0u8; 1028];
     fb_swizzle[0..4].copy_from_slice(&1u32.to_le_bytes());

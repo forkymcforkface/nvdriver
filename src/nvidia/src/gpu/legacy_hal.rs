@@ -750,6 +750,7 @@ pub mod mmu_v1 {
 /// - `_nv040684rm`: `gmmuDisableFaultIntr_GP10X` (`0x180 = 0x200`, queue 1 only)
 pub mod mmu_v2_pascal {
     use super::MmioOp;
+    use crate::mmu;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
@@ -878,6 +879,22 @@ pub mod mmu_v2_pascal {
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
             Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+
+        pub fn gp104_pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let pte = mmu::Pte {
+                address: self.data + page * Self::PAGE,
+                aperture: mmu::Aperture::Video,
+                protection: mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let word = mmu::encode_pte(mmu::Architecture::Pascal, pte, Self::PAGE).ok()?;
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -1244,6 +1261,49 @@ pub mod mmu_v2_pascal {
                 expect: 0,
             },
         ]
+    }
+
+    /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
+    /// A targeted request writes both PDB words. ALL_PDB goes straight to the trigger.
+    pub fn encode_acknowledged_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
+        let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
+        let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
+        let mut inv_val: u32 = 1u32 << 31; // TRIGGER
+        if p.all_va {
+            inv_val |= 1 << 0;
+        }
+        if p.all_pdb {
+            inv_val |= 1 << 1;
+        }
+        inv_val |= ((p.replay_mode as u32) & 0x7) << 3;
+        if p.sys_membar {
+            inv_val |= 1 << 6;
+        }
+        inv_val |= ((p.ack_type as u32) & 0x3) << 7;
+        inv_val |= ((p.cache_level as u32) & 0x7) << 24;
+        [
+            MmioOp::Write32 {
+                reg: NV_PFB_PRI_MMU_INVALIDATE_PDB,
+                val: pdb_lo,
+            },
+            MmioOp::Write32 {
+                reg: NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB,
+                val: pdb_hi,
+            },
+            MmioOp::Write32 {
+                reg: NV_PFB_PRI_MMU_INVALIDATE,
+                val: inv_val,
+            },
+            MmioOp::Poll32 {
+                reg: NV_PFB_PRI_MMU_CTRL,
+                mask: 1 << 15,
+                expect: 1 << 15,
+            },
+        ]
+        .into_iter()
+        .skip(2 * usize::from(p.all_pdb))
     }
 
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
@@ -2237,6 +2297,7 @@ mod tests {
             let (offset, pte) = span.pte(index).unwrap();
             assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
             assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(span.gp104_pte(index), Some((offset, pte & !0x80)));
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
@@ -2365,6 +2426,37 @@ mod tests {
             }
         );
 
+        let params = mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0x0000_0501_2345_6000,
+            pdb_is_sysmem: true,
+            all_va: true,
+            all_pdb: false,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        };
+        let ops: std::vec::Vec<_> =
+            mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(params).collect();
+        let ack = MmioOp::Poll32 {
+            reg: 0x100c80,
+            mask: 0x8000,
+            expect: 0x8000,
+        };
+        assert_eq!(ops[3], ack);
+        assert!(mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(
+            mmu_v2_pascal::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            }
+        )
+        .eq([
+            MmioOp::Write32 {
+                reg: 0x100cbc,
+                val: 0x8000_00c3
+            },
+            ack
+        ]));
         // Pascal 0xb069 fault buffer intr: queue 1 -> 0x160/0x180 = 0x200; queue 0 -> 0x1f
         assert_eq!(
             mmu_v2_pascal::fault_intr_mmio(1, true),

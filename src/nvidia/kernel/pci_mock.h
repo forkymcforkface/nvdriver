@@ -7,6 +7,8 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
+typedef int32_t s32;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -43,6 +45,7 @@ typedef uint64_t resource_size_t;
 #endif
 static unsigned int fixture_pci_module_refs;
 #define THIS_MODULE NULL
+#define try_module_get(m) ((void)(m), ++fixture_pci_module_refs, true)
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
@@ -72,7 +75,7 @@ struct pci_driver {const char *name;};
 struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,device,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
 unsigned int saves;
