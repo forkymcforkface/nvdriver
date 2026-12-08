@@ -19,6 +19,51 @@ def target(obj, offset):
     return name
 
 
+def check_falcon_class_load():
+    gpu, falcon, interface = original.GPU, original.FALCON, original.BUS
+    rows, suppression, buffer = original.APERTURES, original.CONFIG, original.SPACE
+    enc0, enc1, decoder = 0xe97b6c00, 0xe97b6c01, 0x8f99e100
+    records = [(0xc2b0, decoder), (0xc2b7, enc0), (0xc2b7, enc1)]
+    original.wq(gpu + 0xdc8, rows)
+    original.cpu.mem_write(gpu + 0xddc, b"\x01")  # suppression cache initialized
+    original.cpu.mem_write(interface, bytes(0x20))
+    allocations = []
+    for engine, extra, suppressed, fail, expected in (
+        (enc0, [], [], False, [0xc2b7]),
+        (enc1, [], [], False, [0xc2b7]),
+        (decoder, [], [], False, [0xc2b0]),
+        (enc1 + 1, [], [], False, []),
+        (enc0, [], [0xc2b7], False, []),
+        (enc0, [(0x99, enc1), (0xc2b7, enc0), (7, enc0), (0xc2b7, enc0)],
+         [], False, [0xc2b7, 7, 0xc2b7]),
+        (enc0, [], [], True, [0xc2b7]),
+    ):
+        entries = records + extra
+        original.wd(gpu + 0xdd8, len(entries))
+        original.cpu.mem_write(rows, b"".join(struct.pack("<II", *row) for row in entries))
+        original.wq(gpu + 0xdd0, suppression if suppressed else 0)
+        original.cpu.mem_write(suppression, struct.pack("<I", 1 + len(suppressed))
+                               + b"".join(struct.pack("<I", item) for item in suppressed))
+        original.cpu.mem_write(falcon, bytes(0x660))
+        original.wq(falcon + 0x5d8, interface)
+        original.wd(falcon + 0x5ec, engine)
+        original.cpu.mem_write(falcon + 0x581, b"\x01")
+        # The shared loader queries/allocates/fills classes before testing this
+        # byte. Select its no-bootstrap branch to isolate class ownership.
+        original.cpu.mem_write(falcon + 0x3b7, b"\x01")
+        original.cpu.mem_write(buffer, b"\xa5" * 32)
+        allocations.clear()
+        hook("_nv052687rm", lambda args: allocations.append(args[0]) or (0 if fail else buffer))
+        status = original.call("_nv028572rm", gpu, falcon, 0)
+        assert allocations == ([len(expected) * 4] if expected else [])
+        assert original.d(falcon + 0x5f8) == len(expected)
+        assert original.q(falcon + 0x600) == (buffer if expected and not fail else 0)
+        assert status == (0x51 if fail else 0)
+        assert original.cpu.mem_read(falcon + 0x584, 1)[0] == int(not fail)
+        written = b"" if fail else b"".join(struct.pack("<I", item) for item in expected)
+        assert original.cpu.mem_read(buffer, 32) == written.ljust(32, b"\xa5")
+
+
 def main():
     # Distinct zeroed fixture objects in the existing relocated ELF harness.
     encoder, context = original.CE, original.GRAPHICS
@@ -138,7 +183,9 @@ def main():
         assert status == (parent_rc or encoder_rc) and calls == expected_calls
         cases.append({"parent": parent_rc, "encoder": encoder_rc, "status": status, "calls": calls.copy()})
 
-    print(json.dumps({"original_sha256": original.DIGEST, "slots": slots, "firmware": firmware, "cases": cases}, indent=2))
+    check_falcon_class_load()
+    print(json.dumps({"original_sha256": original.DIGEST, "slots": slots, "firmware": firmware,
+                      "cases": cases, "falcon_class_load_cases": 7}, indent=2))
 
 
 if __name__ == "__main__":

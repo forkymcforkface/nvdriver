@@ -165,6 +165,27 @@ pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u
     base.chain(extra_c0b5)
 }
 
+/// Ordered class IDs from the registered database, as selected by `_nv030463rm`.
+/// Filtering precedes adjacent duplicate removal. Falcon StateLoad uses its own
+/// engine descriptor for both the count query and the fill.
+pub fn registered_classes<'a>(
+    rows: impl Iterator<Item = (u32, u32)> + 'a,
+    descriptor: u32,
+    suppressed: &'a [u32],
+) -> impl Iterator<Item = u32> + 'a {
+    let mut previous = 0;
+    rows.filter_map(move |(class, engine)| {
+        if (descriptor != ENGINE_INVALID && engine != descriptor)
+            || suppressed.contains(&class)
+            || class == previous
+        {
+            return None;
+        }
+        previous = class;
+        Some(class)
+    })
+}
+
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
 /// classes to `list` (four bytes each) and returns their number, or status 0x3a when
 /// more than `capacity` classes exist (the first `capacity` are still written).
@@ -179,13 +200,8 @@ pub fn class_list_for_arch(
     list: &mut [u8],
 ) -> Result<u32, NvStatus> {
     let mut count = 0u32;
-    // The original's "previous class" starts at 0.
-    let mut previous = 0u32;
     let mut overflow = false;
-    for (class, _) in records_for_arch(arch, stage) {
-        if class == previous {
-            continue;
-        }
+    for class in registered_classes(records_for_arch(arch, stage), ENGINE_INVALID, &[]) {
         let offset = count as usize * 4;
         if count < capacity && offset + 4 <= list.len() {
             list[offset..offset + 4].copy_from_slice(&class.to_le_bytes());
@@ -193,7 +209,6 @@ pub fn class_list_for_arch(
             overflow = true;
         }
         count += 1;
-        previous = class;
     }
     if overflow {
         Err(status::INVALID_PARAM_STRUCT)
@@ -249,6 +264,21 @@ mod tests {
             copy_engines(0xc1b5),
             (ENGINE_COPY..ENGINE_COPY + 4).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn falcon_classes_filter_before_collapsing_adjacent_ids() {
+        let enc0 = 0xe97b_6c00;
+        let enc1 = enc0 + 1;
+        let decoder = 0x8f99_e100;
+        let live = || records_for_arch([0x130, 4, 0xa1], Stage::Constructed);
+        for (engine, expected) in [(enc0, 0xc2b7), (enc1, 0xc2b7), (decoder, 0xc2b0)] {
+            assert!(registered_classes(live(), engine, &[]).eq([expected]));
+            assert_eq!(registered_classes(live(), engine, &[expected]).count(), 0);
+        }
+        assert_eq!(registered_classes(live(), enc1 + 1, &[]).count(), 0);
+        let extra = [(0x99, enc1), (0xc2b7, enc0), (7, enc0), (0xc2b7, enc0)];
+        assert!(registered_classes(live().chain(extra), enc0, &[]).eq([0xc2b7, 7, 0xc2b7]));
     }
 
     #[test]
