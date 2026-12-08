@@ -6,8 +6,9 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
-The Q35 comparison uses `01a8e69d`, which includes the formatted GP104 encoder
-code and the regenerated stock 580 parity ledger. Its physical-test module
+The Q35 comparison uses `8fed1ffc`, which includes the corrected GP104 encoder
+test fixture and the regenerated stock 580 parity ledger. Its module is byte-for-byte
+identical to the one built from `01a8e69d`. Its physical-test module
 passes the 1,024-byte stack limit (maximum 1,016 bytes). SHA-256 is
 `d685c6e44acad144dc05e20d3003cac784eacb98a438e4e2041faa57e434ed3c`.
 Its preflights, gate and physical run receipts are under
