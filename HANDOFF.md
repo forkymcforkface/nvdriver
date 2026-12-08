@@ -6,7 +6,7 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
-At upstream `b0b396a2`, the physical P4 reports 7,680 MiB with the matching
+At upstream `da353141`, the physical P4 reports 7,680 MiB with the matching
 12-record GP10x firmware. CUDA initializes and selects the card, then waits
 in `cuCtxCreate_v2`. The December 4 VM used the separate Pascal runtime at
 `2843f0c0`. On the same P4 that branch ran both seeded kernels and matched
@@ -210,8 +210,12 @@ check passed after unbind, module unload and QEMU exit.
 Upstream `da353141` subsequently fixed the Pascal USERD block check. The
 old check compared the isolation ID with a token belonging to the caller's
 control file. Local merge `49bd9feb` retains the existing P4 architecture
-and channel isolation tests. The before/after physical comparison uses
-the pristine upstream modules, the same firmware and matching guest payloads.
+and channel isolation tests. With the same firmware and guest payloads,
+the unmodified upstream module timed out in the first CUDA context on both
+sides of the change. Stock created the context and verified 64 seeded words
+in both runs. The `da353141` module passed its 5.15 forced-IBT audit and
+all 41 repository checks passed with 2,023 workspace tests. QEMU released
+the device and the host health checks passed after both comparisons.
 
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 

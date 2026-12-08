@@ -1440,7 +1440,95 @@
           "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
         },
         "gate_adjustments": "The pristine all-target test build referenced a nonexistent VIRTUAL_EDID test fixture. Gate d864d2a7 corrected the test and regenerated two reference-dependent ledger files. The host audit used the unmodified production module. Two standalone Cargo tests were rerun outside the workspace after their temporary-manifest environment failed."
+      },
+      "da353141": {
+        "driver_source": "da3531416ff44c4a322235adf5a3eaa2725e3a2f",
+        "module_sha256": "c85435c6467890438451b2b5d6b45176704a8f1b6713cdeac66761387a5f9752",
+        "guest_kernel": "5.15.0-204-generic",
+        "guest_ram_mib": 3072,
+        "gp10x_firmware_sha256": "078a9f46aea99e144f9c1a3820ffb63673e0e24bfe800e5e745baf21f079b360",
+        "gate_steps_passed": 41,
+        "gate_revision": "6e36886be4a1236d3ceb7538ca103d89198982d9",
+        "workspace_tests": 2023,
+        "forced_ibt": {
+          "enforced": true,
+          "largest_stack": 1000,
+          "unresolved": 0,
+          "targets_without_endbr": 0
+        },
+        "stock": {
+          "serial_sha256": "68597ac797ca22c5639823d7a56fe6f6f171602f7f4f5309b2dd6f5a0d3ec2b0",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_CONTEXT_END cuCtxCreate_v2 rc=0",
+            "P4_CONTEXT_BEGIN cuCtxDestroy_v2",
+            "P4_CONTEXT_END cuCtxDestroy_v2 rc=0"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END stock-insmod rc=0",
+            "P4_STEP_END stock-uvm-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=0",
+            "P4_STEP_END native-kernel rc=0",
+            "P4_STEP_END stock-uvm-rmmod rc=0",
+            "P4_STEP_END stock-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "rust": {
+          "serial_sha256": "f3d277d1875da9da5aece8884e003e4397f12ebd953817c94956bd0cba44d1a3",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END rust-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=137",
+            "P4_STEP_END rust-unbind rc=0",
+            "P4_STEP_END rust-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 137,
+          "teardown_exit": 1,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "gate_adjustments": "All 41 steps passed in the same invocation. Validation used freshly generated reference-dependent ledger files. The EDID test fix was already upstream. No local changes to the production module source."
       }
+    },
+    "userd_fix_before_after": {
+      "old_source": "d827dfe4a1eebffacdd91ac5072e6fe05adb65ac",
+      "fixed_source": "da3531416ff44c4a322235adf5a3eaa2725e3a2f",
+      "introduction": "07d85c4a",
+      "issue_or_pr": "https://github.com/nvdriver/nvdriver/pull/844",
+      "scope": "The fix passes the caller's RM control-file token to the pinned USERD block ownership check and keeps the process isolation ID for channel separation.",
+      "hardware_outcome": "On both upstream revisions, stock passed context creation and verified 64 seeded kernel words. Rust reported 7,680 MiB, passed CUDA initialization and PCI selection, then reached the same 30-second deadline in cuCtxCreate_v2. The fix did not clear the first context timeout on this card."
     }
   }
 }
