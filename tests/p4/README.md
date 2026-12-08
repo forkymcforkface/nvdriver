@@ -83,7 +83,9 @@ server, a 6 GiB guest previously triggered the host OOM killer during startup.
 The preflight runs attach no GPU. Both verify writable POSIX shared memory,
 child re-execution through `/proc/self/exe`, and CUDA userspace loader
 dependencies. The Rust arm also verifies the driver version and the module
-parameters `runtime_engines=1 bringup=0 open_trace=1`. The Rust guest checks the
+parameters `runtime_engines=1 bringup=0`. It enables and verifies `open_trace=1`
+when the staged module declares that diagnostic, and records `unavailable` on
+older modules. The Rust guest checks the
 loaded module and firmware paths against the host manifests before loading the
 module. Guest workload deadlines terminate the command's process group so the
 CUDA IPC subprocesses stop before teardown. The Rust guest sends kernel

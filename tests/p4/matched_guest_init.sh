@@ -43,16 +43,25 @@ load_rust() {
         (cd /lib/firmware/nvidia/gp104 && sha256sum -c /etc/p4-gp104-linux-firmware.sha256)
     fi
     verify_rust_input p4_rust_sha256 "$module"
+    param_types=$(modinfo -F parmtype "$module") || return 1
+    trace=unavailable
+    if printf '%s\n' "$param_types" | grep -Fxq 'open_trace:bool'; then
+        set -- "$@" open_trace=1
+        trace=Y
+    fi
     step rust-insmod 25 insmod "$module" "$@" \
-        runtime_engines=1 bringup=0 open_trace=1 driver_version=580.178.04
+        runtime_engines=1 bringup=0 driver_version=580.178.04
     params=/sys/module/nvidia_rs/parameters
     runtime=$(cat "$params/runtime_engines")
     bringup=$(cat "$params/bringup")
-    trace=$(cat "$params/open_trace")
+    if [ "$trace" = Y ]; then
+        trace=$(cat "$params/open_trace") || return 1
+        [ "$trace" = Y ] || return 1
+    fi
     version=$(cat "$params/driver_version")
     printf 'P4_RUST_PARAMS runtime_engines=%s bringup=%s open_trace=%s driver_version=%s\n' \
         "$runtime" "$bringup" "$trace" "$version"
-    [ "$runtime" = Y ] && [ "$bringup" = 0 ] && [ "$trace" = Y ] &&
+    [ "$runtime" = Y ] && [ "$bringup" = 0 ] &&
         [ "$version" = 580.178.04 ]
 }
 
