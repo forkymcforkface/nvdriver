@@ -199,3 +199,142 @@ pub(crate) fn finish_encoder_load(
     }
     Ok(())
 }
+
+/// The signed ACR cycle owns the top-of-heap encoder pages while RM owns all
+/// addresses below `limit()`. Allocation occurs before RM admission. Release
+/// follows firmware retirement in reverse instance order.
+pub(crate) struct FramebufferReservation {
+    cursor: u64,
+    floor: u64,
+    images: u8,
+    aperture_lost: bool,
+}
+
+impl FramebufferReservation {
+    pub(crate) const fn new(cursor: u64, floor: u64) -> Self {
+        Self { cursor: cursor & !(IMAGE_ALIGNMENT - 1), floor, images: 0, aperture_lost: false }
+    }
+
+    pub(crate) const fn limit(&self) -> u64 {
+        self.cursor
+    }
+
+    /// If restoring the PRAMIN window failed, preserve this reservation and
+    /// its GPU lease with the outer ACR quarantine.
+    pub(crate) const fn uncertain(&self) -> bool {
+        self.aperture_lost
+    }
+
+    fn reserve(&mut self, bytes: u64, alignment: u64) -> Result<u64, NvStatus> {
+        if bytes != IMAGE_ALLOCATION || alignment != IMAGE_ALIGNMENT || self.images == 2 {
+            return Err(INVALID_ARGUMENT);
+        }
+        self.cursor = self.cursor.checked_sub(bytes)
+            .filter(|&base| base >= self.floor.max(IMAGE_ALIGNMENT))
+            .ok_or(NO_MEMORY)?;
+        self.images += 1;
+        Ok(self.cursor)
+    }
+
+    fn release(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
+        if self.aperture_lost || self.images == 0 || offset != self.cursor || bytes != IMAGE_ALLOCATION {
+            return Err(INVALID_STATE);
+        }
+        self.cursor += bytes;
+        self.images -= 1;
+        Ok(())
+    }
+}
+
+pub(crate) struct SignedIo<'a> {
+    lease: &'a crate::gpu::GpuLease,
+    reservation: &'a mut FramebufferReservation,
+    reset_bits: [Option<u8>; 2],
+}
+
+impl<'a> SignedIo<'a> {
+    pub(crate) fn new(
+        lease: &'a crate::gpu::GpuLease,
+        reservation: &'a mut FramebufferReservation,
+        reset_bits: [Option<u8>; 2],
+    ) -> Self {
+        Self { lease, reservation, reset_bits }
+    }
+
+    fn lock(&self) -> Result<crate::gpu::LockedGpuRegisters, NvStatus> {
+        if self.reservation.uncertain() {
+            return Err(INVALID_STATE);
+        }
+        unsafe { self.lease.lock_register_io() }.map_err(|_| INVALID_STATE)
+    }
+
+    fn engine(&self, instance: u32) -> Result<(EngineRegisters, u8), NvStatus> {
+        let registers = EngineRegisters::for_instance(instance).ok_or(INVALID_ARGUMENT)?;
+        let bit = self.reset_bits[instance as usize].ok_or(NOT_SUPPORTED)?;
+        Ok((registers, bit))
+    }
+}
+
+impl RegisterIo for SignedIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.lock()?.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.lock()?.write32(offset, value)
+    }
+}
+
+impl FramebufferIo for SignedIo<'_> {
+    fn allocate_image(&mut self, bytes: u64, alignment: u64) -> Result<u64, NvStatus> {
+        self.reservation.reserve(bytes, alignment)
+    }
+
+    fn write_image(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
+        if self.reservation.images == 0
+            || offset != self.reservation.limit()
+            || bytes.len() != 0x1af00
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut guard = self.lock()?;
+        match crate::gp107_firmware::write_nvenc_framebuffer(&mut guard, offset, bytes) {
+            Ok(()) => Ok(()),
+            Err(crate::gp107_firmware::Gp107RuntimeError::Clean(_)) => Err(INVALID_STATE),
+            Err(crate::gp107_firmware::Gp107RuntimeError::Uncertain(_)) => {
+                self.reservation.aperture_lost = true;
+                Err(INVALID_STATE)
+            }
+        }
+    }
+
+    fn flush_image(&mut self) -> Result<(), NvStatus> {
+        // The PRAMIN helper has already flushed its posted writes while
+        // restoring the original window.
+        crate::pci::flush_write_combining();
+        Ok(())
+    }
+
+    fn release_image(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
+        self.reservation.release(offset, bytes)
+    }
+
+    fn reset_encoder(&mut self, instance: u32) -> Result<u8, NvStatus> {
+        let (registers, reset_bit) = self.engine(instance)?;
+        crate::adapter_start::p4_bar2::reset_encoder(
+            self.lease, &mut self.lock()?, registers, reset_bit,
+        )
+    }
+
+    fn finish_encoder_load(&mut self, instance: u32) -> Result<(), NvStatus> {
+        let (registers, _) = self.engine(instance)?;
+        finish_encoder_load(self.lease, &mut self.lock()?, registers)
+    }
+
+    fn stop_encoder(&mut self, instance: u32) -> Result<(), NvStatus> {
+        let (registers, reset_bit) = self.engine(instance)?;
+        crate::adapter_start::p4_bar2::stop_encoder(
+            self.lease, &mut self.lock()?, registers, reset_bit,
+        )
+    }
+}

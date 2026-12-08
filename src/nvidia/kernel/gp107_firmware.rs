@@ -663,6 +663,23 @@ fn write_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Copy an encoder image through this GPU's PRAMIN window and verify restoration
+/// before another register user can run.
+pub(crate) fn write_nvenc_framebuffer(
+    guard: &mut LockedGpuRegisters,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), Gp107RuntimeError> {
+    use Gp107RuntimeError::{Clean, Uncertain};
+    if address & 3 != 0 || bytes.len() & 3 != 0 || address.checked_add(bytes.len() as u64).is_none() {
+        return Err(Clean(-22));
+    }
+    let mut aperture = Aperture::open(guard).map_err(Clean)?;
+    let copied = write_image(&mut aperture, address, bytes);
+    aperture.close().map_err(Uncertain)?;
+    copied.map_err(Clean)
+}
+
 fn check_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<(), i32> {
     for (index, word) in bytes.chunks_exact(4).enumerate() {
         if aperture.read(address + index as u64 * 4)? != get_word(word) {
