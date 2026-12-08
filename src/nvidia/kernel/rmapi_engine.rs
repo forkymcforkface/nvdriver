@@ -4473,6 +4473,86 @@ fn preempt_wait_loop(
     }
 }
 
+impl LiveEngine {
+    /// Installs one already-reserved small-page leaf in a group-owned FBMEM
+    /// page directory. The VAS owner supplies both the reserved VA and the
+    /// encoded mapping attributes. No implicit RM default PDB is created.
+    #[allow(dead_code)]
+    pub(crate) fn map_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), nv_rs_core::gpu::video_context_gp104::ContextMapError> {
+        use nv_rs_core::gpu::video_context_gp104::ContextMapError;
+        let pte = self.gp104_context_pte(pdb, va)?;
+        if self.pramin_read64_checked(pte)? != 0 || leaf & 1 == 0 {
+            return Err(status::INVALID_STATE.into());
+        }
+        let failed_status = match self.pramin_write64_checked(pte, leaf) {
+            Ok(()) => match self.confirm_gp104_context_leaf(pdb, pte, leaf) {
+                Ok(()) => return Ok(()),
+                Err(status) => status,
+            },
+            Err((status, false)) => return Err(status.into()),
+            Err((status, true)) => status,
+        };
+
+        // Once a write might have reached the PTE, retain the framebuffer or
+        // system allocation until a targeted invalidate confirms withdrawal.
+        let withdrawn = self.pramin_write64_checked(pte, 0).is_ok()
+            && self.confirm_gp104_context_leaf(pdb, pte, 0).is_ok();
+        Err(ContextMapError {
+            status: failed_status,
+            retained_va: (!withdrawn).then_some(va),
+        })
+    }
+
+    /// Withdraws a VAS-owned leaf before the framebuffer or OS page is released.
+    #[allow(dead_code)]
+    pub(crate) fn unmap_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), NvStatus> {
+        let pte = self.gp104_context_pte(pdb, va)?;
+        let current = self.pramin_read64_checked(pte)?;
+        if current != 0 && current != leaf {
+            return Err(status::INVALID_STATE);
+        }
+        self.pramin_write64_checked(pte, 0).map_err(|(status, _)| status)?;
+        self.confirm_gp104_context_leaf(pdb, pte, 0)
+    }
+
+    fn gp104_context_pte(&mut self, pdb: u64, va: u64) -> Result<u64, NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        if pdb == 0 || (pdb | va) & 0xfff != 0 || va >= 1 << 49 {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let table = self.walk_v2_pte4k_checked(pdb, va)?.ok_or(status::INVALID_STATE)?;
+        Ok(table + ((va >> 12) & 0x1ff) * 8)
+    }
+
+    fn confirm_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        pte: u64,
+        leaf: u64,
+    ) -> Result<(), NvStatus> {
+        self.flush_bus_checked()?;
+        if self.pramin_read64_checked(pte)? != leaf {
+            return Err(status::INVALID_STATE);
+        }
+        self.flush_tlb_checked(pdb, PdbAperture::Video)
+    }
+}
+
 impl nv_rs_core::gpu::video_context_gp104::FramebufferContextPages for LiveEngine {
     fn allocate_page(&mut self) -> Result<u64, NvStatus> {
         if !self.active
