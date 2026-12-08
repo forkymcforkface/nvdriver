@@ -3365,7 +3365,7 @@ impl LiveEngine {
                     self.scrub_ce.active = false;
                     self.scrub_ce.retire_pending = false;
                     self.restore_bar1_extended_pde1();
-                    self.disable_replayable_fault_buffer();
+                    // Signed P4 never starts the shared replayable-fault worker.
                     self.disarm_pgraph_irq();
                     DisableChannels(0)
                 }
@@ -5281,7 +5281,11 @@ impl Engine for LiveEngine {
         if !self.record_channel(channel) && self.retains_fifo() {
             return status::NO_MEMORY;
         }
-        self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        let reg = CCSR_BASE + 8 * u64::from(channel);
+        if self.has_p4_graphics() {
+            return self.pci_write32_checked(reg, word).err().unwrap_or(status::OK);
+        }
+        self.wr32(reg, word);
         status::OK
     }
 
@@ -5290,6 +5294,16 @@ impl Engine for LiveEngine {
             return status::NO_MEMORY;
         }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        if self.has_p4_graphics() {
+            let Some(cur) = self.read_pascal_register(reg as u32) else {
+                return status::INVALID_STATE;
+            };
+            let command = nv_rs_core::fifo::ccsr_enable_command(cur, true);
+            if let Err(error) = self.pci_write32_checked(reg, command) {
+                return error;
+            }
+            return self.read_pascal_register(reg as u32).map_or(status::INVALID_STATE, |_| status::OK);
+        }
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
@@ -5323,7 +5337,11 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.has_p4_graphics() {
+            if let Err(error) = self.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(channel)) {
+                return error;
+            }
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
         } else {
             self.wr32(CCSR_BASE + 8 * u64::from(channel), 0);
@@ -6187,6 +6205,17 @@ impl LiveEnginePool {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn signed_p4_fifo_wait_pending(&self, gpu_id: u32, pci: *mut c_void) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id
+                && engine.pci == pci
+                && matches!(
+                    engine.signed_p4_stop,
+                    SignedP4Stop::WaitTsg(_) | SignedP4Stop::WaitRunlist(_) | SignedP4Stop::WaitRunlists
+                )
+        })
     }
 
     #[inline(never)]

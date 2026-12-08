@@ -1132,6 +1132,18 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             smp_store_release(&owner->runtime_stopping, false);
         }
     }
+    /* After the worker is joined, an accessible P4 lease can finish a
+     * pending FIFO wait without restarting or publishing the runtime. */
+    if (wait_forever && !smp_load_acquire(&owner->aer_recovering) &&
+        !nv_rs_pci_is_suspended(owner->pci) &&
+        nv_rs_gpu_owner_p4_quarantine_state(owner) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME) {
+        int retry_err = nv_rs_p4_retry_fifo_retirement(owner->pci);
+
+        if (retry_err != -ENOENT) {
+            stop_err = retry_err;
+            WRITE_ONCE(owner->runtime_error, retry_err);
+        }
+    }
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;

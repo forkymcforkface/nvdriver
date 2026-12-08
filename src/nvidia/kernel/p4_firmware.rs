@@ -1496,6 +1496,7 @@ fn verify_context_transfer(
 pub(crate) enum P4RuntimeError {
     Clean(i32),
     Uncertain(i32),
+    FifoWaitTimeout,
 }
 
 // The registry lock protects these stable reservations. Active firmware work
@@ -1506,6 +1507,7 @@ unsafe impl Sync for FirmwareReservations {}
 struct FirmwareSlot {
     device: *mut c_void,
     retained: *mut u8,
+    retry_fifo_wait: bool,
     recovery: Option<(FirmwareRecovery, RecoveryReferences)>,
 }
 
@@ -1518,6 +1520,7 @@ enum FirmwareRecovery {
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     device: core::ptr::null_mut(),
     retained: core::ptr::null_mut(),
+    retry_fifo_wait: false,
     recovery: None,
 };
 
@@ -1695,8 +1698,11 @@ impl FirmwareReservation {
         Ok(())
     }
 
-    fn retain(&self, allocation: ImageBuffer) {
-        with_reservations(|slots| slots[self.0].retained = allocation.ptr.as_ptr());
+    fn retain(&self, allocation: ImageBuffer, retry_fifo_wait: bool) {
+        with_reservations(|slots| {
+            slots[self.0].retained = allocation.ptr.as_ptr();
+            slots[self.0].retry_fifo_wait = retry_fifo_wait;
+        });
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.
         core::mem::forget(allocation);
@@ -1746,14 +1752,14 @@ impl PreparedFirmware {
             }
         });
         if let Err(error) = aperture.close() {
-            reservation.retain(allocation);
+            reservation.retain(allocation, false);
             return Err(error);
         }
         drop(guard);
 
         if let Some((error, retain)) = early_failure {
             if retain {
-                reservation.retain(allocation);
+                reservation.retain(allocation, false);
             } else {
                 let mastering_recovery = cycle.flush.mastering_recovery.take();
                 unsafe { owner.drop_in_place() };
@@ -1766,13 +1772,20 @@ impl PreparedFirmware {
             .resources()
             .map_err(P4RuntimeError::Clean)
             .and_then(|resources| run(&resources));
-        if let Err(P4RuntimeError::Uncertain(error)) = result {
-            reservation.retain(allocation);
-            return Err(error);
+        match result {
+            Err(P4RuntimeError::Uncertain(error)) => {
+                reservation.retain(allocation, false);
+                return Err(error);
+            }
+            Err(P4RuntimeError::FifoWaitTimeout) => {
+                reservation.retain(allocation, true);
+                return Err(-110);
+            }
+            _ => {}
         }
         if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
-            reservation.retain(allocation);
+            reservation.retain(allocation, false);
             return Err(error);
         }
         let mastering_recovery = cycle.flush.mastering_recovery.take();
@@ -1780,8 +1793,51 @@ impl PreparedFirmware {
         reservation.restore_mastering(lease, mastering_recovery)?;
         result.map_err(|error| match error {
             P4RuntimeError::Clean(error) | P4RuntimeError::Uncertain(error) => error,
+            P4RuntimeError::FifoWaitTimeout => -110,
         })
     }
+}
+
+/// The caller has joined the worker and holds the owner runtime lock. Keep
+/// the slot quarantined until engine, firmware and BAR1 retirement finish.
+pub(crate) fn retry_fifo_retirement(
+    pci: *mut c_void,
+    retire_engine: impl FnOnce() -> (Result<(), i32>, bool),
+    retire_bar1: impl FnOnce(&GpuLease) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let device = firmware_device(pci);
+    let (index, pointer) = with_reservations(|slots| {
+        let (index, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.device == device && slot.retry_fifo_wait)
+            .ok_or(-2)?;
+        slot.retry_fifo_wait = false;
+        Ok::<_, i32>((index, slot.retained.cast::<ActiveAcrCycle>()))
+    })?;
+    let cycle = unsafe { &mut *pointer };
+    if !cycle._owner_lease.matches_pci(pci) {
+        with_reservations(|slots| slots[index].retry_fifo_wait = true);
+        return Err(-19);
+    }
+    crate::adapter_start::p4_pci_accessible(pci)?;
+    let lease = cycle._owner_lease.try_clone()?;
+    let (retired, retry_fifo_wait) = retire_engine();
+    if let Err(error) = retired {
+        if retry_fifo_wait {
+            with_reservations(|slots| slots[index].retry_fifo_wait = true);
+        }
+        return Err(error);
+    }
+    cycle.stop(&lease)?;
+    retire_bar1(&lease)?;
+    let mastering_recovery = cycle.flush.mastering_recovery.take();
+    unsafe {
+        pointer.drop_in_place();
+        nv_rs_rom_buffer_free(pointer.cast());
+    }
+    with_reservations(|slots| slots[index].retained = core::ptr::null_mut());
+    FirmwareReservation(index).restore_mastering(&lease, mastering_recovery)
 }
 
 struct ActiveAcrCycle {

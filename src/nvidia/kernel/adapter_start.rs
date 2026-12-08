@@ -2387,6 +2387,33 @@ impl PascalFlushPage {
     }
 }
 
+/// Called with the GPU owner runtime lock held after joining the worker.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_p4_retry_fifo_retirement(_pci: *mut core::ffi::c_void) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let result = crate::p4_firmware::retry_fifo_retirement(
+            _pci,
+            || unsafe {
+                let _api = ApiGuard::acquire();
+                if let Err(error) = p4_pci_accessible(_pci) {
+                    return (Err(error), false);
+                }
+                crate::rmapi_node::deactivate_runtime_checked(_pci, false)
+            },
+            retire_p4_bar1,
+        );
+        if result.is_ok() {
+            note_p4_retirement(_pci);
+        }
+        result.err().unwrap_or(0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        -2
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_p4_quarantine_state(_pci: *mut core::ffi::c_void) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
@@ -2470,8 +2497,13 @@ fn serve_p4_runtime(
         // it held as well. Checked teardown balances it and skips GPU MMIO
         // on revocation, allowing the signed owner to quarantine its backing.
         let stopped = parked.and_then(|()| p4_pci_accessible(pci));
-        let retired = crate::rmapi_node::deactivate_runtime_checked(pci, stopped.is_err());
-        stopped.and(retired).map_err(P4RuntimeError::Uncertain)
+        let (retired, retry_fifo_wait) =
+            crate::rmapi_node::deactivate_runtime_checked(pci, stopped.is_err());
+        match (stopped, retired) {
+            (Ok(()), Err(-110)) if retry_fifo_wait => Err(P4RuntimeError::FifoWaitTimeout),
+            (Ok(()), result) => result.map_err(P4RuntimeError::Uncertain),
+            (Err(error), _) => Err(P4RuntimeError::Uncertain(error)),
+        }
     }
 }
 

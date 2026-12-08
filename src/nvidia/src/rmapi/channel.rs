@@ -1123,6 +1123,7 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     compute_preemption: ComputePreemptMode,
+    rc_residency_unknown: bool,
     compute_preemption_unverified: bool,
     compute_preemption_restore_pending: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
@@ -1703,6 +1704,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            rc_residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -3588,6 +3590,9 @@ impl<A: RmAlloc> Table<A> {
             Ok(has_main) => has_main,
             Err(status) => return status,
         };
+        if has_main && group.rc_residency_unknown {
+            return status::INVALID_STATE;
+        }
         let mut result = status::OK;
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
@@ -4062,6 +4067,8 @@ impl<A: RmAlloc> Table<A> {
         let (client, group_handle, fault_chid, runlist) = found?;
         let group_id = self.group(client, group_handle).map_or(0, |g| g.id);
 
+        // Keep software runlist membership independent of confirmed hardware retirement.
+        let mut quiesced = true;
         // 1. Disable all channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
@@ -4071,14 +4078,14 @@ impl<A: RmAlloc> Table<A> {
                     ch.on_runlist = false;
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
-                    let _ = engine.disable(gpu, chid);
+                    quiesced &= engine.disable(gpu, chid) == status::OK;
                 }
             }
         }
 
         // 2. Preempt the faulting TSG, unbind its channels (`_nv028131rm` -> `_nv027719rm`),
         //    and rebuild the runlist excluding it.
-        let _ = engine.preempt_group(gpu, group_id, true, None);
+        quiesced &= engine.preempt_group(gpu, group_id, true, None) == status::OK;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if ch.client == client
@@ -4087,7 +4094,7 @@ impl<A: RmAlloc> Table<A> {
                 {
                     let chid = ch.id;
                     ch.bound = false;
-                    let _ = engine.unbind(gpu, chid);
+                    quiesced &= engine.unbind(gpu, chid) == status::OK;
                 }
             }
         }
@@ -4096,7 +4103,10 @@ impl<A: RmAlloc> Table<A> {
             group.schedule_pending = false;
             group.compute_preemption_restore_pending = false;
         }
-        let _ = self.submit_runlist(engine, gpu, runlist);
+        quiesced &= self.submit_runlist(engine, gpu, runlist) == status::OK;
+        if let Some(group) = self.group_mut(client, group_handle) {
+            group.rc_residency_unknown = !quiesced;
+        }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
@@ -5254,6 +5264,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                rc_residency_unknown: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
             });
@@ -5370,6 +5381,7 @@ mod unit_tests {
         fail_submit: Option<NvStatus>,
         fail_disable: Option<u32>,
         fail_enable: Option<u32>,
+        fail_preempt: bool,
         preemption_owner_available: bool,
         preemption_mode: Option<ComputePreemptMode>,
         fail_preemption_writes: u8,
@@ -5386,6 +5398,7 @@ mod unit_tests {
                 fail_submit,
                 fail_disable: None,
                 fail_enable: None,
+                fail_preempt: false,
                 preemption_owner_available: true,
                 preemption_mode: None,
                 fail_preemption_writes: 0,
@@ -5514,7 +5527,11 @@ mod unit_tests {
                 assert!(wait);
                 self.preemption_ops.push(PreemptionOp::Preempt(group));
             }
-            status::OK
+            if self.fail_preempt {
+                NvStatus(0x65)
+            } else {
+                status::OK
+            }
         }
         fn p4_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
             if !self.preemption_owner_available {
@@ -5626,6 +5643,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            rc_residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -5710,6 +5728,50 @@ mod unit_tests {
         assert!(!group.compute_preemption_unverified);
         assert!(group.compute_preemption_restore_pending);
         assert!(!table.channel(client, handle).unwrap().enabled);
+    }
+
+    #[test]
+    fn p4_mode_waits_for_confirmed_rc_quiescence() {
+        for fail_preempt in [false, true] {
+            let (client, group, handle) = (1, 2, 3);
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, handle);
+            table.group_mut(client, group).unwrap().in_use = true;
+            let slot = table.objects.alloc_slot().unwrap();
+            table.objects[slot] = Some(Object {
+                client,
+                handle: 4,
+                channel: handle,
+                class: CLASS_COMPUTE_PASCAL_B,
+                engine_descriptor: ENGDESC_GR0,
+                engine: ENGINE_GR0,
+            });
+            let mut params = [0u8; 32];
+            params[..4].copy_from_slice(&1u32.to_le_bytes());
+            params[4..8].copy_from_slice(&group.to_le_bytes());
+            params[12..16].copy_from_slice(&1u32.to_le_bytes());
+            let mut os = crate::rmapi::channel_tests::TestOs::default();
+            let mut engine = ScheduleRetryEngine::new((!fail_preempt).then_some(NvStatus(0x65)));
+            engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+            engine.fail_preempt = fail_preempt;
+
+            assert!(table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1).is_some());
+            assert!(!table.group(client, group).unwrap().in_use);
+            assert_eq!(
+                table.set_p4_compute_preemption(&mut engine, 0, client, &params),
+                status::INVALID_STATE
+            );
+            assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Wfi));
+
+            engine.fail_preempt = false;
+            engine.fail_submit = None;
+            assert!(table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1).is_some());
+            assert_eq!(
+                table.set_p4_compute_preemption(&mut engine, 0, client, &params),
+                status::OK
+            );
+            assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
+        }
     }
 
     #[test]
@@ -6115,6 +6177,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
+                rc_residency_unknown: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
             });
@@ -6363,6 +6426,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            rc_residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -6775,6 +6839,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
+            rc_residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });

@@ -89,6 +89,7 @@ enum nv_rs_p4_quarantine {
     NV_RS_P4_QUARANTINE_RETAINED_RUNTIME = 2,
 };
 u32 nv_rs_p4_quarantine_state(struct nv_rs_pci *pci);
+int nv_rs_p4_retry_fifo_retirement(struct nv_rs_pci *pci);
 u32 nv_rs_gpu_owner_p4_quarantine_state(struct nv_rs_gpu_owner *owner);
 void nv_rs_p4_forget_pending_scrub(struct device *dev);
 bool nv_rs_gpu_owner_runtime_quarantined(struct nv_rs_gpu_owner *owner);

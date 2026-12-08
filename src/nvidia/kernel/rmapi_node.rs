@@ -2475,7 +2475,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 pub(crate) unsafe fn deactivate_runtime_checked(
     pci: *mut core::ffi::c_void,
     lost: bool,
-) -> Result<(), i32> {
+) -> (Result<(), i32>, bool) {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2512,7 +2512,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 if let Some(engine) = engines.by_gpu_mut(gpu_id) {
                     engine.active = false;
                 }
-                Err(-19)
+                (Err(-19), false)
             } else {
                 engines.deactivate_gpu(gpu_id)
             };
@@ -2528,12 +2528,14 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     }
                 }
             }
+            let retry_fifo_wait = stopped == Err(-110)
+                && engines.signed_p4_fifo_wait_pending(gpu_id, pci);
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
-            return stopped;
+            return (stopped, retry_fifo_wait);
         }
     }
-    Err(-19)
+    (Err(-19), false)
 }
 
 /// The caller serializes access under the RM lock.
