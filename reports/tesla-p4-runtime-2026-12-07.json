@@ -836,7 +836,29 @@
             "syscall_return": 0
           }
         ],
-        "interpretation": "The archive and stock expose different encoder classes to the same NVIDIA library. Upstream 0d9ca5d2 carries the stock GP104 class table. A matched replay is needed to establish the effect on encoder initialization."
+        "interpretation": "The archive and stock expose different encoder classes to the same NVIDIA library. Upstream 0d9ca5d2 carries the stock GP104 class table. A matched replay is needed to establish the effect on encoder initialization.",
+        "constructor_oracle": {
+          "tool": "tools/check_gp104_nvenc_context_binary.py",
+          "scope": "Original instructions in Unicorn with injected parent and encoder return codes, a non-partitioned GPU fixture, GP104 chip HAL 0x1f and RM HAL 2.",
+          "stock_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+          "resource_class": "0xc2b7",
+          "class_info": "_nv003067rm",
+          "context_constructor": "_nv003348rm",
+          "constructor_hal": "_nv046450rm",
+          "destructor_hal": "_nv046454rm",
+          "encoder_allocate_slot": [
+            "0x1d8",
+            "_nv046269rm",
+            "_nv028381rm"
+          ],
+          "encoder_free_slot": [
+            "0x1e0",
+            "_nv046283rm",
+            "_nv028475rm"
+          ],
+          "observed_error_order": "Parent failure returns immediately. Encoder failure releases the parent and preserves the encoder status. Both constructors returning success yields zero.",
+          "source_at_da353141": "The GPU class table contains 0xc2b7. Channel allocation explicitly returns NOT_SUPPORTED for GP104 video after checking class membership."
+        }
       }
     },
     "share_policy_backport": {
