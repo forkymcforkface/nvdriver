@@ -20,8 +20,8 @@ The GSP rows record codec coverage for the 620.70.06 enum table. Handler behavio
 | `firmware_commands` | 15 | 0 | 0 | 0 |
 | `subsystem_operations` | 11 | 0 | 0 | 0 |
 | `procfs_and_caps` | 9 | 0 | 0 | 0 |
-| `mmio_bus_loss_guards` | 27 | 0 | 0 | 0 |
-| **TOTAL** | **3103** | **0** | **0** | **2** |
+| `mmio_bus_loss_guards` | 30 | 0 | 0 | 0 |
+| **TOTAL** | **3106** | **0** | **0** | **2** |
 
 ## Subsystem Ownership Map (#381 Phase 4)
 
