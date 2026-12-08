@@ -5062,6 +5062,64 @@ impl LiveEngine {
         bound.map_err(|status| ContextMapError { status, retained_va })
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn gp104_media_runlist(&self, descriptor: u32) -> Option<u32> {
+        let graphics = self.gp107_graphics.as_ref()?;
+        let topology = graphics.topology?;
+        topology.media_engine(descriptor).map(|engine| u32::from(engine.runlist))
+    }
+
+    /// Physical GP104 _nv028322rm: stop scheduling the selected engine runlist,
+    /// preempt the TSG, and restore scheduler admission before context detach.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn gp104_media_quiesce(&self, request: &Gp104MediaRequest) -> Result<(), NvStatus> {
+        if !self.gp104_media_ready(request.gpu, request.descriptor)
+            || self.gp104_media_runlist(request.descriptor) != Some(request.runlist)
+            || request.runlist >= 16
+            || request.hardware_group >= 0x1000
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let bit = 1u32 << request.runlist;
+        let current = self.pci_read32_checked(SCHED_DISABLE_REG)?;
+        if current == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        let drain = (|| {
+            self.pci_write32_checked(SCHED_DISABLE_REG, current | bit)?;
+            let state = self.pci_read32_checked(SCHED_DISABLE_REG)?;
+            if state == u32::MAX || state & bit == 0 {
+                return Err(status::INVALID_STATE);
+            }
+            self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | request.hardware_group)?;
+            self.flush_bus_checked()?;
+            let status = preempt_wait_loop(
+                None,
+                || self.rd32(TSG_PREEMPT_REG),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
+            if status != status::OK {
+                return Err(status);
+            }
+            Ok(())
+        })();
+        let release = (|| {
+            let state = self.pci_read32_checked(SCHED_DISABLE_REG)?;
+            if state == u32::MAX {
+                return Err(status::INVALID_STATE);
+            }
+            self.pci_write32_checked(SCHED_DISABLE_REG, state & !bit)?;
+            self.flush_bus_checked()?;
+            let state = self.pci_read32_checked(SCHED_DISABLE_REG)?;
+            if state == u32::MAX || state & bit != 0 {
+                return Err(status::INVALID_STATE);
+            }
+            Ok(())
+        })();
+        drain.and(release)
+    }
+
     /// Called after the channel is drained and while its PDB/instance are live.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
@@ -5217,7 +5275,6 @@ impl LiveEngine {
 use nv_rs_core::gpu::video_context_gp104::{
     Gp104ReadyMedia, Gp104MediaContextOwner, Gp104ContextDescriptors,
 };
-#[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::{channel::Gp104MediaRequest, memory::OsMemory};
 
 use nv_rs_core::gpu::video_context_gp104::{
@@ -5335,6 +5392,66 @@ impl nv_rs_core::gpu::video_context_gp104::FramebufferContextPages for LiveEngin
 }
 
 impl Engine for LiveEngine {
+    fn gp104_media_ready(&self, gpu: u32, descriptor: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return self.present(gpu)
+                && self.gp104_media_owner_slot(descriptor).is_some()
+                && self.gp104_media_runlist(descriptor).is_some();
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, descriptor);
+            false
+        }
+    }
+
+    fn gp104_media_default_pdb(&self, gpu: u32) -> Option<u64> {
+        (self.present(gpu) && self.rm_default_pdb != 0).then_some(self.rm_default_pdb)
+    }
+
+    fn gp104_media_attach(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), ContextMapError> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if !self.gp104_media_ready(request.gpu, request.descriptor)
+                || self.gp104_media_runlist(request.descriptor) != Some(request.runlist)
+            {
+                return Err(status::INVALID_STATE.into());
+            }
+            return self.gp104_bind_media_context(request, os, pdb, va);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (request, os, pdb, va);
+            Err(status::NOT_SUPPORTED.into())
+        }
+    }
+
+    fn gp104_media_detach(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            self.gp104_media_quiesce(request)?;
+            return self.gp104_retire_media_context(request, os, pdb, va);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (request, os, pdb, va);
+            Err(status::NOT_SUPPORTED)
+        }
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
     }
@@ -5359,6 +5476,16 @@ impl Engine for LiveEngine {
         match engine {
             // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
             11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
+            #[cfg(not(nv_rs_edu_guest))]
+            0x13 | 0x1b | 0x1c if self.has_gp107_graphics() => {
+                use nv_rs_core::rmapi::channel::{ENGDESC_NVDEC, ENGDESC_NVENC};
+                let descriptor = match engine {
+                    0x13 => ENGDESC_NVDEC,
+                    0x1b => ENGDESC_NVENC,
+                    _ => ENGDESC_NVENC | 1,
+                };
+                self.gp104_media_runlist(descriptor)
+            }
             1 if self.has_gp107_graphics() => self
                 .gp107_graphics
                 .as_ref()
@@ -7294,6 +7421,38 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    fn gp104_media_ready(&self, gpu: u32, descriptor: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.gp104_media_ready(gpu, descriptor))
+    }
+
+    fn gp104_media_default_pdb(&self, gpu: u32) -> Option<u64> {
+        self.by_gpu(gpu).and_then(|engine| engine.gp104_media_default_pdb(gpu))
+    }
+
+    fn gp104_media_attach(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), ContextMapError> {
+        self.by_gpu_mut(request.gpu)
+            .ok_or(status::INVALID_STATE)?
+            .gp104_media_attach(request, os, pdb, va)
+    }
+
+    fn gp104_media_detach(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), NvStatus> {
+        self.by_gpu_mut(request.gpu)
+            .ok_or(status::INVALID_STATE)?
+            .gp104_media_detach(request, os, pdb, va)
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }
