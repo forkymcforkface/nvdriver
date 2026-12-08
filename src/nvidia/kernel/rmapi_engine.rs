@@ -6011,7 +6011,7 @@ impl LiveEnginePool {
         if self
             .engines
             .iter()
-            .any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1())
+            .any(|e| e.gpu_id == gpu_id && !e.active && (e.has_pascal_userd_bar1() || e.has_p4_graphics()))
         {
             return;
         }
@@ -6022,7 +6022,7 @@ impl LiveEnginePool {
             .or_else(|| {
                 self.engines
                     .iter()
-                    .position(|e| !e.active && !e.has_pascal_userd_bar1())
+                    .position(|e| !e.active && !e.has_pascal_userd_bar1() && !e.has_p4_graphics())
             });
         if let Some(idx) = slot {
             self.engines[idx].activate(
