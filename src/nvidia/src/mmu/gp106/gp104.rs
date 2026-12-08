@@ -22,6 +22,8 @@ pub struct InstanceLocations {
     pub runlist: crate::mmu::ramin::Aperture,
     pub userd: crate::mmu::ramin::Aperture,
     pub replayable_fault_in_video: bool,
+    /// GPU+0x5308[23:22]. Zero preserves the Falcon placement defaults.
+    pub falcon_instance: u8,
 }
 
 /// Resolve the fields used by KernelFifo and KernelGmmu from _nv030827rm.
@@ -32,6 +34,7 @@ pub fn instance_locations(mut registry: impl FnMut(&[u8]) -> Option<u32>) -> Ins
     let mut fourth = registry(b"RMInstLoc4").unwrap_or(0);
     if first | second | third | fourth == 0 {
         first = 0x3003_3030;
+        third = 0x00c0_0000;
     } else if let Some(placement) = registry(b"GlobalSurfaceOverrides").filter(|v| v & 8 != 0) {
         first = (placement & 3) * 0x5555_5555;
         second = first;
@@ -48,6 +51,7 @@ pub fn instance_locations(mut registry: impl FnMut(&[u8]) -> Option<u32>) -> Ins
         runlist: crate::fifo::init::instance_aperture(first >> 12),
         userd: crate::fifo::init::userd_aperture(first),
         replayable_fault_in_video: (fourth >> 10) & 3 == 3,
+        falcon_instance: ((third >> 22) & 3) as u8,
     }
 }
 
@@ -224,4 +228,41 @@ pub fn reserve_pmu<const N: usize>(
             pmu_surface_bytes: Some(surface.bytes),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instance_locations;
+
+    #[test]
+    fn falcon_instance_uses_gp104_registry_precedence() {
+        let resolve = |registry: &[(&[u8], u32)]| {
+            instance_locations(|key| {
+                registry
+                    .iter()
+                    .find_map(|&(name, value)| (name == key).then_some(value))
+            })
+            .falcon_instance
+        };
+
+        assert_eq!(resolve(&[]), 3);
+        assert_eq!(resolve(&[(b"GlobalSurfaceOverrides", 9)]), 3);
+        for selector in 0..=3 {
+            assert_eq!(
+                resolve(&[(b"RMInstLoc", 1), (b"RMInstLoc3", selector << 22)]),
+                selector as u8,
+            );
+            assert_eq!(
+                resolve(&[
+                    (b"RMInstLoc3", 3 << 22),
+                    (b"GlobalSurfaceOverrides", 8 | selector),
+                ]),
+                selector as u8,
+            );
+        }
+        assert_eq!(
+            resolve(&[(b"RMInstLoc3", 3 << 22), (b"GlobalSurfaceOverrides", 3)]),
+            3,
+        );
+    }
 }
