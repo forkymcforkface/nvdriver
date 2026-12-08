@@ -571,31 +571,57 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let iface = iface_mut();
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
-        match iface.set_page_directory(va_space, phys_address, num_entries, vidmem_aperture, pasid)
-        {
-            Ok(addr) => {
-                if let Some((user_client, user_va_space)) = user_vas {
-                    let _ = crate::rmapi_node::set_vaspace_page_directory_full(
-                        user_client,
-                        user_va_space,
+        let result = iface.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || {
+                let Some((client, handle)) = user_vas else {
+                    return Ok(());
+                };
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let _node = crate::gsp_bringup::NodeLockGuard::acquire();
+                    let gpu = prev_hw.map(|hw| hw.0).filter(|id| *id != 0);
+                    let aperture = if vidmem_aperture {
+                        nv_rs_core::mmu::gv100::PdbAperture::Video
+                    } else {
+                        nv_rs_core::mmu::gv100::PdbAperture::SystemCoherent
+                    };
+                    // P4's external directory is software state until a channel binds it.
+                    // Confirm the new root before either registry can expose it.
+                    let p4 = gpu.filter(|id| crate::rmapi_node::uses_signed_p4_runtime(*id));
+                    if p4.is_some_and(|id| {
+                        !crate::rmapi_node::flush_gpu_tlb(id, phys_address, aperture)
+                    }) {
+                        return Err(nv_rs_core::rmapi::status::TIMEOUT);
+                    }
+                    let st = crate::rmapi_node::set_vaspace_page_directory_full(
+                        client,
+                        handle,
                         Some(phys_address),
                         num_entries,
                         !vidmem_aperture,
                     );
+                    if st != NvStatus::OK {
+                        return Err(st);
+                    }
+                    if let Some(id) = gpu.filter(|_| p4.is_none()) {
+                        crate::rmapi_node::flush_gpu_tlb(id, phys_address, aperture);
+                    }
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = (client, handle);
+                Ok(())
+            },
+        );
+        match result {
+            Ok(addr) => {
+                if user_vas.is_some() {
                     if vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
-                    }
-                    #[cfg(not(nv_rs_edu_guest))]
-                    if let Some((gpu_id, _, _, _)) = prev_hw {
-                        if gpu_id != 0 {
-                            use nv_rs_core::mmu::gv100::PdbAperture;
-                            let aperture = if vidmem_aperture {
-                                PdbAperture::Video
-                            } else {
-                                PdbAperture::SystemCoherent
-                            };
-                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address, aperture);
-                        }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {
                     if gpu_id != 0 && old_pde3 != 0 && phys_address != 0 {

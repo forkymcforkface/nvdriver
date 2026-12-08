@@ -902,11 +902,32 @@ impl UvmInterfaceRegistry {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
+        self.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || Ok(()),
+        )
+    }
+
+    /// Publishes the directory only after the hardware owner confirms the change.
+    pub fn set_page_directory_after(
+        &mut self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+        vidmem_aperture: bool,
+        pasid: u32,
+        confirm: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<u64, NvStatus> {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
+                confirm()?;
                 slot.page_dir_phys = Some(phys_address);
                 slot.page_dir_entries = num_entries;
                 slot.page_dir_vidmem = vidmem_aperture;
@@ -2679,6 +2700,26 @@ mod tests {
         assert_eq!(
             reg.set_page_directory(vas, 0x10_0000, 512, true, 0),
             Ok(0x10_0000)
+        );
+        let timeout = crate::rmapi::status::TIMEOUT;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0000, 256, false, 1, || Err(timeout)),
+            Err(timeout)
+        );
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(
+            (
+                slot.page_dir_phys,
+                slot.page_dir_entries,
+                slot.page_dir_vidmem,
+                slot.page_dir_pasid
+            ),
+            (Some(0x10_0000), 512, true, 0)
         );
         assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
 
