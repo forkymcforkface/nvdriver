@@ -2215,15 +2215,15 @@ pub(crate) unsafe fn update_live_telemetry(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn read_p4_ce_topology(
-    pci: *mut core::ffi::c_void,
+pub(crate) fn read_p4_topology(
+    io: &mut impl nv_rs_core::gpu::registers::RegisterIo,
 ) -> Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology> {
     use nv_rs_core::{mmu::engine_discovery::Topology, rmapi::providers::kernel_ce::Gp104Topology};
     let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Topology>())
         .filter(|storage| storage.aligned_for::<Topology>())?;
     // All-zero is a valid empty Topology. The allocation is exclusive and outlives the read.
     let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
-    unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
+    Gp104Topology::read(io, table).ok()
 }
 
 /// Caller holds the node and RM API mutexes in that order.
@@ -2314,7 +2314,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp104_fb_geometry = Some(framebuffer.geometry);
             }
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
-                facts.gp104_topology = read_p4_ce_topology(pci);
+                facts.gp104_topology = graphics.and_then(|resources| resources.topology)
+                    .or_else(|| crate::gpu::with_pci_registers(pci, |io| read_p4_topology(io)));
             }
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;

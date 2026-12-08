@@ -671,7 +671,10 @@ pub(crate) fn write_nvenc_framebuffer(
     bytes: &[u8],
 ) -> Result<(), Gp107RuntimeError> {
     use Gp107RuntimeError::{Clean, Uncertain};
-    if address & 3 != 0 || bytes.len() & 3 != 0 || address.checked_add(bytes.len() as u64).is_none() {
+    if address & 3 != 0
+        || bytes.len() & 3 != 0
+        || address.checked_add(bytes.len() as u64).is_none()
+    {
         return Err(Clean(-22));
     }
     let mut aperture = Aperture::open(guard).map_err(Clean)?;
@@ -2108,11 +2111,12 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &NonContextInit,
+        encoders: (nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology, u8),
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _| {
-            run(resources)
-        })
+        self.run_runtime_inner(
+            lease, shadow, fb_bytes, graphics, None, Some(encoders), |resources, _| run(resources),
+        )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
         })
@@ -2137,6 +2141,7 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             Some(board),
+            None,
             |resources, control| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
         )
     }
@@ -2149,6 +2154,7 @@ impl PreparedFirmware {
         fb_bytes: u64,
         graphics: &NonContextInit,
         board: Option<&RuntimeClockBoard>,
+        encoders: Option<(nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology, u8)>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<&mut RuntimeClockControl<'_, '_>>,
@@ -2177,6 +2183,12 @@ impl PreparedFirmware {
             Err(error) => return aperture.close().map_err(Fatal).and(Err(error)),
         };
 
+        if let Some((topology, placement)) = encoders {
+            let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+            cycle.encoders = Some(crate::gp104_nvenc::Runtime::new(
+                cursor.min(shadow), floor, topology, placement,
+            ));
+        }
         let started = cycle.start(&mut aperture, graphics, board);
         let early_failure = match started {
             Ok(()) => None,
@@ -2207,7 +2219,10 @@ impl PreparedFirmware {
         let result = cycle
             .resources()
             .map_err(Gp107RuntimeError::Clean)
-            .and_then(|resources| {
+            .and_then(|mut resources| {
+                if let Some(encoders) = cycle.encoders.as_mut() {
+                    encoders.load(lease, &mut resources)?;
+                }
                 let mut control = cycle.clock.as_mut().and_then(|clock| {
                     cycle.pmu.as_mut().map(|session| RuntimeClockControl {
                         lease,
@@ -2227,6 +2242,12 @@ impl PreparedFirmware {
         if aperture_lost {
             reservation.retain(allocation);
             return Err(Fatal(-5));
+        }
+        if let Some(encoders) = cycle.encoders.as_mut() {
+            if let Err(error) = encoders.retire(lease) {
+                reservation.retain(allocation);
+                return Err(Fatal(error));
+            }
         }
         if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
@@ -2260,6 +2281,7 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<[u32; 10]>,
+    encoders: Option<crate::gp104_nvenc::Runtime>,
     _owner_lease: GpuLease,
 }
 
@@ -2362,6 +2384,7 @@ impl ActiveAcrCycle {
             core::ptr::addr_of_mut!((*owner).pmu_running).write(false);
             core::ptr::addr_of_mut!((*owner).clock).write(None);
             core::ptr::addr_of_mut!((*owner).pmu_baseline).write(pmu_baseline);
+            core::ptr::addr_of_mut!((*owner).encoders).write(None);
             core::ptr::addr_of_mut!((*owner)._owner_lease).write(owner_lease);
         }
         Ok(())
@@ -2436,6 +2459,8 @@ impl ActiveAcrCycle {
             return Err(-5);
         }
         Ok(Gp107RuntimeResources {
+            encoders: [None; 2],
+            topology: None,
             vram_limit: self.shadow,
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
@@ -2523,6 +2548,8 @@ struct AcrState {
 /// engine must be unpublished and drained before the transaction restores VRAM.
 #[derive(Clone, Copy)]
 pub(crate) struct Gp107RuntimeResources {
+    pub(crate) encoders: [Option<nv_rs_core::gpu::video_context_gp104::Gp104ReadyMedia>; 2],
+    pub(crate) topology: Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology>,
     pub(crate) vram_limit: u64,
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,

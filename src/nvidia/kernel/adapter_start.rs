@@ -2061,6 +2061,19 @@ fn boot_maxwell_pascal_pre_gsp(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn p4_registry_options(lease: &GpuLease) -> Result<impl Fn(&[u8]) -> Option<u32> + use<>, i32> {
+    let id = lease.pci_identity()?;
+    let device = nv_rs_core::gpu::gv100::load::access::PciAddress {
+        domain: id.domain,
+        bus: id.bus,
+        slot: id.slot,
+        function: id.function,
+    };
+    let (_, global, per_device) = crate::irq::registry_options();
+    Ok(move |key: &[u8]| nv_rs_core::gpu::registry_options::dword(key, global, per_device, device))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn prepare_p4_framebuffer(
     lease: &GpuLease,
@@ -2077,16 +2090,7 @@ fn prepare_p4_framebuffer(
     ),
     i32,
 > {
-    let id = lease.pci_identity()?;
-    let device = nv_rs_core::gpu::gv100::load::access::PciAddress {
-        domain: id.domain,
-        bus: id.bus,
-        slot: id.slot,
-        function: id.function,
-    };
-    let (_, global, per_device) = crate::irq::registry_options();
-    let registry =
-        |key: &[u8]| nv_rs_core::gpu::registry_options::dword(key, global, per_device, device);
+    let registry = p4_registry_options(lease)?;
     type Cold = nv_rs_core::mmu::gp106::gp104::Cold;
     let placement = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Cold>())
         .filter(|storage| storage.aligned_for::<Cold>())
@@ -2615,9 +2619,19 @@ fn try_gp107_signed_runtime(
         Err(error) => return Err(error),
     };
     note_gp107_firmware(pci, &firmware)?;
-    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, framebuffer, resources)
-    });
+    let topology = {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        crate::rmapi_node::read_p4_topology(&mut guard).ok_or(-5)?
+    };
+    let locations = nv_rs_core::mmu::gp106::gp104::instance_locations(p4_registry_options(lease)?);
+    let result = firmware.run_runtime(
+        lease,
+        shadow,
+        fb_bytes,
+        &graphics,
+        (topology, locations.falcon_instance),
+        |resources| serve_gp107_runtime(pci, profile, fb_bytes, framebuffer, resources),
+    );
     note_gp107_retirement(pci);
     result.map(|()| true)
 }

@@ -9,7 +9,7 @@ use nv_rs_core::gpu::{
     gp104_nvenc::{EngineRegisters, ImageSegments},
     registers::RegisterIo,
 };
-use nv_rs_core::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, NO_MEMORY, NOT_SUPPORTED};
+use nv_rs_core::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, NOT_SUPPORTED, NO_MEMORY};
 
 const IMAGE_ALLOCATION: u64 = 0x1b000;
 const IMAGE_ALIGNMENT: u64 = 0x1000;
@@ -43,11 +43,15 @@ enum Phase {
 
 pub(crate) struct FirmwareOwner {
     images: [Option<Image>; 2],
+    needs_stop: [bool; 2],
 }
 
 impl FirmwareOwner {
     pub(crate) const fn empty() -> Self {
-        Self { images: [None; 2] }
+        Self {
+            images: [None; 2],
+            needs_stop: [false; 2],
+        }
     }
 
     pub(crate) fn started(&self, instance: u32) -> bool {
@@ -67,7 +71,7 @@ impl FirmwareOwner {
     ) -> Result<(), NvStatus> {
         let registers = EngineRegisters::for_instance(instance).ok_or(INVALID_ARGUMENT)?;
         let slot = &mut self.images[instance as usize];
-        if slot.is_some() {
+        if slot.is_some() || self.needs_stop[instance as usize] {
             return Err(INVALID_STATE);
         }
         // The PCI token belongs to the caller's live runtime owner.
@@ -89,6 +93,9 @@ impl FirmwareOwner {
             image_bytes,
         )
         .ok_or(INVALID_ARGUMENT)?;
+        // Reset can enable the Falcon before the image gets an address. The
+        // outer retirement must also stop it after a partial reset or allocation failure.
+        self.needs_stop[instance as usize] = true;
         let version = io.reset_encoder(instance)?;
         let offset = io.allocate_image(IMAGE_ALLOCATION, IMAGE_ALIGNMENT)?;
         let state = slot.insert(Image {
@@ -115,11 +122,11 @@ impl FirmwareOwner {
 
     pub(crate) fn retire(&mut self, io: &mut impl FramebufferIo) -> Result<(), NvStatus> {
         for (instance, slot) in self.images.iter_mut().enumerate().rev() {
+            if self.needs_stop[instance] {
+                io.stop_encoder(instance as u32)?;
+                self.needs_stop[instance] = false;
+            }
             if let Some(image) = slot {
-                if image.phase != Phase::Copied {
-                    io.stop_encoder(instance as u32)?;
-                    image.phase = Phase::Copied;
-                }
                 io.release_image(image.offset, IMAGE_ALLOCATION)?;
                 *slot = None;
             }
@@ -152,7 +159,6 @@ fn decoded_bytes(output: &crate::nvdec_bringup::Storage, length: u32) -> &[u8] {
     unsafe { slice::from_raw_parts(output.pointer.cast::<u8>().as_ptr(), length as usize) }
 }
 
-
 /// _nv046424rm, the normal GP104 power-clock branch with no child owning the
 /// static encoder tables. The two tables and +6e8 default were selected from
 /// the relocated 580.178.04 GP104 initializers.
@@ -167,7 +173,9 @@ pub(crate) fn finish_encoder_load(
             let mut nbsi = crate::timeout_runtime::InitialNbsi(view.platform);
             let mut registry = crate::nvdec_bringup::Registry {
                 complete: crate::registry::CompleteDwordRegistry::new(
-                    view.registry, view.parent, &mut nbsi,
+                    view.registry,
+                    view.parent,
+                    &mut nbsi,
                 ),
                 notes: crate::nvdec_bringup::Notes(pci),
             };
@@ -181,7 +189,11 @@ pub(crate) fn finish_encoder_load(
     let table = registers.falcon;
     let descriptor = clock_gating::engine_descriptor(table);
     let blcg = clock_providers::feature_state(
-        &mut notes, &overrides.words, &mut record, FEATURE_BLCG, descriptor,
+        &mut notes,
+        &overrides.words,
+        &mut record,
+        FEATURE_BLCG,
+        descriptor,
     )? != 1;
     clock_providers::record_feature(&mut notes, &mut record, FEATURE_BLCG, descriptor, blcg)?;
     for &(offset, value) in clock_gating::blcg_table(table) {
@@ -189,7 +201,11 @@ pub(crate) fn finish_encoder_load(
     }
 
     let slcg = clock_providers::feature_state(
-        &mut notes, &overrides.words, &mut record, FEATURE_SLCG, descriptor,
+        &mut notes,
+        &overrides.words,
+        &mut record,
+        FEATURE_SLCG,
+        descriptor,
     )? != 1;
     if slcg {
         clock_providers::record_feature(&mut notes, &mut record, FEATURE_SLCG, descriptor, true)?;
@@ -212,7 +228,12 @@ pub(crate) struct FramebufferReservation {
 
 impl FramebufferReservation {
     pub(crate) const fn new(cursor: u64, floor: u64) -> Self {
-        Self { cursor: cursor & !(IMAGE_ALIGNMENT - 1), floor, images: 0, aperture_lost: false }
+        Self {
+            cursor: cursor & !(IMAGE_ALIGNMENT - 1),
+            floor,
+            images: 0,
+            aperture_lost: false,
+        }
     }
 
     pub(crate) const fn limit(&self) -> u64 {
@@ -229,7 +250,9 @@ impl FramebufferReservation {
         if bytes != IMAGE_ALLOCATION || alignment != IMAGE_ALIGNMENT || self.images == 2 {
             return Err(INVALID_ARGUMENT);
         }
-        self.cursor = self.cursor.checked_sub(bytes)
+        self.cursor = self
+            .cursor
+            .checked_sub(bytes)
             .filter(|&base| base >= self.floor.max(IMAGE_ALIGNMENT))
             .ok_or(NO_MEMORY)?;
         self.images += 1;
@@ -237,7 +260,11 @@ impl FramebufferReservation {
     }
 
     fn release(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus> {
-        if self.aperture_lost || self.images == 0 || offset != self.cursor || bytes != IMAGE_ALLOCATION {
+        if self.aperture_lost
+            || self.images == 0
+            || offset != self.cursor
+            || bytes != IMAGE_ALLOCATION
+        {
             return Err(INVALID_STATE);
         }
         self.cursor += bytes;
@@ -258,7 +285,11 @@ impl<'a> SignedIo<'a> {
         reservation: &'a mut FramebufferReservation,
         reset_bits: [Option<u8>; 2],
     ) -> Self {
-        Self { lease, reservation, reset_bits }
+        Self {
+            lease,
+            reservation,
+            reset_bits,
+        }
     }
 
     fn lock(&self) -> Result<crate::gpu::LockedGpuRegisters, NvStatus> {
@@ -322,7 +353,10 @@ impl FramebufferIo for SignedIo<'_> {
     fn reset_encoder(&mut self, instance: u32) -> Result<u8, NvStatus> {
         let (registers, reset_bit) = self.engine(instance)?;
         crate::adapter_start::p4_bar2::reset_encoder(
-            self.lease, &mut self.lock()?, registers, reset_bit,
+            self.lease,
+            &mut self.lock()?,
+            registers,
+            reset_bit,
         )
     }
 
@@ -334,7 +368,106 @@ impl FramebufferIo for SignedIo<'_> {
     fn stop_encoder(&mut self, instance: u32) -> Result<(), NvStatus> {
         let (registers, reset_bit) = self.engine(instance)?;
         crate::adapter_start::p4_bar2::stop_encoder(
-            self.lease, &mut self.lock()?, registers, reset_bit,
+            self.lease,
+            &mut self.lock()?,
+            registers,
+            reset_bit,
         )
+    }
+}
+
+/// The stock StateLoad class allocations and both firmware images live as long
+/// as the signed ACR cycle. RM receives a copy of each admitted class capability.
+pub(crate) struct Runtime {
+    classes: [Option<
+        nv_rs_core::gpu::video_context_gp104::Gp104EncoderOwner<
+            crate::p4_firmware::FalconClassWords,
+        >,
+    >; 2],
+    firmware: FirmwareOwner,
+    memory: FramebufferReservation,
+    topology: nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology,
+    placement: u8,
+}
+
+impl Runtime {
+    pub(crate) fn new(
+        cursor: u64,
+        floor: u64,
+        topology: nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology,
+        placement: u8,
+    ) -> Self {
+        Self {
+            classes: [None, None],
+            firmware: FirmwareOwner::empty(),
+            memory: FramebufferReservation::new(cursor, floor),
+            topology,
+            placement,
+        }
+    }
+
+    fn reset_bits(&self) -> [Option<u8>; 2] {
+        [0xe97b_6c00, 0xe97b_6c01].map(|descriptor| {
+            self.topology
+                .media_engine(descriptor)
+                .map(|row| row.reset_bit)
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn load(
+        &mut self,
+        lease: &crate::gpu::GpuLease,
+        resources: &mut crate::gp107_firmware::Gp107RuntimeResources,
+    ) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+        use crate::adapter_start::status_errno;
+        use crate::gp107_firmware::Gp107RuntimeError::{Clean, Uncertain};
+        use nv_rs_core::gpu::video_context_gp104::Gp104EncoderOwner;
+        use nv_rs_core::rmapi::providers::class_db::{records_for_arch, Stage};
+        let bits = self.reset_bits();
+        let rows = records_for_arch([0x130, 4, 0], Stage::Constructed);
+        for (instance, bit) in bits.iter().enumerate() {
+            if bit.is_none() {
+                continue;
+            }
+            let owner = Gp104EncoderOwner::new(instance as u8, self.placement)
+                .map_err(|error| Clean(status_errno(error)))?;
+            let owner = self.classes[instance].insert(owner);
+            owner
+                .load_registered_classes(
+                    rows.clone(),
+                    &[],
+                    crate::p4_firmware::FalconClassWords::allocate,
+                )
+                .map_err(|error| Clean(status_errno(error)))?;
+            let mut io = SignedIo::new(lease, &mut self.memory, bits);
+            if let Err(error) = owner.finish_load(|| {
+                self.firmware
+                    .load(lease.pci_token(), instance as u32, &mut io)
+            }) {
+                return Err(if self.memory.uncertain() {
+                    Uncertain(status_errno(error))
+                } else {
+                    Clean(status_errno(error))
+                });
+            }
+            resources.encoders[instance] = owner.ready_media(0xc2b7);
+        }
+        resources.topology = Some(self.topology);
+        resources.vram_limit = self.memory.limit();
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn retire(&mut self, lease: &crate::gpu::GpuLease) -> Result<(), i32> {
+        let bits = self.reset_bits();
+        let mut io = SignedIo::new(lease, &mut self.memory, bits);
+        self.firmware
+            .retire(&mut io)
+            .map_err(crate::adapter_start::status_errno)?;
+        for class in self.classes.iter_mut().rev().flatten() {
+            class.retire().map_err(crate::adapter_start::status_errno)?;
+        }
+        Ok(())
     }
 }
