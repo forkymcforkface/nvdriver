@@ -5086,8 +5086,11 @@ impl LiveEngine {
         if current == u32::MAX {
             return Err(status::INVALID_STATE);
         }
+        let saved_bit = current & bit;
         let drain = (|| {
-            self.pci_write32_checked(SCHED_DISABLE_REG, current | bit)?;
+            if saved_bit == 0 {
+                self.pci_write32_checked(SCHED_DISABLE_REG, current | bit)?;
+            }
             let state = self.pci_read32_checked(SCHED_DISABLE_REG)?;
             if state == u32::MAX || state & bit == 0 {
                 return Err(status::INVALID_STATE);
@@ -5109,10 +5112,14 @@ impl LiveEngine {
             if state == u32::MAX {
                 return Err(status::INVALID_STATE);
             }
-            self.pci_write32_checked(SCHED_DISABLE_REG, state & !bit)?;
+            // A surrounding scheduler operation can already own this bit.
+            // Restore this runlist's previous bit without modifying its peers.
+            if state & bit != saved_bit {
+                self.pci_write32_checked(SCHED_DISABLE_REG, (state & !bit) | saved_bit)?;
+            }
             self.flush_bus_checked()?;
             let state = self.pci_read32_checked(SCHED_DISABLE_REG)?;
-            if state == u32::MAX || state & bit != 0 {
+            if state == u32::MAX || state & bit != saved_bit {
                 return Err(status::INVALID_STATE);
             }
             Ok(())
