@@ -1,0 +1,148 @@
+//! Lifetime of the GP104 non-light-secure encoder image in framebuffer memory.
+use core::slice;
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{
+    firmware_pack::{Gp104Nvenc, Record},
+    firmware_unpack::{self, Limits, Workspace},
+    gp104_nvenc::{EngineRegisters, ImageSegments},
+    registers::RegisterIo,
+};
+use nv_rs_core::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, NO_MEMORY, NOT_SUPPORTED};
+
+const IMAGE_ALLOCATION: u64 = 0x1b000;
+const IMAGE_ALIGNMENT: u64 = 0x1000;
+
+pub(crate) trait FramebufferIo: RegisterIo {
+    fn allocate_image(&mut self, bytes: u64, alignment: u64) -> Result<u64, NvStatus>;
+    fn write_image(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus>;
+    fn flush_image(&mut self) -> Result<(), NvStatus>;
+    fn release_image(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus>;
+    /// Original non-LS _nv028679rm -> _nv028678rm, including the selected reset providers.
+    fn reset_encoder(&mut self, instance: u32) -> Result<(), NvStatus>;
+    /// The _nv028391rm interface-enable tail followed by OBJMSENC _nv046424rm.
+    fn finish_encoder_load(&mut self, instance: u32) -> Result<(), NvStatus>;
+    /// Original _nv046446rm unload through the engine owner. Success attests that
+    /// the Falcon cannot access its framebuffer backing again without a new load.
+    fn stop_encoder(&mut self, instance: u32) -> Result<(), NvStatus>;
+}
+
+#[derive(Clone, Copy)]
+struct Image {
+    offset: u64,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Copied,
+    HardwareAccessPossible,
+    Started,
+}
+
+pub(crate) struct FirmwareOwner {
+    images: [Option<Image>; 2],
+}
+
+impl FirmwareOwner {
+    pub(crate) const fn empty() -> Self {
+        Self { images: [None; 2] }
+    }
+
+    pub(crate) fn started(&self, instance: u32) -> bool {
+        self.images
+            .get(instance as usize)
+            .is_some_and(|image| image.is_some_and(|image| image.phase == Phase::Started))
+    }
+
+    /// The caller already owns the per-engine firmware class allocation and its
+    /// GPU operation lock. Linux firmware requests require sleepable context.
+    pub(crate) fn load(
+        &mut self,
+        pci: *mut core::ffi::c_void,
+        instance: u32,
+        io: &mut impl FramebufferIo,
+    ) -> Result<(), NvStatus> {
+        let registers = EngineRegisters::for_instance(instance).ok_or(INVALID_ARGUMENT)?;
+        let slot = &mut self.images[instance as usize];
+        if slot.is_some() {
+            return Err(INVALID_STATE);
+        }
+        // The PCI token belongs to the caller's live runtime owner.
+        let firmware = unsafe { crate::firmware_pack::LoadedPack::request_gp104_runtime(pci) }
+            .map_err(|_| NOT_SUPPORTED)?;
+        let pack = firmware.pack().map_err(|_| INVALID_ARGUMENT)?;
+        let firmware = Gp104Nvenc::non_light_secure(pack, instance).ok_or(NOT_SUPPORTED)?;
+        let workspace = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Workspace>())
+            .filter(|storage| storage.aligned_for::<Workspace>())
+            .ok_or(NO_MEMORY)?;
+        // The workspace's all-zero bit pattern is valid and ownership is exclusive.
+        let workspace = unsafe { &mut *workspace.pointer.cast::<Workspace>().as_ptr() };
+        let bytes = decode(firmware.image, workspace)?;
+        let segments = decode(firmware.segments, workspace)?;
+        let image_bytes = firmware.image.header.decoded_size;
+        let image = decoded_bytes(&bytes, image_bytes);
+        let segments = ImageSegments::parse(
+            decoded_bytes(&segments, firmware.segments.header.decoded_size),
+            image_bytes,
+        )
+        .ok_or(INVALID_ARGUMENT)?;
+        let offset = io.allocate_image(IMAGE_ALLOCATION, IMAGE_ALIGNMENT)?;
+        let state = slot.insert(Image {
+            offset,
+            phase: Phase::HardwareAccessPossible,
+        });
+        io.reset_encoder(instance)?;
+        io.write_image(offset, image)?;
+        io.flush_image()?;
+        // _nv028391rm's non-LS path. The selected OBJMSENC constructor sets
+        // both interrupt mask and destination to 0xfff2.
+        unsafe extern "C" {
+            fn nv_rs_os_busy_us(microseconds: u32);
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+        io.write32(registers.falcon + 0x10, 0xfff2)?;
+        io.write32(registers.falcon + 0x1c, 0xfff2)?;
+        registers.boot_framebuffer(io, offset, &segments)?;
+        io.finish_encoder_load(instance)?;
+        state.phase = Phase::Started;
+        Ok(())
+    }
+
+    pub(crate) fn retire(&mut self, io: &mut impl FramebufferIo) -> Result<(), NvStatus> {
+        for (instance, slot) in self.images.iter_mut().enumerate().rev() {
+            if let Some(image) = slot {
+                if image.phase != Phase::Copied {
+                    io.stop_encoder(instance as u32)?;
+                    image.phase = Phase::Copied;
+                }
+                io.release_image(image.offset, IMAGE_ALLOCATION)?;
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn decode(
+    record: Record<'_>,
+    workspace: &mut Workspace,
+) -> Result<crate::nvdec_bringup::Storage, NvStatus> {
+    let length = record.header.decoded_size as usize;
+    let output = crate::nvdec_bringup::Storage::zeroed(length).ok_or(NO_MEMORY)?;
+    // The allocation owns exactly length bytes. No other reference observes the decode.
+    let target = unsafe { slice::from_raw_parts_mut(output.pointer.cast::<u8>().as_ptr(), length) };
+    let limits = Limits {
+        max_output: length,
+        max_blocks: u32::MAX,
+        max_symbols: length as u64,
+    };
+    firmware_unpack::unpack(record.header, record.stored, target, workspace, limits)
+        .map_err(|_| INVALID_ARGUMENT)?;
+    Ok(output)
+}
+
+fn decoded_bytes(output: &crate::nvdec_bringup::Storage, length: u32) -> &[u8] {
+    // The stored initializer and decode owner use the same declared length.
+    unsafe { slice::from_raw_parts(output.pointer.cast::<u8>().as_ptr(), length as usize) }
+}
