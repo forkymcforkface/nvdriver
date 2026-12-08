@@ -2369,5 +2369,258 @@
       "teardown_exit": 0,
       "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
     }
+  },
+  "integrated_signed_gp104_physical_matrix": {
+    "driver_revision": "8fed1ffcbc9234b27265d4ee4e63f4192b468a8b",
+    "reviewed_upstream": "b22dd7fdc492a8c70a98cb61c748bc288509e928",
+    "board": "Tesla P4, PCI 10de:1bb3, 0000:01:00.0",
+    "guest_kernel": "5.15.0-204-generic",
+    "module_sha256": "d685c6e44acad144dc05e20d3003cac784eacb98a438e4e2041faa57e434ed3c",
+    "validation": {
+      "checks_passed": 41,
+      "workspace_passed": 2119,
+      "workspace_ignored": 176
+    },
+    "stock": {
+      "serial_sha256": "271a214c13aebcad8d38deac9d78d09012cd8df32cc75571725b09ff4858863a",
+      "guest_exit": 0,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "workloads": {
+        "shm-reexec": 0,
+        "drm-insmod": 0,
+        "stock-insmod": 0,
+        "stock-uvm-insmod": 0,
+        "nvidia-smi": 0,
+        "native-hello-317735713": 0,
+        "native-hello-3630928240": 0,
+        "cuda-smoke": 0,
+        "cuda-parity": 0,
+        "cuda-llm": 0,
+        "video-h264": 0,
+        "video-hevc": 0,
+        "stock-uvm-rmmod": 0,
+        "stock-rmmod": 0,
+        "drm-rmmod": 0
+      }
+    },
+    "rust": {
+      "serial_sha256": "eec83705f08989beb37e7242de6dd9523ebc086d2aabea246f3e0c9171cf14c7",
+      "guest_exit": 1,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "workloads": {
+        "shm-reexec": 0,
+        "drm-insmod": 0,
+        "rust-insmod": 0,
+        "nvidia-smi": 0,
+        "native-hello-317735713": 0,
+        "native-hello-3630928240": 0,
+        "cuda-smoke": 0,
+        "cuda-parity": 0,
+        "cuda-llm": 0,
+        "video-h264": 1,
+        "rust-unbind": 0,
+        "rust-rmmod": 0,
+        "drm-rmmod": 0
+      }
+    },
+    "native_hello": [
+      {
+        "passed": true,
+        "driver_api_version": 13000,
+        "seed": 317735713,
+        "verified_words": 64,
+        "context_destroyed": true
+      },
+      {
+        "passed": true,
+        "driver_api_version": 13000,
+        "seed": 3630928240,
+        "verified_words": 64,
+        "context_destroyed": true
+      }
+    ],
+    "cuda_workload_unequal_fields": {
+      "total_mem": {
+        "stock": 7968522240,
+        "rust": 7516192768
+      }
+    },
+    "cuda_ipc_memory_and_events": true,
+    "matching_llm_result": {
+      "passed": true,
+      "workload": "nvcc_llama_4layer_llm_engine_parity",
+      "device_count": 1,
+      "tp_gpus": 1,
+      "mp_p2p_links_enabled": 0,
+      "mp_all_gpus_synced": true,
+      "generated_tokens": [
+        1974,
+        332,
+        1239,
+        1952,
+        2028,
+        1601,
+        267,
+        37,
+        1402,
+        1911,
+        264,
+        583,
+        708,
+        1559,
+        397,
+        1945,
+        361,
+        1559,
+        397,
+        842,
+        769,
+        822,
+        1914,
+        73,
+        1963,
+        506,
+        802,
+        1744,
+        1728,
+        1829,
+        949,
+        2028
+      ],
+      "prefill_logits_digest": "0x57281b2dc7c256a1",
+      "decode_logits_digest": "0x34c34a51d50cc470",
+      "kv_cache_digest": "0xd87f2a9bd2c19a6f",
+      "mp_allreduce_digest": "0x0000000000000000"
+    },
+    "stock_video": [
+      {
+        "passed": true,
+        "codec": "h264",
+        "device": "Tesla P4",
+        "pci_bdf": "0000:01:00.0",
+        "selection": "explicit_bdf",
+        "nvenc": {
+          "open_rc": 0,
+          "preset_rc": 0,
+          "init_rc": 0,
+          "inbuf_rc": 0,
+          "bsbuf_rc": 0,
+          "err_rc": 0,
+          "frames": 4,
+          "bitstream_bytes": 7968,
+          "bitstream_hash": "99a9bcff0644602a"
+        },
+        "nvdec": {
+          "parser_rc": 0,
+          "parse_rc": 0,
+          "eos_rc": 0,
+          "last_err": 0,
+          "seq_count": 1,
+          "dec_count": 4,
+          "disp_count": 4,
+          "w": 256,
+          "h": 256,
+          "yuv_bytes": 393216,
+          "yuv_hash": "6f6d951ec8669c51",
+          "first_y": [
+            32,
+            32,
+            32,
+            33,
+            33,
+            33,
+            34,
+            35
+          ]
+        }
+      },
+      {
+        "passed": true,
+        "codec": "hevc",
+        "device": "Tesla P4",
+        "pci_bdf": "0000:01:00.0",
+        "selection": "explicit_bdf",
+        "nvenc": {
+          "open_rc": 0,
+          "preset_rc": 0,
+          "init_rc": 0,
+          "inbuf_rc": 0,
+          "bsbuf_rc": 0,
+          "err_rc": 0,
+          "frames": 4,
+          "bitstream_bytes": 15639,
+          "bitstream_hash": "eaa211769a4c85cf"
+        },
+        "nvdec": {
+          "parser_rc": 0,
+          "parse_rc": 0,
+          "eos_rc": 0,
+          "last_err": 0,
+          "seq_count": 1,
+          "dec_count": 4,
+          "disp_count": 4,
+          "w": 256,
+          "h": 256,
+          "yuv_bytes": 393216,
+          "yuv_hash": "87d6520c3070f9df",
+          "first_y": [
+            32,
+            32,
+            32,
+            33,
+            33,
+            34,
+            34,
+            35
+          ]
+        }
+      }
+    ],
+    "rust_video": [
+      {
+        "passed": false,
+        "codec": "h264",
+        "device": "Tesla P4",
+        "pci_bdf": "0000:01:00.0",
+        "selection": "explicit_bdf",
+        "nvenc": {
+          "open_rc": 0,
+          "preset_rc": 0,
+          "init_rc": 20,
+          "inbuf_rc": 999,
+          "bsbuf_rc": 999,
+          "err_rc": 0,
+          "frames": 0,
+          "bitstream_bytes": 0,
+          "bitstream_hash": "cbf29ce484222325"
+        },
+        "nvdec": {
+          "parser_rc": -1,
+          "parse_rc": -1,
+          "eos_rc": -1,
+          "last_err": 0,
+          "seq_count": 0,
+          "dec_count": 0,
+          "disp_count": 0,
+          "w": 0,
+          "h": 0,
+          "yuv_bytes": 0,
+          "yuv_hash": "cbf29ce484222325",
+          "first_y": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "rust_first_video_error": "RM_ALLOC class 0xc2b7 returned 0x56. H.264 encoder initialization returned 20 with zero frames."
   }
 }
