@@ -2501,7 +2501,7 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-type P4FramebufferFacts = (u32, nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry);
+use crate::devinit_bringup::P4FramebufferFacts;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2659,12 +2659,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 return Err(-16);
             }
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &post)?;
-            let ram_type = crate::devinit_bringup::gp104_framebuffer_ram_type(&mut guard)?;
-            let geometry = nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read(
-                &mut guard, ram_type, 0,
-            )
-            .map_err(status_errno)?;
-            (ram_type, geometry)
+            crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?
         };
         return if try_gp107_signed_runtime(lease, profile, framebuffer)? {
             Ok(())
@@ -2704,14 +2699,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     #[cfg(not(nv_rs_edu_guest))]
     let p4_framebuffer = if p4 {
-        use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?;
         if p4_runtime {
-            let ram_type = crate::devinit_bringup::gp104_framebuffer_ram_type(&mut guard)?;
-            // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
-            let geometry =
-                Gp104FramebufferGeometry::read(&mut guard, ram_type, 0).map_err(status_errno)?;
-            Some((ram_type, geometry))
+            Some(crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?)
         } else {
             None
         }
@@ -2802,13 +2792,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     #[cfg(not(nv_rs_edu_guest))]
     let (fifo_userd_aperture, mut p4_memory) = if let Some(pack) = runtime_pack {
-        let (ram_type, geometry) = p4_framebuffer.ok_or(-19)?;
+        let framebuffer = p4_framebuffer.as_ref().ok_or(-19)?;
         let (next, aperture, memory) = prepare_p4_framebuffer(
             lease,
             guard,
             pack,
-            ram_type,
-            geometry.fbio_count,
+            framebuffer.ram_type,
+            framebuffer.geometry.fbio_count,
             effective_vram_limit_mb(pci),
         )?;
         guard = next;

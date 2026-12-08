@@ -2251,10 +2251,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     total_vram: u64,
     vram_probed: bool,
     fifo_userd_aperture: Option<nv_rs_core::mmu::ramin::Aperture>,
-    p4_framebuffer: Option<(
-        u32,
-        nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
-    )>,
+    p4_framebuffer: Option<crate::devinit_bringup::P4FramebufferFacts>,
     p4_memory: Option<crate::p4_framebuffer::Framebuffer>,
     graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
 ) -> Result<(), i32> {
@@ -2312,9 +2309,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.fifo_userd_aperture = fifo_userd_aperture;
-            if let Some((ram_type, geometry)) = p4_framebuffer {
-                facts.fb_ram_type = ram_type;
-                facts.gp104_fb_geometry = Some(geometry);
+            if let Some(framebuffer) = &p4_framebuffer {
+                facts.fb_ram_type = framebuffer.ram_type;
+                facts.gp104_fb_geometry = Some(framebuffer.geometry);
             }
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
@@ -2413,6 +2410,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 }
+            }
+            if let Some(clocks) = p4_framebuffer.and_then(|framebuffer| framebuffer.vbios_clocks) {
+                facts.vbios_clocks = Some(clocks);
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
