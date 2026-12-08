@@ -3541,7 +3541,10 @@ impl LiveEngine {
             }
         }
         self.gp107_graphics = None;
-        self.gp104_media_owners = [None, None];
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            self.gp104_media_owners = [None, None];
+        }
         self.active = false;
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;

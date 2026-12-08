@@ -622,6 +622,7 @@ pub(crate) fn reset_encoder(
     guard: &mut LockedGpuRegisters,
     registers: nv_rs_core::gpu::gp104_nvenc::EngineRegisters,
     reset_bit: u8,
+    needs_stop: &mut bool,
 ) -> Result<u8, NvStatus> {
     // The signed graphics route has no Bound aperture to prepare this
     // timer. with_io's initial configuration is idempotent.
@@ -638,6 +639,9 @@ pub(crate) fn reset_encoder(
             })
         }
         .map_err(|error| error.kernel)??;
+        // Only this call can change the Falcon state. Earlier setup failures
+        // leave no hardware to stop. A partially completed reset must be retired.
+        *needs_stop = true;
         Ok(registers.reset_for_boot(&mut EncoderReset(io), reset_bit, gpu_de0, skip_scrub))
     })
     .map_err(|_| timeout::INVALID_STATE)?

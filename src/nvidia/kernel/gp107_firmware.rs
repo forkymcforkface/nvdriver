@@ -2183,6 +2183,7 @@ impl PreparedFirmware {
             Err(error) => return aperture.close().map_err(Fatal).and(Err(error)),
         };
 
+        #[cfg(not(nv_rs_edu_guest))]
         if let Some((topology, placement)) = encoders {
             let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
             cycle.encoders = Some(crate::gp104_nvenc::Runtime::new(
@@ -2220,6 +2221,7 @@ impl PreparedFirmware {
             .resources()
             .map_err(Gp107RuntimeError::Clean)
             .and_then(|mut resources| {
+                #[cfg(not(nv_rs_edu_guest))]
                 if let Some(encoders) = cycle.encoders.as_mut() {
                     encoders.load(lease, &mut resources)?;
                 }
@@ -2243,6 +2245,7 @@ impl PreparedFirmware {
             reservation.retain(allocation);
             return Err(Fatal(-5));
         }
+        #[cfg(not(nv_rs_edu_guest))]
         if let Some(encoders) = cycle.encoders.as_mut() {
             if let Err(error) = encoders.retire(lease) {
                 reservation.retain(allocation);
@@ -2281,6 +2284,7 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<[u32; 10]>,
+    #[cfg(not(nv_rs_edu_guest))]
     encoders: Option<crate::gp104_nvenc::Runtime>,
     _owner_lease: GpuLease,
 }
@@ -2384,6 +2388,7 @@ impl ActiveAcrCycle {
             core::ptr::addr_of_mut!((*owner).pmu_running).write(false);
             core::ptr::addr_of_mut!((*owner).clock).write(None);
             core::ptr::addr_of_mut!((*owner).pmu_baseline).write(pmu_baseline);
+            #[cfg(not(nv_rs_edu_guest))]
             core::ptr::addr_of_mut!((*owner).encoders).write(None);
             core::ptr::addr_of_mut!((*owner)._owner_lease).write(owner_lease);
         }

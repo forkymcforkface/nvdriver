@@ -20,7 +20,7 @@ pub(crate) trait FramebufferIo: RegisterIo {
     fn flush_image(&mut self) -> Result<(), NvStatus>;
     fn release_image(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus>;
     /// Original non-LS _nv028679rm -> _nv028678rm, including the selected reset providers.
-    fn reset_encoder(&mut self, instance: u32) -> Result<u8, NvStatus>;
+    fn reset_encoder(&mut self, instance: u32, needs_stop: &mut bool) -> Result<u8, NvStatus>;
     /// The _nv028391rm interface-enable tail followed by OBJMSENC _nv046424rm.
     fn finish_encoder_load(&mut self, instance: u32) -> Result<(), NvStatus>;
     /// Original _nv046446rm unload through the engine owner. Success attests that
@@ -95,8 +95,7 @@ impl FirmwareOwner {
         .ok_or(INVALID_ARGUMENT)?;
         // Reset can enable the Falcon before the image gets an address. The
         // outer retirement must also stop it after a partial reset or allocation failure.
-        self.needs_stop[instance as usize] = true;
-        let version = io.reset_encoder(instance)?;
+        let version = io.reset_encoder(instance, &mut self.needs_stop[instance as usize])?;
         let offset = io.allocate_image(IMAGE_ALLOCATION, IMAGE_ALIGNMENT)?;
         let state = slot.insert(Image {
             offset,
@@ -350,13 +349,14 @@ impl FramebufferIo for SignedIo<'_> {
         self.reservation.release(offset, bytes)
     }
 
-    fn reset_encoder(&mut self, instance: u32) -> Result<u8, NvStatus> {
+    fn reset_encoder(&mut self, instance: u32, needs_stop: &mut bool) -> Result<u8, NvStatus> {
         let (registers, reset_bit) = self.engine(instance)?;
         crate::adapter_start::p4_bar2::reset_encoder(
             self.lease,
             &mut self.lock()?,
             registers,
             reset_bit,
+            needs_stop,
         )
     }
 
