@@ -152,6 +152,33 @@ impl<'a> Pack<'a> {
     }
 }
 
+/// Firmware selected by the GP104 OBJMSENC HAL for a non-light-secure
+/// encoder. The two physical instances share these immutable records.
+#[derive(Clone, Copy)]
+pub struct Gp104Nvenc<'a> {
+    pub image: Record<'a>,
+    pub segments: Record<'a>,
+}
+
+impl<'a> Gp104Nvenc<'a> {
+    /// _nv046393rm dispatches to OBJMSENC+0x218 and +0x230. On GP104 those
+    /// getters (_nv046336rm and _nv046326rm) return the direct descriptors;
+    /// OBJMSENC+0x248 returns a null auxiliary descriptor.
+    pub fn non_light_secure(pack: Pack<'a>, instance: u32) -> Option<Self> {
+        if instance > 1 {
+            return None;
+        }
+        let image = pack.descriptor(0x114_aca0)?;
+        let segments = pack.descriptor(0x114_add8)?;
+        if (image.bundle, image.tag, image.header.decoded_size) != (0, 0, 110_336)
+            || (segments.bundle, segments.tag, segments.header.decoded_size) != (0, 0, 236)
+        {
+            return None;
+        }
+        Some(Self { image, segments })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
