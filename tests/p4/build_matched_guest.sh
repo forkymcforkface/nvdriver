@@ -44,6 +44,11 @@ if [[ -n ${P4_GP104_FIRMWARE_DIR:-} ]]; then
     install -D -m 0644 tests/p4/gp104-linux-firmware.sha256 "$stage/etc/p4-gp104-linux-firmware.sha256"
     (cd "$raw" && sha256sum -c -) < tests/p4/gp104-linux-firmware.sha256
 fi
+decoder_inputs=()
+if [[ -n ${P4_STOCK_VIDEO_LOG:-} ]]; then
+    python3 tests/p4/stage_stock_bitstreams.py "$P4_STOCK_VIDEO_LOG" "$stage/etc/p4-video"
+    decoder_inputs+=(tests/p4/stage_stock_bitstreams.py)
+fi
 find "$stage" -exec touch -h -d '@0' {} +
 (
     cd "$stage"
@@ -55,7 +60,7 @@ mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
 sha256sum \
     tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c tests/p4/gp104-linux-firmware.sha256 \
-    "$guest/initramfs.cpio.gz" \
+    "${decoder_inputs[@]}" "$guest/initramfs.cpio.gz" \
     "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
     "$legacy"/guest-share/modules/{drm,nvidia,nvidia-uvm}.ko \

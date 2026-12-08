@@ -107,6 +107,13 @@ without a return identifies the API that reached the 30-second deadline.
 A successful diagnostic emits `P4_CONTEXT_PASS`. The full matrix emits
 `P4_ACCEPTANCE_PASS`.
 
+For decoder-only runs, set `P4_STOCK_VIDEO_LOG` to the serial log of a
+passing stock matrix when building the guest. The builder verifies both
+encoded streams and stages them with their stock decoded NV12 hashes.
+Run `decode-h264-stock` and `decode-h264-rust` on the same VFIO endpoint.
+Use `decode-hevc-stock` and `decode-hevc-rust` for HEVC. Each arm requires
+four decoded frames and an NV12 hash matching the stock recording.
+
 For a driver that requests individual GP104 firmware files, set
 `P4_GP104_FIRMWARE_DIR=/lib/firmware/nvidia/gp104` when building the matched
 guest. The builder follows distribution firmware symlinks and verifies all

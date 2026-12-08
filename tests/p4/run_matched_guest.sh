@@ -4,8 +4,21 @@ repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
 guest=${P4_GUEST_DIR:-"$accept/guest"}
-mode=${1:?expected preflight-stock, preflight-rust, stock, rust, context-stock or context-rust}
+mode=${1:?expected preflight-stock, preflight-rust, stock, rust, context-stock, context-rust or a decode mode}
 guest_mode=${mode#context-}
+decode_args=
+case "$mode" in
+    decode-h264-stock|decode-h264-rust|decode-hevc-stock|decode-hevc-rust)
+        guest_mode=${mode##*-}
+        codec=${mode#decode-}
+        codec=${codec%-*}
+        decode_args=" p4_decode=$codec"
+        if ! grep -q '  tests/p4/stage_stock_bitstreams.py$' "$guest/inputs.sha256"; then
+            echo 'Build the guest with P4_STOCK_VIDEO_LOG set to a passing stock matrix log' >&2
+            exit 1
+        fi
+        ;;
+esac
 if [[ $mode == context-* ]] && ! grep -q '  tests/p4/cuda_context_probe.c$' "$guest/inputs.sha256"; then
     echo "Rebuild the guest with tests/p4/build_matched_guest.sh for context diagnostics" >&2
     exit 1
@@ -38,7 +51,7 @@ case "$mode" in
         fi
         vfio=()
         ;;
-    stock|rust|context-stock|context-rust)
+    stock|rust|context-stock|context-rust|decode-h264-stock|decode-h264-rust|decode-hevc-stock|decode-hevc-rust)
         test "$#" -eq 2
         bdf=$2
         [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]
@@ -92,7 +105,7 @@ timeout -k 5 330 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" \
     -bios "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
     -kernel "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     -initrd "$guest/initramfs.cpio.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args$context_args" \
+    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args$context_args$decode_args" \
     -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" \
     -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" \
     "${vfio[@]}" 2>&1 | tee -a "$log"
@@ -109,6 +122,7 @@ if ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$log" || ! grep -Eq $'^P4_GUEST_EXIT=0
 fi
 case "$mode" in
     preflight-*) grep -q '^P4_PREFLIGHT_PASS' "$log" ;;
+    decode-*) grep -q "^P4_DECODE_PASS $codec" "$log" ;;
     context-*) grep -q '^P4_CONTEXT_PASS' "$log" ;;
     *) grep -q '^P4_ACCEPTANCE_PASS' "$log" ;;
 esac

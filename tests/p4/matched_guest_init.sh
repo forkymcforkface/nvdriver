@@ -174,6 +174,17 @@ main() {
         echo P4_CONTEXT_PASS
         return
     fi
+    codec=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^p4_decode=//p')
+    if [ -n "$codec" ]; then
+        case "$codec" in h264|hevc) ;; *) return 2 ;; esac
+        export P4_VIDEO_DECODED="/tmp/$codec.nv12"
+        set -- --pci-bdf "$bdf" --decode-bitstream "/etc/p4-video/$codec.annexb"
+        [ "$codec" = h264 ] || set -- "$@" --hevc
+        step "decode-$codec" 30 /accept/bin/cuda_nvdec_nvenc_archived "$@"
+        sha256sum -c "/etc/p4-video/$codec.sha256"
+        echo "P4_DECODE_PASS $codec"
+        return
+    fi
     for seed in 317735713 3630928240; do
         step "native-hello-$seed" 30 /lab/bin/native-hello /accept/bin/native_hello.sm61.cubin "$bdf" "$seed"
     done
