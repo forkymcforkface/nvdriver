@@ -456,6 +456,8 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// Owned 4 KiB framebuffer context pages, paired with an in-use flag.
+    gp104_video_pages: KernelVec<(u64, bool)>,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -546,6 +548,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             p4_memory: None,
             num_channels: 0x1000,
+            gp104_video_pages: KernelVec::new(),
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
             dummy_page: 0,
@@ -643,6 +646,7 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
+        self.gp104_video_pages.clear_and_free();
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -3066,6 +3070,11 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) {
+        if self.gp104_video_pages.iter().any(|&(_, busy)| busy) {
+            // Leave the published FIFO and heap owner intact while a context
+            // can still reference one of its pages.
+            return;
+        }
         let verify_fifo = self.retains_fifo();
         #[cfg(not(nv_rs_edu_guest))]
         let had_scrub = self.scrub_ce.active || self.scrub_ce.retire_pending;
@@ -4461,6 +4470,54 @@ fn preempt_wait_loop(
         }
         delay_1us();
         elapsed += 1;
+    }
+}
+
+impl nv_rs_core::gpu::video_context_gp104::FramebufferContextPages for LiveEngine {
+    fn allocate_page(&mut self) -> Result<u64, NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        if let Some((offset, busy)) = self.gp104_video_pages.iter_mut().find(|(_, busy)| !*busy) {
+            *busy = true;
+            return Ok(*offset);
+        }
+
+        if !self.gp104_video_pages.reserve_one() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let offset = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        // Reservation above makes the copy infallible on this engine's lock.
+        let _ = self.gp104_video_pages.push((offset, true));
+        Ok(offset)
+    }
+
+    fn clear_page(&mut self, offset: u64) -> Result<(), NvStatus> {
+        if !self.gp104_video_pages.as_slice().contains(&(offset, true)) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        self.pramin_zero_checked(offset, 0x1000)?;
+        self.flush_bus_checked()?;
+        if (0..0x1000)
+            .step_by(4)
+            .any(|word| self.pramin_read32_checked(offset + word) != Some(0))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    fn release_page(&mut self, offset: u64) {
+        if let Some((_, busy)) = self
+            .gp104_video_pages
+            .iter_mut()
+            .find(|(page, _)| *page == offset)
+        {
+            *busy = false;
+        }
     }
 }
 
