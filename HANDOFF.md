@@ -17,7 +17,10 @@ and the 32-token LLM workload with identical tokens and output digests. The sole
 difference in the CUDA matrix JSON was usable memory (stock 7,968,522,240 bytes,
 Rust 7,516,192,768). Stock encoded and decoded four frames in each codec. Rust
 reached H.264 encoder initialization, where RM class 0xc2b7 returned 0x56.
-Both guests unloaded their drivers cleanly. The matched results are in
+Separate decoder-only runs used the same stock H.264 and HEVC streams. Stock
+displayed four frames each. Rust identified both 256×256 sequences and rejected
+decoder class 0xc2b0 with 0x56 before producing frames. All six physical guests
+unloaded their drivers cleanly. The matched results are in
 [the P4 runtime report](reports/tesla-p4-runtime-2026-12-07.json).
 Its preflights, gate and physical run receipts are under
 `target/p4-acceptance/current-signed.cm85iWsu/`.

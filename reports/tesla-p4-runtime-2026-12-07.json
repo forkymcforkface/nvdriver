@@ -2621,6 +2621,178 @@
         }
       }
     ],
-    "rust_first_video_error": "RM_ALLOC class 0xc2b7 returned 0x56. H.264 encoder initialization returned 20 with zero frames."
+    "rust_first_video_error": "RM_ALLOC class 0xc2b7 returned 0x56. H.264 encoder initialization returned 20 with zero frames.",
+    "independent_decode_of_stock_bitstreams": {
+      "h264": {
+        "stock": {
+          "result": {
+            "passed": true,
+            "codec": "h264",
+            "device": "Tesla P4",
+            "pci_bdf": "0000:01:00.0",
+            "selection": "explicit_bdf",
+            "nvenc": null,
+            "input_bytes": 7968,
+            "input_hash": "99a9bcff0644602a",
+            "nvdec": {
+              "parser_rc": 0,
+              "parse_rc": 0,
+              "eos_rc": 0,
+              "last_err": 0,
+              "seq_count": 1,
+              "dec_count": 4,
+              "disp_count": 4,
+              "w": 256,
+              "h": 256,
+              "yuv_bytes": 393216,
+              "yuv_hash": "6f6d951ec8669c51",
+              "first_y": [
+                32,
+                32,
+                32,
+                33,
+                33,
+                33,
+                34,
+                35
+              ]
+            }
+          },
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "serial_sha256": "49fc4dd96e0c2b387fe1031b277f3ae20f8ecf7e84491504e9952ace5aaf16e3",
+          "allocation_errors": []
+        },
+        "rust": {
+          "result": {
+            "passed": false,
+            "codec": "h264",
+            "device": "Tesla P4",
+            "pci_bdf": "0000:01:00.0",
+            "selection": "explicit_bdf",
+            "nvenc": null,
+            "input_bytes": 7968,
+            "input_hash": "99a9bcff0644602a",
+            "nvdec": {
+              "parser_rc": 0,
+              "parse_rc": 0,
+              "eos_rc": 0,
+              "last_err": 2,
+              "seq_count": 1,
+              "dec_count": 0,
+              "disp_count": 0,
+              "w": 256,
+              "h": 256,
+              "yuv_bytes": 0,
+              "yuv_hash": "cbf29ce484222325",
+              "first_y": [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            }
+          },
+          "guest_exit": 1,
+          "teardown_exit": 0,
+          "serial_sha256": "80e0a235475ca76431bd928d83c030d0d7d1946b2775b4611b3b5ec05e103d69",
+          "allocation_errors": [
+            {
+              "class": "0xc2b0",
+              "status": "0x56"
+            }
+          ]
+        }
+      },
+      "hevc": {
+        "stock": {
+          "result": {
+            "passed": true,
+            "codec": "hevc",
+            "device": "Tesla P4",
+            "pci_bdf": "0000:01:00.0",
+            "selection": "explicit_bdf",
+            "nvenc": null,
+            "input_bytes": 15639,
+            "input_hash": "eaa211769a4c85cf",
+            "nvdec": {
+              "parser_rc": 0,
+              "parse_rc": 0,
+              "eos_rc": 0,
+              "last_err": 0,
+              "seq_count": 1,
+              "dec_count": 4,
+              "disp_count": 4,
+              "w": 256,
+              "h": 256,
+              "yuv_bytes": 393216,
+              "yuv_hash": "87d6520c3070f9df",
+              "first_y": [
+                32,
+                32,
+                32,
+                33,
+                33,
+                34,
+                34,
+                35
+              ]
+            }
+          },
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "serial_sha256": "2a4b3f73271d64c41e8043db0607a83aea7e542540561a9cf96f085a0a3f0779",
+          "allocation_errors": []
+        },
+        "rust": {
+          "result": {
+            "passed": false,
+            "codec": "hevc",
+            "device": "Tesla P4",
+            "pci_bdf": "0000:01:00.0",
+            "selection": "explicit_bdf",
+            "nvenc": null,
+            "input_bytes": 15639,
+            "input_hash": "eaa211769a4c85cf",
+            "nvdec": {
+              "parser_rc": 0,
+              "parse_rc": 0,
+              "eos_rc": 0,
+              "last_err": 2,
+              "seq_count": 1,
+              "dec_count": 0,
+              "disp_count": 0,
+              "w": 256,
+              "h": 256,
+              "yuv_bytes": 0,
+              "yuv_hash": "cbf29ce484222325",
+              "first_y": [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            }
+          },
+          "guest_exit": 1,
+          "teardown_exit": 0,
+          "serial_sha256": "663c9e779527b3cf251da116b89723ec82b26168d9c5a4a2f8615e315a8a8fe8",
+          "allocation_errors": [
+            {
+              "class": "0xc2b0",
+              "status": "0x56"
+            }
+          ]
+        }
+      }
+    }
   }
 }
