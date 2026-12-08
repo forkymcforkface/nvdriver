@@ -224,7 +224,7 @@ and `0xc3b7` on Rust. Both allocations succeeded. Stock initialized and
 encoded four frames. Rust returned error 20 with an empty error string and
 reached the guest deadline during cleanup. Both post-run host checks passed.
 Upstream change `0d9ca5d2` already contains the GP104 encoder class table.
-The effect of that table on the archive's encoder needs a matched replay.
+The matched replay of the class-table backport is recorded below.
 
 On the instrumented production branch (`7c68e938`), two physical samples
 during the first CUDA context matched all 16 user and kernel command-ring
@@ -255,6 +255,18 @@ all returned fields, including 32 tokens, both logits digests, and the KV
 cache digest. Both guests unloaded cleanly. The new encoder records have
 been selected and decoded with original instructions. Actual encoder
 execution still needs a functioning Pascal media engine context.
+
+The matched H.264 encoder replay at `ccfca443` reached the same Pascal
+class, `0xc2b7`, on both arms. Stock and Rust matched through the first
+21 ioctl calls. At sequence 21 the stock class allocation succeeded, while
+Rust returned RM status `0x56` and the encoder API returned 20. Stock encoded
+and decoded all four frames. Both guests unbound and unloaded cleanly.
+
+The independent HEVC replay on `2843f0c0` also used a stock-produced stream.
+Stock returned four NV12 frames. Rust created the decoder and submitted the
+first picture, then entered `cuvidMapVideoFrame64` and reached the guest
+workload deadline. It produced no output digest. PCI unbind completed and
+guest module unload failed. VFIO was free and host taint stayed at 12289.
 
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 

@@ -90,6 +90,30 @@ def main():
     original.wd(params, 8)
     assert original.call("_nv046354rm", original.GPU, 0xc2b7, params) == 0xb33b1500
 
+    # The publication caller _nv019334rm dispatches through OBJFIFO, selected
+    # from GPU+0x22d8. Execute its actual GP104 offset and pointer encoders.
+    fifo = original.OFIFO
+    for binder in ("_nv005970rm", "_nv005971rm", "_nv005972rm", "_nv005820rm"):
+        original.call(binder, fifo, original.CHIP, original.RM)
+    offsets = target(fifo, 0x338)
+    pointer = target(fifo, 0x340)
+    assert (offsets, pointer, target(fifo, 0x5a0), target(fifo, 0x5a8)) == (
+        "_nv027695rm", "_nv027693rm", "_nv028289rm", "_nv027746rm",
+    )
+    for key, status, lo, hi in (
+        (0xe97b6c00, 0, 0x290, 0x294),
+        (0xe97b6c01, 0xffff, 0xaaaa5555, 0xaaaa5555),
+        (0xd334df00, 0, 0x210, 0x214),  # separate GR slot
+    ):
+        original.wd(output, 0xaaaa5555)
+        original.wd(output + 4, 0xaaaa5555)
+        assert original.call(offsets, original.GPU, fifo, key, output, output + 4) == status
+        assert (original.d(output), original.d(output + 4)) == (lo, hi)
+    for va in (0, 0x123456789abc, 0x00abcdef1000):
+        original.call(pointer, original.GPU, fifo, va, output, output + 4)
+        assert original.d(output) == (va & 0xfffff000) | 4
+        assert original.d(output + 4) == (va >> 32) & 0xff
+
     # Inject status at the two owned constructor boundaries. Execute the outer
     # constructor unchanged, including its destructor call on a child failure.
     calls = []

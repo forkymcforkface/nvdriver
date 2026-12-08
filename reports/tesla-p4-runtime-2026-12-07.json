@@ -1951,6 +1951,178 @@
         "context_destroy_status": 0
       },
       "rust_cleanup": "Device unbind completed. The archived GP107 retirement path refused module unload. The disposable guest powered down and host VFIO was free."
+    },
+    "hevc": {
+      "driver_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+      "reviewed_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+      "bitstream_sha256": "48eddd678f196be245d29c537fab81767c4cace0463f5a09370077bd8a78fbaa",
+      "stock_decoded_sha256": "d350fc7db592859076aff4899c6cb7d445e750e20eda924db55c4cce57b39ac5",
+      "stock": {
+        "serial_sha256": "3a17b2ba9b86fe2158de2003def6fd387987687e05b76fce81980f86b0c3d9b4",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "result": {
+          "passed": true,
+          "codec": "hevc",
+          "device": "Tesla P4",
+          "pci_bdf": "0000:01:00.0",
+          "selection": "explicit_bdf",
+          "nvenc": null,
+          "input_bytes": 15639,
+          "input_hash": "eaa211769a4c85cf",
+          "nvdec": {
+            "parser_rc": 0,
+            "parse_rc": 0,
+            "eos_rc": 0,
+            "last_err": 0,
+            "seq_count": 1,
+            "dec_count": 4,
+            "disp_count": 4,
+            "w": 256,
+            "h": 256,
+            "yuv_bytes": 393216,
+            "yuv_hash": "87d6520c3070f9df",
+            "first_y": [
+              32,
+              32,
+              32,
+              33,
+              33,
+              34,
+              34,
+              35
+            ]
+          }
+        },
+        "decoder_create_status": 0,
+        "first_picture_submit_status": 0
+      },
+      "rust": {
+        "serial_sha256": "c98cfffb8da7105cff315a6b9d9f6514fab5c37b51b949f024b493acf8c89225",
+        "guest_exit": 137,
+        "teardown_exit": 1,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "result": null,
+        "decoder_create_status": 0,
+        "first_picture_submit_status": 0,
+        "last_api_entry": "cuvidMapVideoFrame64",
+        "deadline_exit": 137
+      }
+    }
+  },
+  "archived_gp104_enumeration_h264": {
+    "driver_revision": "ccfca44356e3e257597bce98836bd385d68ac71c",
+    "reviewed_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+    "module_sha256": "85901efdfd7c42a38bc69ab19162f0236eea8485ad3e8839e317a616ee3e747b",
+    "validation": {
+      "checks": 36,
+      "workspace_tests": 1479
+    },
+    "matching_prefix_ioctls": 21,
+    "first_different_status": {
+      "seq": 21,
+      "rm_alloc_class": "0xc2b7",
+      "stock": 0,
+      "rust": 86
+    },
+    "stock": {
+      "serial_sha256": "5f22a62449ee650d6a16d2b4dee2a2971ba035d9f506a50ccc82393da295779c",
+      "guest_exit": 0,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "result": {
+        "passed": true,
+        "codec": "h264",
+        "device": "Tesla P4",
+        "pci_bdf": "0000:01:00.0",
+        "selection": "explicit_bdf",
+        "nvenc": {
+          "open_rc": 0,
+          "preset_rc": 0,
+          "init_rc": 0,
+          "inbuf_rc": 0,
+          "bsbuf_rc": 0,
+          "err_rc": 0,
+          "frames": 4,
+          "bitstream_bytes": 7968,
+          "bitstream_hash": "99a9bcff0644602a"
+        },
+        "nvdec": {
+          "parser_rc": 0,
+          "parse_rc": 0,
+          "eos_rc": 0,
+          "last_err": 0,
+          "seq_count": 1,
+          "dec_count": 4,
+          "disp_count": 4,
+          "w": 256,
+          "h": 256,
+          "yuv_bytes": 393216,
+          "yuv_hash": "6f6d951ec8669c51",
+          "first_y": [
+            32,
+            32,
+            32,
+            33,
+            33,
+            33,
+            34,
+            35
+          ]
+        }
+      },
+      "scoped_ioctls": 167,
+      "scoped_trace_sha256": "76540a2ba010e11ad17fc4159d039ff18eb629acf6c5b949fca667a307320fc8"
+    },
+    "rust": {
+      "serial_sha256": "778c40c80bee58f86bc295f4ef44ee73fc481ee145ba28da66d3c52d6c10d9e4",
+      "guest_exit": 1,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+      "result": {
+        "passed": false,
+        "codec": "h264",
+        "device": "NVIDIA Pascal GP10x",
+        "pci_bdf": "0000:01:00.0",
+        "selection": "explicit_bdf",
+        "nvenc": {
+          "open_rc": 0,
+          "preset_rc": 0,
+          "init_rc": 20,
+          "inbuf_rc": 999,
+          "bsbuf_rc": 999,
+          "err_rc": 0,
+          "frames": 0,
+          "bitstream_bytes": 0,
+          "bitstream_hash": "cbf29ce484222325"
+        },
+        "nvdec": {
+          "parser_rc": -1,
+          "parse_rc": -1,
+          "eos_rc": -1,
+          "last_err": 0,
+          "seq_count": 0,
+          "dec_count": 0,
+          "disp_count": 0,
+          "w": 0,
+          "h": 0,
+          "yuv_bytes": 0,
+          "yuv_hash": "cbf29ce484222325",
+          "first_y": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "scoped_ioctls": 42,
+      "scoped_trace_sha256": "d36e8ae00e76603712df3b2bc14ca7681de5881a2280b4ddc43ae5c0d0eadebc"
     }
   }
 }
