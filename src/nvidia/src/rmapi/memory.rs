@@ -3631,6 +3631,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             mapped_size,
             None,
+            None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
         )
@@ -3650,15 +3651,26 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         hw_space: Option<(u32, u64, u64)>,
+        media_window: Option<Extent>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
-        let align: u64 = if size >= 0x20_0000 {
-            0x20_0000
+        let (min, max, align) = if let Some(window) = media_window {
+            // GP104 _nv026112rm: one small context page within the group's
+            // effective GVASpace range, with that page's 4 KiB alignment.
+            (window.base, window.last, PAGE_4K)
         } else {
-            0x1_0000
+            (
+                DYN_VA_BASE,
+                DYN_VA_LIMIT,
+                if size >= 0x20_0000 {
+                    0x20_0000
+                } else {
+                    0x1_0000
+                },
+            )
         };
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
@@ -3710,8 +3722,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
-            DYN_VA_BASE,
-            DYN_VA_LIMIT,
+            min,
+            max,
             &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {

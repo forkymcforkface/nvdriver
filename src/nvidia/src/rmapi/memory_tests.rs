@@ -899,3 +899,37 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
         [format!("os free-pages {:x} 1 1 0", again.pages)]
     );
 }
+
+#[test]
+fn video_context_gp104_reservations_use_owner_window_and_release_slots() {
+    use super::memory::{Extent, Table};
+    use super::slab::DefaultAlloc;
+
+    let mut memory = Table::<DefaultAlloc>::new();
+    let window = Extent {
+        base: 0x20_0400,
+        last: 0x20_2fff,
+    };
+    let reserve = |table: &mut Table<DefaultAlloc>| {
+        table.alloc_dma_va_in_space_with_extra(
+            1,
+            2,
+            3,
+            0,
+            0x1000,
+            0x1000,
+            Some((4, 0x4000, 5)),
+            Some(window),
+            |_, _, _, _| true,
+            |_| true,
+        )
+    };
+    let (first, first_slot) = reserve(&mut memory).unwrap();
+    let (second, second_slot) = reserve(&mut memory).unwrap();
+    assert_eq!((first, second), (0x20_1000, 0x20_2000));
+    assert_ne!(first_slot, second_slot);
+    assert_eq!(reserve(&mut memory), None);
+    memory.rollback_dma_va(first_slot, None);
+    let (reused, _) = reserve(&mut memory).unwrap();
+    assert_eq!(reused, first);
+}
