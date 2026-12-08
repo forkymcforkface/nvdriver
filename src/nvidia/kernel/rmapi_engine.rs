@@ -41,6 +41,8 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
@@ -213,7 +215,11 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         }
         let eng = &mut *ctx.cast::<LiveEngine>();
         eng.irq_armed = false;
-        if !eng.pci.is_null() {
+        if eng.p4_bar0 {
+            // Only arm rollback and quiesce call this callback. Both run in
+            // sleepable context under the IRQ transition mutex.
+            let _ = StormGuardedServicer::mask_all(eng);
+        } else if !eng.pci.is_null() {
             let mut irq_io = IrqTopIo(eng.pci);
             let _ = StormGuardedServicer::mask_all(&mut irq_io);
         }
@@ -450,6 +456,26 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+#[derive(Clone, Copy)]
+enum SignedP4Stop {
+    NotStarted,
+    Prepare,
+    DisableChannels(usize),
+    PreemptTsg(usize),
+    WaitTsg(usize),
+    DisableScheduling,
+    SubmitRunlist(usize),
+    WaitRunlist(usize),
+    PreemptRunlists,
+    WaitRunlists,
+    RestoreScheduling,
+    UnbindChannels(usize),
+    ClearFifo,
+    WaitGraphics,
+    RestoreBar1,
+    Finalize,
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -490,7 +516,8 @@ pub struct LiveEngine {
     p4_graphics: Option<crate::p4_firmware::P4RuntimeResources>,
     // Only accessed under the RM operation lock on the signed route.
     signed_pramin_restore: Cell<Option<u32>>,
-    signed_bar1_restore_pending: bool,
+    signed_p4_stop: SignedP4Stop,
+    p4_bar0: bool,
     signed_runtime_generation: u64,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
@@ -578,7 +605,8 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             p4_graphics: None,
             signed_pramin_restore: Cell::new(None),
-            signed_bar1_restore_pending: false,
+            signed_p4_stop: SignedP4Stop::NotStarted,
+            p4_bar0: false,
             signed_runtime_generation: 0,
             tsg_gr_ctxs: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -886,42 +914,55 @@ impl LiveEngine {
     }
 
     fn rd32(&self, offset: u64) -> u32 {
-        let mut val = 0u32;
-        if !self.pci.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32(self.pci, offset, &mut val);
-            }
-        }
-        val
+        self.read_bar0(offset)
+            .unwrap_or(if self.p4_bar0 { u32::MAX } else { 0 })
     }
 
     fn wr32(&self, offset: u64, val: u32) {
-        if !self.pci.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32(self.pci, offset, val);
+        let _ = self.write_pascal_register(offset, val);
+    }
+
+    fn read_bar0(&self, offset: u64) -> Result<u32, i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let mut value = 0;
+        let result = unsafe {
+            if self.p4_bar0 {
+                nv_rs_pci_read32_unless_suspend_revoked(self.pci, offset, &mut value)
+            } else {
+                nv_rs_pci_read32(self.pci, offset, &mut value)
             }
+        };
+        match result {
+            0 => Ok(value),
+            error => Err(error),
+        }
+    }
+
+    fn write_pascal_register(&self, offset: u64, value: u32) -> Result<(), i32> {
+        if self.pci.is_null() {
+            return Err(-19);
+        }
+        let result = unsafe {
+            if self.p4_bar0 {
+                nv_rs_pci_write32_unless_suspend_revoked(self.pci, offset, value)
+            } else {
+                nv_rs_pci_write32(self.pci, offset, value)
+            }
+        };
+        match result {
+            0 => Ok(()),
+            error => Err(error),
         }
     }
 
     fn pci_read32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
-        if self.pci.is_null() {
-            return Err(status::INVALID_STATE);
-        }
-        let mut val = 0u32;
-        if unsafe { nv_rs_pci_read32(self.pci, offset, &mut val) } != 0 {
-            return Err(status::INVALID_STATE);
-        }
-        Ok(val)
+        self.read_bar0(offset).map_err(|_| status::INVALID_STATE)
     }
 
     fn pci_write32_checked(&self, offset: u64, val: u32) -> Result<(), NvStatus> {
-        if self.pci.is_null() {
-            return Err(status::INVALID_STATE);
-        }
-        if unsafe { nv_rs_pci_write32(self.pci, offset, val) } != 0 {
-            return Err(status::INVALID_STATE);
-        }
-        Ok(())
+        self.write_pascal_register(offset, val).map_err(|_| status::INVALID_STATE)
     }
 
     fn restore_signed_pramin(&self) -> Result<(), NvStatus> {
@@ -3051,17 +3092,22 @@ impl LiveEngine {
         ]
     }
 
-    fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> bool {
+    fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> Result<(), i32> {
         for _ in 0..50_000 {
-            let Some(value) = self.read_pascal_register(reg as u32) else {
-                return false;
-            };
-            if value & mask == 0 {
-                return true;
+            if self.read_pascal_register_checked(reg)? & mask == 0 {
+                return Ok(());
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
-        false
+        Err(-110)
+    }
+
+    fn read_pascal_register_checked(&self, reg: u64) -> Result<u32, i32> {
+        let value = self.read_bar0(reg)?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(-5);
+        }
+        Ok(value)
     }
 
     #[inline(never)]
@@ -3266,23 +3312,35 @@ impl LiveEngine {
         if self.pci.is_null() {
             return Err(-16);
         }
-        if !self.active {
-            if !self.signed_bar1_restore_pending {
+        if matches!(self.signed_p4_stop, SignedP4Stop::NotStarted) {
+            if !self.active {
                 return Err(-16);
             }
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::adapter_start::p4_pci_accessible(self.pci)?;
-            self.restore_pascal_userd_bar1()?;
-        } else {
-            self.quiesce_signed_p4()?;
+            self.active = false;
+            self.signed_p4_stop = SignedP4Stop::Prepare;
         }
-        self.signed_bar1_restore_pending = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::adapter_start::p4_pci_accessible(self.pci)?;
+        match self.quiesce_signed_p4() {
+            // Give an outstanding FIFO command one more polling window on the
+            // same accessible lease. Resume its wait without resubmitting it.
+            Err(-110) if matches!(
+                self.signed_p4_stop,
+                SignedP4Stop::WaitTsg(_) | SignedP4Stop::WaitRunlist(_) | SignedP4Stop::WaitRunlists
+            ) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::adapter_start::p4_pci_accessible(self.pci)?;
+                self.quiesce_signed_p4()?;
+            }
+            result => result?,
+        }
+        self.clear_pfifo_pbdma_intrs();
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::adapter_start::p4_pci_accessible(self.pci)?;
         self.used_runlists = 0;
         self.clear_and_free();
-        self.clear_pfifo_pbdma_intrs();
         self.p4_graphics = None;
         self.signed_runtime_generation = 0;
-        self.active = false;
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
@@ -3293,106 +3351,119 @@ impl LiveEngine {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
+        self.p4_bar0 = false;
+        self.signed_p4_stop = SignedP4Stop::NotStarted;
         Ok(())
     }
 
+    #[inline(never)]
     fn quiesce_signed_p4(&mut self) -> Result<(), i32> {
-        self.restore_signed_pramin().map_err(|_| -5)?;
-        let mut drained = true;
-        self.scrub_ce.active = false;
-        self.scrub_ce.retire_pending = false;
-        self.restore_bar1_extended_pde1();
-        self.disable_replayable_fault_buffer();
-        self.disarm_pgraph_irq();
-        if self.active && !self.pci.is_null() {
-            // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
-            // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
-            for &ch in self.tracked_channels.as_slice() {
-                let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
-                drained &= self
-                    .read_pascal_register(reg as u32)
-                    .is_some_and(|cur| self.write_pascal_register(reg, cur | 0x800).is_ok());
-            }
-            // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
-            //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
-                drained &= self
-                    .write_pascal_register(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff))
-                    .is_ok();
-                drained &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
-            }
-            // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
-            //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
-            //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
-            if self.used_runlists != 0 {
-                if let Some(sched) = self
-                    .read_pci_checked(SCHED_DISABLE_REG)
-                    .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
-                {
-                    drained &= self
-                        .write_pascal_register(SCHED_DISABLE_REG, sched | self.used_runlists)
-                        .is_ok();
-                    for rl in 0..MAX_RUNLISTS {
-                        if (self.used_runlists >> rl) & 1 != 0 {
-                            let idx = usize::from(self.runlist_flip[rl]);
-                            let buf = self.runlist_bufs[rl][idx];
-                            self.flush_bus();
-                            drained &= self
-                                .write_pascal_register(RUNLIST_BASE_REG, (buf >> 12) as u32)
-                                .is_ok();
-                            drained &= self
-                                .write_pascal_register(RUNLIST_SUBMIT_REG, (rl as u32) << 20)
-                                .is_ok();
-                            drained &=
-                                self.wait_teardown_mask_clear(0x2284 + 8 * rl as u64, 1 << 20);
-                            self.runlist_flip[rl] ^= 1;
-                        }
-                    }
-                    drained &= self
-                        .write_pascal_register(RUNLIST_PREEMPT_REG, self.used_runlists)
-                        .is_ok();
-                    drained &=
-                        self.wait_teardown_mask_clear(RUNLIST_PREEMPT_REG, self.used_runlists);
-                    if let Some(sched) = self.read_pci_checked(SCHED_DISABLE_REG).filter(|&value| {
-                        value != u32::MAX && drained && value >> 20 != 0xbad
-                    }) {
-                        drained &= self
-                            .write_pascal_register(SCHED_DISABLE_REG, sched & !self.used_runlists)
-                            .is_ok();
+        use SignedP4Stop::*;
+
+        // Preserve the hardware teardown order. Advance past command submission before
+        // polling so a retry waits for that command without submitting it again.
+        loop {
+            self.signed_p4_stop = match self.signed_p4_stop {
+                NotStarted => return Err(-16),
+                Prepare => {
+                    self.restore_signed_pramin().map_err(|_| -5)?;
+                    self.scrub_ce.active = false;
+                    self.scrub_ce.retire_pending = false;
+                    self.restore_bar1_extended_pde1();
+                    self.disable_replayable_fault_buffer();
+                    self.disarm_pgraph_irq();
+                    DisableChannels(0)
+                }
+                DisableChannels(index) => {
+                    if let Some(&ch) = self.tracked_channels.as_slice().get(index) {
+                        let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
+                        let cur = self.read_pascal_register_checked(reg)?;
+                        self.write_pascal_register(reg, cur | 0x800)?;
+                        DisableChannels(index + 1)
                     } else {
-                        drained = false;
+                        PreemptTsg(0)
                     }
-                } else {
-                    drained = false;
                 }
-            }
-            if !drained {
-                self.active = false;
-                return Err(-5);
-            }
-            // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
-            for &ch in self.tracked_channels.as_slice() {
-                let reg = CCSR_BASE + 8 * u64::from(ch);
-                let unbound = self.write_pascal_register(reg, 0).is_ok();
-                if !unbound || self.read_pascal_register(reg as u32) != Some(0) {
-                    self.active = false;
-                    return Err(-5);
+                PreemptTsg(index) => {
+                    if let Some(entry) = self.tracked_tsgs.as_slice().get(index) {
+                        self.write_pascal_register(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff))?;
+                        WaitTsg(index)
+                    } else if self.used_runlists != 0 {
+                        DisableScheduling
+                    } else {
+                        UnbindChannels(0)
+                    }
                 }
-            }
-            self.clear_fifo_and_gr_for_shutdown();
-            let idle = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
-            if idle != status::OK {
-                self.active = false;
-                return Err(-5);
-            }
+                WaitTsg(index) => {
+                    self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20)?;
+                    PreemptTsg(index + 1)
+                }
+                DisableScheduling => {
+                    let sched = self.read_pascal_register_checked(SCHED_DISABLE_REG)?;
+                    self.write_pascal_register(SCHED_DISABLE_REG, sched | self.used_runlists)?;
+                    SubmitRunlist(0)
+                }
+                SubmitRunlist(index) => {
+                    if index == MAX_RUNLISTS {
+                        PreemptRunlists
+                    } else if (self.used_runlists >> index) & 1 == 0 {
+                        SubmitRunlist(index + 1)
+                    } else {
+                        let buf = self.runlist_bufs[index][usize::from(self.runlist_flip[index])];
+                        self.flush_bus_checked().map_err(|_| -5)?;
+                        self.write_pascal_register(RUNLIST_BASE_REG, (buf >> 12) as u32)?;
+                        self.write_pascal_register(RUNLIST_SUBMIT_REG, (index as u32) << 20)?;
+                        WaitRunlist(index)
+                    }
+                }
+                WaitRunlist(index) => {
+                    self.wait_teardown_mask_clear(0x2284 + 8 * index as u64, 1 << 20)?;
+                    self.runlist_flip[index] ^= 1;
+                    SubmitRunlist(index + 1)
+                }
+                PreemptRunlists => {
+                    self.write_pascal_register(RUNLIST_PREEMPT_REG, self.used_runlists)?;
+                    WaitRunlists
+                }
+                WaitRunlists => {
+                    self.wait_teardown_mask_clear(RUNLIST_PREEMPT_REG, self.used_runlists)?;
+                    RestoreScheduling
+                }
+                RestoreScheduling => {
+                    let sched = self.read_pascal_register_checked(SCHED_DISABLE_REG)?;
+                    self.write_pascal_register(SCHED_DISABLE_REG, sched & !self.used_runlists)?;
+                    UnbindChannels(0)
+                }
+                UnbindChannels(index) => {
+                    if let Some(&ch) = self.tracked_channels.as_slice().get(index) {
+                        let reg = CCSR_BASE + 8 * u64::from(ch);
+                        self.write_pascal_register(reg, 0)?;
+                        if self.read_pascal_register_checked(reg)? != 0 {
+                            return Err(-5);
+                        }
+                        UnbindChannels(index + 1)
+                    } else {
+                        ClearFifo
+                    }
+                }
+                ClearFifo => {
+                    self.clear_fifo_and_gr_for_shutdown();
+                    WaitGraphics
+                }
+                WaitGraphics => {
+                    if nv_rs_core::gpu::gr_golden::wait_gr_idle(self) != status::OK {
+                        return Err(-5);
+                    }
+                    self.retire_irq_and_peers();
+                    RestoreBar1
+                }
+                RestoreBar1 => {
+                    self.restore_pascal_userd_bar1()?;
+                    Finalize
+                }
+                Finalize => return Ok(()),
+            };
         }
-        self.retire_irq_and_peers();
-        if let Err(error) = self.restore_pascal_userd_bar1() {
-            self.signed_bar1_restore_pending = true;
-            self.active = false;
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
@@ -3701,24 +3772,11 @@ impl LiveEngine {
     }
 
     fn read_pci_checked(&self, reg: u64) -> Option<u32> {
-        let mut value = 0;
-        (!self.pci.is_null() && unsafe { nv_rs_pci_read32(self.pci, reg, &mut value) } == 0)
-            .then_some(value)
+        self.read_bar0(reg).ok()
     }
 
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
-        self.read_pci_checked(u64::from(reg))
-            .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
-    }
-
-    fn write_pascal_register(&self, reg: u64, value: u32) -> Result<(), i32> {
-        if self.pci.is_null() {
-            return Err(-19);
-        }
-        match unsafe { nv_rs_pci_write32(self.pci, reg, value) } {
-            0 => Ok(()),
-            error => Err(error),
-        }
+        self.read_pascal_register_checked(u64::from(reg)).ok()
     }
 
     fn flush_pascal_bar1(&self) -> Result<(), i32> {
@@ -3889,10 +3947,7 @@ impl LiveEngine {
             if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
                 val |= 1 << 2; // HUB_ONLY (BAR address space)
             }
-            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
-            if rc != 0 {
-                return Err(rc);
-            }
+            self.write_pascal_register(u64::from(reg), val)?;
         }
         self.wait_pascal_mmu(1 << 15)?;
         self.flush_pascal_bar1()
@@ -4264,6 +4319,7 @@ impl LiveEngine {
         self.pci = core::ptr::null_mut();
         if !self.has_pascal_userd_bar1() {
             self.gpu_id = 0;
+            self.p4_bar0 = false;
         }
         Err(error)
     }
@@ -4282,6 +4338,7 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        self.p4_bar0 = true;
         self.num_channels = channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -4289,6 +4346,7 @@ impl LiveEngine {
         if self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
+            self.p4_bar0 = false;
             return Err(-12);
         }
         if let Err(error) = self.init_pascal_userd_bar1(profile.id, true) {
@@ -6002,7 +6060,7 @@ impl LiveEnginePool {
         {
             return Err(-16);
         }
-        self.retire_legacy_bar1(gpu_id, pci)?;
+        self.retire_legacy_bar1(gpu_id, pci, signed_p4.is_some())?;
         let engine = self
             .engines
             .iter_mut()
@@ -6020,27 +6078,42 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn retire_legacy_bar1(&mut self, gpu_id: u32, pci: *mut c_void) -> Result<(), i32> {
-        if self.by_gpu(gpu_id).is_some() {
-            return Err(-16);
-        }
+    pub(crate) fn retire_legacy_bar1(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        p4: bool,
+    ) -> Result<(), i32> {
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
         if let Some(engine) = self
             .engines
             .iter_mut()
-            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+            .find(|e| {
+                e.gpu_id == gpu_id && (e.active || e.has_pascal_userd_bar1() || e.has_p4_graphics())
+            })
         {
+            // Checked signed teardown owns this slot even after unpublishing it.
+            if engine.active
+                || !engine.pci.is_null()
+                || !matches!(engine.signed_p4_stop, SignedP4Stop::NotStarted)
+            {
+                return Err(-16);
+            }
+            let was_p4 = engine.p4_bar0;
+            engine.p4_bar0 |= p4;
             engine.pci = pci;
             let restored =
                 engine.pascal_userd_registers_restored() && engine.flush_pascal_bar1().is_ok();
             engine.pci = core::ptr::null_mut();
+            engine.p4_bar0 = was_p4;
             if !restored {
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
+            engine.p4_bar0 = false;
         }
         Ok(())
     }

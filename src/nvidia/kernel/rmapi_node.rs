@@ -2225,7 +2225,7 @@ pub(crate) fn read_p4_topology(
     Gp104Topology::read(io, table).ok()
 }
 
-/// Caller holds the node and RM API mutexes in that order.
+/// Caller acquires the RM API mutex before the node mutex.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn retire_legacy_bar1(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
@@ -2236,7 +2236,7 @@ pub(crate) unsafe fn retire_legacy_bar1(pci: *mut core::ffi::c_void) -> Result<(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_legacy_bar1(gpu_id, pci)
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retire_legacy_bar1(gpu_id, pci, true)
     }
 }
 
@@ -2507,7 +2507,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 }
             }
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let p4 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_p4_graphics());
+            let p4 = engines.uses_signed_p4_runtime(gpu_id);
             let stopped = if lost {
                 if let Some(engine) = engines.by_gpu_mut(gpu_id) {
                     engine.active = false;
