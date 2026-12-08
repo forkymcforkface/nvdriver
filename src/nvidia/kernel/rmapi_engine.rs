@@ -461,6 +461,10 @@ pub struct LiveEngine {
     pub vram_floor: u64,
     /// Owned 4 KiB framebuffer context pages, paired with an in-use flag.
     gp104_video_pages: KernelVec<(u64, bool)>,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_media_owners: [Option<Gp104MediaContextOwner>; 2],
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_media_descriptors: Gp104ContextDescriptors<crate::rmapi_node::KernelAlloc>,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -553,6 +557,10 @@ impl LiveEngine {
             p4_memory: None,
             num_channels: 0x1000,
             gp104_video_pages: KernelVec::new(),
+            #[cfg(not(nv_rs_edu_guest))]
+            gp104_media_owners: [None, None],
+            #[cfg(not(nv_rs_edu_guest))]
+            gp104_media_descriptors: Gp104ContextDescriptors::new(),
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
             dummy_page: 0,
@@ -1040,6 +1048,18 @@ impl LiveEngine {
         Some(next)
     }
 
+    fn rollback_unpublished_vram(&mut self, address: u64, bytes: u64, saved_cursor: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(memory) = &mut self.p4_memory {
+            let _ = memory
+                .bar2
+                .release_allocation(nv_rs_core::mmu::placement::Allocation { address, bytes });
+            return;
+        }
+        let _ = (address, bytes);
+        self.vram_cursor = saved_cursor;
+    }
+
     fn pramin_write32(&self, phys: u64, val: u32) {
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
@@ -1403,6 +1423,16 @@ impl LiveEngine {
     /// page table from `pde3` to the 4 KiB PTE table covering `va`, propagating PCI/PRAMIN errors.
     #[inline(never)]
     fn walk_or_alloc_v2_pte4k_checked(&mut self, pde3: u64, va: u64) -> Result<u64, NvStatus> {
+        self.walk_or_create_v2_pte4k(pde3, va, false)
+    }
+
+    #[inline(never)]
+    fn walk_or_create_v2_pte4k(
+        &mut self,
+        pde3: u64,
+        va: u64,
+        require_empty_pde: bool,
+    ) -> Result<u64, NvStatus> {
         let mut read_or_alloc = |entry_addr: u64, bytes: u64| -> Result<u64, NvStatus> {
             let existing = self.pramin_read64_checked(entry_addr)?;
             if existing == u64::MAX {
@@ -1411,10 +1441,13 @@ impl LiveEngine {
             if (existing & 0x3) == 2 {
                 Ok((existing >> 8) << 12)
             } else {
+                if require_empty_pde && existing != 0 {
+                    return Err(status::INVALID_STATE);
+                }
                 let saved_cursor = self.vram_cursor;
                 let page = self.alloc_vram(bytes, 0x1000).ok_or(status::NO_MEMORY)?;
                 if let Err(st) = self.pramin_zero_checked(page, bytes) {
-                    self.vram_cursor = saved_cursor;
+                    self.rollback_unpublished_vram(page, bytes, saved_cursor);
                     return Err(st);
                 }
                 // Once the parent PDE write may have stored, retain the child page unless
@@ -1423,7 +1456,7 @@ impl LiveEngine {
                     self.pramin_write64_checked(entry_addr, ((page >> 12) << 8) | 2)
                 {
                     if !may_have_stored {
-                        self.vram_cursor = saved_cursor;
+                        self.rollback_unpublished_vram(page, bytes, saved_cursor);
                     }
                     return Err(st);
                 }
@@ -3149,6 +3182,10 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.gp104_media_owners.iter().flatten().any(|owner| !owner.is_idle()) {
+            return Err(-16);
+        }
         if self.gp104_video_pages.iter().any(|&(_, busy)| busy) {
             // Preserve the group mappings and their backing until detach succeeds.
             return Err(-16);
@@ -3504,6 +3541,7 @@ impl LiveEngine {
             }
         }
         self.gp107_graphics = None;
+        self.gp104_media_owners = [None, None];
         self.active = false;
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
@@ -4421,6 +4459,7 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        self.set_gp104_media_owners(graphics.encoders);
         self.gp107_graphics = Some(*graphics);
         self.gr_ctx_vram = graphics.template;
         self.active = true;
@@ -4939,6 +4978,155 @@ fn write_pramin_word_verified(
 }
 
 impl LiveEngine {
+    /// The signed worker retains the backing firmware and class list for these owners.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn set_gp104_media_owners(
+        &mut self,
+        encoders: [Option<Gp104ReadyMedia>; 2],
+    ) {
+        self.gp104_media_owners = encoders.map(|ready| ready.map(Gp104ReadyMedia::contexts));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn gp104_media_owner_slot(&self, descriptor: u32) -> Option<usize> {
+        self.gp104_media_owners.iter().position(|owner| {
+            owner.as_ref().is_some_and(|owner| owner.ready().descriptor() == descriptor)
+        })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn gp104_check_media_pdb(&self, instance: Instance, pdb: u64) -> Result<(), NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+            || instance.aperture != Aperture::Video
+            || instance.address == 0
+            || instance.address & 0xfff != 0
+            || instance.address >= 1 << 40
+            || pdb == 0
+            || pdb & 0xfff != 0
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let stored = self.pramin_read64_checked(instance.address + 0x200)?;
+        if stored & 3 != 0 || stored & 0x0000_00ff_ffff_f000 != pdb {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// Enter after the caller owns the channel update and resolved its owning VAS.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn gp104_bind_media_context(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), ContextMapError> {
+        let index = self.gp104_media_owner_slot(request.descriptor).ok_or(status::NOT_SUPPORTED)?;
+        let instance = request.instance.address;
+        if self.gp104_media_descriptors.mapped_instance(request.group, request.descriptor)
+            .is_some_and(|existing| existing != instance)
+        {
+            return Err(status::OBJECT_NOT_FOUND.into());
+        }
+        self.gp104_check_media_pdb(request.instance, pdb)?;
+        let mut owner = self.gp104_media_owners[index].take().ok_or(status::INVALID_STATE)?;
+        let mut descriptors = core::mem::take(&mut self.gp104_media_descriptors);
+        let io = Gp104ContextIo::new(self);
+        let mut framebuffer = Gp104FramebufferPages(&io);
+        let mut mapper = Gp104GroupMapper { io: &io, group: request.group, pdb, va, detach: None };
+        let outcome = {
+            let mut memory = descriptors.hardware(
+                request.gpu, os, instance, &mut framebuffer, &mut mapper,
+            );
+            owner.allocate(&mut memory, request.group, request.class)
+        };
+        let bound = outcome.and_then(|()| {
+            let mapped = descriptors.mapped_address(request.group, request.descriptor, instance)
+                .ok_or(status::OBJECT_NOT_FOUND)?;
+            if mapped != va {
+                return Err(status::INVALID_STATE);
+            }
+            io.borrow_mut().gp104_write_context_pointer(request.instance, request.descriptor, va)
+        });
+        let retained_va = descriptors.retained_address(request.group, request.descriptor, instance);
+        let engine = io.into_inner();
+        engine.gp104_media_descriptors = descriptors;
+        engine.gp104_media_owners[index] = Some(owner);
+        bound.map_err(|status| ContextMapError { status, retained_va })
+    }
+
+    /// Called after the channel is drained and while its PDB/instance are live.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn gp104_retire_media_context(
+        &mut self,
+        request: &Gp104MediaRequest,
+        os: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), NvStatus> {
+        let index = self.gp104_media_owner_slot(request.descriptor).ok_or(status::NOT_SUPPORTED)?;
+        self.gp104_check_media_pdb(request.instance, pdb)?;
+        let instance = request.instance.address;
+        if self.gp104_media_descriptors.retained_address(request.group, request.descriptor, instance)
+            != Some(va)
+        {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let mut owner = self.gp104_media_owners[index].take().ok_or(status::INVALID_STATE)?;
+        let mut descriptors = core::mem::take(&mut self.gp104_media_descriptors);
+        let io = Gp104ContextIo::new(self);
+        let mut framebuffer = Gp104FramebufferPages(&io);
+        let mut mapper = Gp104GroupMapper { io: &io, group: request.group, pdb, va, detach: Some((request.instance, request.descriptor)) };
+        let outcome = {
+            let mut memory = descriptors.hardware(
+                request.gpu, os, instance, &mut framebuffer, &mut mapper,
+            );
+            owner.release(&mut memory, request.group)
+        };
+        let engine = io.into_inner();
+        engine.gp104_media_descriptors = descriptors;
+        engine.gp104_media_owners[index] = Some(owner);
+        outcome
+    }
+
+    /// Publish the original direct Falcon pointer once the channel owner has entered
+    /// the RAMFC update and resolved the instance-keyed VAS mapping.
+    #[allow(dead_code)]
+    fn gp104_write_context_pointer(
+        &self,
+        instance: Instance,
+        descriptor: u32,
+        va: u64,
+    ) -> Result<(), NvStatus> {
+        let Some((register, words)) =
+            nv_rs_core::rmapi::channel::gp104_media_ramfc_pointer(descriptor, va)
+        else {
+            return Ok(());
+        };
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+            || instance.aperture != Aperture::Video
+            || instance.address == 0
+            || instance.address & 0xfff != 0
+            || instance.address >= 1 << 40
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let address = instance.address + u64::from(register);
+        self.pramin_write64_checked(address, words).map_err(|(status, _)| status)?;
+        self.flush_bus_checked()?;
+        if self.pramin_read64_checked(address)? != words {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
     /// Installs one already-reserved small-page leaf in a group-owned FBMEM
     /// page directory. The VAS owner supplies both the reserved VA and the
     /// encoded mapping attributes. No implicit RM default PDB is created.
@@ -4950,7 +5138,7 @@ impl LiveEngine {
         leaf: u64,
     ) -> Result<(), nv_rs_core::gpu::video_context_gp104::ContextMapError> {
         use nv_rs_core::gpu::video_context_gp104::ContextMapError;
-        let pte = self.gp104_context_pte(pdb, va)?;
+        let pte = self.gp104_context_pte(pdb, va, true)?;
         if self.pramin_read64_checked(pte)? != 0 || leaf & 1 == 0 {
             return Err(status::INVALID_STATE.into());
         }
@@ -4981,7 +5169,7 @@ impl LiveEngine {
         va: u64,
         leaf: u64,
     ) -> Result<(), NvStatus> {
-        let pte = self.gp104_context_pte(pdb, va)?;
+        let pte = self.gp104_context_pte(pdb, va, false)?;
         let current = self.pramin_read64_checked(pte)?;
         if current != 0 && current != leaf {
             return Err(status::INVALID_STATE);
@@ -4990,7 +5178,7 @@ impl LiveEngine {
         self.confirm_gp104_context_leaf(pdb, pte, 0)
     }
 
-    fn gp104_context_pte(&mut self, pdb: u64, va: u64) -> Result<u64, NvStatus> {
+    fn gp104_context_pte(&mut self, pdb: u64, va: u64, create: bool) -> Result<u64, NvStatus> {
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
@@ -5000,7 +5188,11 @@ impl LiveEngine {
         if pdb == 0 || (pdb | va) & 0xfff != 0 || va >= 1 << 49 {
             return Err(status::INVALID_ADDRESS);
         }
-        let table = self.walk_v2_pte4k_checked(pdb, va)?.ok_or(status::INVALID_STATE)?;
+        let table = if create {
+            self.walk_or_create_v2_pte4k(pdb, va, true)?
+        } else {
+            self.walk_v2_pte4k_checked(pdb, va)?.ok_or(status::INVALID_STATE)?
+        };
         Ok(table + ((va >> 12) & 0x1ff) * 8)
     }
 
@@ -5015,6 +5207,79 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         self.flush_tlb_checked(pdb, PdbAperture::Video)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::gpu::video_context_gp104::{
+    Gp104ReadyMedia, Gp104MediaContextOwner, Gp104ContextDescriptors,
+};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::{channel::Gp104MediaRequest, memory::OsMemory};
+
+use nv_rs_core::gpu::video_context_gp104::{
+    ContextGroup, ContextMapError, ContextPage, FramebufferContextPages, Gp104ContextMapper,
+};
+
+type Gp104ContextIo<'a> = core::cell::RefCell<&'a mut LiveEngine>;
+
+struct Gp104FramebufferPages<'a, 'engine>(&'a Gp104ContextIo<'engine>);
+
+impl FramebufferContextPages for Gp104FramebufferPages<'_, '_> {
+    fn allocate_page(&mut self) -> Result<u64, NvStatus> {
+        self.0.borrow_mut().allocate_page()
+    }
+
+    fn clear_page(&mut self, offset: u64) -> Result<(), NvStatus> {
+        self.0.borrow_mut().clear_page(offset)
+    }
+
+    fn release_page(&mut self, offset: u64) {
+        self.0.borrow_mut().release_page(offset);
+    }
+}
+
+/// The RM allocator holds a reservation for this VAS and address through both
+/// callbacks. No second lookup can substitute another VAS or another device.
+struct Gp104GroupMapper<'a, 'engine> {
+    io: &'a Gp104ContextIo<'engine>,
+    group: ContextGroup,
+    pdb: u64,
+    va: u64,
+    detach: Option<(Instance, u32)>,
+}
+
+impl Gp104ContextMapper for Gp104GroupMapper<'_, '_> {
+    fn map_page(
+        &mut self,
+        gpu: u32,
+        group: ContextGroup,
+        page: ContextPage,
+    ) -> Result<u64, ContextMapError> {
+        let mut engine = self.io.borrow_mut();
+        if group != self.group || !engine.present(gpu) {
+            return Err(status::INVALID_STATE.into());
+        }
+        engine.map_gp104_context_leaf(self.pdb, self.va, page.leaf()?)?;
+        Ok(self.va)
+    }
+
+    fn unmap_page(
+        &mut self,
+        gpu: u32,
+        group: ContextGroup,
+        va: u64,
+        page: ContextPage,
+    ) -> Result<(), NvStatus> {
+        let mut engine = self.io.borrow_mut();
+        if group != self.group || va != self.va || !engine.present(gpu) {
+            return Err(status::INVALID_STATE);
+        }
+        engine.unmap_gp104_context_leaf(self.pdb, va, page.leaf()?)?;
+        if let Some((instance, descriptor)) = self.detach {
+            engine.gp104_write_context_pointer(instance, descriptor, 0)?;
+        }
+        Ok(())
     }
 }
 

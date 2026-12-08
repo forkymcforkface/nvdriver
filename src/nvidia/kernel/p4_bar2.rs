@@ -466,6 +466,21 @@ impl Bound {
             .ok()?
     }
 
+    pub(crate) fn release_allocation(
+        &mut self,
+        allocation: placement::Allocation,
+    ) -> Result<(), i32> {
+        self.with_space(|space| {
+            space
+                .heap
+                .as_mut()
+                .ok_or(-19)?
+                .get()
+                .release(allocation)
+                .map_err(|_| -22)
+        })?
+    }
+
     pub(crate) fn close(
         &mut self,
         lease: &GpuLease,

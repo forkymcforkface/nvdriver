@@ -25,6 +25,7 @@ use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 /// `0` means unbounded dynamic growth via the kernel `kvzalloc`/`kvfree` slab backend.
 pub const MAX_CLIENTS: usize = 0;
 pub const MAX_RESOURCES: usize = 0;
+pub(crate) use kernel_alloc::KernelAlloc;
 pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAlloc>;
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
