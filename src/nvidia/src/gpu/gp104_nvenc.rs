@@ -189,6 +189,15 @@ impl EngineRegisters {
         Ok(word << 4 | word >> 6)
     }
 
+    /// _nv028391rm invokes _nv028539rm after the selected Falcon+0x120
+    /// (_nv028554rm) returns false. A clear ready bit suppresses only ITFEN.
+    pub fn enable_ready_interface<S: RegisterIo>(self, io: &mut S) -> Result<(), NvStatus> {
+        if io.read32(self.falcon + 0x294)? & 0x11 == 0x11 {
+            self.interface_enable(io, true)?;
+        }
+        Ok(())
+    }
+
     /// _nv028539rm on the GP104 engine with Falcon+0x3a6 set.
     pub fn interface_enable<S: RegisterIo>(self, io: &mut S, enable: bool) -> Result<(), NvStatus> {
         let address = self.falcon + falcon::ITFEN;
@@ -209,13 +218,14 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Trace(Vec<(bool, u32, u32)>);
+    struct Trace(Vec<(bool, u32, u32)>, u32);
 
     impl RegisterIo for Trace {
         fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
             let value = match register {
                 0x1c8108 => 0x1010,
                 0x1c812c => 4,
+                0x1c8294 => self.1,
                 _ => 0,
             };
             self.0.push((false, register, value));
@@ -264,5 +274,19 @@ mod tests {
             (true, 0x1c8100, 2),
         ]);
         assert_eq!(trace.0, expected);
+    }
+
+    #[test]
+    fn gp104_encoder_interface_enable_requires_both_stock_ready_bits() {
+        let encoder = EngineRegisters::for_instance(0).unwrap();
+        for bits in [0, 1, 0x10, 0x11] {
+            let mut io = Trace(Vec::new(), bits);
+            encoder.enable_ready_interface(&mut io).unwrap();
+            let mut expected = Vec::from([(false, 0x1c8294, bits)]);
+            if bits == 0x11 {
+                expected.extend([(false, 0x1c8048, 0), (true, 0x1c8048, 3)]);
+            }
+            assert_eq!(io.0, expected);
+        }
     }
 }

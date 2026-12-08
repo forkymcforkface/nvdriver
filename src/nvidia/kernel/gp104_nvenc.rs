@@ -113,7 +113,7 @@ impl FirmwareOwner {
         io.write32(registers.falcon + 0x1c, 0xfff2)?;
         state.phase = Phase::HardwareAccessPossible;
         registers.boot_framebuffer(io, offset, &segments, version)?;
-        registers.interface_enable(io, true)?;
+        registers.enable_ready_interface(io)?;
         io.finish_encoder_load(instance)?;
         state.phase = Phase::Started;
         Ok(())
