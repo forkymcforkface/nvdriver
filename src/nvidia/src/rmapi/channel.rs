@@ -564,6 +564,42 @@ pub trait Engine {
     /// and `0xac`) under a `0x2630`/preempt bracket.
     fn gr_clear_sibling(&mut self, _gpu: u32, _group: u32, _instance: Instance) {}
 
+    /// Runtime-provided media authority. Legacy and device-free providers
+    /// remain unavailable until the signed Falcon owner has published readiness.
+    fn gp104_media_ready(&self, _gpu: u32, _descriptor: u32) -> bool {
+        false
+    }
+
+    fn gp104_media_default_pdb(&self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
+    fn gp104_media_enforce_4g_floor(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    fn gp104_media_attach(
+        &mut self,
+        _request: &Gp104MediaRequest,
+        _os: &mut dyn OsMemory,
+        _pdb: u64,
+        _va: u64,
+    ) -> Result<(), crate::gpu::video_context_gp104::ContextMapError> {
+        Err(status::NOT_SUPPORTED.into())
+    }
+
+    /// Synchronously withdraw a previously recorded media context. On error
+    /// the caller retains the exact VAS reservation until retry or shutdown.
+    fn gp104_media_detach(
+        &mut self,
+        _request: &Gp104MediaRequest,
+        _os: &mut dyn OsMemory,
+        _pdb: u64,
+        _va: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// Precondition: FECS and GPCCS running (does not exist yet; needs levels 7 to 9).
     /// Called when allocating a video engine object (`CLASS_NVDEC` / `CLASS_NVENC`) on a channel
     /// (`_nv028382rm` -> `_nv019334rm`): allocates and commits the 4 KiB Falcon engine context
@@ -2680,6 +2716,9 @@ impl<A: RmAlloc> Table<A> {
             .channel(request.client, request.parent)
             .ok_or(status::INVALID_OBJECT_PARENT)?;
         let (descriptor, engine_type) = request.engine_selection()?;
+        if !engine.gp104_media_ready(channel.gpu, descriptor) {
+            return Err(status::NOT_SUPPORTED);
+        }
         let runlist = engine
             .engine_runlist(channel.gpu, engine_type)
             .ok_or(status::INVALID_ARGUMENT)?;
@@ -2713,6 +2752,39 @@ impl<A: RmAlloc> Table<A> {
                 va_space: channel.space,
             },
         })
+    }
+
+    /// Reserve the RM engine object and the runlist before the selected class
+    /// constructor. Called only for a previously resolved media request.
+    pub fn register_gp104_media_object(
+        &mut self,
+        request: &ObjectRequest,
+        selected: &Gp104MediaRequest,
+    ) -> NvStatus {
+        let Some(slot) = self.objects.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let status = self.set_runlist(request.client, request.parent, selected.runlist);
+        if status != status::OK {
+            return status;
+        }
+        self.objects[slot] = Some(Object {
+            client: request.client,
+            handle: request.handle,
+            channel: request.parent,
+            class: selected.class,
+            engine_descriptor: selected.descriptor,
+            engine: selected.engine,
+        });
+        status::OK
+    }
+
+    pub fn unregister_gp104_media_object(&mut self, client: u32, handle: u32) {
+        if let Some(slot) = self.objects.iter_mut().find(|slot| {
+            slot.is_some_and(|object| object.client == client && object.handle == handle)
+        }) {
+            *slot = None;
+        }
     }
 
     /// 0xc3c0 and 0xc3b5: `chandesConstruct_IMPL`, then the class constructor.

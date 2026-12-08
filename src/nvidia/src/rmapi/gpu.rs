@@ -4807,6 +4807,12 @@ pub struct DmaMapRecord {
     pub dma_sparse: bool,
 }
 
+struct Gp104MediaBinding {
+    request: channel::Gp104MediaRequest,
+    reservation: Gp104ContextVa,
+    confirmed: bool,
+}
+
 /// A small-page reservation and the verified owning framebuffer directory.
 pub struct Gp104ContextVa {
     pub address: u64,
@@ -5029,6 +5035,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
+    gp104_media: Slab<Gp104MediaBinding, 0, A>,
     pub channels: channel::Table<A>,
     /// OS event records and registered events (`rmapi::event`).
     pub events: event::Table<A>,
@@ -5071,6 +5078,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
+            gp104_media: Slab::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
             rusd: rusd::Table::new(),
@@ -8588,6 +8596,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let class_on = |class: u32, descriptor: u32| {
             class_db::records_for_arch(arch, stage).any(|record| record == (class, descriptor))
         };
+        if matches!(
+            object.class,
+            channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+        ) {
+            return self.gp104_engine_object(
+                object,
+                &channel::ObjectRequest {
+                    client: object.client,
+                    handle: object.handle,
+                    parent: object.parent,
+                    class: object.class,
+                    params,
+                    class_on: &class_on,
+                },
+            );
+        }
         let classes = &mut *self.classes;
         let view = View {
             entries: &classes.entries,
@@ -8624,6 +8648,137 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .object_free(&mut *self.engine, &view, object.client, object.handle);
         }
         result
+    }
+
+    #[inline(never)]
+    fn gp104_engine_object(
+        &mut self,
+        object: &ObjectRef,
+        request: &channel::ObjectRequest<'_>,
+    ) -> NvStatus {
+        let media = match self
+            .classes
+            .channels
+            .gp104_media_request(request, self.engine)
+        {
+            Ok(media) => media,
+            Err(status) => return status,
+        };
+        let result = self
+            .classes
+            .channels
+            .register_gp104_media_object(request, &media);
+        if result != status::OK {
+            return result;
+        }
+        let result = self.child(object, Kind::EngineObject);
+        if result != status::OK {
+            self.classes
+                .channels
+                .unregister_gp104_media_object(object.client, object.handle);
+            return result;
+        }
+        let result = self.attach_gp104_media(media);
+        if let Err(status) = result {
+            self.classes
+                .channels
+                .unregister_gp104_media_object(object.client, object.handle);
+            self.classes.remove(object.client, object.handle);
+            return status;
+        }
+        status::OK
+    }
+
+    #[inline(never)]
+    fn attach_gp104_media(&mut self, request: channel::Gp104MediaRequest) -> Result<(), NvStatus> {
+        if let Some(binding) = self.classes.gp104_media.iter().flatten().find(|binding| {
+            binding.request.gpu == request.gpu
+                && binding.request.group == request.group
+                && binding.request.descriptor == request.descriptor
+        }) {
+            if binding.request.instance != request.instance {
+                return Err(status::OBJECT_NOT_FOUND);
+            }
+            if !binding.confirmed {
+                return Err(status::INVALID_STATE);
+            }
+            return self
+                .engine
+                .gp104_media_attach(
+                    &request,
+                    self.os,
+                    binding.reservation.pdb,
+                    binding.reservation.address,
+                )
+                .map_err(|error| error.status);
+        }
+        let slot = self
+            .classes
+            .gp104_media
+            .alloc_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let reservation = self.classes.gp104_media_va(
+            &request,
+            self.engine.gp104_media_default_pdb(request.gpu),
+            self.engine.gp104_media_enforce_4g_floor(request.gpu),
+        )?;
+        let result =
+            self.engine
+                .gp104_media_attach(&request, self.os, reservation.pdb, reservation.address);
+        match result {
+            Ok(()) => {
+                self.classes.gp104_media[slot] = Some(Gp104MediaBinding {
+                    request,
+                    reservation,
+                    confirmed: true,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if error.retained_va.is_some() {
+                    self.classes.gp104_media[slot] = Some(Gp104MediaBinding {
+                        request,
+                        reservation,
+                        confirmed: false,
+                    });
+                } else {
+                    self.classes.release_gp104_media_va(reservation);
+                }
+                Err(error.status)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn retire_gp104_media(&mut self, client: u32, channel: u32, descriptor: Option<u32>) -> bool {
+        for slot in 0..self.classes.gp104_media.len() {
+            let Some(binding) = self.classes.gp104_media[slot].as_ref() else {
+                continue;
+            };
+            let request = &binding.request;
+            if request.group.client != client
+                || request.channel_handle != channel
+                || descriptor.is_some_and(|descriptor| request.descriptor != descriptor)
+            {
+                continue;
+            }
+            if self
+                .engine
+                .gp104_media_detach(
+                    request,
+                    self.os,
+                    binding.reservation.pdb,
+                    binding.reservation.address,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if let Some(binding) = self.classes.gp104_media.clear_slot(slot) {
+                self.classes.release_gp104_media_va(binding.reservation);
+            }
+        }
+        true
     }
 
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
@@ -9772,6 +9927,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             Some(Kind::EngineObject) => {
+                if let Some(engine_object) =
+                    self.classes.channels.object(object.client, object.handle)
+                    && matches!(
+                        engine_object.class,
+                        channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+                    )
+                {
+                    let _ = self.retire_gp104_media(
+                        object.client,
+                        engine_object.channel,
+                        Some(engine_object.engine_descriptor),
+                    );
+                    self.classes
+                        .channels
+                        .unregister_gp104_media_object(object.client, object.handle);
+                }
                 let classes = &mut *self.classes;
                 let view = View {
                     entries: &classes.entries,
@@ -9787,6 +9958,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
             }
             Some(Kind::Channel) => {
+                // The retained instance/PDB must outlive any unconfirmed
+                // reference. The provider attests channel quiescence and TLB
+                // retirement before this destructor drops either one.
+                if !self.retire_gp104_media(object.client, object.handle, None) {
+                    return;
+                }
                 let channel = self.classes.channels.channel(object.client, object.handle);
                 if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
                     let os = &mut *self.os;
