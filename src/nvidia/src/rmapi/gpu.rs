@@ -4818,6 +4818,7 @@ pub struct Gp104ContextVa {
     pub address: u64,
     pub pdb: u64,
     reservation: usize,
+    channel: u32,
     group: crate::gpu::video_context_gp104::ContextGroup,
 }
 
@@ -5368,6 +5369,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let (address, reservation) = self
             .reserve_gp104_context_va(
                 group,
+                request.channel_handle,
                 request.gpu,
                 reservation_pdb,
                 space_id,
@@ -5381,6 +5383,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             address,
             pdb,
             reservation,
+            channel: request.channel_handle,
             group,
         })
     }
@@ -5390,16 +5393,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.memory.release_gp104_media_va(
             reservation.reservation,
             reservation.group,
+            reservation.channel,
             reservation.address,
         );
     }
 
     /// Reserve the context page in the actual shared VAS, including any
-    /// caller-derived lower/upper policy limits. Group records cannot be
-    /// consumed as user DMA handles.
+    /// caller-derived lower/upper policy limits. The channel key records
+    /// device ancestry for implicit groups and lets failed channel teardown
+    /// retain this reservation through the subsequent group destructor.
     pub fn reserve_gp104_context_va(
         &mut self,
         group: crate::gpu::video_context_gp104::ContextGroup,
+        channel: u32,
         gpu: u32,
         space_pdb: u64,
         space_id: u64,
@@ -5411,7 +5417,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.alloc_dma_va_in_window(
             group.client,
             group.va_space,
-            group.group,
+            channel,
             0,
             gpu,
             space_pdb,

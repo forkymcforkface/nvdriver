@@ -4419,19 +4419,13 @@ fn gp104_video_context_alloc_free_close_retains_failed_withdrawal() {
     );
     world.engine.dummy = Some(DIRECTORY.address);
     world.engine.pascal_pool = Some(0x3_fce0_0000);
-    assert_eq!(
-        world
-            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
-            .0,
-        status::OK.0,
-    );
     let mut channel_params = ChannelParams::workload(0, 0, 0);
     channel_params.userd = 0;
     channel_params.userd_offset = 0;
     let channel_params = channel_params.bytes();
     assert_eq!(
         world
-            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel_params)
+            .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &channel_params)
             .0,
         status::OK.0,
     );
@@ -4452,7 +4446,7 @@ fn gp104_video_context_alloc_free_close_retains_failed_withdrawal() {
             .dma_mappings
             .iter()
             .flatten()
-            .filter(|m| m.client == client && m.space == 0 && m.dma == TSG && m.memory == 0)
+            .filter(|m| m.client == client && m.space == 0 && m.dma == CH0 && m.memory == 0)
             .map(|m| (m.base, m.mapped_size))
             .collect::<Vec<_>>()
     };

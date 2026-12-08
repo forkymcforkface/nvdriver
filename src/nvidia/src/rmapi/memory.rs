@@ -3842,12 +3842,13 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         slot: usize,
         group: crate::gpu::video_context_gp104::ContextGroup,
+        channel: u32,
         address: u64,
     ) {
         if self.dma_mappings.get(slot).is_some_and(|entry| {
             entry.client == group.client
                 && entry.space == group.va_space
-                && entry.dma == group.group
+                && entry.dma == channel
                 && entry.memory == 0
                 && entry.base == address
         }) {
