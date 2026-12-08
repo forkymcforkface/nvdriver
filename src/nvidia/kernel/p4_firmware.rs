@@ -256,7 +256,7 @@ struct ContextFlushPage {
     backing: Backing,
     mapping: DeviceMapping,
     previous_address: u32,
-    mastering_was_enabled: bool,
+    mastering_recovery: Option<RecoveryReferences>,
 }
 
 impl ContextFlushPage {
@@ -264,7 +264,11 @@ impl ContextFlushPage {
     fn allocate(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let pci = guard.pci_token();
         let previous_address = read_pri_status(guard, FLUSH_ADDRESS_REGISTER)?;
-        let mastering_was_enabled = read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER != 0;
+        let mastering_recovery = if read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER != 0 {
+            Some(RecoveryReferences::acquire(pci)?)
+        } else {
+            None
+        };
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
             Ok(backing) => backing,
@@ -300,7 +304,7 @@ impl ContextFlushPage {
             backing,
             mapping,
             previous_address,
-            mastering_was_enabled,
+            mastering_recovery,
         })
     }
 
@@ -312,7 +316,7 @@ impl ContextFlushPage {
         if guard.read(FLUSH_ADDRESS_REGISTER)? != address {
             return Err(-5);
         }
-        if !self.mastering_was_enabled {
+        if self.mastering_recovery.is_none() {
             let error = unsafe { nv_rs_pci_bus_master(pci, true) };
             if error != 0 {
                 return Err(error);
@@ -325,7 +329,7 @@ impl ContextFlushPage {
     }
 
     #[inline(never)]
-    fn retire(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    fn quiesce(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let pci = guard.pci_token();
         let error = unsafe { nv_rs_pci_quiesce_dma(pci) };
         if error != 0 {
@@ -338,6 +342,11 @@ impl ContextFlushPage {
             // LinuxDma retains the mapping when the device can still reach it.
             return Err(-5);
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn retire(&mut self) -> Result<(), i32> {
         self.dma
             .unmap(&self.backing, &self.mapping)
             .map_err(|error| error.0)?;
@@ -1668,13 +1677,16 @@ impl FirmwareReservation {
     }
 
     // Call only once the register state and every DMA backing have been retired.
-    fn restore_mastering(self, lease: &GpuLease, was_enabled: bool) -> Result<(), i32> {
+    fn restore_mastering(
+        self,
+        lease: &GpuLease,
+        recovery: Option<RecoveryReferences>,
+    ) -> Result<(), i32> {
         let pci = lease.pci_token();
-        if was_enabled {
+        if let Some(references) = recovery {
             let restored = unsafe { lease.lock_register_io() }
                 .and_then(|mut guard| enable_pci_mastering(&mut guard));
             if let Err(error) = restored {
-                let references = RecoveryReferences::acquire(pci)?;
                 self.retain_recovery(FirmwareRecovery::RestoreMastering, references);
                 return Err(error);
             }
@@ -1743,9 +1755,9 @@ impl PreparedFirmware {
             if retain {
                 reservation.retain(allocation);
             } else {
-                let mastering_was_enabled = cycle.flush.mastering_was_enabled;
+                let mastering_recovery = cycle.flush.mastering_recovery.take();
                 unsafe { owner.drop_in_place() };
-                reservation.restore_mastering(lease, mastering_was_enabled)?;
+                reservation.restore_mastering(lease, mastering_recovery)?;
             }
             return Err(error);
         }
@@ -1763,9 +1775,9 @@ impl PreparedFirmware {
             reservation.retain(allocation);
             return Err(error);
         }
-        let mastering_was_enabled = cycle.flush.mastering_was_enabled;
+        let mastering_recovery = cycle.flush.mastering_recovery.take();
         unsafe { owner.drop_in_place() };
-        reservation.restore_mastering(lease, mastering_was_enabled)?;
+        reservation.restore_mastering(lease, mastering_recovery)?;
         result.map_err(|error| match error {
             P4RuntimeError::Clean(error) | P4RuntimeError::Uncertain(error) => error,
         })
@@ -1960,14 +1972,14 @@ impl ActiveAcrCycle {
             self.sec2_mask,
             &self.state,
         )?;
-        self.flush.retire(aperture.guard)?;
+        self.flush.quiesce(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
             if aperture.guard.read(PMC_ENABLE)? != self.sec2_pmc {
                 return Err(-5);
             }
         }
-        Ok(())
+        self.flush.retire()
     }
 }
 
