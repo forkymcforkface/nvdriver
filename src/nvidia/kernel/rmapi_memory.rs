@@ -1365,11 +1365,17 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+    dev_ptr: *mut c_void,
+    out_alloc: *mut *mut c_void,
+) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     match DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize) {
         Some(rec) => {
             unsafe {
+                if !out_alloc.is_null() {
+                    out_alloc.write(rec.alloc_ptr as *mut c_void);
+                }
                 DMA_MAP_COUNT -= 1;
                 if rec.needs_sync {
                     DMA_MAP_NEEDS_SYNC_COUNT -= 1;
