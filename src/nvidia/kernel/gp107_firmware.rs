@@ -1920,12 +1920,12 @@ unsafe impl Sync for FirmwareReservations {}
 
 #[derive(Clone, Copy)]
 struct FirmwareSlot {
-    pci: *mut c_void,
+    device: *mut c_void,
     retained: *mut u8,
 }
 
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
-    pci: core::ptr::null_mut(),
+    device: core::ptr::null_mut(),
     retained: core::ptr::null_mut(),
 };
 
@@ -1939,12 +1939,22 @@ fn with_reservations<T>(access: impl FnOnce(&mut [FirmwareSlot]) -> T) -> T {
     result
 }
 
+fn firmware_device(pci: *mut c_void) -> *mut c_void {
+    unsafe extern "C" {
+        fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    }
+    // A retained cycle owns a PCI reference, so its Linux device address
+    // remains valid across driver unbind/rebind and cannot be reused.
+    unsafe { nv_rs_pci_device(pci) }
+}
+
 pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
-    !pci.is_null()
+    let device = firmware_device(pci);
+    !device.is_null()
         && with_reservations(|slots| {
             slots
                 .iter()
-                .any(|slot| slot.pci == pci && !slot.retained.is_null())
+                .any(|slot| slot.device == device && !slot.retained.is_null())
         })
 }
 
@@ -1952,15 +1962,16 @@ struct FirmwareReservation(usize);
 
 impl FirmwareReservation {
     fn claim(pci: *mut c_void) -> Result<Self, i32> {
+        let device = firmware_device(pci);
         with_reservations(|slots| {
-            if pci.is_null() || slots.iter().any(|slot| slot.pci == pci) {
+            if device.is_null() || slots.iter().any(|slot| slot.device == device) {
                 return Err(-16);
             }
             let index = slots
                 .iter()
-                .position(|slot| slot.pci.is_null())
+                .position(|slot| slot.device.is_null())
                 .ok_or(-16)?;
-            slots[index].pci = pci;
+            slots[index].device = device;
             Ok(Self(index))
         })
     }

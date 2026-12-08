@@ -592,7 +592,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (state == pci_channel_io_perm_failure ||
+        nv_rs_gpu_owner_runtime_quarantined(owner))
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can

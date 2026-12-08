@@ -806,6 +806,11 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
+bool nv_rs_gpu_owner_runtime_quarantined(struct nv_rs_gpu_owner *owner)
+{
+    return owner && nv_rs_gp107_runtime_quarantined(owner->pci);
+}
+
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_pci *pci;
@@ -821,12 +826,22 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    if (nv_rs_gp107_runtime_quarantined(pci)) {
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (nv_rs_gp107_runtime_quarantined(pci)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1192,6 +1207,8 @@ static int open_gpu(struct inode *inode, struct file *file)
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+    if (nv_rs_gpu_owner_runtime_quarantined(owner))
+        return -EBUSY;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
