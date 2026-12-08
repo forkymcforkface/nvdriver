@@ -1087,6 +1087,88 @@
         ],
         "production_5_15_module_built_from_unmodified_upstream": true
       }
+    },
+    "physical_upstream_batch": {
+      "d827dfe4": {
+        "driver_source": "d827dfe4a1eebffacdd91ac5072e6fe05adb65ac",
+        "module_sha256": "550de85b9bba2dd6309bddc034998c43abe06cd79b8300e487286925c46e77b2",
+        "guest_kernel": "5.15.0-204-generic",
+        "guest_ram_mib": 3072,
+        "gp10x_firmware_sha256": "078a9f46aea99e144f9c1a3820ffb63673e0e24bfe800e5e745baf21f079b360",
+        "gate_steps_passed": 41,
+        "gate_revision": "d864d2a73825114fed35f844fb85f031db039a2d",
+        "workspace_tests": 2022,
+        "forced_ibt": {
+          "enforced": true,
+          "largest_stack": 1000,
+          "unresolved": 0,
+          "targets_without_endbr": 0
+        },
+        "stock": {
+          "serial_sha256": "fa1b7309d649755caa61fd2fab84091f4cff1e4190369c7f46dc899c72f1a730",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_CONTEXT_END cuCtxCreate_v2 rc=0",
+            "P4_CONTEXT_BEGIN cuCtxDestroy_v2",
+            "P4_CONTEXT_END cuCtxDestroy_v2 rc=0"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END stock-insmod rc=0",
+            "P4_STEP_END stock-uvm-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=0",
+            "P4_STEP_END native-kernel rc=0",
+            "P4_STEP_END stock-uvm-rmmod rc=0",
+            "P4_STEP_END stock-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "rust": {
+          "serial_sha256": "f3cbb00daaf2b6851a3eb7c975126db42c18fe240633dfd906195f9b9f3946e0",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END rust-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=137",
+            "P4_STEP_END rust-unbind rc=0",
+            "P4_STEP_END rust-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 137,
+          "teardown_exit": 1,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "gate_adjustments": "The pristine all-target test build referenced a nonexistent VIRTUAL_EDID test fixture. Gate d864d2a7 corrected the test and regenerated two reference-dependent ledger files. The host audit used the unmodified production module. Two standalone Cargo tests were rerun outside the workspace after their temporary-manifest environment failed."
+      }
     }
   }
 }

@@ -198,6 +198,18 @@ The same upstream fixture failed on the parent of `88658ecb` and passed on
 the fix. With only the Volta pack staged, the old installer skipped all
 extraction calls. The single-pack guard dated to `3ada318d` on December 1.
 
+The unmodified `d827dfe4` module also reported Tesla P4 and 7,680 MiB,
+initialized CUDA and selected the expected PCI device, then reached the
+30-second deadline in context creation. The stock guest completed its seed
+and copyback. The Rust guest reported busy device mounts, and the host health
+check passed after unbind, module unload and QEMU exit.
+
+Upstream `da353141` subsequently fixed the Pascal USERD block check. The
+old check compared the isolation ID with a token belonging to the caller's
+control file. Local merge `49bd9feb` retains the existing P4 architecture
+and channel isolation tests. The before/after physical comparison uses
+the pristine upstream modules, the same firmware and matching guest payloads.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
