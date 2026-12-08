@@ -5340,7 +5340,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             Some(_) => return Err(status::NOT_SUPPORTED),
             None => (
-                default_pdb.filter(|&pdb| pdb != 0).ok_or(status::INVALID_STATE)?,
+                default_pdb
+                    .filter(|&pdb| pdb != 0)
+                    .ok_or(status::INVALID_STATE)?,
                 // Ordinary native DMA reservations identify this GPU's shared
                 // default VAS by zero, although RAMFC holds its physical PDB.
                 0,
