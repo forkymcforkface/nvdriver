@@ -18,10 +18,10 @@ trap 'exit 1' HUP INT TERM
 # Verify a private copy. Fragment symlinks into GP102 or GM200 are resolved
 # by install, so the result needs no paths outside the GP104 directory.
 while read -r digest file; do
-    install -D -m 0644 "$source_dir/$file" "$scratch/$file"
+    install -D -T -m 0644 "$source_dir/$file" "$scratch/$file"
 done < "$manifest"
 (cd "$scratch" && sha256sum --strict --check "$manifest")
 
 while read -r digest file; do
-    install -D -m 0644 "$scratch/$file" "$destination/$file"
+    install -D -T -m 0644 "$scratch/$file" "$destination/$file"
 done < "$manifest"
