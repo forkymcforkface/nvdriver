@@ -2151,33 +2151,13 @@ impl PreparedFirmware {
             None
         };
         let mut aperture = Aperture::open(&mut guard).map_err(Fatal)?;
-        let staged = core::mem::ManuallyDrop::new(ActiveAcrCycle::prepare(
-            self,
-            &mut aperture,
-            shadow,
-            fb_bytes,
-            owner_lease,
-            pmu_baseline,
-        ));
-        let cycle = match &*staged {
-            Ok(cycle) => unsafe {
-                unsafe extern "C" {
-                    fn nv_rs_copy_owned(
-                        destination: *mut c_void,
-                        source: *const c_void,
-                        bytes: usize,
-                    );
-                }
-                // Move the owner into the aligned allocation without emitting a
-                // Rust memcpy through the GOT. The source is not dropped.
-                nv_rs_copy_owned(
-                    owner.cast(),
-                    (cycle as *const ActiveAcrCycle).cast(),
-                    core::mem::size_of::<ActiveAcrCycle>(),
-                );
-                &mut *owner
-            },
-            Err(error) => return aperture.close().map_err(Fatal).and(Err(*error)),
+        let cycle = match unsafe {
+            ActiveAcrCycle::prepare_into(
+                owner, self, &mut aperture, shadow, fb_bytes, owner_lease, pmu_baseline,
+            )
+        } {
+            Ok(()) => unsafe { &mut *owner },
+            Err(error) => return aperture.close().map_err(Fatal).and(Err(error)),
         };
 
         let started = cycle.start(&mut aperture, graphics, board);
@@ -2267,6 +2247,32 @@ struct ActiveAcrCycle {
 }
 
 impl ActiveAcrCycle {
+    // Keep the temporary Result<Self> out of the long-lived runtime worker's stack frame.
+    // The caller supplies aligned, uninitialized storage for one cycle and owns it on success.
+    #[inline(never)]
+    unsafe fn prepare_into(
+        owner: *mut Self,
+        firmware: PreparedFirmware,
+        aperture: &mut Aperture<'_>,
+        shadow: u64,
+        fb_bytes: u64,
+        owner_lease: GpuLease,
+        pmu_baseline: Option<[u32; 10]>,
+    ) -> Result<(), Gp107ClockRunError> {
+        let staged = core::mem::ManuallyDrop::new(Self::prepare(
+            firmware, aperture, shadow, fb_bytes, owner_lease, pmu_baseline,
+        ));
+        let cycle = staged.as_ref().map_err(|error| *error)?;
+        unsafe extern "C" {
+            fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
+        }
+        // Transfer the resources once without a compiler-generated kernel memcpy.
+        unsafe {
+            nv_rs_copy_owned(owner.cast(), (cycle as *const Self).cast(), core::mem::size_of::<Self>())
+        };
+        Ok(())
+    }
+
     #[inline(never)]
     fn prepare(
         firmware: PreparedFirmware,
