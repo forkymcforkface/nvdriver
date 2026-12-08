@@ -2512,7 +2512,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 if let Some(engine) = engines.by_gpu_mut(gpu_id) {
                     engine.active = false;
                 }
-                (Err(-19), false)
+                Err(-19)
             } else {
                 engines.deactivate_gpu(gpu_id)
             };
