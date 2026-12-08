@@ -9589,6 +9589,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
         match self
             .classes
             .find(object.client, object.handle)
@@ -10694,6 +10710,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
+            }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
@@ -11260,6 +11291,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {
