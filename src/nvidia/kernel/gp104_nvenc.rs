@@ -87,12 +87,12 @@ impl FirmwareOwner {
             image_bytes,
         )
         .ok_or(INVALID_ARGUMENT)?;
+        let version = io.reset_encoder(instance)?;
         let offset = io.allocate_image(IMAGE_ALLOCATION, IMAGE_ALIGNMENT)?;
         let state = slot.insert(Image {
             offset,
-            phase: Phase::HardwareAccessPossible,
+            phase: Phase::Copied,
         });
-        let version = io.reset_encoder(instance)?;
         io.write_image(offset, image)?;
         io.flush_image()?;
         // _nv028391rm's non-LS path. The selected OBJMSENC constructor sets
@@ -103,6 +103,7 @@ impl FirmwareOwner {
         unsafe { nv_rs_os_busy_us(1) };
         io.write32(registers.falcon + 0x10, 0xfff2)?;
         io.write32(registers.falcon + 0x1c, 0xfff2)?;
+        state.phase = Phase::HardwareAccessPossible;
         registers.boot_framebuffer(io, offset, &segments, version)?;
         registers.interface_enable(io, true)?;
         io.finish_encoder_load(instance)?;
