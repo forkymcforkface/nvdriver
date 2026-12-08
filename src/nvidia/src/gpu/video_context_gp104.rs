@@ -565,11 +565,18 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
     /// The runtime must drain all channel contexts before unloading this owner.
     pub fn ready_media(&self, class: u32) -> Option<Gp104ReadyMedia> {
         if self.state != LoadState::Loaded
-            || !self.classes.as_ref().is_some_and(|classes| classes.as_ref().contains(&class))
+            || !self
+                .classes
+                .as_ref()
+                .is_some_and(|classes| classes.as_ref().contains(&class))
         {
             return None;
         }
-        Some(Gp104ReadyMedia { descriptor: self.engine_key(), class, layout: self.layout })
+        Some(Gp104ReadyMedia {
+            descriptor: self.engine_key(),
+            class,
+            layout: self.layout,
+        })
     }
 
     /// _nv028380rm validates the attached owner and class, then constructs,

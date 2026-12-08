@@ -2106,7 +2106,7 @@ fn prepare_p4_framebuffer(
         ram_type,
         fbio_count,
         client_limit_mb,
-        registry,
+        &registry,
         output,
     )
     .map_err(status_errno)?;
