@@ -6,6 +6,14 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
+Candidate `c741f78d` builds the signed firmware cycle in its allocated storage.
+The Linux 5.15.0-204 module passed the forced-IBT audit at 1,016 bytes maximum
+stack. SHA-256 is `e1c13185706792d3e16372a343ff73b35a3ffb56362d10a4d0932079df44789a`.
+Its gate, stock and Rust logs are in
+`target/p4-acceptance/current-signed.Kf9NCa3Z/`. Use each workload's own exit code
+and digest to establish what ran on the physical card. Signed worker encoder
+startup at `45776c59` is a subsequent candidate.
+
 The signed Pascal runtime from the CUDA-passing archive is integrated with
 upstream `b22dd7fd`. Candidate `782d0bac` contains its firmware startup,
 FECS save/reuse, CUDA channel ownership and checked retirement. Its Linux
