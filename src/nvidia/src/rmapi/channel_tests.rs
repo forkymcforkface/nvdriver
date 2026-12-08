@@ -4304,14 +4304,23 @@ fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
     );
     world.engine.take();
     let handle = 0x5c00_0050;
-    for (class, instance, expected) in [
-        (channel::CLASS_NVDEC_GP104, 0, status::NOT_SUPPORTED),
-        (channel::CLASS_NVENC_GP104, 0, status::NOT_SUPPORTED),
-        (channel::CLASS_NVENC_GP104, 1, status::NOT_SUPPORTED),
-        (channel::CLASS_NVDEC_GP104, 1, status::INVALID_CLASS),
-        (channel::CLASS_NVENC_GP104, 2, status::INVALID_CLASS),
+    for (class, size, instance, expected) in [
+        (channel::CLASS_NVDEC_GP104, 12, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 12, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 12, 1, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC_GP104, 12, 1, status::NOT_SUPPORTED),
+        (
+            channel::CLASS_NVDEC_GP104,
+            12,
+            u32::MAX,
+            status::NOT_SUPPORTED,
+        ),
+        (channel::CLASS_NVENC_GP104, 12, 2, status::INVALID_CLASS),
+        (channel::CLASS_NVDEC_GP104, 8, 0, status::INVALID_CLASS),
+        (channel::CLASS_NVENC_GP104, 0, 0, status::INVALID_CLASS),
     ] {
         let mut params = [0u8; 12];
+        put(&mut params, 0, size);
         put(&mut params, 8, instance);
         assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
         let table = &world.node.classes.channels;

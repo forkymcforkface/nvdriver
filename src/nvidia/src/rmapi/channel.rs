@@ -2559,22 +2559,20 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
-                let instance = if request.params.len() >= 12 {
-                    word(request.params, 8)
-                } else {
-                    0
-                };
-                if instance > 0xff {
-                    return status::INVALID_CLASS;
-                }
-                (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
+            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+                if !request.params.is_empty()
+                    && (request.params.len() < 12 || word(request.params, 0) != 12) =>
+            {
+                return status::INVALID_CLASS;
             }
+            // _nv046927rm selects decoder zero for C2B0 and C3B0 even when
+            // NV_BSP_ALLOCATION_PARAMETERS.engineInstance is nonzero.
+            CLASS_NVDEC_GP104 | CLASS_NVDEC => (ENGDESC_NVDEC, ENGINE_NVDEC0),
             CLASS_NVENC_GP104 | CLASS_NVENC => {
-                let instance = if request.params.len() >= 12 {
-                    word(request.params, 8)
-                } else {
+                let instance = if request.params.is_empty() {
                     0
+                } else {
+                    word(request.params, 8)
                 };
                 if instance > 0xff {
                     return status::INVALID_CLASS;
