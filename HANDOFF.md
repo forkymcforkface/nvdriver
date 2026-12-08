@@ -236,6 +236,26 @@ discriminator is whether the hardware scheduled the channels and could fetch
 their first entries. Stock completed, Rust reached the guest deadline, and
 both guests unloaded cleanly. See the physical FIFO capture in the P4 report.
 
+The encoder-class backport on `p4-archive-gp104-enumeration` at `ccfca443`
+passed all 36 checks (1,479 tests) and its forced-IBT Linux 5.15 audit. A
+separate decoder-only replay on the December 4 driver consumed the same
+7,968-byte stock H.264 Annex B stream on both arms. Stock decoded all four
+frames and reproduced the original NV12 digest. Rust created the CUDA
+context and parser, then returned CUDA error 2 from `cuvidCreateDecoder`.
+Its guest logged `RM_MAP_MEMORY_DMA` status 0x51 for handle 0x8000003a,
+offset 0x60000, length 0x18000, flags 0. Zero pictures were decoded.
+The CUDA context was destroyed and PCI unbind completed, but the Rust
+module refused unload after retirement failed. QEMU exited and the host
+confirmed the P4 was free on VFIO with taint unchanged at 12289.
+
+The 36-record GP104 firmware pack from `ccbe9f63` preserved both original
+NVDEC WPR image digests. On the physical P4 the archived driver verified
+the pack, completed the four-layer LLM workload, and matched stock across
+all returned fields, including 32 tokens, both logits digests, and the KV
+cache digest. Both guests unloaded cleanly. The new encoder records have
+been selected and decoded with original instructions. Actual encoder
+execution still needs a functioning Pascal media engine context.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
