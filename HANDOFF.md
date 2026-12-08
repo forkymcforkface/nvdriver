@@ -290,6 +290,13 @@ unbound and unloaded cleanly. The archive's Pascal TLB poll tested bit 15
 for zero. Stock `_nv040663rm` waits for a set bit. The archive backport
 `61dc3ce0` uses the PDB's actual aperture and the GP104 acknowledgement.
 
+On physical diagnostic `ac1c7182`, PBDMA3 fetched the 32-byte copy-engine
+pushbuffer to its end on channel 15, runlist 6. Both polls showed hardware
+GP_PUT/GET/FETCH at 1. The sixteen USERD GP_GET counters and CPU fence words
+remained zero. The CPU-owned UVM root contained a coherent PTE for fence page
+0x20540f000. The effective channel PDB and the release execution are still open
+questions. Stock created its context, Rust timed out, and both guests unloaded.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

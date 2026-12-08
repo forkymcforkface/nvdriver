@@ -1872,6 +1872,70 @@
         ]
       },
       "interpretation": "All 16 sampled rings contained a release packet at slot zero. The GPU-visible USERD put index advanced to one and the get index stayed zero at both polls. The successful external mapping contains the fence addresses, but its sampled PTEs stop before their page. The trace does not distinguish failure to schedule from failure to fetch or translate the ring."
+    },
+    "physical_fifo_fetch_capture": {
+      "driver_source": "ac1c7182f527f0a7e8a3eb29674092dc6433b092",
+      "live_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+      "kernel": "5.15.0-204-generic",
+      "module_sha256": "6ad859ee672ba9a2213b267b65ba370bb7e7b680274ccba6ae4b0a89a6993aa0",
+      "gate_steps_passed": 41,
+      "correlation_sha256": "50a16665b61d3be2620f001836f4340bf8060c57d148a28f496292faa12aad7f",
+      "stock": {
+        "serial_sha256": "bd8362b7f1f1c1adb27d3a3f78447e67aaf7e79dffe98f67d68f6869b63e6645",
+        "trace_sha256": "ee46f88c9c358b6c1fb718fadf47b6ac8312b3fbfb790b649c51e94aac1dfc89",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "1e088de4d43971f32597ef2a366c7c9fa7d2bb63737568e5c88dd7a2a42e1cea",
+        "trace_sha256": "172da3c80f4d450de5929653c3144ec084ee8afb2a0d45ace93ff51b385a0648",
+        "guest_exit": 137,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "ce_channel": {
+          "chid": 15,
+          "runlist": 6,
+          "ring_va": "0x202000000",
+          "pushbuffer_start": "0x205000000",
+          "pushbuffer_bytes": 32,
+          "fence_va": "0x20540ff00"
+        },
+        "fetch_samples": [
+          {
+            "sample": 1,
+            "pbdma_unit": 3,
+            "gp_put": 1,
+            "gp_get": 1,
+            "gp_fetch": 1,
+            "pb_fetch": "0x205000020",
+            "pfifo_intr": 0,
+            "pfifo_enable": 0,
+            "fault_mask": 0,
+            "hub_fault_raw": "0xffffffff"
+          },
+          {
+            "sample": 8,
+            "pbdma_unit": 3,
+            "gp_put": 1,
+            "gp_get": 1,
+            "gp_fetch": 1,
+            "pb_fetch": "0x205000020",
+            "pfifo_intr": 0,
+            "pfifo_enable": 0,
+            "fault_mask": 0,
+            "hub_fault_raw": "0xffffffff"
+          }
+        ],
+        "fence_page": {
+          "root_dma": "0x4cbc000",
+          "gpu_va": "0x20540f000",
+          "pte": "0x10a0ed0d",
+          "dma_address": "0x10a0ed000",
+          "page_shift": 12
+        }
+      },
+      "interpretation": "The copy engine channel fetched its first pushbuffer to its end. All observed userspace fence words and all sixteen sampled USERD GP_GET counters stayed zero. The CPU-owned map contains a coherent PTE for the fence page. The effective PDB used by the copy engine and the execution of the release remain unverified."
     }
   },
   "stock_derived_gp104_encoder_pack_physical_compute": {
