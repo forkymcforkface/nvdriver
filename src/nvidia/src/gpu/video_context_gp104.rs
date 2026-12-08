@@ -438,14 +438,15 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
 
 /// State of one of GP104's two MSENC Falcons. The caller accounts for Falcon
 /// attach, load and unload independently of per-channel contexts.
-pub struct Gp104EncoderOwner<'a> {
+pub struct Gp104EncoderOwner<B> {
     instance: u8,
     layout: Gp104ContextLayout,
-    classes: Option<&'a [u32]>,
+    classes: Option<B>,
+    classes_queried: bool,
     active_contexts: u32,
 }
 
-impl<'a> Gp104EncoderOwner<'a> {
+impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
     /// _nv046276rm and _nv043743rm. The class list is installed once the
     /// original initialization and load prerequisites are satisfied.
     pub fn new(instance: u8, pte_selector: u8) -> Result<Self, NvStatus> {
@@ -469,15 +470,41 @@ impl<'a> Gp104EncoderOwner<'a> {
                 placements,
             },
             classes: None,
+            classes_queried: false,
             active_contexts: 0,
         })
     }
 
-    pub fn attach_loaded_classes(&mut self, classes: &'a [u32]) -> Result<(), NvStatus> {
-        if self.classes.is_some() {
+    /// Class-list portion of Falcon StateLoad. Both queries see the same
+    /// registered rows under the caller's lock. The allocation outlives
+    /// individual channels and is released at Falcon unload.
+    pub fn load_registered_classes(
+        &mut self,
+        rows: impl Iterator<Item = (u32, u32)> + Clone,
+        suppressed: &[u32],
+        allocate_words: impl FnOnce(usize) -> Option<B>,
+    ) -> Result<(), NvStatus> {
+        use crate::rmapi::providers::class_db::registered_classes;
+        if self.classes_queried {
             return Err(NvStatus::STATE_IN_USE);
         }
-        self.classes = Some(classes);
+        let engine = self.engine_key();
+        let count = registered_classes(rows.clone(), engine, suppressed).count();
+        if count != 0 {
+            let mut buffer = allocate_words(count).ok_or(crate::rmapi::status::NO_MEMORY)?;
+            let words = buffer.as_mut();
+            if words.len() != count {
+                return Err(INVALID_STATE);
+            }
+            for (slot, class) in words
+                .iter_mut()
+                .zip(registered_classes(rows, engine, suppressed))
+            {
+                *slot = class;
+            }
+            self.classes = Some(buffer);
+        }
+        self.classes_queried = true;
         Ok(())
     }
 
@@ -486,6 +513,7 @@ impl<'a> Gp104EncoderOwner<'a> {
             return Err(NvStatus::STATE_IN_USE);
         }
         self.classes = None;
+        self.classes_queried = false;
         Ok(())
     }
 
@@ -503,8 +531,14 @@ impl<'a> Gp104EncoderOwner<'a> {
         fixed_context: bool,
     ) -> Result<(), NvStatus> {
         let channel = channel.ok_or(INVALID_CHANNEL)?;
-        let classes = self.classes.ok_or(INVALID_STATE)?;
-        if !classes.contains(&class) {
+        if !self.classes_queried {
+            return Err(INVALID_STATE);
+        }
+        if !self
+            .classes
+            .as_ref()
+            .is_some_and(|classes| classes.as_ref().contains(&class))
+        {
             return Err(INVALID_OBJECT);
         }
         let engine = self.engine_key();
@@ -696,12 +730,44 @@ mod tests {
             (3, 2, &[Framebuffer][..]),
         ] {
             for instance in 0..=1 {
-                let owner = Gp104EncoderOwner::new(instance, selector).unwrap();
+                let owner = Gp104EncoderOwner::<Vec<u32>>::new(instance, selector).unwrap();
                 assert_eq!(owner.engine_key(), 0xe97b_6c00 | u32::from(instance));
                 assert_eq!(owner.layout.cpu_cache, area);
                 assert_eq!(owner.layout.placements, placements);
             }
         }
+    }
+
+    #[test]
+    fn gp104_class_array_is_owned_until_falcon_unload() {
+        use crate::rmapi::providers::class_db::{records_for_arch, Stage};
+        let records = || records_for_arch([0x130, 4, 0xa1], Stage::Constructed);
+        let mut owner = Gp104EncoderOwner::<Vec<u32>>::new(1, 3).unwrap();
+        assert_eq!(
+            owner.load_registered_classes(records(), &[], |count| {
+                assert_eq!(count, 1);
+                None
+            }),
+            Err(crate::rmapi::status::NO_MEMORY)
+        );
+        assert!(!owner.classes_queried);
+        owner
+            .load_registered_classes(records(), &[], |count| Some(std::vec![0; count]))
+            .unwrap();
+        assert_eq!(owner.classes.as_deref(), Some(&[CLASS][..]));
+        assert_eq!(
+            owner.load_registered_classes(records(), &[], |_| panic!()),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        owner.retire().unwrap();
+        owner
+            .load_registered_classes(records(), &[CLASS], |_| panic!())
+            .unwrap();
+        assert!(owner.classes_queried && owner.classes.is_none());
+        assert_eq!(
+            owner.allocate(&mut Memory::default(), Some(CHANNEL), CLASS, false),
+            Err(INVALID_OBJECT)
+        );
     }
 
     #[test]
@@ -728,7 +794,11 @@ mod tests {
                 owner.allocate(&mut memory, Some(CHANNEL), CLASS, false),
                 Err(INVALID_STATE)
             );
-            owner.attach_loaded_classes(&[CLASS]).unwrap();
+            owner
+                .load_registered_classes([(CLASS, ENGINE)].into_iter(), &[], |count| {
+                    Some(std::vec![0u32; count])
+                })
+                .unwrap();
             assert_eq!(
                 owner.allocate(&mut memory, Some(CHANNEL), 0xc3b7, false),
                 Err(INVALID_OBJECT)

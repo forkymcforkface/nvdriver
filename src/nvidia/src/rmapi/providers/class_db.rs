@@ -127,7 +127,10 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
 }
 
 /// Raw engine ownership in attach order, after the stage's engine deletions.
-pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+pub(super) fn stage_records(
+    arch: [u32; 3],
+    stage: Stage,
+) -> impl Iterator<Item = (u32, u32)> + Clone {
     let descriptors = if matches!(arch, [0x130, 4, _]) {
         super::class_db_gp104::DESCRIPTORS
     } else {
@@ -139,12 +142,12 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
 }
 
 /// The database records in order: `_nv030181rm`, then the deletions of the stage.
-pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> + Clone {
     stage_records([0x140, 0, 0], stage)
 }
 
 /// The original GP104 table already includes both copy classes with their own engine sets.
-pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> + Clone {
     let gp104 = matches!(arch, [0x130, 4, _]);
     let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
         let mapped = if gp104 {

@@ -16,6 +16,34 @@ use nv_rs_core::{
 
 pub(crate) struct WprInputs(wpr_blob::Inputs);
 
+/// The Falcon owns the class array allocated by StateLoad until StateUnload.
+pub(crate) struct FalconClassWords {
+    storage: Storage,
+    words: usize,
+}
+
+impl FalconClassWords {
+    pub(crate) fn allocate(words: usize) -> Option<Self> {
+        let bytes = words.checked_mul(mem::size_of::<u32>())?;
+        let storage = Storage::zeroed(bytes).filter(|storage| storage.aligned_for::<u32>())?;
+        Some(Self { storage, words })
+    }
+}
+
+impl AsRef<[u32]> for FalconClassWords {
+    fn as_ref(&self) -> &[u32] {
+        // StateLoad allocated this many zero-initialized, aligned words.
+        unsafe { slice::from_raw_parts(self.storage.pointer.cast::<u32>().as_ptr(), self.words) }
+    }
+}
+
+impl AsMut<[u32]> for FalconClassWords {
+    fn as_mut(&mut self) -> &mut [u32] {
+        // The owning allocation remains exclusive for this mutable borrow.
+        unsafe { slice::from_raw_parts_mut(self.storage.pointer.cast::<u32>().as_ptr(), self.words) }
+    }
+}
+
 impl WprInputs {
     /// Called with the posted GPU's register lock, before staging its signed clients.
     pub(crate) fn read(io: &mut LockedGpuRegisters) -> Result<Self, i32> {

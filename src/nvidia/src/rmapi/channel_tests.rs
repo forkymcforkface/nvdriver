@@ -6145,8 +6145,8 @@ fn video_context_gp104_backing_retries_and_releases_original_placements() {
 #[test]
 fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group() {
     use crate::gpu::video_context_gp104::{
-        ContextAperture, ContextGroup, ContextMapError, FramebufferContextPages, Gp104ContextDescriptors,
-        Gp104ContextMapper, Gp104EncoderOwner,
+        ContextAperture, ContextGroup, ContextMapError, FramebufferContextPages,
+        Gp104ContextDescriptors, Gp104ContextMapper, Gp104EncoderOwner,
     };
 
     use crate::rmapi::slab::DefaultAlloc;
@@ -6206,7 +6206,10 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
             assert!(!self.mapped);
             self.mapped = true;
             if self.fail_map_with_retention {
-                return Err(ContextMapError { status: NvStatus(0x65), retained_va: Some(VA) });
+                return Err(ContextMapError {
+                    status: NvStatus(0x65),
+                    retained_va: Some(VA),
+                });
             }
             Ok(VA)
         }
@@ -6227,7 +6230,11 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
     let mut framebuffer = Framebuffer::default();
     let mut mapper = Mapper::default();
     let mut owner = Gp104EncoderOwner::new(0, 3).unwrap();
-    owner.attach_loaded_classes(&[0xc2b7]).unwrap();
+    owner
+        .load_registered_classes([(0xc2b7, 0xe97b_6c00)].into_iter(), &[], |count| {
+            Some(vec![0u32; count])
+        })
+        .unwrap();
     for _ in 0..2 {
         let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
         owner
@@ -6267,8 +6274,14 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
     assert_eq!(descriptors.mapped_address(GROUP, owner.engine_key()), None);
     mapper.fail_map_with_retention = true;
     let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
-    assert_eq!(owner.allocate(&mut backend, Some(GROUP), 0xc2b7, false), Err(NvStatus(0x65)));
-    assert_eq!(owner.allocate(&mut backend, Some(GROUP), 0xc2b7, false), Err(status::INVALID_STATE));
+    assert_eq!(
+        owner.allocate(&mut backend, Some(GROUP), 0xc2b7, false),
+        Err(NvStatus(0x65))
+    );
+    assert_eq!(
+        owner.allocate(&mut backend, Some(GROUP), 0xc2b7, false),
+        Err(status::INVALID_STATE)
+    );
     assert!(framebuffer.writable);
     assert!(mapper.mapped);
     assert_eq!(descriptors.mapped_address(GROUP, owner.engine_key()), None);
