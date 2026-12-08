@@ -6,6 +6,16 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
+The signed Pascal runtime from the CUDA-passing archive is integrated with
+upstream `b22dd7fd`. Candidate `782d0bac` contains its firmware startup,
+FECS save/reuse, CUDA channel ownership and checked retirement. Its Linux
+5.15.0-204 module has SHA-256
+`2d2eecd5917481c19efab427dd8ac0453eca68485b4e1e7afe8ac5552359732d`.
+The forced-IBT audit passed with a maximum stack of 1,016 bytes. The physical
+test target is the same P4 in the Q35 VFIO guest. The signed candidate's
+preflights, repository validation and stock/Rust workload logs are under the
+directory named by `target/p4-acceptance/production-signed-dir`.
+
 At upstream `da353141`, the physical P4 reports 7,680 MiB with the matching
 12-record GP10x firmware. CUDA initializes and selects the card, then waits
 in `cuCtxCreate_v2`. The December 4 VM used the separate Pascal runtime at
