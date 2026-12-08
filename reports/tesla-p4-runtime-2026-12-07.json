@@ -2793,6 +2793,42 @@
           ]
         }
       }
+    },
+    "framebuffer_heap_probe": {
+      "control": "NV2080_CTRL_CMD_FB_GET_INFO_V2 (0x20801303)",
+      "probe_revision": "6b8ba79777cef221a82ad08e188ea5a8ab38aee1",
+      "stock": {
+        "counts": {
+          "pci_bdf": "0000:01:00.0",
+          "gpu_id": 256,
+          "ram_kib": 7864320,
+          "heap_kib": 7781760,
+          "fb_tax_kib": 0,
+          "heap_base_kib": 0,
+          "largest_free_kib": 7781760,
+          "largest_free_base_kib": 0,
+          "heap_free_kib": 7781760
+        },
+        "serial_sha256": "336b642144d70e1613334aa89b1ebb6d81ff8cce23e0780710b80f55155b418b",
+        "guest_exit": 0,
+        "teardown_exit": 0
+      },
+      "rust": {
+        "counts": {
+          "pci_bdf": "0000:01:00.0",
+          "gpu_id": 256,
+          "ram_kib": 7864320,
+          "heap_kib": 7340032,
+          "fb_tax_kib": 0,
+          "heap_base_kib": 0,
+          "largest_free_kib": 7340032,
+          "largest_free_base_kib": 0,
+          "heap_free_kib": 7340032
+        },
+        "serial_sha256": "f61b7069853fa96b14a8afb9829df84ec4fc90ba65451ec23e44590d398a0035",
+        "guest_exit": 0,
+        "teardown_exit": 0
+      }
     }
   }
 }

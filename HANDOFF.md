@@ -15,7 +15,9 @@ All 41 validation checks passed. On the physical P4, both drivers passed the two
 seeded kernels, vector addition, matrix multiplication, CUDA IPC memory and events,
 and the 32-token LLM workload with identical tokens and output digests. The sole
 difference in the CUDA matrix JSON was usable memory (stock 7,968,522,240 bytes,
-Rust 7,516,192,768). Stock encoded and decoded four frames in each codec. Rust
+Rust 7,516,192,768). The separate RM framebuffer probe found a contiguous
+heap starting at zero on each driver. Stock reported 7,781,760 KiB and Rust
+7,340,032 KiB, both with 7,864,320 KiB of RAM. Stock encoded and decoded four frames in each codec. Rust
 reached H.264 encoder initialization, where RM class 0xc2b7 returned 0x56.
 Separate decoder-only runs used the same stock H.264 and HEVC streams. Stock
 displayed four frames each. Rust identified both 256×256 sequences and rejected
