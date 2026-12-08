@@ -59,14 +59,36 @@ pub(crate) fn register_unreadable(word: u32) -> bool {
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
 
-/// P4 class-bearing CEs and their graphics peers in the discovered FIFO table.
+/// A GP104 media engine's physical reset selector and runlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104MediaEngine {
+    pub reset_bit: u8,
+    pub runlist: u8,
+}
+
+/// P4 copy and media engines in the discovered FIFO table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gp104Topology {
     pub(crate) present: u8,
     graphics: u8,
+    media: [Option<Gp104MediaEngine>; 3],
 }
 
 impl Gp104Topology {
+    const fn media_index(descriptor: u32) -> Option<usize> {
+        match descriptor {
+            0x8f99_e100 => Some(0), // NVDEC0
+            0xe97b_6c00 => Some(1), // NVENC0
+            0xe97b_6c01 => Some(2), // NVENC1
+            _ => None,
+        }
+    }
+
+    /// Use the media row from the same physical TOP walk as the CE queries.
+    pub fn media_engine(&self, descriptor: u32) -> Option<Gp104MediaEngine> {
+        self.media[Self::media_index(descriptor)?]
+    }
+
     /// _nv018962rm with the GP104 OBJCE property and HAL selections. +45b is
     /// set, +462 is clear, +278 reports both directions and +2f0 returns zero.
     /// _nv019004rm reads the two selectors and the GRCE shared bit from 0x104034.
@@ -96,6 +118,11 @@ impl Gp104Topology {
         }
         let mut graphics_runlist = None;
         let mut copy_runlists = [None; 6];
+        let mut topology = Self {
+            present: 0,
+            graphics: 0,
+            media: [None; 3],
+        };
         for row in table.engines_for(Profile::Gp104) {
             let row = row?;
             if row.descriptor == crate::gpu::clock_gating::GRAPHICS_DESCRIPTOR {
@@ -104,12 +131,13 @@ impl Gp104Topology {
                 copy_runlists.get_mut(row.descriptor.wrapping_sub(class_db::ENGINE_COPY) as usize)
             {
                 slot.get_or_insert(row.runlist);
+            } else if let Some(index) = Self::media_index(row.descriptor) {
+                topology.media[index].get_or_insert(Gp104MediaEngine {
+                    reset_bit: row.reset_bit,
+                    runlist: row.runlist,
+                });
             }
         }
-        let mut topology = Self {
-            present: 0,
-            graphics: 0,
-        };
         for (i, runlist) in copy_runlists.into_iter().enumerate() {
             if let Some(runlist) = runlist {
                 topology.present |= 1 << i;
@@ -440,6 +468,7 @@ mod tests {
         let topology = Gp104Topology {
             present: 0x3f,
             graphics: 0x3f,
+            media: [None; 3],
         };
         // Both selectors point at CE5. Set bit 3 in all four bytes.
         let config = 0x0808_0d0d;
@@ -448,6 +477,70 @@ mod tests {
             [0x3e3, 0x3e3, 0x3e1, 0x3e1, 0x3e1, 0x3e3]
         );
         assert_eq!(topology.caps(5, 0x0808_0c0c), 0x3e1);
+    }
+
+    #[test]
+    fn gp104_media_uses_the_reset_and_runlist_from_one_top_snapshot() {
+        use crate::gpu::registers::RegisterIo;
+        use crate::mmu::engine_discovery::Topology;
+
+        struct Top {
+            offset: u32,
+            words: [u32; 6],
+        }
+
+        impl RegisterIo for Top {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                let value = match self.offset {
+                    0 if address == 0x2004 => 1,
+                    1 if address == 0x2390 => 0xffff,
+                    index @ 2..=65 if address == 0x22700 + (index - 2) * 4 => {
+                        self.words.get((index - 2) as usize).copied().unwrap_or(0)
+                    }
+                    _ => panic!("unexpected snapshot read {address:x} at {}", self.offset),
+                };
+                self.offset += 1;
+                Ok(value)
+            }
+
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("TOP discovery wrote a register")
+            }
+        }
+
+        let chain = |instance: u32, reset_bit: u32, runlist: u32| {
+            [
+                0x8000_0005 | instance << 26,
+                0x8000_003e | reset_bit << 9 | runlist << 21,
+                (14 << 2) | 3, // NVENC device type
+            ]
+        };
+        let [a, b, c] = chain(0, 12, 5);
+        let [d, e, f] = chain(1, 19, 6);
+        let mut io = Top {
+            offset: 0,
+            words: [a, b, c, d, e, f],
+        };
+        let mut scratch = Topology::EMPTY;
+        let topology = Gp104Topology::read(&mut io, &mut scratch).unwrap();
+        assert_eq!(io.offset, 66);
+        assert_eq!(
+            topology.media_engine(0xe97b_6c00),
+            Some(Gp104MediaEngine {
+                reset_bit: 12,
+                runlist: 5,
+            }),
+        );
+        assert_eq!(
+            topology.media_engine(0xe97b_6c01),
+            Some(Gp104MediaEngine {
+                reset_bit: 19,
+                runlist: 6,
+            }),
+        );
+        assert_eq!(topology.media_engine(0x8f99_e100), None);
+        assert_eq!(topology.media_engine(0xe97b_6c02), None);
+        assert_eq!(topology.present, 0);
     }
 
     #[test]
