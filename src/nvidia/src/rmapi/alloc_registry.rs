@@ -1090,6 +1090,22 @@ impl DmaMapLedger {
         }
     }
 
+    /// Drain one device while its caller holds the allocation lock across all pops.
+    /// Deletion can backshift a new match into the vacated slot, so recheck it.
+    pub fn pop_for_retirement(
+        slots: &mut [Option<DmaMapRecord>],
+        dev_ptr: usize,
+        cursor: &mut usize,
+    ) -> Option<DmaMapRecord> {
+        while *cursor < slots.len() {
+            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr) {
+                return Self::remove_at_record(slots, *cursor);
+            }
+            *cursor += 1;
+        }
+        None
+    }
+
     /// Linear in the slot count; it runs only when a device goes away.
     pub fn pop_for_dev(slots: &mut [Option<DmaMapRecord>], dev_ptr: usize) -> usize {
         Self::pop_for_dev_record(slots, dev_ptr).map_or(0, |r| r.dm_ptr)
@@ -1870,6 +1886,34 @@ mod tests {
         ledger.release_charge(55, true);
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn p4_retirement_drains_wrapped_clusters_and_preserves_other_devices() {
+        extern crate std;
+        use std::vec::Vec;
+
+        const LEN: usize = 16;
+        let mut slots = [None; LEN];
+        let keys: Vec<_> = (1..)
+            .filter(|&k| DmaMapLedger::home(LEN, k) == LEN - 2)
+            .take(8)
+            .collect();
+        for (i, &key) in keys.iter().enumerate() {
+            let dev = if i % 3 == 0 { 1 } else { 2 };
+            assert!(DmaMapLedger::insert(&mut slots, key, 1, dev, key));
+        }
+        let mut cursor = 0;
+        let mut drained = Vec::new();
+        while let Some(map) = DmaMapLedger::pop_for_retirement(&mut slots, 2, &mut cursor) {
+            drained.push(map.dm_ptr);
+        }
+        drained.sort_unstable();
+        assert_eq!(drained, [keys[1], keys[2], keys[4], keys[5], keys[7]]);
+        assert_eq!(cursor, LEN);
+        for i in [0, 3, 6] {
+            assert_eq!(DmaMapLedger::find(&slots, keys[i], 1, 1), keys[i]);
+        }
     }
 
     #[test]

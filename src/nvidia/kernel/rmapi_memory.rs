@@ -1360,16 +1360,21 @@ pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(
+pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_p4_dma_pop_for_retirement(
     dev_ptr: *mut c_void,
+    cursor: &mut usize,
     out_alloc: *mut *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    let record = DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize);
+    let record = DmaMapLedger::pop_for_retirement(slots.as_mut_slice(), dev_ptr as usize, cursor);
     if let Some(rec) = &record {
-        if !out_alloc.is_null() {
-            unsafe { out_alloc.write(rec.alloc_ptr as *mut c_void) };
-        }
+        unsafe { out_alloc.write(rec.alloc_ptr as *mut c_void) };
     }
     retire_dma_record(record)
 }

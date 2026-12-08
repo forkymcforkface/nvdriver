@@ -57,8 +57,10 @@ int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 struct nv_rs_rmapi_dma_map;
+struct nv_rs_rmapi_alloc;
 void nv_rs_pci_retain_removal_dma(struct nv_rs_pci *pci, struct nv_rs_rmapi_dma_map *rm_head,
-                                  u64 generation, u32 uvm_head);
+                                  struct nv_rs_rmapi_alloc *external_head, u64 generation,
+                                  u32 uvm_head);
 bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);

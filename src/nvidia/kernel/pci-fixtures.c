@@ -9,14 +9,17 @@ static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
 static struct nv_rs_rmapi_dma_map *retired_rm;
+static struct nv_rs_rmapi_alloc *retired_external_dma;
 static struct device *retired_uvm_dev;
 static u64 retired_uvm_generation;
 static u32 retired_uvm_head;
 static unsigned int rm_releases, uvm_releases;
 
-void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head)
+void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head,
+                               struct nv_rs_rmapi_alloc *external_head)
 {
     retired_rm = head;
+    retired_external_dma = external_head;
     rm_releases++;
 }
 
@@ -32,20 +35,22 @@ static void check_p4_removal_dma(bool disconnect)
 {
     struct pci_dev p = initial();
     struct nv_rs_pci *old, *successor;
-    struct nv_rs_rmapi_dma_map *rm = (void *)&p;
+    struct nv_rs_rmapi_dma_map *rm = disconnect ? NULL : (void *)&p;
+    struct nv_rs_rmapi_alloc *external_dma = (void *)&p.dev;
     unsigned int before = rm_releases;
 
     p.device = 0x1bb3;
     p.pcie = true;
     p.pending_timeout = true;
     CHECK(!nv_rs_pci_open(&p, &old));
-    nv_rs_pci_retain_removal_dma(old, rm, 73, 41);
+    nv_rs_pci_retain_removal_dma(old, rm, external_dma, 73, 41);
     CHECK(!nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 1);
     nv_rs_pci_mark_removed(old);
     p.driver = NULL;
     CHECK(!nv_rs_pci_finish_removal_dma(old));
     CHECK(rm_releases == before && uvm_releases == before);
     CHECK(p.region && old->rm_dma_head == rm && old->uvm_dma_head == 41);
+    CHECK(old->external_dma_head == external_dma);
 
     if (disconnect) {
         p.disconnected = true;
@@ -59,6 +64,7 @@ static void check_p4_removal_dma(bool disconnect)
     CHECK(nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 0);
     CHECK(rm_releases == before + 1 && uvm_releases == before + 1);
     CHECK(retired_rm == rm && retired_uvm_dev == &p.dev);
+    CHECK(retired_external_dma == external_dma && !old->external_dma_head);
     CHECK(retired_uvm_generation == 73 && retired_uvm_head == 41);
     CHECK(nv_rs_pci_finish_removal_dma(old));
     CHECK(rm_releases == before + 1 && uvm_releases == before + 1);

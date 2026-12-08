@@ -159,6 +159,7 @@ struct nv_rs_pci {
     bool dma_widen_warned;
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)
     struct nv_rs_rmapi_dma_map *rm_dma_head;
+    struct nv_rs_rmapi_alloc *external_dma_head;
     u64 uvm_dma_generation;
     u32 uvm_dma_head;
     bool removal_dma_pinned;
@@ -1257,11 +1258,13 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)
 void nv_rs_pci_retain_removal_dma(struct nv_rs_pci *p, struct nv_rs_rmapi_dma_map *rm_head,
-                                  u64 generation, u32 uvm_head)
+                                  struct nv_rs_rmapi_alloc *external_head, u64 generation,
+                                  u32 uvm_head)
 {
     /* Hand off once to the owning removal path, before its retry worker can
      * run. Keeping this lease keeps the detached slots out of a rebind. */
     p->rm_dma_head = rm_head;
+    p->external_dma_head = external_head;
     p->uvm_dma_generation = generation;
     p->uvm_dma_head = uvm_head;
     p->removal_dma_pinned = try_module_get(THIS_MODULE);
@@ -1276,8 +1279,9 @@ bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *p)
         return true;
     if (nv_rs_pci_drain_removed_dma(p))
         return false;
-    nv_rs_rmapi_finish_gpu_dma(p->rm_dma_head);
+    nv_rs_rmapi_finish_gpu_dma(p->rm_dma_head, p->external_dma_head);
     p->rm_dma_head = NULL;
+    p->external_dma_head = NULL;
     nv_rs_uvm_finish_gpu_dma(&p->pdev->dev, p->uvm_dma_generation, p->uvm_dma_head);
     p->uvm_dma_generation = 0;
     p->uvm_dma_head = 0;
