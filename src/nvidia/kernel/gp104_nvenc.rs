@@ -2,6 +2,8 @@
 use core::slice;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
+    clock_gating::{self, FEATURE_BLCG, FEATURE_SLCG},
+    clock_gating_providers as clock_providers,
     firmware_pack::{Gp104Nvenc, Record},
     firmware_unpack::{self, Limits, Workspace},
     gp104_nvenc::{EngineRegisters, ImageSegments},
@@ -148,4 +150,52 @@ fn decode(
 fn decoded_bytes(output: &crate::nvdec_bringup::Storage, length: u32) -> &[u8] {
     // The stored initializer and decode owner use the same declared length.
     unsafe { slice::from_raw_parts(output.pointer.cast::<u8>().as_ptr(), length as usize) }
+}
+
+
+/// _nv046424rm, the normal GP104 power-clock branch with no child owning the
+/// static encoder tables. The two tables and +6e8 default were selected from
+/// the relocated 580.178.04 GP104 initializers.
+pub(crate) fn finish_encoder_load(
+    lease: &crate::gpu::GpuLease,
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    registers: EngineRegisters,
+) -> Result<(), NvStatus> {
+    let pci = guard.pci_token();
+    let overrides = unsafe {
+        crate::device_software::with(lease, guard, |view| {
+            let mut nbsi = crate::timeout_runtime::InitialNbsi(view.platform);
+            let mut registry = crate::nvdec_bringup::Registry {
+                complete: crate::registry::CompleteDwordRegistry::new(
+                    view.registry, view.parent, &mut nbsi,
+                ),
+                notes: crate::nvdec_bringup::Notes(pci),
+            };
+            clock_providers::read_registry_overrides(&mut registry, false, false)
+        })
+    }
+    .map_err(|_| INVALID_STATE)??;
+
+    let mut notes = crate::nvdec_bringup::Notes(pci);
+    let mut record = clock_providers::FeatureRecord::default();
+    let table = registers.falcon;
+    let descriptor = clock_gating::engine_descriptor(table);
+    let blcg = clock_providers::feature_state(
+        &mut notes, &overrides.words, &mut record, FEATURE_BLCG, descriptor,
+    )? != 1;
+    clock_providers::record_feature(&mut notes, &mut record, FEATURE_BLCG, descriptor, blcg)?;
+    for &(offset, value) in clock_gating::blcg_table(table) {
+        guard.write32(offset, if blcg { value } else { 0 })?;
+    }
+
+    let slcg = clock_providers::feature_state(
+        &mut notes, &overrides.words, &mut record, FEATURE_SLCG, descriptor,
+    )? != 1;
+    if slcg {
+        clock_providers::record_feature(&mut notes, &mut record, FEATURE_SLCG, descriptor, true)?;
+    }
+    for &(offset, enabled, disabled) in clock_gating::slcg_table(table) {
+        guard.write32(offset, if slcg { enabled } else { disabled })?;
+    }
+    Ok(())
 }
