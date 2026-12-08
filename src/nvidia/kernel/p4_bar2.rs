@@ -608,20 +608,21 @@ pub(crate) fn reset_encoder(
     registers: nv_rs_core::gpu::gp104_nvenc::EngineRegisters,
     reset_bit: u8,
 ) -> Result<u8, NvStatus> {
-    let (gpu_de0, skip_scrub) = unsafe {
-        device_software::with(lease, guard, |view| {
-            view.parent.with_image(|image| {
-                let gpu_de0 = u32::from_le_bytes(image[0xde0..0xde4].try_into().unwrap());
-                let skip_scrub = [0x917, 0x918, 0x919, 0x926]
-                    .iter()
-                    .any(|&offset| image[offset] != 0);
-                (gpu_de0, skip_scrub)
+    // The signed graphics route has no Bound aperture to prepare this
+    // timer. with_io's initial configuration is idempotent.
+    with_io(lease, guard, true, |io| {
+        let (gpu_de0, skip_scrub) = unsafe {
+            device_software::with(lease, io.registers, |view| {
+                view.parent.with_image(|image| {
+                    let gpu_de0 = u32::from_le_bytes(image[0xde0..0xde4].try_into().unwrap());
+                    let skip_scrub = [0x917, 0x918, 0x919, 0x926]
+                        .iter()
+                        .any(|&offset| image[offset] != 0);
+                    (gpu_de0, skip_scrub)
+                })
             })
-        })
-    }
-    .map_err(|_| timeout::INVALID_STATE)?
-    .map_err(|_| timeout::INVALID_STATE)?;
-    with_io(lease, guard, false, |io| {
+        }
+        .map_err(|error| error.kernel)??;
         Ok(registers.reset_for_boot(&mut EncoderReset(io), reset_bit, gpu_de0, skip_scrub))
     })
     .map_err(|_| timeout::INVALID_STATE)?
