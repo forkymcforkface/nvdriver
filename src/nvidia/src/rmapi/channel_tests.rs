@@ -140,6 +140,13 @@ impl Engine for RecordingEngine {
                 .media_ready
                 .is_some_and(|ready| ready.descriptor() == descriptor)
     }
+    fn gp104_media_default_pdb(&self, gpu: u32) -> Option<u64> {
+        if gpu == GPU {
+            self.dummy
+        } else {
+            None
+        }
+    }
     fn gp104_media_attach(
         &mut self,
         request: &channel::Gp104MediaRequest,
@@ -4402,35 +4409,26 @@ fn gp104_video_context_alloc_free_close_retains_failed_withdrawal() {
     world.engine.media_ready = encoder.ready_media(channel::CLASS_NVENC_GP104);
     assert!(world.engine.media_ready.is_some());
     world.node.gpus.set_facts(GPU, facts).unwrap();
-    world.populate(world.client);
-
-    // Use a driver-managed VAS rather than the default fixture's UVM-owned space.
-    assert_eq!(world.free(SPACE), status::OK.0);
+    // Real native address-space ownership: managed default, with the
+    // previously programmed PDB and a Pascal internal BAR1 USERD pool.
+    let mut device = [0; 56];
+    put(&mut device, 4, world.client);
+    assert_eq!(
+        world.alloc(world.client, DEVICE, 0x80, &device).0,
+        status::OK.0
+    );
+    world.engine.dummy = Some(DIRECTORY.address);
+    world.engine.pascal_pool = Some(0x3_fce0_0000);
     assert_eq!(
         world
-            .alloc(DEVICE, SPACE, vaspace::CLASS_VASPACE, &[0; 56])
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
             .0,
         status::OK.0,
     );
-    assert_eq!(
-        world
-            .node
-            .classes
-            .set_page_directory(world.client, SPACE, Some(DIRECTORY)),
-        status::OK,
-    );
-    assert_eq!(
-        world
-            .alloc(
-                DEVICE,
-                TSG,
-                channel::CLASS_GROUP,
-                &group_params(0, SPACE, 1)
-            )
-            .0,
-        status::OK.0,
-    );
-    let channel_params = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    let mut channel_params = ChannelParams::workload(0, 0, 0);
+    channel_params.userd = 0;
+    channel_params.userd_offset = 0;
+    let channel_params = channel_params.bytes();
     assert_eq!(
         world
             .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel_params)
@@ -4454,7 +4452,7 @@ fn gp104_video_context_alloc_free_close_retains_failed_withdrawal() {
             .dma_mappings
             .iter()
             .flatten()
-            .filter(|m| m.client == client && m.space == SPACE && m.dma == TSG && m.memory == 0)
+            .filter(|m| m.client == client && m.space == 0 && m.dma == TSG && m.memory == 0)
             .map(|m| (m.base, m.mapped_size))
             .collect::<Vec<_>>()
     };
