@@ -605,7 +605,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         num_entries,
                         !vidmem_aperture,
                     );
-                    if st != NvStatus::OK {
+                    if p4.is_some() && st != NvStatus::OK {
                         return Err(st);
                     }
                     if let Some(id) = gpu.filter(|_| p4.is_none()) {
