@@ -204,7 +204,7 @@ int main(void){
  CHECK(!nv_rs_pci_bar2_map(lease,4096));
  CHECK(!nv_rs_pci_bus_master(lease,true));
  nv_rs_pci_mark_removed(lease);
- CHECK(!p.master&&lease->devinit_dma_drained);
+ CHECK(!p.master&&lease->removed_dma_drained);
  p.driver=&other;pci_set_master(&p);
  nv_rs_pci_put(lease);clean(&p);CHECK(p.master);
 
