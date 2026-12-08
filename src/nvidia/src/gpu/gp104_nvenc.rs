@@ -191,3 +191,73 @@ impl EngineRegisters {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use self::std::vec::Vec;
+    use super::*;
+
+    #[derive(Default)]
+    struct Trace(Vec<(bool, u32, u32)>);
+
+    impl RegisterIo for Trace {
+        fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+            let value = match register {
+                0x1c8108 => 0x1010,
+                0x1c812c => 4,
+                _ => 0,
+            };
+            self.0.push((false, register, value));
+            Ok(value)
+        }
+
+        fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.push((true, register, value));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gp104_encoder_framebuffer_trace_matches_original() {
+        // Relocated 580.178.04 _nv028400rm; real GP104 non-LS segment record
+        // with stock selected engine interfaces, modeled framebuffer 0x3f000000.
+        let mut segment_bytes = [0; 16];
+        for (bytes, word) in segment_bytes
+            .chunks_exact_mut(4)
+            .zip([0u32, 0x500, 0x1ab00, 0x400])
+        {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        let segments = ImageSegments::parse(&segment_bytes, 0x1af00).unwrap();
+        let mut trace = Trace::default();
+        let encoder = EngineRegisters::for_instance(0).unwrap();
+        encoder.boot_framebuffer(&mut trace, 0x3f000000, &segments, 0).unwrap();
+        let mut expected = Vec::from([
+            (false, 0x1c8818, 0),
+            (true, 0x1c8818, 4),
+            (true, 0x1c810c, 1),
+            (true, 0x1c8110, 0x3f0000),
+            (false, 0x1c812c, 4),
+            (false, 0x1c812c, 4),
+            (true, 0x1c8114, 0),
+            (true, 0x1c811c, 0x1ab00),
+            (true, 0x1c8118, 0x6600),
+            (false, 0x1c8108, 0x1010),
+        ]);
+        for offset in [0, 0x100, 0x200, 0x300, 0x400] {
+            expected.extend([
+                (true, 0x1c8114, offset),
+                (true, 0x1c811c, offset),
+                (true, 0x1c8118, 0x6610),
+            ]);
+        }
+        expected.extend([
+            (true, 0x1c8104, 0),
+            (false, 0x1c8100, 0),
+            (true, 0x1c8100, 2),
+        ]);
+        assert_eq!(trace.0, expected);
+    }
+}
