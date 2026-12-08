@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Probe the 580.178.04 GP104 encoder constructor and its error ordering in Unicorn."""
+import hashlib
 import json
 import struct
+import zlib
 
 import check_gpu_memory_placement_binary as original
 
@@ -34,6 +36,47 @@ def main():
         "construct": "_nv046450rm", "destruct": "_nv046454rm",
         "allocate": "_nv046269rm", "free": "_nv046283rm",
     }
+
+    # Both original getters pass the same descriptor to the registration helper
+    # and return it. Read its relocated stored-byte pointer from the original ELF.
+    seen = []
+    hook("_nv017877rm", lambda args: seen.append(args[0]) or 0)
+    firmware = {}
+    descriptors = {}
+    for kind, slot, getter, digest in (
+        ("image", 0x218, "_nv046336rm", "cd91dce1fe5ceb5cee644a24881ff65d21a07a3ec2b5d8cff052e90a0366e736"),
+        ("segments", 0x230, "_nv046326rm", "5fe437a371a62aed306c1b60c99d52c720129548e2e1de5bb90172b67d99746d"),
+    ):
+        assert target(encoder, slot) == getter
+        seen.clear()
+        desc = original.call(getter)
+        assert seen == [desc]
+        descriptors[kind] = desc
+        length, stored = original.d(desc), original.d(desc + 4)
+        assert original.d(desc + 16) & 1
+        data = zlib.decompress(original.cpu.mem_read(original.q(desc + 8), stored), -15)
+        assert len(data) == length and hashlib.sha256(data).hexdigest() == digest
+        firmware[kind] = {"getter": getter, "bytes": length, "decoded_sha256": digest}
+
+    # With secure selection disabled the GP104 aggregate selector calls the two
+    # getters above and the chip's null auxiliary getter. It returns the decoded
+    # size and the encoder's own +0x304 field. Preserve unrelated caller bytes.
+    owner, falcon, output = original.BUS, original.MMU, original.SPACE
+    original.wq(encoder + 0x1a0, owner)
+    original.wq(owner + 0x18, falcon)
+    original.wd(encoder + 0x304, 0x1b)
+    original.cpu.mem_write(output, b"\xa5" * 0xe8)
+    assert target(encoder, 0x248) == "_nv046347rm"
+    assert target(encoder, 0x2d8) == "_nv046375rm"
+    hook("_nv049765rm", lambda args: 0)  # firmware size getter checks original call context
+    seen.clear()
+    assert original.call("_nv046393rm", original.GPU, encoder, output) == 0
+    assert seen == [descriptors["image"], descriptors["segments"]]
+    expected = bytearray(b"\xa5" * 0xe8)
+    struct.pack_into("<II", expected, 0x28, firmware["image"]["bytes"], 0x1b)
+    struct.pack_into("<QQ", expected, 0xb0, descriptors["image"], descriptors["segments"])
+    struct.pack_into("<Q", expected, 0xd8, 0)
+    assert original.cpu.mem_read(output, len(expected)) == expected
 
     # Unpartitioned GPU. The common selector reads the requested instance at +8
     # when the parameter block declares its 12-byte size.
@@ -71,7 +114,7 @@ def main():
         assert status == (parent_rc or encoder_rc) and calls == expected_calls
         cases.append({"parent": parent_rc, "encoder": encoder_rc, "status": status, "calls": calls.copy()})
 
-    print(json.dumps({"original_sha256": original.DIGEST, "slots": slots, "cases": cases}, indent=2))
+    print(json.dumps({"original_sha256": original.DIGEST, "slots": slots, "firmware": firmware, "cases": cases}, indent=2))
 
 
 if __name__ == "__main__":

@@ -857,7 +857,144 @@
             "_nv028475rm"
           ],
           "observed_error_order": "Parent failure returns immediately. Encoder failure releases the parent and preserves the encoder status. Both constructors returning success yields zero.",
-          "source_at_da353141": "The GPU class table contains 0xc2b7. Channel allocation explicitly returns NOT_SUPPORTED for GP104 video after checking class membership."
+          "source_at_da353141": "The GPU class table contains 0xc2b7. Channel allocation explicitly returns NOT_SUPPORTED for GP104 video after checking class membership.",
+          "firmware_getters": {
+            "image": "_nv046336rm",
+            "segments": "_nv046326rm",
+            "selectors": {
+              "gp104_image": {
+                "address": "0x114aca0",
+                "decoded_size": 110336,
+                "produced": 110336,
+                "stored_size": 59606,
+                "stored_sha256": "3b705789f5d0099d5467c9bb18ff9ff4929513f12c97ce0f1cf78c3c1933a856",
+                "decoded_sha256": "cd91dce1fe5ceb5cee644a24881ff65d21a07a3ec2b5d8cff052e90a0366e736"
+              },
+              "gp104_segments": {
+                "address": "0x114add8",
+                "decoded_size": 236,
+                "produced": 236,
+                "stored_size": 79,
+                "stored_sha256": "96e5fdf1ecb035e2897a79a292f327d7e5832cfe50ce7956ddc40777d47ed58a",
+                "decoded_sha256": "5fe437a371a62aed306c1b60c99d52c720129548e2e1de5bb90172b67d99746d",
+                "first_four_words": [
+                  0,
+                  1280,
+                  109312,
+                  1024
+                ]
+              },
+              "gv100_image": {
+                "address": "0x114acd0",
+                "decoded_size": 110336,
+                "produced": 110336,
+                "stored_size": 59630,
+                "stored_sha256": "d4248912ef66407e13947ab3c60bf708646b7ff13b279905cd7cf17396c23032",
+                "decoded_sha256": "1a750d016cf37078150087be6a502277ba5b8cff5ab657923d342eb181db9751"
+              },
+              "gv100_segments": {
+                "address": "0x114ae08",
+                "decoded_size": 236,
+                "produced": 236,
+                "stored_size": 79,
+                "stored_sha256": "96e5fdf1ecb035e2897a79a292f327d7e5832cfe50ce7956ddc40777d47ed58a",
+                "decoded_sha256": "5fe437a371a62aed306c1b60c99d52c720129548e2e1de5bb90172b67d99746d",
+                "first_four_words": [
+                  0,
+                  1280,
+                  109312,
+                  1024
+                ]
+              }
+            },
+            "aggregate_selector": {
+              "function": "_nv046393rm",
+              "scope": "Original GP104 route with secure selection disabled and owner lookup and call-context checks provided.",
+              "observed_writes": "Image and segment descriptor pointers at +0xb0/+0xb8, null auxiliary descriptor at +0xd8, decoded byte length at +0x28 and encoder field +0x304 at +0x2c. All other bytes in the tested output were preserved."
+            }
+          },
+          "runtime_pack": {
+            "prior_records": 34,
+            "result_records": 36,
+            "unchanged_priors": true,
+            "new_records": [
+              "0x114aca0",
+              "0x114add8"
+            ],
+            "sha256": "e3330e95e984433a2b45d368308caa8139b83433d909e70f98bb146c2029a51b",
+            "old_sha256": "22632bb89ccdab31fb857bf617e8abd6ffa5d9d912459d0987f4c36d4df61868",
+            "scope": "Stock-derived firmware extraction and installer upgrade. Encoder execution requires the GP104 firmware loader and channel constructor.",
+            "wpr_image_compatibility": "The Rust composer rebuilt the previous original five-client image digests for both NVDEC selection values with the 36-record pack."
+          }
+        },
+        "earlier_matching_control_with_divergent_reply": {
+          "sequence": 5,
+          "control": "0x20800406",
+          "cpu_clock_source": 1,
+          "samples_requested": 5,
+          "pairs_cpu_microseconds_gpu_nanoseconds": {
+            "stock": [
+              [
+                1796690576702337,
+                1796690576702333760
+              ],
+              [
+                1796690576702339,
+                1796690576702335264
+              ],
+              [
+                1796690576702341,
+                1796690576702336736
+              ],
+              [
+                1796690576702342,
+                1796690576702338176
+              ],
+              [
+                1796690576702344,
+                1796690576702339616
+              ]
+            ],
+            "rust": [
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          },
+          "original_handler": "_nv058659rm",
+          "interpretation": "The ioctl and RM status match. All five timestamp pairs are zero on Rust. Encoder initialization subsequently selects a different class; the trace does not establish a causal relationship.",
+          "original_instruction_check": {
+            "script": "tools/check_gp104_timer_correlation_binary.py",
+            "chip_selector": "0x1f",
+            "functions": {
+              "full_read": "_nv059597rm",
+              "low": "_nv059608rm",
+              "high": "_nv059605rm",
+              "offset": "_nv059593rm"
+            },
+            "scope": "Executed original source-1 control, GPU status guards, and selected GP104 timer HAL. Fixtures supply owner lookup, lock checks, wall time and stable BAR reads.",
+            "observations": [
+              "A five-sample request writes all five CPU/GPU pairs and preserves padding and unused slots. Each wall-clock read precedes the GP104 high/low/high PTIMER reads. The GP104 offset getter returns zero.",
+              "Count 17 returns 0x1f before touching the output. A disconnected or blocked GPU preserves the first CPU sample, writes uint64 max to its GPU field and returns 0xf or 0x10 respectively, leaving later samples intact."
+            ]
+          }
         }
       }
     },
