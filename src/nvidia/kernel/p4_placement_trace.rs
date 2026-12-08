@@ -65,6 +65,8 @@ pub(super) fn capture(
             unsafe { super::nv_rs_bringup_note(pci, 0x4c47_030c + index as u32, value) };
         }
     }
+    let jtag = read_pri_status(guard, nv_rs_core::gpu::gr_level::JTAG_REGISTER)?;
+    unsafe { super::nv_rs_bringup_note(pci, 0x4c47_030e, jtag) };
     const KEYS: &[&[u8]] = &[
         b"RMInstLoc",
         b"RMInstLoc2",
