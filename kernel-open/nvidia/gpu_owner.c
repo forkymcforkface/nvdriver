@@ -895,16 +895,16 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
-u32 nv_rs_gpu_owner_gp107_quarantine_state(struct nv_rs_gpu_owner *owner)
+u32 nv_rs_gpu_owner_p4_quarantine_state(struct nv_rs_gpu_owner *owner)
 {
     if (!owner || !nv_rs_pci_is_tesla_p4(nv_rs_pci_pdev(owner->pci)))
-        return NV_RS_GP107_QUARANTINE_NONE;
-    return nv_rs_gp107_quarantine_state(owner->pci);
+        return NV_RS_P4_QUARANTINE_NONE;
+    return nv_rs_p4_quarantine_state(owner->pci);
 }
 
 bool nv_rs_gpu_owner_runtime_quarantined(struct nv_rs_gpu_owner *owner)
 {
-    return nv_rs_gpu_owner_gp107_quarantine_state(owner) != NV_RS_GP107_QUARANTINE_NONE;
+    return nv_rs_gpu_owner_p4_quarantine_state(owner) != NV_RS_P4_QUARANTINE_NONE;
 }
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
@@ -926,7 +926,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return -ENODEV;
     p4 = nv_rs_pci_is_tesla_p4(nv_rs_pci_pdev(pci));
     if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
-               nv_rs_gp107_quarantine_state(pci) == NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME)) {
+               nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)) {
         nv_rs_pci_put(pci);
         return -EBUSY;
     }
@@ -939,7 +939,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     /* AER sets this before stopping the worker under runtime_lock. Keep
      * P4 startup closed after that worker has stopped and until AER resumes. */
     if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
-               nv_rs_gp107_quarantine_state(pci) == NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME)) {
+               nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);

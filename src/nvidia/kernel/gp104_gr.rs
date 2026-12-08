@@ -98,7 +98,7 @@ impl NonContextInit {
         let start = clock.monotonic_ns();
         loop {
             let _ = guard.read(GR_ACTIVITY)?;
-            if super::gp107_firmware::read_pri_status(guard, GR_STATUS)? & 1 == 0 {
+            if super::p4_firmware::read_pri_status(guard, GR_STATUS)? & 1 == 0 {
                 break;
             }
             if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
@@ -259,7 +259,7 @@ fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Resu
     let mut clock = LinuxClock;
     let start = clock.monotonic_ns();
     loop {
-        if super::gp107_firmware::read_pri_status(guard, status)? & busy == 0 {
+        if super::p4_firmware::read_pri_status(guard, status)? & busy == 0 {
             return Ok(());
         }
         if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
@@ -274,7 +274,7 @@ fn gpc_register(gpc: usize, offset: u32) -> u32 {
 }
 
 fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<(), i32> {
-    let value = super::gp107_firmware::read_pri_status(guard, register)?;
+    let value = super::p4_firmware::read_pri_status(guard, register)?;
     guard.write(register, value | bits)
 }
 

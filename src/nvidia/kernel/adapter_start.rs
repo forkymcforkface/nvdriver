@@ -1992,12 +1992,12 @@ fn boot_maxwell_pascal_pre_gsp(
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && level != 0 && profile.id == ChipId::Gp104 && lease.device()? == 0x1bb3 {
-        if crate::gp107_firmware::quarantine_state(lease.pci_token())
-            == crate::gp107_firmware::QuarantineState::RetainedRuntime
+        if crate::p4_firmware::quarantine_state(lease.pci_token())
+            == crate::p4_firmware::QuarantineState::RetainedRuntime
         {
             return Err(-16);
         }
-        crate::gp107_firmware::retry_scrub_retirement(lease)?;
+        crate::p4_firmware::retry_scrub_retirement(lease)?;
         let result = lease.p4_irq().while_open(
             || {
                 retire_p4_bar1(lease)?;
@@ -2380,10 +2380,10 @@ impl PascalFlushPage {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gp107_quarantine_state(_pci: *mut core::ffi::c_void) -> u32 {
+pub extern "C" fn nv_rs_p4_quarantine_state(_pci: *mut core::ffi::c_void) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::gp107_firmware::quarantine_state(_pci) as u32
+        crate::p4_firmware::quarantine_state(_pci) as u32
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -2392,9 +2392,9 @@ pub extern "C" fn nv_rs_gp107_quarantine_state(_pci: *mut core::ffi::c_void) -> 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gp107_forget_pending_scrub(_device: *mut core::ffi::c_void) {
+pub extern "C" fn nv_rs_p4_forget_pending_scrub(_device: *mut core::ffi::c_void) {
     #[cfg(not(nv_rs_edu_guest))]
-    crate::gp107_firmware::forget_pending_scrub(_device);
+    crate::p4_firmware::forget_pending_scrub(_device);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2432,15 +2432,15 @@ use crate::devinit_bringup::P4FramebufferFacts;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn serve_gp107_runtime(
+fn serve_p4_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     fb_bytes: u64,
     framebuffer: P4FramebufferFacts,
-    resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    resources: &crate::p4_firmware::P4RuntimeResources,
     channels: u32,
-) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
-    use crate::gp107_firmware::Gp107RuntimeError;
+) -> Result<(), crate::p4_firmware::P4RuntimeError> {
+    use crate::p4_firmware::P4RuntimeError;
 
     unsafe extern "C" {
         fn nv_rs_rmapi_node_lock();
@@ -2448,7 +2448,7 @@ fn serve_gp107_runtime(
     }
     unsafe {
         let _api = ApiGuard::acquire();
-        p4_pci_accessible(pci).map_err(Gp107RuntimeError::Uncertain)?;
+        p4_pci_accessible(pci).map_err(P4RuntimeError::Uncertain)?;
         nv_rs_rmapi_node_lock();
         let activated = crate::rmapi_node::activate_legacy_runtime(
             pci,
@@ -2462,9 +2462,9 @@ fn serve_gp107_runtime(
         nv_rs_rmapi_node_unlock();
         if let Err(error) = activated {
             return if crate::rmapi_node::legacy_bar1_retained(pci) {
-                Err(Gp107RuntimeError::Uncertain(error))
+                Err(P4RuntimeError::Uncertain(error))
             } else {
-                Err(Gp107RuntimeError::Clean(error))
+                Err(P4RuntimeError::Clean(error))
             };
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
@@ -2474,25 +2474,25 @@ fn serve_gp107_runtime(
         // on revocation, allowing the signed owner to quarantine its backing.
         let stopped = parked.and_then(|()| p4_pci_accessible(pci));
         let retired = crate::rmapi_node::deactivate_runtime_checked(pci, stopped.is_err());
-        stopped.and(retired).map_err(Gp107RuntimeError::Uncertain)
+        stopped.and(retired).map_err(P4RuntimeError::Uncertain)
     }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
+fn note_p4_retirement(pci: *mut core::ffi::c_void) {
     let retired =
-        crate::gp107_firmware::quarantine_state(pci) == crate::gp107_firmware::QuarantineState::None;
+        crate::p4_firmware::quarantine_state(pci) == crate::p4_firmware::QuarantineState::None;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(retired)) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn try_gp107_signed_runtime(
+fn try_p4_signed_runtime(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     framebuffer: P4FramebufferFacts,
 ) -> Result<bool, i32> {
-    use crate::gp107_firmware;
+    use crate::p4_firmware;
     unsafe extern "C" {
         fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
     }
@@ -2523,33 +2523,33 @@ fn try_gp107_signed_runtime(
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
     if fb_bytes <= 512 << 20 {
-        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        const NOTE_P4_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
         unsafe {
-            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+            nv_rs_bringup_note(pci, NOTE_P4_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
         };
         return Err(-19);
     }
-    unsafe { gp107_firmware::scrub_protected_video(lease)? };
+    unsafe { p4_firmware::scrub_protected_video(lease)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
-    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci) } {
+    let graphics = match unsafe { crate::gp104_gr::NonContextInit::request(pci) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe { p4_firmware::prepare(pci, shadow, protected, debug) } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources| {
-        serve_gp107_runtime(pci, profile, fb_bytes, framebuffer, resources, channels)
+        serve_p4_runtime(pci, profile, fb_bytes, framebuffer, resources, channels)
     });
-    note_gp107_retirement(pci);
+    note_p4_retirement(pci);
     result.map(|()| true)
 }
 
@@ -2591,7 +2591,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &post)?;
             crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?
         };
-        return if try_gp107_signed_runtime(lease, profile, framebuffer)? {
+        return if try_p4_signed_runtime(lease, profile, framebuffer)? {
             Ok(())
         } else {
             Err(-95)

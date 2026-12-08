@@ -62,7 +62,7 @@ pub(super) struct RecordingEngine {
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
-    gp107_ramfc: bool,
+    p4_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -93,7 +93,7 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             pascal_pool: None,
-            gp107_ramfc: false,
+            p4_ramfc: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             pinned_userd_block_owner: None,
@@ -132,8 +132,8 @@ impl Engine for RecordingEngine {
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
     }
-    fn uses_gp107_ramfc(&self, _: u32) -> bool {
-        self.gp107_ramfc
+    fn uses_p4_ramfc(&self, _: u32) -> bool {
+        self.p4_ramfc
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -4264,7 +4264,7 @@ fn gp104_channel_programs_the_signed_layout_only_for_the_p4_runtime() {
         (0x1b81_10de, false),
     ] {
         let mut world = World::bare();
-        world.engine.gp107_ramfc = signed_p4;
+        world.engine.p4_ramfc = signed_p4;
         let mut facts = GpuFacts::new(0x1340_00a1, device, 0, 0xa1);
         facts.video = v100().facts.unwrap().video;
         world.node.gpus.set_facts(GPU, facts).unwrap();

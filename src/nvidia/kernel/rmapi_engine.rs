@@ -303,7 +303,7 @@ const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
 // GP107 _nv033715rm writes the compute mode in the FECS MAIN header.
-const GP107_MAIN_COMPUTE_PREEMPTION_OFFSET: u64 = 0x84;
+const GP104_MAIN_COMPUTE_PREEMPTION_OFFSET: u64 = 0x84;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
@@ -487,7 +487,7 @@ pub struct LiveEngine {
     pub gr_ctx_count: usize,
     /// Backing VRAM physical address of the immutable FECS-saved golden GR context image.
     pub gr_ctx_vram: u64,
-    gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
+    p4_graphics: Option<crate::p4_firmware::P4RuntimeResources>,
     // Only accessed under the RM operation lock on the signed route.
     signed_pramin_restore: Cell<Option<u32>>,
     signed_bar1_restore_pending: bool,
@@ -576,7 +576,7 @@ impl LiveEngine {
             }; CONTEXT_BUFFERS],
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
-            gp107_graphics: None,
+            p4_graphics: None,
             signed_pramin_restore: Cell::new(None),
             signed_bar1_restore_pending: false,
             signed_runtime_generation: 0,
@@ -624,7 +624,7 @@ impl LiveEngine {
     fn retains_fifo(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         {
-            self.has_gp107_graphics()
+            self.has_p4_graphics()
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -938,17 +938,17 @@ impl LiveEngine {
     fn checked_pramin_window(&self) -> Result<u32, NvStatus> {
         self.restore_signed_pramin()?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX || (self.has_gp107_graphics() && saved >> 20 == 0xbad) {
+        if saved == u32::MAX || (self.has_p4_graphics() && saved >> 20 == 0xbad) {
             return Err(status::INVALID_STATE);
         }
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             self.signed_pramin_restore.set(Some(saved));
         }
         Ok(saved)
     }
 
     fn restore_checked_pramin_window(&self, saved: u32) -> Result<(), NvStatus> {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             self.restore_signed_pramin()
         } else {
             self.pci_write32_checked(PRAMIN_WIN_REG, saved)
@@ -957,7 +957,7 @@ impl LiveEngine {
 
     fn select_checked_pramin_window(&self, window: u32) -> Result<(), NvStatus> {
         self.pci_write32_checked(PRAMIN_WIN_REG, window)?;
-        if self.has_gp107_graphics() && self.pci_read32_checked(PRAMIN_WIN_REG)? != window {
+        if self.has_p4_graphics() && self.pci_read32_checked(PRAMIN_WIN_REG)? != window {
             return Err(status::INVALID_STATE);
         }
         Ok(())
@@ -1059,7 +1059,7 @@ impl LiveEngine {
     }
 
     fn write_legacy_runlist_entry(&self, base: u64, words: [u32; 2]) -> Result<(), NvStatus> {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             let value = u64::from(words[0]) | (u64::from(words[1]) << 32);
             self.pramin_write64_checked(base, value)
                 .map_err(|(st, _)| st)?;
@@ -1074,7 +1074,7 @@ impl LiveEngine {
     }
 
     fn read_runlist_status(&self, reg: u64) -> u32 {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             self.read_pascal_register(reg as u32).unwrap_or(u32::MAX)
         } else {
             self.rd32(reg)
@@ -1100,7 +1100,7 @@ impl LiveEngine {
         let lo = ((va as u32) & !0xfff) | 4;
         let hi = ((va >> 32) as u32) & 0xff;
         let pointer = instance.address + 0x210;
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             // _nv019334rm commits the GR slot twice on GP104; the target HAL
             // (_nv028289rm) does not change NV_RAMFC_TARGET.
             let value = u64::from(lo) | (u64::from(hi) << 32);
@@ -2913,8 +2913,8 @@ impl LiveEngine {
         ScrubCeOutcome::Done
     }
 
-    pub(crate) fn has_gp107_graphics(&self) -> bool {
-        self.gp107_graphics.is_some()
+    pub(crate) fn has_p4_graphics(&self) -> bool {
+        self.p4_graphics.is_some()
     }
 
     fn copy_gr_context(
@@ -2927,12 +2927,12 @@ impl LiveEngine {
     ) -> bool {
         if let Some(mode) = compute_preemption {
             if self
-                .copy_gp107_pramin(address, self.gr_ctx_vram, image_bytes)
+                .copy_p4_pramin(address, self.gr_ctx_vram, image_bytes)
                 .is_err()
             {
                 return false;
             }
-            for &(offset, value) in &crate::gp107_firmware::CLONED_CONTEXT_HEADER {
+            for &(offset, value) in &crate::p4_firmware::CLONED_CONTEXT_HEADER {
                 if !self.write_signed_pramin_word(address + offset as u64, value) {
                     return false;
                 }
@@ -2943,7 +2943,7 @@ impl LiveEngine {
             {
                 return false;
             }
-            return self.gp107_program_main_compute_preemption(address, mode);
+            return self.p4_program_main_compute_preemption(address, mode);
         }
         match self.scrub_ce_copy(address, self.gr_ctx_vram, image_bytes, runlists) {
             ScrubCeOutcome::Done => true,
@@ -2970,7 +2970,7 @@ impl LiveEngine {
         if self.gr_ctx_vram == 0 || main_sz == 0 {
             return Ok((0, 0));
         }
-        let signed = self.has_gp107_graphics();
+        let signed = self.has_p4_graphics();
         let mapping_size = if signed {
             main_sz.next_multiple_of(0x1000)
         } else {
@@ -2979,7 +2979,7 @@ impl LiveEngine {
         let preemption = if signed {
             Some(
                 runlists
-                    .gp107_compute_preemption(self.gpu_id, group_id)
+                    .p4_compute_preemption(self.gpu_id, group_id)
                     .ok_or(status::INVALID_STATE)?,
             )
         } else {
@@ -3036,7 +3036,7 @@ impl LiveEngine {
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
-        if let Some(resources) = self.gp107_graphics.as_ref() {
+        if let Some(resources) = self.p4_graphics.as_ref() {
             return resources.global_mappings();
         }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
@@ -3066,7 +3066,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> Result<(), i32> {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             return self.deactivate_signed_p4();
         }
         self.scrub_ce.active = false;
@@ -3280,7 +3280,7 @@ impl LiveEngine {
         self.used_runlists = 0;
         self.clear_and_free();
         self.clear_pfifo_pbdma_intrs();
-        self.gp107_graphics = None;
+        self.p4_graphics = None;
         self.signed_runtime_generation = 0;
         self.active = false;
         self.gr_ctx_vram = 0;
@@ -3434,7 +3434,7 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             let pdb_is_sysmem = aperture == PdbAperture::SystemCoherent;
             return self
                 .invalidate_p4_pdb(
@@ -3761,19 +3761,19 @@ impl LiveEngine {
         committed && restored
     }
 
-    fn gp107_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
+    fn p4_program_main_compute_preemption(&self, main: u64, mode: ComputePreemptMode) -> bool {
         let effective = match mode {
             ComputePreemptMode::Cilp => ComputePreemptMode::Cta,
             other => other,
         };
         self.write_signed_pramin_word(
-            main + GP107_MAIN_COMPUTE_PREEMPTION_OFFSET,
+            main + GP104_MAIN_COMPUTE_PREEMPTION_OFFSET,
             effective as u32,
         )
     }
 
     #[inline(never)]
-    fn copy_gp107_pramin(&self, dst: u64, src: u64, bytes: u64) -> Result<(), i32> {
+    fn copy_p4_pramin(&self, dst: u64, src: u64, bytes: u64) -> Result<(), i32> {
         if (dst | src | bytes) & 3 != 0 {
             return Err(-22);
         }
@@ -4191,7 +4191,7 @@ impl LiveEngine {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
-        signed_p4: Option<(&crate::gp107_firmware::Gp107RuntimeResources, u32)>,
+        signed_p4: Option<(&crate::p4_firmware::P4RuntimeResources, u32)>,
     ) -> Result<(), i32> {
         if let Some((graphics, channels)) = signed_p4 {
             if profile.id != ChipId::Gp104 {
@@ -4276,7 +4276,7 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         vram_bytes: u64,
-        graphics: &crate::gp107_firmware::Gp107RuntimeResources,
+        graphics: &crate::p4_firmware::P4RuntimeResources,
         channels: u32,
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
@@ -4327,7 +4327,7 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        self.gp107_graphics = Some(*graphics);
+        self.p4_graphics = Some(*graphics);
         self.signed_runtime_generation = NEXT_SIGNED_RUNTIME.fetch_add(1, Ordering::Relaxed);
         self.gr_ctx_vram = graphics.template;
         self.active = true;
@@ -4761,7 +4761,7 @@ impl LiveEngine {
 
 impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     fn read32(&mut self, offset: u32) -> u32 {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             return self.read_pascal_register(offset).unwrap_or(u32::MAX);
         }
         self.rd32(u64::from(offset))
@@ -4870,8 +4870,8 @@ impl Engine for LiveEngine {
         match engine {
             // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
             11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
-            1 if self.has_gp107_graphics() => self
-                .gp107_graphics
+            1 if self.has_p4_graphics() => self
+                .p4_graphics
                 .as_ref()
                 .map(|saved| saved.graphics_runlist),
             9..=17
@@ -4903,8 +4903,8 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
-        self.present(gpu) && self.has_gp107_graphics()
+    fn uses_p4_ramfc(&self, gpu: u32) -> bool {
+        self.present(gpu) && self.has_p4_graphics()
     }
 
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
@@ -5247,7 +5247,7 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             let Some(cur) = self.read_pascal_register(legacy_fifo::ccsr_status_reg(channel)) else {
                 return status::INVALID_STATE;
             };
@@ -5344,14 +5344,14 @@ impl Engine for LiveEngine {
                 })
             {
                 let group = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                if self.has_gp107_graphics() && group != status::OK {
+                if self.has_p4_graphics() && group != status::OK {
                     return group;
                 }
                 let channel = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
-                if self.has_gp107_graphics() && channel != status::OK {
+                if self.has_p4_graphics() && channel != status::OK {
                     return channel;
                 }
-            } else if self.has_gp107_graphics() {
+            } else if self.has_p4_graphics() {
                 return status::INVALID_ARGUMENT;
             }
         }
@@ -5372,14 +5372,14 @@ impl Engine for LiveEngine {
                 })
             {
                 let group = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                if self.has_gp107_graphics() && group != status::OK {
+                if self.has_p4_graphics() && group != status::OK {
                     return group;
                 }
                 let channel = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
-                if self.has_gp107_graphics() && channel != status::OK {
+                if self.has_p4_graphics() && channel != status::OK {
                     return channel;
                 }
-            } else if self.has_gp107_graphics() {
+            } else if self.has_p4_graphics() {
                 return status::INVALID_ARGUMENT;
             }
         }
@@ -5492,7 +5492,7 @@ impl Engine for LiveEngine {
         let buf = self.runlist_bufs[rl][idx];
         let base = (buf >> 12) as u32;
         let submit = (runlist << 20) | self.runlist_entries;
-        let posted = if self.has_gp107_graphics() {
+        let posted = if self.has_p4_graphics() {
             if self.flush_pascal_bar1().is_err() {
                 return status::INVALID_STATE;
             }
@@ -5583,7 +5583,7 @@ impl Engine for LiveEngine {
             }
         }
         let command = 0x0100_0000 | (group & 0xfff);
-        let signed_p4 = self.has_gp107_graphics();
+        let signed_p4 = self.has_p4_graphics();
         if signed_p4 {
             if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
                 return status::INVALID_STATE;
@@ -5609,8 +5609,8 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
-        if !self.present(gpu) || !self.has_gp107_graphics() {
+    fn p4_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        if !self.present(gpu) || !self.has_p4_graphics() {
             return Err(status::NOT_SUPPORTED);
         }
         Ok(self
@@ -5619,13 +5619,13 @@ impl Engine for LiveEngine {
             .any(|ctx| ctx.active && ctx.group_id == group))
     }
 
-    fn gp107_write_compute_preemption(
+    fn p4_write_compute_preemption(
         &mut self,
         gpu: u32,
         group: u32,
         mode: ComputePreemptMode,
     ) -> NvStatus {
-        if !self.present(gpu) || !self.has_gp107_graphics() {
+        if !self.present(gpu) || !self.has_p4_graphics() {
             return status::NOT_SUPPORTED;
         }
         let Some(ctx) = self
@@ -5635,7 +5635,7 @@ impl Engine for LiveEngine {
         else {
             return status::INVALID_STATE;
         };
-        if !self.gp107_program_main_compute_preemption(ctx.vram, mode) {
+        if !self.p4_program_main_compute_preemption(ctx.vram, mode) {
             return status::INVALID_STATE;
         }
         status::OK
@@ -5761,8 +5761,8 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
-        if self.has_gp107_graphics() {
-            return Ok(nv_rs_core::rmapi::channel_image::gp107_context_buffers(
+        if self.has_p4_graphics() {
+            return Ok(nv_rs_core::rmapi::channel_image::p4_context_buffers(
                 self.gr_ctx_sizes[0].size,
                 buffers,
             ));
@@ -5793,14 +5793,14 @@ impl Engine for LiveEngine {
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.disable(gpu, channel);
-        if self.has_gp107_graphics() && disabled != status::OK {
+        if self.has_p4_graphics() && disabled != status::OK {
             return disabled;
         }
         let preempted = self.preempt_group(gpu, group, true, None);
-        if self.has_gp107_graphics() && preempted != status::OK {
+        if self.has_p4_graphics() && preempted != status::OK {
             return preempted;
         }
-        if self.has_gp107_graphics() {
+        if self.has_p4_graphics() {
             if self.flush_pascal_bar1().is_err() {
                 return status::INVALID_STATE;
             }
@@ -5878,14 +5878,14 @@ impl LiveEnginePool {
 
     pub(crate) fn signed_p4_runtime_generation(&self, gpu_id: u32) -> u64 {
         self.by_gpu(gpu_id)
-            .filter(|engine| engine.has_gp107_graphics())
+            .filter(|engine| engine.has_p4_graphics())
             .map_or(0, |engine| engine.signed_runtime_generation)
     }
 
     pub(crate) fn uses_signed_p4_runtime(&self, gpu_id: u32) -> bool {
         self.engines
             .iter()
-            .any(|engine| engine.gpu_id == gpu_id && engine.has_gp107_graphics())
+            .any(|engine| engine.gpu_id == gpu_id && engine.has_p4_graphics())
     }
 
     pub fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {
@@ -5990,7 +5990,7 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         vram_bytes: u64,
         vram_probed: bool,
-        signed_p4: Option<(&crate::gp107_firmware::Gp107RuntimeResources, u32)>,
+        signed_p4: Option<(&crate::p4_firmware::P4RuntimeResources, u32)>,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
@@ -5998,7 +5998,7 @@ impl LiveEnginePool {
         if self
             .engines
             .iter()
-            .any(|engine| engine.gpu_id == gpu_id && engine.has_gp107_graphics())
+            .any(|engine| engine.gpu_id == gpu_id && engine.has_p4_graphics())
         {
             return Err(-16);
         }
@@ -6006,7 +6006,7 @@ impl LiveEnginePool {
         let engine = self
             .engines
             .iter_mut()
-            .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.has_gp107_graphics())
+            .find(|e| !e.active && !e.has_pascal_userd_bar1() && !e.has_p4_graphics())
             .ok_or(-28)?;
         engine.activate_legacy(
             gpu_id,
@@ -6875,9 +6875,9 @@ impl LiveEnginePool {
             }
             // Signed P4 keeps the GPU owner after an uncertain shutdown, so
             // an inactive retained engine cannot acknowledge retirement.
-            if engine.active || engine.has_gp107_graphics() {
+            if engine.active || engine.has_p4_graphics() {
                 let flushed = engine.flush_tlb_with_aperture(pdb_phys, aperture).is_ok();
-                confirmed &= flushed || (gpu_id != 0 && !engine.has_gp107_graphics());
+                confirmed &= flushed || (gpu_id != 0 && !engine.has_p4_graphics());
             }
         }
         confirmed
@@ -6904,18 +6904,18 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
 
-    fn uses_gp107_ramfc(&self, gpu: u32) -> bool {
+    fn uses_p4_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu)
-            .is_some_and(|engine| engine.uses_gp107_ramfc(gpu))
+            .is_some_and(|engine| engine.uses_p4_ramfc(gpu))
     }
 
-    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+    fn p4_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
         self.by_gpu(gpu)
             .ok_or(status::NOT_SUPPORTED)?
-            .gp107_has_gr_main(gpu, group)
+            .p4_has_gr_main(gpu, group)
     }
 
-    fn gp107_write_compute_preemption(
+    fn p4_write_compute_preemption(
         &mut self,
         gpu: u32,
         group: u32,
@@ -6923,7 +6923,7 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         self.by_gpu_mut(gpu)
             .map_or(status::INVALID_STATE, |engine| {
-                engine.gp107_write_compute_preemption(gpu, group, mode)
+                engine.p4_write_compute_preemption(gpu, group, mode)
             })
     }
 
@@ -7595,7 +7595,7 @@ mod tests {
     use core::cell::Cell;
 
     #[test]
-    fn gp107_pramin_verifies_zero_and_rejects_failed_transactions() {
+    fn p4_pramin_verifies_zero_and_rejects_failed_transactions() {
         let saved_window = 2;
         let selected_window = 1;
         let address = 0x1_0084;

@@ -1,18 +1,18 @@
-//! Linux firmware ownership and image preparation for the GP107 ACR loader.
+//! Linux firmware ownership and image preparation for the GP104 ACR loader.
 use core::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
-    gp107_acr::{self, AcrFirmware},
-    gp107_sec2::{self, GP107_SEC2 as SEC2},
-    gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
+    gp104_acr::{self, AcrFirmware},
+    gp104_sec2::{self, SEC2_BASE as SEC2},
+    gp104_wpr::{self, GraphicsFirmware, Sec2Firmware},
     gp10x_vpr_scrub::{self as scrub, Engine as ScrubEngine, Error as ScrubError},
 };
 
 use crate::{
     dma::LinuxDma,
     firmware_pack::FirmwareBytes,
-    gp107_gr::{NonContextInit, BUNDLE_BYTES, GOLDEN_BUFFER_BYTES, PAGEPOOL_BYTES},
+    gp104_gr::{NonContextInit, BUNDLE_BYTES, GOLDEN_BUFFER_BYTES, PAGEPOOL_BYTES},
     gpu::{GpuLease, LockedGpuRegisters},
 };
 
@@ -154,7 +154,7 @@ pub(crate) unsafe fn prepare(
         let image = FirmwareBytes::request(pci, gp104_firmware_file!("sec2/image-1"))?;
         let signature = FirmwareBytes::request(pci, gp104_firmware_file!("sec2/sig-1"))?;
         let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
-        let used = gp107_wpr::compose(
+        let used = gp104_wpr::compose(
             fecs.borrow(),
             gpccs.borrow(),
             Sec2Firmware {
@@ -205,7 +205,7 @@ const PAGE: u64 = 0x1000;
 const CODE_VA: u64 = 0x10000;
 const GRAPHICS_VA: u64 = 0x400000;
 const CONTEXT_PREFIX: usize = 0x80000;
-/// Header fields for a GP107 FECS clone that keeps the golden global buffer VAs.
+/// Header fields for a GP104 FECS clone that keeps the golden global buffer VAs.
 /// Matches the context used by the inline GR DMA verification.
 pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0x10, 0),
@@ -550,7 +550,7 @@ fn stage_falcon_bootloader(
     Ok(())
 }
 
-/// GP107 uses the GP100 small-page layout. The instance block, root, three
+/// GP104 uses the GP100 small-page layout. The instance block, root, three
 /// intermediate directories and 4 KiB PTE table occupy six contiguous pages.
 /// The firmware and temporary context each get their own low-VA address space.
 fn instance_image(
@@ -800,14 +800,14 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_falcon(guard, SEC2)?;
-    let seq = gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() });
+    let seq = gp104_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() });
     if let Err(error) = seq {
         let (stage, reason) = match error {
-            gp107_sec2::Error::Io(status) => (1, status.0),
-            gp107_sec2::Error::Malformed => (2, 0),
-            gp107_sec2::Error::Timeout => (3, 0),
-            gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::UnexpectedReply) => (4, 0),
-            gp107_sec2::Error::Rejected(gp107_acr::BootstrapReplyError::Firmware(code)) => {
+            gp104_sec2::Error::Io(status) => (1, status.0),
+            gp104_sec2::Error::Malformed => (2, 0),
+            gp104_sec2::Error::Timeout => (3, 0),
+            gp104_sec2::Error::Rejected(gp104_acr::BootstrapReplyError::UnexpectedReply) => (4, 0),
+            gp104_sec2::Error::Rejected(gp104_acr::BootstrapReplyError::Firmware(code)) => {
                 (5, code)
             }
         };
@@ -890,7 +890,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
 }
 
 // Submit a FECS method against an isolated instance and require a method-specific
-// acknowledgement. The GP107 firmware reports bind and save with different masks.
+// acknowledgement. The GP104 firmware reports bind and save with different masks.
 fn context_method(
     guard: &mut LockedGpuRegisters,
     method: u32,
@@ -1372,7 +1372,7 @@ impl ScratchChannel {
     }
 }
 
-/// Parse the GP107 TOP engine records the same way as Nouveau's gk104 TOP reader.
+/// Parse the GP104 TOP engine records the same way as Nouveau's gk104 TOP reader.
 fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
     let mut runlist = None;
     let mut engine = None;
@@ -1475,7 +1475,7 @@ fn verify_context_transfer(
 }
 
 /// A runtime error with or without verified quiescence of the upstream owner.
-pub(crate) enum Gp107RuntimeError {
+pub(crate) enum P4RuntimeError {
     Clean(i32),
     Uncertain(i32),
 }
@@ -1671,7 +1671,7 @@ impl PreparedFirmware {
         shadow: u64,
         fb_bytes: u64,
         graphics: &NonContextInit,
-        run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
+        run: impl FnOnce(&P4RuntimeResources) -> Result<(), P4RuntimeError>,
     ) -> Result<(), i32> {
         let pci = lease.pci_token();
         let owner_lease = lease.try_clone()?;
@@ -1710,9 +1710,9 @@ impl PreparedFirmware {
 
         let result = cycle
             .resources()
-            .map_err(Gp107RuntimeError::Clean)
+            .map_err(P4RuntimeError::Clean)
             .and_then(|resources| run(&resources));
-        if let Err(Gp107RuntimeError::Uncertain(error)) = result {
+        if let Err(P4RuntimeError::Uncertain(error)) = result {
             reservation.retain(allocation);
             return Err(error);
         }
@@ -1723,7 +1723,7 @@ impl PreparedFirmware {
         }
         unsafe { owner.drop_in_place() };
         result.map_err(|error| match error {
-            Gp107RuntimeError::Clean(error) | Gp107RuntimeError::Uncertain(error) => error,
+            P4RuntimeError::Clean(error) | P4RuntimeError::Uncertain(error) => error,
         })
     }
 }
@@ -1872,12 +1872,12 @@ impl ActiveAcrCycle {
         Ok(())
     }
 
-    fn resources(&self) -> Result<Gp107RuntimeResources, i32> {
+    fn resources(&self) -> Result<P4RuntimeResources, i32> {
         let channel = self.state.channel.as_ref().ok_or(-5)?;
         if self.state.context_bytes == 0 || !self.state.scratch_detached {
             return Err(-5);
         }
-        Ok(Gp107RuntimeResources {
+        Ok(P4RuntimeResources {
             vram_limit: self.shadow,
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
@@ -1944,7 +1944,7 @@ struct AcrState {
 /// GPU allocations borrowed from the active firmware transaction. The RM
 /// engine must be unpublished and drained before the transaction restores VRAM.
 #[derive(Clone, Copy)]
-pub(crate) struct Gp107RuntimeResources {
+pub(crate) struct P4RuntimeResources {
     pub(crate) vram_limit: u64,
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
@@ -1954,7 +1954,7 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
 }
 
-impl Gp107RuntimeResources {
+impl P4RuntimeResources {
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
         let va = GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64;
         let bundle = u64::from(BUNDLE_BYTES);

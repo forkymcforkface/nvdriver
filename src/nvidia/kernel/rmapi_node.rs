@@ -1681,7 +1681,7 @@ pub(crate) unsafe fn lookup_channel(
         };
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let engine = engines.by_gpu_mut(info.gpu);
-        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_gp107_graphics()) {
+        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_p4_graphics()) {
             info.has_graphics_object
         } else {
             info.runlist == 0
@@ -1828,7 +1828,7 @@ fn stop_retained_channel(
 }
 
 /// Stops a channel during UVM unregister. Forward the immediate flag and
-/// confirmation result for GSP-RM channels. For GP107 copy channels, stop FIFO
+/// confirmation result for GSP-RM channels. For GP104 copy channels, stop FIFO
 /// work without evicting a graphics context.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
@@ -2250,7 +2250,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     total_vram: u64,
     vram_probed: bool,
     p4_framebuffer: Option<crate::devinit_bringup::P4FramebufferFacts>,
-    signed_p4: Option<(&crate::gp107_firmware::Gp107RuntimeResources, u32)>,
+    signed_p4: Option<(&crate::p4_firmware::P4RuntimeResources, u32)>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2507,7 +2507,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 }
             }
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let gp107 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_gp107_graphics());
+            let p4 = engines.by_gpu(gpu_id).is_some_and(|engine| engine.has_p4_graphics());
             let stopped = if lost {
                 if let Some(engine) = engines.by_gpu_mut(gpu_id) {
                     engine.active = false;
@@ -2523,7 +2523,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     facts.video = None;
                     facts.gp104_topology = None;
                     facts.gp104_fb_geometry = None;
-                    if gp107 {
+                    if p4 {
                         facts.gr_fs = None;
                     }
                 }

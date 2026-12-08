@@ -273,8 +273,8 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
-    /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
-    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+    /// GP104's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
+    fn uses_p4_ramfc(&self, _gpu: u32) -> bool {
         false
     }
 
@@ -490,14 +490,14 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
-    /// Reports whether the signed GP107 graphics owner has allocated this TSG's MAIN.
-    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
+    /// Reports whether the signed GP104 graphics owner has allocated this TSG's MAIN.
+    fn p4_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
 
-    /// Changes the compute mode of a private GP107 MAIN image after the caller
+    /// Changes the compute mode of a private GP104 MAIN image after the caller
     /// has stopped and preempted the resident TSG.
-    fn gp107_write_compute_preemption(
+    fn p4_write_compute_preemption(
         &mut self,
         _gpu: u32,
         _group: u32,
@@ -901,7 +901,7 @@ pub trait Engine {
 pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
 
-    fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+    fn p4_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
         None
     }
 }
@@ -2131,7 +2131,7 @@ impl<A: RmAlloc> Table<A> {
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
         let signed_p4 = matches!(request.architecture, Some([0x130, 4, _]))
-            && engine.uses_gp107_ramfc(request.gpu);
+            && engine.uses_p4_ramfc(request.gpu);
         let Some(id) = self.allocate_channel_id(request, &kernel, owner_of, engine, signed_p4)
         else {
             cleanup_rm_group(self, engine);
@@ -2182,7 +2182,7 @@ impl<A: RmAlloc> Table<A> {
                     scatter_id: 0,
                     ..
                 } => {
-                    let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                    let video_offset = if engine.uses_p4_ramfc(request.gpu) {
                         slot_offset
                     } else {
                         userd_offset
@@ -3539,7 +3539,7 @@ impl<A: RmAlloc> Table<A> {
     /// containing the supplied channel. The unchanged graphics-mode field is
     /// independent of this CUDA compute path.
     #[inline(never)]
-    pub fn set_gp107_compute_preemption(
+    pub fn set_p4_compute_preemption(
         &mut self,
         engine: &mut dyn Engine,
         gpu: u32,
@@ -3584,7 +3584,7 @@ impl<A: RmAlloc> Table<A> {
             }
         };
 
-        let has_main = match engine.gp107_has_gr_main(gpu, group.id) {
+        let has_main = match engine.p4_has_gr_main(gpu, group.id) {
             Ok(has_main) => has_main,
             Err(status) => return status,
         };
@@ -3610,14 +3610,11 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
             if result == status::OK {
-                result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
+                result = engine.p4_write_compute_preemption(gpu, group.id, mode);
                 // The write can reach MAIN before a flush or readback fails.
                 mode_unverified = result != status::OK
-                    && engine.gp107_write_compute_preemption(
-                        gpu,
-                        group.id,
-                        group.compute_preemption,
-                    ) != status::OK;
+                    && engine.p4_write_compute_preemption(gpu, group.id, group.compute_preemption)
+                        != status::OK;
             }
             let mode_applied = result == status::OK;
             for channel in self
@@ -5040,7 +5037,7 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
         Table::submit_runlist(self, engine, gpu, runlist)
     }
 
-    fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+    fn p4_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
         self.groups
             .iter()
             .flatten()
@@ -5519,13 +5516,13 @@ mod unit_tests {
             }
             status::OK
         }
-        fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        fn p4_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
             if !self.preemption_owner_available {
                 return Err(status::NOT_SUPPORTED);
             }
             Ok(self.preemption_mode.is_some())
         }
-        fn gp107_write_compute_preemption(
+        fn p4_write_compute_preemption(
             &mut self,
             _: u32,
             group: u32,
@@ -5678,7 +5675,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn gp107_mode_retry_reports_unrestored_channels() {
+    fn p4_mode_retry_reports_unrestored_channels() {
         let (client, group, handle) = (1, 2, 3);
         let mut table = Table::new();
         seed_group_and_channel(&mut table, client, group, handle);
@@ -5701,11 +5698,11 @@ mod unit_tests {
         engine.preemption_mode = Some(ComputePreemptMode::Wfi);
         engine.fail_preemption_writes = 2;
         assert_eq!(
-            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            table.set_p4_compute_preemption(&mut engine, 0, client, &params),
             status::INVALID_STATE
         );
         assert_eq!(
-            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            table.set_p4_compute_preemption(&mut engine, 0, client, &params),
             status::INVALID_STATE
         );
         let group = table.group(client, group).unwrap();

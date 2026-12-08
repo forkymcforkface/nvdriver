@@ -1,5 +1,5 @@
-use nv_rs_core::gpu::gp107_acr::{AcrFirmware, Error};
-use nv_rs_core::gpu::gp107_wpr::{self, GraphicsFirmware, Sec2Firmware};
+use nv_rs_core::gpu::gp104_acr::{AcrFirmware, Error};
+use nv_rs_core::gpu::gp104_wpr::{self, GraphicsFirmware, Sec2Firmware};
 use std::path::PathBuf;
 
 fn firmware(name: &str) -> Vec<u8> {
@@ -35,7 +35,7 @@ fn gp104_firmware_builds_the_signed_shadow_image() {
     .map(firmware);
     let sec2 = ["sec2/desc-1", "sec2/image-1", "sec2/sig-1"].map(firmware);
     let mut shadow = vec![0; 0x40000];
-    let size = gp107_wpr::compose(
+    let size = gp104_wpr::compose(
         graphics(&fecs),
         graphics(&gpccs),
         Sec2Firmware {

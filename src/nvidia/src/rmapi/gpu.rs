@@ -10883,7 +10883,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice && self.engine.uses_p4_ramfc(entry.gpu_id) =>
             {
                 if params.len() != 8 {
                     return status::INVALID_PARAM_STRUCT;
@@ -11502,9 +11502,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE
-                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+                if entry.kind == Kind::Subdevice && self.engine.uses_p4_ramfc(entry.gpu_id) =>
             {
-                self.classes.channels.set_gp107_compute_preemption(
+                self.classes.channels.set_p4_compute_preemption(
                     &mut *self.engine,
                     entry.gpu_id,
                     object.client,

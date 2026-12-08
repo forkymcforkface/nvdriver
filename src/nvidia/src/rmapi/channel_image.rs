@@ -325,7 +325,7 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
 
 /// GP107 allocation descriptors returned by NVIDIA's _nv041112rm.
 /// FECS determines the size of the MAIN allocation.
-pub fn gp107_context_buffers(main_size: u64, buffers: &mut [ContextBuffer]) -> usize {
+pub fn p4_context_buffers(main_size: u64, buffers: &mut [ContextBuffer]) -> usize {
     const SIZES: [u64; 9] = [
         0x2_0000, 0x15_0000, 0x1_0000, 0x8_0000, 0x8_0000, 0, 0x1000, 0x2000, 0x3000,
     ];

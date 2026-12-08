@@ -1028,7 +1028,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     /* Pending scrub can be retried after PCI recovery. The next signed
      * runtime start must verify retirement before publishing GPU state. */
     if (state == pci_channel_io_perm_failure ||
-        nv_rs_gpu_owner_gp107_quarantine_state(owner) == NV_RS_GP107_QUARANTINE_RETAINED_RUNTIME)
+        nv_rs_gpu_owner_p4_quarantine_state(owner) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -1213,7 +1213,7 @@ static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action,
     /* This also covers removal after an earlier driver unbind. The PCI
      * device core has finished unbinding the old endpoint and its worker. */
     if (action == BUS_NOTIFY_REMOVED_DEVICE)
-        nv_rs_gp107_forget_pending_scrub(data);
+        nv_rs_p4_forget_pending_scrub(data);
     return NOTIFY_DONE;
 }
 

@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MIT
-//! GP107 SEC2 command transport after the signed ACR loader has started SEC2.
+//! GP104 SEC2 command transport after the signed ACR loader has started SEC2.
 //! Register and queue formats follow Linux v6.8 Nouveau nvkm/engine/sec2/gp102.c,
 //! nvkm/falcon/{cmdq,msgq,gp102}.c, and include/nvfw/sec2.h.
 
-use super::gp107_acr::{
+use super::gp104_acr::{
     bootstrap_command, check_bootstrap_reply, BootstrapReplyError, GraphicsFalcon,
 };
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 const EMEM_BASE: u32 = 0x100_0000;
-pub const GP107_SEC2: u32 = 0x87000;
-const CMD_HEAD: u32 = GP107_SEC2 + 0xa00;
-const CMD_TAIL: u32 = GP107_SEC2 + 0xa04;
-const MSG_HEAD: u32 = GP107_SEC2 + 0xa30;
-const MSG_TAIL: u32 = GP107_SEC2 + 0xa34;
-const EMEM_CONTROL: u32 = GP107_SEC2 + 0xac0;
-const EMEM_DATA: u32 = GP107_SEC2 + 0xac4;
+pub const SEC2_BASE: u32 = 0x87000;
+const CMD_HEAD: u32 = SEC2_BASE + 0xa00;
+const CMD_TAIL: u32 = SEC2_BASE + 0xa04;
+const MSG_HEAD: u32 = SEC2_BASE + 0xa30;
+const MSG_TAIL: u32 = SEC2_BASE + 0xa34;
+const EMEM_CONTROL: u32 = SEC2_BASE + 0xac0;
+const EMEM_DATA: u32 = SEC2_BASE + 0xac4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -192,7 +192,7 @@ impl Queues {
     }
 }
 
-/// Requires exclusive access to SEC2 after ACR has installed the GP107 WPR.
+/// Requires exclusive access to SEC2 after ACR has installed the GP104 WPR.
 /// `wait` is supplied by the hardware owner. After an error the owner must
 /// stop the firmware before attempting to use the queues again.
 pub fn bootstrap_graphics(
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn gp107_sec2_bootstraps_fecs_then_gpccs() {
+    fn p4_sec2_bootstraps_fecs_then_gpccs() {
         let mut controller = Sec2::new();
         assert_eq!(bootstrap_graphics(&mut controller, 10, || {}), Ok(()));
         assert_eq!(controller.started, 2);

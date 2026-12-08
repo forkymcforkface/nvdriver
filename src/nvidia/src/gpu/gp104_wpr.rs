@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// GP107 protected-memory image layout reference: Linux v6.8 Nouveau
+// GP104 protected-memory image layout reference: Linux v6.8 Nouveau
 // nvkm/subdev/acr/gp102.c, nvkm/subdev/acr/lsfw.c,
 // nvkm/engine/gr/gm200.c, and nvkm/engine/sec2/gp102.c.
 // Copyright 2015 Red Hat Inc.
@@ -294,7 +294,7 @@ fn write_sec2(
     write_entry(&sec2(input)?, cursor, index, wpr_address, output, boot)
 }
 
-/// Builds the signed GP107 shadow image for a caller-provided final WPR
+/// Builds the signed GP104 shadow image for a caller-provided final WPR
 /// address. The returned size is one region; the paired shadow and protected
 /// regions each occupy that many bytes. Signature verification belongs to ACR.
 pub fn compose(

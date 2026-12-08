@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Decode the GP107 HS ACR firmware format and prepare a local load image.
+//! Decode the GP104 HS ACR firmware format and prepare a local load image.
 //! Format references: Linux v6.8 Nouveau include/nvfw/{acr,fw,hs}.h,
 //! nvkm/falcon/fw.c and nvkm/subdev/acr/gp102.c. This module writes host buffers.
 
@@ -256,7 +256,7 @@ impl<'a> AcrFirmware<'a> {
     }
 }
 
-/// The two graphics processors GP107 asks SEC2 to bootstrap.
+/// The two graphics processors GP104 asks SEC2 to bootstrap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphicsFalcon {
     Fecs,
@@ -278,7 +278,7 @@ pub enum BootstrapReplyError {
     Firmware(u32),
 }
 
-/// The GP107 SEC2 queue owns the lifetime of this sequence ID. The command
+/// The GP104 SEC2 queue owns the lifetime of this sequence ID. The command
 /// requests a reset and an interrupt on completion. Wire format reference:
 /// Nouveau Linux v6.8 include/nvfw/sec2.h and nvkm/falcon/cmdq.c.
 pub fn bootstrap_command(falcon: GraphicsFalcon, sequence: u8) -> [u8; 16] {
@@ -315,7 +315,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gp107_sec2_checks_falcon_sequence_and_status() {
+    fn p4_sec2_checks_falcon_sequence_and_status() {
         for (falcon, id) in [(GraphicsFalcon::Fecs, 2), (GraphicsFalcon::Gpccs, 3)] {
             assert_eq!(
                 bootstrap_command(falcon, 11),
