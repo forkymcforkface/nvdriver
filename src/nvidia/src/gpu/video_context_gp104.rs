@@ -18,11 +18,33 @@ pub enum ContextAperture {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Gp104ContextLayout {
-    bytes: u32,
-    alignment: u32,
-    cpu_cache: u32,
-    placements: &'static [ContextAperture],
+enum Gp104ContextLayout {
+    FramebufferThenSystem,
+    SystemCached,
+    SystemUncached,
+    Framebuffer,
+}
+
+impl Gp104ContextLayout {
+    fn from_selector(selector: u8) -> Result<Self, NvStatus> {
+        match selector {
+            0 => Ok(Self::FramebufferThenSystem),
+            1 => Ok(Self::SystemCached),
+            2 => Ok(Self::SystemUncached),
+            3 => Ok(Self::Framebuffer),
+            _ => Err(NvStatus::INVALID_ARGUMENT),
+        }
+    }
+
+    fn placement(self) -> (u32, &'static [ContextAperture]) {
+        use ContextAperture::{Framebuffer, System};
+        match self {
+            Self::FramebufferThenSystem => (1, &[Framebuffer, System]),
+            Self::SystemCached => (0, &[System]),
+            Self::SystemUncached => (1, &[System]),
+            Self::Framebuffer => (2, &[Framebuffer]),
+        }
+    }
 }
 
 /// Operations supplied by the channel's memory and PFIFO owners. Context lookups
@@ -585,22 +607,9 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         if instance >= 2 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        use ContextAperture::{Framebuffer, System};
-        let (cpu_cache, placements): (_, &[_]) = match pte_selector {
-            0 => (1, &[Framebuffer, System]),
-            1 => (0, &[System]),
-            2 => (1, &[System]),
-            3 => (2, &[Framebuffer]),
-            _ => return Err(NvStatus::INVALID_ARGUMENT),
-        };
         Ok(Self {
             instance,
-            layout: Gp104ContextLayout {
-                bytes: CONTEXT_BYTES,
-                alignment: CONTEXT_ALIGNMENT,
-                cpu_cache,
-                placements,
-            },
+            layout: Gp104ContextLayout::from_selector(pte_selector)?,
             classes: None,
             state: LoadState::Unloaded,
             active_contexts: 0,
@@ -797,11 +806,12 @@ fn allocate_context<M: Gp104VideoContextMemory>(
         };
     }
 
-    let descriptor = memory.describe(layout.bytes, layout.alignment, layout.cpu_cache)?;
+    let (cpu_cache, placements) = layout.placement();
+    let descriptor = memory.describe(CONTEXT_BYTES, CONTEXT_ALIGNMENT, cpu_cache)?;
     let result = memory
         .attach_gpu(descriptor)
-        .and_then(|()| memory.allocate(descriptor, layout.placements))
-        .and_then(|()| memory.clear_cpu(descriptor, layout.bytes))
+        .and_then(|()| memory.allocate(descriptor, placements))
+        .and_then(|()| memory.clear_cpu(descriptor, CONTEXT_BYTES))
         .and_then(|()| memory.record(channel, engine, descriptor));
     if let Err(error) = result {
         memory.free(descriptor);
@@ -982,8 +992,7 @@ mod tests {
             for instance in 0..=1 {
                 let owner = Gp104EncoderOwner::<Vec<u32>>::new(instance, selector).unwrap();
                 assert_eq!(owner.engine_key(), 0xe97b_6c00 | u32::from(instance));
-                assert_eq!(owner.layout.cpu_cache, area);
-                assert_eq!(owner.layout.placements, placements);
+                assert_eq!(owner.layout.placement(), (area, placements));
             }
         }
     }
