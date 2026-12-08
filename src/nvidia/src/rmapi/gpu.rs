@@ -10043,7 +10043,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if self.gp104_group_retained(object.client, object.handle) {
                     return;
                 }
-                self.classes.channels.group_free(self.engine, object.client, object.handle)
+                self.classes
+                    .channels
+                    .group_free(self.engine, object.client, object.handle)
             }
             Some(Kind::P2p) => {
                 if let Some(link) = self
