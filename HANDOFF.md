@@ -6,6 +6,13 @@ file is the current entry point; go to the history file for detail on any item.
 
 ## Tesla P4 physical validation, 2026-12-07
 
+The Q35 comparison uses `01a8e69d`, which includes the formatted GP104 encoder
+code and the regenerated stock 580 parity ledger. Its physical-test module
+passes the 1,024-byte stack limit (maximum 1,016 bytes). SHA-256 is
+`d685c6e44acad144dc05e20d3003cac784eacb98a438e4e2041faa57e434ed3c`.
+Its preflights, gate and physical run receipts are under
+`target/p4-acceptance/current-signed.cm85iWsu/`.
+
 Candidate `c741f78d` builds the signed firmware cycle in its allocated storage.
 The Linux 5.15.0-204 module passed the forced-IBT audit at 1,016 bytes maximum
 stack. SHA-256 is `e1c13185706792d3e16372a343ff73b35a3ffb56362d10a4d0932079df44789a`.
