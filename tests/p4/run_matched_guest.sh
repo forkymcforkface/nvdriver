@@ -4,10 +4,17 @@ repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
 guest=${P4_GUEST_DIR:-"$accept/guest"}
-mode=${1:?expected preflight-stock, preflight-rust, stock, rust, context-stock, context-rust or a decode mode}
+mode=${1:?expected preflight-stock, preflight-rust, stock, rust, context-stock, context-rust, heap-stock, heap-rust or a decode mode}
 guest_mode=${mode#context-}
 decode_args=
 case "$mode" in
+    heap-stock|heap-rust)
+        guest_mode=${mode#heap-}
+        if ! grep -q '  tests/p4/p4_heap_probe.c$' "$guest/inputs.sha256"; then
+            echo 'Rebuild the matched guest to include the P4 heap probe' >&2
+            exit 1
+        fi
+        ;;
     decode-h264-stock|decode-h264-rust|decode-hevc-stock|decode-hevc-rust)
         guest_mode=${mode##*-}
         codec=${mode#decode-}
@@ -51,7 +58,7 @@ case "$mode" in
         fi
         vfio=()
         ;;
-    stock|rust|context-stock|context-rust|decode-h264-stock|decode-h264-rust|decode-hevc-stock|decode-hevc-rust)
+    stock|rust|context-stock|context-rust|heap-stock|heap-rust|decode-h264-stock|decode-h264-rust|decode-hevc-stock|decode-hevc-rust)
         test "$#" -eq 2
         bdf=$2
         [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]
@@ -98,7 +105,10 @@ case "$guest_mode" in
         ;;
 esac
 context_args=
-case "$mode" in context-*) context_args=" p4_context_only=1" ;; esac
+case "$mode" in
+    context-*) context_args=" p4_context_only=1" ;;
+    heap-*) context_args=" p4_heap_only=1" ;;
+esac
 mkdir -p "$guest/log"
 log=$(mktemp "$guest/log/$mode.XXXXXX.log")
 printf 'Serial log %s\n' "$log"
@@ -128,6 +138,7 @@ fi
 case "$mode" in
     preflight-*) grep -q '^P4_PREFLIGHT_PASS' "$log" ;;
     decode-*) grep -q "^P4_DECODE_PASS $codec" "$log" ;;
+    heap-*) grep -q '^P4_HEAP_PASS' "$log" ;;
     context-*) grep -q '^P4_CONTEXT_PASS' "$log" ;;
     *) grep -q '^P4_ACCEPTANCE_PASS' "$log" ;;
 esac

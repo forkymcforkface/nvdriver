@@ -23,6 +23,7 @@ install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
 install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/cuda_context_probe.c -ldl -o "$stage/bin/p4-context"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror tests/p4/p4_heap_probe.c -o "$stage/bin/p4-heap-probe"
 rm_object=${P4_GP10X_RM_OBJECT:-${NV_RS_580_BINARY:-}}
 if [[ -z "$rm_object" && -f "$legacy/stock-580/kernel/nvidia/nv-kernel.o_binary" ]]; then
     rm_object="$legacy/stock-580/kernel/nvidia/nv-kernel.o_binary"
@@ -59,7 +60,7 @@ find "$stage" -exec touch -h -d '@0' {} +
 mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
 sha256sum \
-    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c tests/p4/gp104-linux-firmware.sha256 \
+    tests/p4/matched_guest_init.sh tests/p4/matched_guest_shm_probe.c tests/p4/cuda_context_probe.c tests/p4/p4_heap_probe.c tests/p4/gp104-linux-firmware.sha256 \
     "${decoder_inputs[@]}" "$guest/initramfs.cpio.gz" \
     "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
