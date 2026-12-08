@@ -201,6 +201,14 @@ impl From<NvStatus> for ContextMapError {
     }
 }
 
+/// Physical mapping inputs retained until withdrawal of the programmed leaf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextPage {
+    pub aperture: ContextAperture,
+    pub address: u64,
+    pub cpu_cache: u32,
+}
+
 /// The VAS owner supplies the mapping and retains reservations until TLB
 /// invalidation establishes that the page can be reclaimed.
 pub trait Gp104ContextMapper {
@@ -208,16 +216,52 @@ pub trait Gp104ContextMapper {
         &mut self,
         gpu: u32,
         group: ContextGroup,
-        aperture: ContextAperture,
-        device_address: u64,
+        page: ContextPage,
     ) -> Result<u64, ContextMapError>;
 
-    fn unmap_page(&mut self, gpu: u32, group: ContextGroup, va: u64) -> Result<(), NvStatus>;
+    fn unmap_page(
+        &mut self,
+        gpu: u32,
+        group: ContextGroup,
+        va: u64,
+        page: ContextPage,
+    ) -> Result<(), NvStatus>;
+}
+
+impl ContextPage {
+    /// Default GP104 group _nv026112rm mapping from the actual MEMDESC.
+    /// The physical encoder and decoder use uncompressed PITCH, R/W, unprivileged.
+    pub fn leaf(self) -> Result<u64, NvStatus> {
+        use crate::mmu::v2_map::{encode_v2_pte, KIND_PITCH, SYSMEM_PHYS_LIMIT, VIDMEM_PHYS_LIMIT};
+        let (aperture, limit, volatile) = match self.aperture {
+            ContextAperture::Framebuffer => (0, VIDMEM_PHYS_LIMIT, false),
+            ContextAperture::System => {
+                let aperture = if self.cpu_cache == 0 { 2 } else { 3 };
+                (aperture, SYSMEM_PHYS_LIMIT, true)
+            }
+        };
+        if self.address >= limit || self.address & 0xfff != 0 {
+            return Err(crate::rmapi::status::INVALID_ADDRESS);
+        }
+        Ok(encode_v2_pte(
+            self.address,
+            aperture,
+            KIND_PITCH,
+            false,
+            volatile,
+        ))
+    }
+}
+
+struct ContextMapping {
+    instance: u64,
+    va: u64,
+    page: ContextPage,
 }
 
 struct ContextDescriptor {
     record: Option<(ContextGroup, u32)>,
-    mapped_va: Option<u64>,
+    mapping: Option<ContextMapping>,
     mapping_unconfirmed: bool,
     backing: Option<Gp104ContextBacking>,
     cpu_cache: u32,
@@ -239,6 +283,7 @@ impl<A: RmAlloc> Gp104ContextDescriptors<A> {
         &'a mut self,
         gpu: u32,
         os: &'a mut dyn OsMemory,
+        instance: u64,
         framebuffer: &'a mut dyn FramebufferContextPages,
         mapper: &'a mut dyn Gp104ContextMapper,
     ) -> Gp104ContextBackend<'a, A> {
@@ -248,13 +293,47 @@ impl<A: RmAlloc> Gp104ContextDescriptors<A> {
             os,
             framebuffer,
             mapper,
+            instance,
         }
     }
 
-    pub fn mapped_address(&self, group: ContextGroup, engine: u32) -> Option<u64> {
+    /// Returns the retained first instance when this group owns a context.
+    /// A different instance may not reuse its mapping even in the same VAS.
+    pub fn mapped_instance(&self, group: ContextGroup, engine: u32) -> Option<u64> {
+        self.descriptors.iter().flatten().find_map(|descriptor| {
+            if descriptor.record == Some((group, engine)) {
+                descriptor.mapping.as_ref().map(|mapping| mapping.instance)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Includes a possibly installed leaf whose rollback could not be attested.
+    pub fn retained_address(&self, group: ContextGroup, engine: u32, instance: u64) -> Option<u64> {
+        self.descriptors.iter().flatten().find_map(|descriptor| {
+            if descriptor.record == Some((group, engine)) {
+                descriptor
+                    .mapping
+                    .as_ref()
+                    .filter(|mapping| mapping.instance == instance)
+                    .map(|mapping| mapping.va)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn mapped_address(&self, group: ContextGroup, engine: u32, instance: u64) -> Option<u64> {
         self.descriptors.iter().flatten().find_map(|descriptor| {
             (descriptor.record == Some((group, engine)) && !descriptor.mapping_unconfirmed)
-                .then_some(descriptor.mapped_va)
+                .then_some(
+                    descriptor
+                        .mapping
+                        .as_ref()
+                        .filter(|m| m.instance == instance)
+                        .map(|m| m.va),
+                )
                 .flatten()
         })
     }
@@ -272,6 +351,7 @@ pub struct Gp104ContextBackend<'a, A: RmAlloc> {
     os: &'a mut dyn OsMemory,
     framebuffer: &'a mut dyn FramebufferContextPages,
     mapper: &'a mut dyn Gp104ContextMapper,
+    instance: u64,
 }
 
 impl<A: RmAlloc> Gp104ContextBackend<'_, A> {
@@ -305,7 +385,7 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
         self.descriptors
             .insert(ContextDescriptor {
                 record: None,
-                mapped_va: None,
+                mapping: None,
                 mapping_unconfirmed: false,
                 backing: None,
                 cpu_cache,
@@ -372,19 +452,34 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
 
     fn reusable(&mut self, descriptor: usize) -> bool {
         self.slot(descriptor)
-            .is_ok_and(|slot| slot.mapped_va.is_some() && !slot.mapping_unconfirmed)
+            .is_ok_and(|slot| slot.mapping.is_some() && !slot.mapping_unconfirmed)
     }
 
     fn map_gpu(&mut self, group: ContextGroup, engine: u32) -> Result<(), ContextMapError> {
         let index = self.recorded_slot(group, engine)?;
         let slot = self.descriptors[index].as_mut().ok_or(INVALID_OBJECT)?;
-        if slot.mapped_va.is_none() {
+        if slot.mapping.is_none() {
             let backing = slot.backing.as_ref().ok_or(INVALID_OBJECT)?;
             let (aperture, address) = backing.device_address(self.gpu, self.os)?;
-            match self.mapper.map_page(self.gpu, group, aperture, address) {
-                Ok(va) => slot.mapped_va = Some(va),
+            let page = ContextPage {
+                aperture,
+                address,
+                cpu_cache: slot.cpu_cache,
+            };
+            match self.mapper.map_page(self.gpu, group, page) {
+                Ok(va) => {
+                    slot.mapping = Some(ContextMapping {
+                        instance: self.instance,
+                        va,
+                        page,
+                    })
+                }
                 Err(error) => {
-                    slot.mapped_va = error.retained_va;
+                    slot.mapping = error.retained_va.map(|va| ContextMapping {
+                        instance: self.instance,
+                        va,
+                        page,
+                    });
                     slot.mapping_unconfirmed = error.retained_va.is_some();
                     return Err(error);
                 }
@@ -396,9 +491,13 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
     fn detach(&mut self, group: ContextGroup, engine: u32) -> Result<(), NvStatus> {
         let index = self.recorded_slot(group, engine)?;
         let slot = self.descriptors[index].as_mut().ok_or(INVALID_OBJECT)?;
-        if let Some(va) = slot.mapped_va {
-            self.mapper.unmap_page(self.gpu, group, va)?;
-            slot.mapped_va = None;
+        if let Some(mapping) = &slot.mapping {
+            if mapping.instance != self.instance {
+                return Err(crate::rmapi::status::OBJECT_NOT_FOUND);
+            }
+            self.mapper
+                .unmap_page(self.gpu, group, mapping.va, mapping.page)?;
+            slot.mapping = None;
             slot.mapping_unconfirmed = false;
         }
         Ok(())
@@ -407,7 +506,7 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
     fn forget(&mut self, group: ContextGroup, engine: u32) {
         if let Ok(index) = self.recorded_slot(group, engine) {
             if let Ok(slot) = self.slot(index) {
-                if slot.mapped_va.is_none() {
+                if slot.mapping.is_none() {
                     slot.record = None;
                 }
             }
@@ -416,7 +515,7 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
 
     fn free(&mut self, descriptor: usize) {
         let backing = self.slot(descriptor).ok().and_then(|slot| {
-            if slot.record.is_none() && slot.mapped_va.is_none() {
+            if slot.record.is_none() && slot.mapping.is_none() {
                 slot.backing.take()
             } else {
                 None
@@ -429,7 +528,7 @@ impl<A: RmAlloc> Gp104VideoContextMemory for Gp104ContextBackend<'_, A> {
 
     fn destroy(&mut self, descriptor: usize) {
         if self.slot(descriptor).is_ok_and(|slot| {
-            slot.backing.is_none() && slot.record.is_none() && slot.mapped_va.is_none()
+            slot.backing.is_none() && slot.record.is_none() && slot.mapping.is_none()
         }) {
             let _ = self.descriptors.clear_slot(descriptor);
         }
@@ -459,6 +558,13 @@ impl Gp104ReadyMedia {
 
     pub fn class(self) -> u32 {
         self.class
+    }
+
+    pub fn contexts(self) -> Gp104MediaContextOwner {
+        Gp104MediaContextOwner {
+            ready: self,
+            active_contexts: 0,
+        }
     }
 }
 
@@ -603,40 +709,13 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         if fixed_context {
             return Ok(());
         }
-        if let Some(descriptor) = memory.lookup(channel, engine)? {
-            return if memory.reusable(descriptor) {
-                Ok(())
-            } else {
-                Err(INVALID_STATE)
-            };
-        }
-
-        let layout = self.layout;
-        let descriptor = memory.describe(layout.bytes, layout.alignment, layout.cpu_cache)?;
-        let result = memory
-            .attach_gpu(descriptor)
-            .and_then(|()| memory.allocate(descriptor, layout.placements))
-            .and_then(|()| memory.clear_cpu(descriptor, layout.bytes))
-            .and_then(|()| memory.record(channel, engine, descriptor));
-        if let Err(error) = result {
-            memory.free(descriptor);
-            memory.destroy(descriptor);
-            return Err(error);
-        }
-        if let Err(error) = memory.map_gpu(channel, engine) {
-            if error.retained_va.is_some() {
-                // Keep the memory descriptor and VA reservation until the VAS
-                // owner confirms that a possibly visible mapping has gone.
-                self.active_contexts += 1;
-            } else {
-                memory.forget(channel, engine);
-                memory.free(descriptor);
-                memory.destroy(descriptor);
-            }
-            return Err(error.status);
-        }
-        self.active_contexts += 1;
-        Ok(())
+        allocate_context(
+            memory,
+            channel,
+            engine,
+            self.layout,
+            &mut self.active_contexts,
+        )
     }
 
     /// _nv028474rm lifetime. Keep the recorded buffer if the device may still
@@ -651,19 +730,118 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             return Ok(());
         }
         let engine = self.engine_key();
-        let Some(descriptor) = memory.lookup(channel, engine)? else {
-            return Ok(());
-        };
-        if self.active_contexts == 0 {
-            return Err(INVALID_STATE);
+        release_context(memory, channel, engine, &mut self.active_contexts)
+    }
+}
+
+/// Resource lifetime of the client's channels. The signed worker separately
+/// retains the class allocation and firmware until these contexts are drained.
+pub struct Gp104MediaContextOwner {
+    ready: Gp104ReadyMedia,
+    active_contexts: u32,
+}
+
+impl Gp104MediaContextOwner {
+    pub fn ready(&self) -> Gp104ReadyMedia {
+        self.ready
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.active_contexts == 0
+    }
+
+    pub fn allocate<M: Gp104VideoContextMemory>(
+        &mut self,
+        memory: &mut M,
+        channel: M::Channel,
+        class: u32,
+    ) -> Result<(), NvStatus> {
+        if class != self.ready.class {
+            return Err(INVALID_OBJECT);
         }
-        memory.detach(channel, engine)?;
-        memory.forget(channel, engine);
+        allocate_context(
+            memory,
+            channel,
+            self.ready.descriptor,
+            self.ready.layout,
+            &mut self.active_contexts,
+        )
+    }
+
+    pub fn release<M: Gp104VideoContextMemory>(
+        &mut self,
+        memory: &mut M,
+        channel: M::Channel,
+    ) -> Result<(), NvStatus> {
+        release_context(
+            memory,
+            channel,
+            self.ready.descriptor,
+            &mut self.active_contexts,
+        )
+    }
+}
+
+fn allocate_context<M: Gp104VideoContextMemory>(
+    memory: &mut M,
+    channel: M::Channel,
+    engine: u32,
+    layout: Gp104ContextLayout,
+    active_contexts: &mut u32,
+) -> Result<(), NvStatus> {
+    if let Some(descriptor) = memory.lookup(channel, engine)? {
+        return if memory.reusable(descriptor) {
+            Ok(())
+        } else {
+            Err(INVALID_STATE)
+        };
+    }
+
+    let descriptor = memory.describe(layout.bytes, layout.alignment, layout.cpu_cache)?;
+    let result = memory
+        .attach_gpu(descriptor)
+        .and_then(|()| memory.allocate(descriptor, layout.placements))
+        .and_then(|()| memory.clear_cpu(descriptor, layout.bytes))
+        .and_then(|()| memory.record(channel, engine, descriptor));
+    if let Err(error) = result {
         memory.free(descriptor);
         memory.destroy(descriptor);
-        self.active_contexts -= 1;
-        Ok(())
+        return Err(error);
     }
+    if let Err(error) = memory.map_gpu(channel, engine) {
+        if error.retained_va.is_some() {
+            // Keep the memory descriptor and VA reservation until the VAS
+            // owner confirms that a possibly visible mapping has gone.
+            *active_contexts += 1;
+        } else {
+            memory.forget(channel, engine);
+            memory.free(descriptor);
+            memory.destroy(descriptor);
+        }
+        return Err(error.status);
+    }
+    *active_contexts += 1;
+    Ok(())
+}
+
+fn release_context<M: Gp104VideoContextMemory>(
+    memory: &mut M,
+    channel: M::Channel,
+    engine: u32,
+    active_contexts: &mut u32,
+) -> Result<(), NvStatus> {
+    let Some(descriptor) = memory.lookup(channel, engine)? else {
+        return Ok(());
+    };
+    if *active_contexts == 0 {
+        return Err(INVALID_STATE);
+    }
+    memory.detach(channel, engine)?;
+    memory.forget(channel, engine);
+    memory.free(descriptor);
+    memory.destroy(descriptor);
+    *active_contexts -= 1;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -776,6 +954,20 @@ mod tests {
             assert_eq!(descriptor, DESCRIPTOR);
             self.calls.push("destroy");
         }
+    }
+
+    #[test]
+    fn gp104_media_leaf_matches_original_v2_writer() {
+        let mut page = ContextPage {
+            aperture: ContextAperture::Framebuffer,
+            address: 0x7fdf79000,
+            cpu_cache: 1,
+        };
+        assert_eq!(page.leaf(), Ok(0x7fdf7901));
+        page.aperture = ContextAperture::System;
+        assert_eq!(page.leaf(), Ok(0x7fdf790f));
+        page.cpu_cache = 0;
+        assert_eq!(page.leaf(), Ok(0x7fdf790d));
     }
 
     #[test]

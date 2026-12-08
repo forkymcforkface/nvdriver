@@ -4807,6 +4807,14 @@ pub struct DmaMapRecord {
     pub dma_sparse: bool,
 }
 
+/// A small-page reservation and the verified owning framebuffer directory.
+pub struct Gp104ContextVa {
+    pub address: u64,
+    pub pdb: u64,
+    reservation: usize,
+    group: crate::gpu::video_context_gp104::ContextGroup,
+}
+
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
 /// On GV100's shared default root (`space_pdb == 0`), all clients on the same GPU share one
 /// physical page directory; for explicit/SplitVAS roots (`space_pdb != 0`), distinct nonzero
@@ -5286,6 +5294,87 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             mapped_size,
             None,
         )
+    }
+
+    /// Resolve the channel's actual address-space owner before reserving a context.
+    /// The caller supplies an already installed default PDB only for default aliases.
+    pub fn gp104_media_va(
+        &mut self,
+        request: &channel::Gp104MediaRequest,
+        default_pdb: Option<u64>,
+        enforce_4g_floor: bool,
+    ) -> Result<Gp104ContextVa, NvStatus> {
+        let group = request.group;
+        let device = self
+            .ancestor_device(group.client, request.channel_handle)
+            .or_else(|| self.ancestor_device(group.client, group.va_space))
+            .filter(|device| device.gpu_id == request.gpu)
+            .ok_or(status::INVALID_OBJECT_PARENT)?;
+        let view = View {
+            entries: &self.entries,
+            spaces: &self.spaces,
+            memory: &self.memory,
+            device: Some(device),
+        };
+        let info = view.space(group.client, group.va_space)?;
+        if info.space.externally_owned {
+            return Err(status::NOT_SUPPORTED);
+        }
+        let owned = self.resolve_space_page_dir_checked_with_gpu(
+            group.client,
+            group.va_space,
+            device.handle,
+            request.channel_handle,
+        )?;
+        let pdb = match owned {
+            Some((gpu, dir)) if gpu == request.gpu && !dir.sysmem => dir.address,
+            Some(_) => return Err(status::NOT_SUPPORTED),
+            None => default_pdb.ok_or(status::INVALID_STATE)?,
+        };
+        let (_, _, _, space_id) = resolve_hw_root_in(
+            &self.spaces,
+            &self.entries,
+            group.client,
+            request.channel_handle,
+            request.gpu,
+            group.va_space,
+            Some((group.client, device)),
+        )
+        .ok_or(status::INVALID_STATE)?;
+        if space_id == 0 {
+            return Err(status::INVALID_STATE);
+        }
+        let mut low = info.space.start;
+        if enforce_4g_floor && info.space.limit > 0x1_0000_0000 {
+            low = low.max(0x1_0000_0000);
+        }
+        let (address, reservation) = self
+            .reserve_gp104_context_va(
+                group,
+                request.gpu,
+                pdb,
+                space_id,
+                memory::Extent {
+                    base: low,
+                    last: info.space.limit,
+                },
+            )
+            .ok_or(status::NO_MEMORY)?;
+        Ok(Gp104ContextVa {
+            address,
+            pdb,
+            reservation,
+            group,
+        })
+    }
+
+    /// Release the reservation after rollback or confirmed hardware withdrawal.
+    pub fn release_gp104_media_va(&mut self, reservation: Gp104ContextVa) {
+        self.memory.release_gp104_media_va(
+            reservation.reservation,
+            reservation.group,
+            reservation.address,
+        );
     }
 
     /// Reserve the context page in the actual shared VAS, including any

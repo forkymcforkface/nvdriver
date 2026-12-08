@@ -29,6 +29,7 @@ GPU, ENCODER, FALCON, OWNER, CHANNEL, CLASSES = (
 ADMISSION = "_nv028380rm"
 RELEASE = "_nv028474rm"
 MAP_VAS = "_nv026112rm"
+LOOKUP_INSTANCE = "_nv059830rm"
 TRANSACTION_SERVICES = {
     "_nv039860rm": "lookup",
     "_nv043694rm": "describe",
@@ -49,7 +50,7 @@ INITIALIZE = "_nv046276rm"
 ATTACH = "_nv021629rm"
 SELECT_PTE = "_nv043743rm"
 SUBROUTINES = (
-    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION, RELEASE, "_nv021732rm", MAP_VAS,
+    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION, RELEASE, "_nv021732rm", MAP_VAS, LOOKUP_INSTANCE,
 )
 NO_EFFECT = ( "_nv030167rm", "_nv031390rm", "_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv047868rm")
 artifact = resolve_580_binary()
@@ -346,6 +347,29 @@ for enforced_floor in (False, True):
     assert va_request["observed"] == [0x1000, 0x1000, low, va_request["limit"], 0x1000, 0]
     vas_cases.append({"hardware_4g_floor_enabled": enforced_floor, **va_request})
 
+# Inline instance-mode records in the group MEMDESC address map.
+# A second channel in the same group cannot consume the first key's VA.
+address_map = DATA + 0x27000
+instance_one, instance_two, missing_instance = DATA + 0x28000, DATA + 0x29000, DATA + 0x2a000
+out_va = DATA + 0x2b000
+write(address_map, 0, 4)
+write(address_map + 0x10, instance_one)
+write(address_map + 0x18, 0x100002000)
+write(address_map + 0x20, 1)
+write(address_map + 0x28, instance_two)
+write(address_map + 0x30, 0x100004000)
+write(address_map + 0x38, 1)
+instance_lookup_cases = []
+for key, status, expected_va in (
+    (instance_one, 0, 0x100002000),
+    (instance_two, 0, 0x100004000),
+    (missing_instance, 0x57, 0xfeedface),
+):
+    write(out_va, 0xfeedface)
+    assert call(LOOKUP_INSTANCE, address_map, key, out_va) == status
+    assert read(out_va) == expected_va
+    instance_lookup_cases.append({"status": status, "va_out": expected_va})
+
 with artifact.open("rb") as stream:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -358,6 +382,7 @@ print(json.dumps({
     "admission_cases": 6,
     "transactions": transactions,
     "vas_allocation_requests": vas_cases,
+    "instance_lookup_cases": instance_lookup_cases,
     "scope": "Owner setup, admission and transaction ordering with CPU stand-ins for allocator "
              "and GPU operations. The class array is fixture-supplied.",
 }, indent=2))
