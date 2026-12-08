@@ -2572,6 +2572,10 @@ fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[path = "p4_placement_trace.rs"]
+mod p4_placement_trace;
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_signed_runtime(
     lease: &GpuLease,
@@ -2673,7 +2677,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 return Err(-16);
             }
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &post)?;
-            crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?
+            let facts = crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?;
+            if unsafe { nv_rs_open_trace_enabled() } != 0 {
+                p4_placement_trace::capture(
+                    &mut guard,
+                    &facts,
+                    p4_registry_options(lease)?,
+                    effective_vram_limit_mb(pci),
+                )?;
+            }
+            facts
         };
         return if try_gp107_signed_runtime(lease, profile, framebuffer)? {
             Ok(())
