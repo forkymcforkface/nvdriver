@@ -1656,7 +1656,7 @@ impl Backend for KernelUvmBackend {
             if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
                 return Ok(status::NO_MEMORY);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { tree.flush_tlb() };
             return Ok(status::OK);
         }
         let bounds = |r: &ManagedRange| {
