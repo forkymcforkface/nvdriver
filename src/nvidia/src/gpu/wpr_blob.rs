@@ -400,8 +400,8 @@ pub struct Inputs {
     pub region_base: u64,
     /// Register 0x10ac08; bit 20 is the debug mode.
     pub pmu_debug_word: u32,
-    /// Register 0x21644; bit 0 clear selects other NVDEC records.
-    pub nvdec_select_word: u32,
+    /// Register 0x21644 for a registered NVDEC engine; bit 0 selects its records.
+    pub nvdec_select_word: Option<u32>,
     /// Registers 0x10a108 and 0x87108, the PMU and SEC2 configuration words.
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
@@ -500,17 +500,20 @@ const GP104_ALTERNATE: Records = Records {
 };
 
 impl Firmware {
-    fn records(self, nvdec_select_word: u32) -> Result<&'static Records, Error> {
-        match (self, nvdec_select_word & 1 != 0) {
-            (Self::Gp104, true) => Ok(&GP104_RECORDS),
-            (Self::Gp104, false) => Ok(&GP104_ALTERNATE),
-            (Self::Gv100, true) => Ok(&GV100_RECORDS),
-            (Self::Gv100, false) => Err(Error::Unsupported(Unsupported::NvdecAlternateRecords)),
+    fn records(self, nvdec_select_word: Option<u32>) -> Result<&'static Records, Error> {
+        match (self, nvdec_select_word.map(|word| word & 1 != 0)) {
+            (Self::Gp104, Some(true)) => Ok(&GP104_RECORDS),
+            (Self::Gp104, Some(false)) => Ok(&GP104_ALTERNATE),
+            (Self::Gp104, None) => Err(Error::Clients),
+            (Self::Gv100, None | Some(true)) => Ok(&GV100_RECORDS),
+            (Self::Gv100, Some(false)) => {
+                Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+            }
         }
     }
 
     pub fn scratch_bytes(self, pack: &Pack<'_>, nvdec_select_word: u32) -> Result<usize, Error> {
-        scratch_bytes(pack, self.records(nvdec_select_word)?)
+        scratch_bytes(pack, self.records(Some(nvdec_select_word))?)
     }
 }
 
@@ -637,7 +640,7 @@ fn decode_and_plan<'a>(
     Ok(())
 }
 
-/// The GV100 image with its five clients NVDEC, GPCCS, FECS, PMU and SEC2.
+/// The GV100 image for GPCCS, FECS, PMU and SEC2, with NVDEC when registered.
 ///
 /// Order: `_nv043236rm` adds SEC2, then the PMU, then every other registered
 /// Falcon, each at the head of its list; the Falcons are registered in the
@@ -770,7 +773,16 @@ fn compose_selected(
         return Err(Error::Scratch);
     }
     // Small descriptors first: their fields are copied out of the scratch.
-    let nvdec_segments = Segments::parse(small(pack, records.nvdec.layout, scratch, workspace)?)?;
+    let nvdec_segments = if build.inputs.nvdec_select_word.is_some() {
+        Some(Segments::parse(small(
+            pack,
+            records.nvdec.layout,
+            scratch,
+            workspace,
+        )?)?)
+    } else {
+        None
+    };
     let pmu_loader = Loader::parse(small(pack, records.pmu.layout, scratch, workspace)?)?;
     let sec2_loader = Loader::parse(small(pack, records.sec2.layout, scratch, workspace)?)?;
 
@@ -800,7 +812,7 @@ fn compose_selected(
 /// What the client stage of `compose_selected` takes from the stage
 /// before it.
 struct ClientParts<'a> {
-    nvdec_segments: Segments,
+    nvdec_segments: Option<Segments>,
     pmu_loader: Loader,
     sec2_loader: Loader,
     fecs: &'a Plan<'a>,
@@ -819,18 +831,22 @@ fn compose_clients(
     composed: &mut Composed,
 ) -> Result<(), Error> {
     let records = build.records;
-    let nvdec_image = record(pack, records.nvdec.image)?;
-    let mut nvdec = Client {
-        entry: Entry::from_segments(
-            signature(pack, records.nvdec.signature, FALCON_NVDEC)?,
-            parts.nvdec_segments,
-            nvdec_image.header.decoded_size,
-            LAZY_BOOTSTRAP,
-        ),
-        image: Image::Packed(nvdec_image),
-        dma_context: 0,
-        arguments: None,
-        required: false,
+    let mut nvdec = if let Some(segments) = parts.nvdec_segments {
+        let image = record(pack, records.nvdec.image)?;
+        Some(Client {
+            entry: Entry::from_segments(
+                signature(pack, records.nvdec.signature, FALCON_NVDEC)?,
+                segments,
+                image.header.decoded_size,
+                LAZY_BOOTSTRAP,
+            ),
+            image: Image::Packed(image),
+            dma_context: 0,
+            arguments: None,
+            required: false,
+        })
+    } else {
+        None
     };
     let mut gpccs = Client {
         entry: Entry::from_plan(parts.gpccs, LAZY_BOOTSTRAP),
@@ -850,7 +866,7 @@ fn compose_clients(
         pack,
         build,
         (parts.pmu_loader, parts.sec2_loader),
-        [&mut nvdec, &mut gpccs, &mut fecs],
+        (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
         output,
         composed,
@@ -864,13 +880,13 @@ const LAZY_BOOTSTRAP: Policy = Policy {
     owner_513: false,
 };
 
-/// The PMU and SEC2 clients and the composition of all five.
+/// Add PMU and SEC2 and write the registered clients in order.
 #[inline(never)]
 fn compose_last<'a>(
     pack: &Pack<'a>,
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     loaders: (Loader, Loader),
-    first: [&mut Client<'a>; 3],
+    first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
@@ -909,9 +925,18 @@ fn compose_last<'a>(
         arguments: Some(dmem_bytes(inputs.sec2_hwcfg).wrapping_sub(gv100::SEC2_ARGUMENT_BYTES)),
         required: true,
     };
-    let [nvdec, gpccs, fecs] = first;
+    let (nvdec, [gpccs, fecs]) = first;
+    let mut video_clients;
+    let mut compute_clients;
+    let clients: &mut [&mut Client<'_>] = if let Some(nvdec) = nvdec {
+        video_clients = [nvdec, gpccs, fecs, &mut pmu, &mut sec2];
+        &mut video_clients
+    } else {
+        compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
+        &mut compute_clients
+    };
     compose_with_region(
-        &mut [nvdec, gpccs, fecs, &mut pmu, &mut sec2],
+        clients,
         region,
         inputs.pmu_debug_word & 0x10_0000 != 0,
         workspace,

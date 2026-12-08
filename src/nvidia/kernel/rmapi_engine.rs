@@ -448,6 +448,7 @@ pub struct LiveEngine {
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
+    pub bar1_identity_bytes: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) p4_memory: Option<crate::p4_framebuffer::Framebuffer>,
@@ -540,6 +541,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
+            bar1_identity_bytes: 0,
             pascal_userd_bar1: None,
             #[cfg(not(nv_rs_edu_guest))]
             p4_memory: None,
@@ -1722,10 +1724,8 @@ impl LiveEngine {
         size: u64,
         pte_kind: u8,
     ) -> Option<()> {
-        self.map_rm_default_vram_with_flags(
-            va_base, vram_phys, size, pte_kind, false, false, false,
-        )
-        .ok()
+        self.map_rm_default_vram_with_flags(va_base, vram_phys, size, pte_kind, false, false, false)
+            .ok()
     }
 
     /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
@@ -2171,6 +2171,7 @@ impl LiveEngine {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
@@ -2185,6 +2186,7 @@ impl LiveEngine {
         self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
+        self.bar1_identity_bytes = bar1_bytes;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
@@ -3191,6 +3193,7 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         self.bar1_identity_base = 0;
+        self.bar1_identity_bytes = 0;
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -3506,11 +3509,15 @@ impl LiveEngine {
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
-        let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
+        let word = self
+            .write_pascal_register(PRAMIN_WIN_REG, window)
+            .ok()
             .filter(|_| self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        (self.read_pascal_register(PRAMIN_WIN_REG as u32) == Some(saved))
+            .then_some(word)
+            .flatten()
     }
 
     #[inline(never)]
@@ -3666,7 +3673,8 @@ impl LiveEngine {
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset))
+                == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
             && self.pascal_bar1_tables_match(&layout, table, bytes)
@@ -3699,7 +3707,8 @@ impl LiveEngine {
         });
         let result = (|| {
             self.write_pascal_register(reg, bind)?;
-            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind) {
+            if !self.wait_pascal_bar1_bind() || self.read_pascal_register(BAR1_BLOCK) != Some(bind)
+            {
                 return Err(-5);
             }
             let invalidate = self.invalidate_pascal_bar1(table);
@@ -3787,7 +3796,7 @@ impl LiveEngine {
             && binding.ready
             && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
             && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
-            .then_some(binding)
+        .then_some(binding)
     }
 
     pub(crate) fn pascal_userd_mapping(
@@ -4767,7 +4776,10 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
+        ) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -4811,7 +4823,9 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         if internal {
-            if self.pramin_zero_pascal_checked(address, slot_bytes).is_err()
+            if self
+                .pramin_zero_pascal_checked(address, slot_bytes)
+                .is_err()
                 || self.flush_pascal_framebuffer().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
@@ -4894,10 +4908,8 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let cleared = runlist_wait_loop(
-            || self.rd32(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
-        );
+        let cleared =
+            runlist_wait_loop(|| self.rd32(eng_rl_reg), || unsafe { nv_rs_os_busy_us(1) });
         if cleared {
             self.runlist_pending[rl] = [false; 2];
             status::OK
@@ -5000,7 +5012,9 @@ impl Engine for LiveEngine {
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
+                let Some(words) =
+                    legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
+                else {
                     return status::INVALID_ARGUMENT;
                 };
                 words
@@ -5423,24 +5437,34 @@ impl LiveEnginePool {
         pci: *mut c_void,
         main_ctx_size: u64,
         bar1_base: u64,
+        bar1_bytes: u64,
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         runlists: &dyn RunlistOwner,
     ) {
-        if self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1()) {
+        if self
+            .engines
+            .iter()
+            .any(|e| e.gpu_id == gpu_id && !e.active && e.has_pascal_userd_bar1())
+        {
             return;
         }
         let slot = self
             .engines
             .iter()
             .position(|e| e.active && e.gpu_id == gpu_id)
-            .or_else(|| self.engines.iter().position(|e| !e.active && !e.has_pascal_userd_bar1()));
+            .or_else(|| {
+                self.engines
+                    .iter()
+                    .position(|e| !e.active && !e.has_pascal_userd_bar1())
+            });
         if let Some(idx) = slot {
             self.engines[idx].activate(
                 gpu_id,
                 pci,
                 main_ctx_size,
                 bar1_base,
+                bar1_bytes,
                 vram_usable,
                 golden,
                 runlists,
@@ -5488,7 +5512,11 @@ impl LiveEnginePool {
         // A failed retirement retains the binding and GPU identity, but no
         // PCI pointer. Retry only on a fresh lease and after a read-only
         // check that the old BAR1 registers have already been restored.
-        if let Some(engine) = self.engines.iter_mut().find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1()) {
+        if let Some(engine) = self
+            .engines
+            .iter_mut()
+            .find(|e| e.gpu_id == gpu_id && e.has_pascal_userd_bar1())
+        {
             engine.pci = pci;
             let restored = engine.pascal_userd_registers_restored()
                 && engine.flush_pascal_framebuffer().is_ok();
@@ -6984,6 +7012,18 @@ impl Engine for LiveEnginePool {
             false
         }
     }
+
+    fn space_retired(&self, gpu: u32, pdb_phys: u64, space_id: u64) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::ga10x_space_retired(gpu, pdb_phys, space_id)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, pdb_phys, space_id);
+            false
+        }
+    }
 }
 
 /// Encodes a GV100 MMU v2 4 KiB coherent sysmem PTE (`NV_MMU_VER2_PTE_*`) with `read_only`
@@ -7053,7 +7093,10 @@ mod tests {
     fn live_engine_unmap_default_vram_checked_and_sysmem_flags_contracts() {
         let mut eng = LiveEngine::new();
         // Inactive LiveEngine fails closed on nonzero unmap and accepts zero-size unmap.
-        assert_eq!(eng.unmap_default_vram_checked(1, 0x1_0000, 0, false), status::OK);
+        assert_eq!(
+            eng.unmap_default_vram_checked(1, 0x1_0000, 0, false),
+            status::OK
+        );
         assert_eq!(
             eng.unmap_default_vram_checked(1, 0x1_0000, 0x1000, false),
             status::INVALID_STATE
@@ -7078,9 +7121,7 @@ mod tests {
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            eng.map_space_vram_with_flags(
-                1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true, true
-            ),
+            eng.map_space_vram_with_flags(1, 0, 0x1_0000, 0x2_0000, 0x1000, 0xfe, true, true, true),
             status::NO_MEMORY
         );
         assert_eq!(
@@ -7110,9 +7151,18 @@ mod tests {
         // `volatile` bit 3, `APERTURE` bits 2:1, `VALID` bit 0, `KIND` bits 63:56).
         let phys = 0x0012_3450_0000u64;
         let addr_bits = (phys >> 12) << 8;
-        assert_eq!(default_space_sysmem_pte(phys, false, false), addr_bits | 0x05);
-        assert_eq!(default_space_sysmem_pte(phys, false, true), addr_bits | 0x0d);
-        assert_eq!(default_space_sysmem_pte(phys, true, false), addr_bits | 0x45);
+        assert_eq!(
+            default_space_sysmem_pte(phys, false, false),
+            addr_bits | 0x05
+        );
+        assert_eq!(
+            default_space_sysmem_pte(phys, false, true),
+            addr_bits | 0x0d
+        );
+        assert_eq!(
+            default_space_sysmem_pte(phys, true, false),
+            addr_bits | 0x45
+        );
         assert_eq!(default_space_sysmem_pte(phys, true, true), addr_bits | 0x4d);
         let kind_bits = 0xfeu64 << 56;
         assert_eq!(
