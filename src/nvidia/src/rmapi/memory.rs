@@ -3836,6 +3836,25 @@ impl<A: RmAlloc> Table<A> {
             let _ = self.insert_dma_mapping(old);
         }
     }
+    /// Withdraw a driver's internal reservation without touching a replacement
+    /// DMA record if another teardown path already removed its slot.
+    pub fn release_gp104_media_va(
+        &mut self,
+        slot: usize,
+        group: crate::gpu::video_context_gp104::ContextGroup,
+        address: u64,
+    ) {
+        if self.dma_mappings.get(slot).is_some_and(|entry| {
+            entry.client == group.client
+                && entry.space == group.va_space
+                && entry.dma == group.group
+                && entry.memory == 0
+                && entry.base == address
+        }) {
+            let _ = self.remove_dma_mapping_at(slot);
+        }
+    }
+
     /// Records an explicit `in_va != 0` DMA mapping so `take_dma_va` knows its exact span.
     /// Pass `reserves_va = true` only for un-ranged virtual handles (`0x70`); ranged `0x50a0`
     /// handles already reserve their VA range via `Backing::Virtual`.

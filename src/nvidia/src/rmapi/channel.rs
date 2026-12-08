@@ -1486,6 +1486,96 @@ pub struct ObjectRequest<'a> {
     pub class_on: &'a dyn Fn(u32, u32) -> bool,
 }
 
+impl ObjectRequest<'_> {
+    fn engine_selection(&self) -> Result<(u32, u32), NvStatus> {
+        // The class descriptor: 0xc3b5 is chosen by its parameters
+        // (`kceGetEngineDescFromAllocParams`), 0xc3c0 by the class alone.
+        let selected = match self.class {
+            c if is_copy_class(c) && self.params.len() >= 8 => {
+                let (version, value) = (word(self.params, 0), word(self.params, 4));
+                let index = match version {
+                    // The field is the copy-engine index.
+                    0 => value,
+                    // The field is an NV2080 engine type: COPY0..COPY19 (9..=28) or
+                    // COMP_DECOMP_COPY0..19 (0x40..=0x53); anything else is ENG_INVALID.
+                    1 => {
+                        if (ENGINE_COPY0..ENGINE_COPY0 + 20).contains(&value) {
+                            value - ENGINE_COPY0
+                        } else if (0x40..0x40 + 20).contains(&value) {
+                            value - 0x40
+                        } else {
+                            return Err(status::INVALID_CLASS);
+                        }
+                    }
+                    _ => return Err(status::INVALID_CLASS),
+                };
+                if index > 0xff {
+                    return Err(status::INVALID_CLASS);
+                }
+                (ENGDESC_COPY | index, ENGINE_COPY0 + index)
+            }
+            // Without full parameters the class is looked up by its id alone
+            // (gpuGetClassByClassId), which selects CE0.
+            c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
+            c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
+            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+                if !self.params.is_empty()
+                    && (self.params.len() < 12 || word(self.params, 0) != 12) =>
+            {
+                return Err(status::INVALID_CLASS);
+            }
+            // _nv046927rm selects decoder zero for C2B0 and C3B0 even when
+            // NV_BSP_ALLOCATION_PARAMETERS.engineInstance is nonzero.
+            CLASS_NVDEC_GP104 | CLASS_NVDEC => (ENGDESC_NVDEC, ENGINE_NVDEC0),
+            CLASS_NVENC_GP104 | CLASS_NVENC => {
+                let instance = if self.params.is_empty() {
+                    0
+                } else {
+                    word(self.params, 8)
+                };
+                if instance > 0xff {
+                    return Err(status::INVALID_CLASS);
+                }
+                (ENGDESC_NVENC | instance, ENGINE_NVENC0 + instance)
+            }
+            _ => return Err(status::INVALID_CLASS),
+        };
+        if !(self.class_on)(self.class, selected.0) {
+            return Err(status::INVALID_CLASS);
+        }
+        Ok(selected)
+    }
+}
+
+/// Allocation inputs that identify a GP104 hardware media context independently
+/// of a user's optional engine-class parameter block.
+#[derive(Clone, Copy)]
+pub struct Gp104MediaRequest {
+    pub gpu: u32,
+    pub chid: u32,
+    pub channel_handle: u32,
+    pub class: u32,
+    pub engine: u32,
+    pub descriptor: u32,
+    pub runlist: u32,
+    pub instance: Instance,
+    pub group: crate::gpu::video_context_gp104::ContextGroup,
+}
+
+/// GP104 OBJFIFO +0x338 (_nv027695rm) and +0x340 (_nv027693rm).
+/// This is the direct Falcon pointer slot. The independently selected GR mirror
+/// and the no-op GP104 RAMFC_TARGET callback are outside this encoding.
+pub fn gp104_media_ramfc_pointer(descriptor: u32, address: u64) -> Option<(u32, u64)> {
+    let offset = match descriptor {
+        ENGDESC_NVENC => 0x290,
+        ENGDESC_NVDEC => 0x270,
+        _ => return None,
+    };
+    let low = (address as u32 & 0xffff_f000) | 4;
+    let high = ((address >> 32) & 0xff) as u32;
+    Some((offset, (u64::from(high) << 32) | u64::from(low)))
+}
+
 impl Table<DefaultAlloc> {
     pub const fn new() -> Self {
         Self::new_in()
@@ -2576,6 +2666,55 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    /// Resolves the selected GP104 engine and the actual group without changing
+    /// runlist state, opening firmware, or reserving the group's VAS.
+    pub fn gp104_media_request(
+        &self,
+        request: &ObjectRequest,
+        engine: &mut dyn Engine,
+    ) -> Result<Gp104MediaRequest, NvStatus> {
+        if !matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+            return Err(status::INVALID_CLASS);
+        }
+        let channel = self
+            .channel(request.client, request.parent)
+            .ok_or(status::INVALID_OBJECT_PARENT)?;
+        let (descriptor, engine_type) = request.engine_selection()?;
+        let runlist = engine
+            .engine_runlist(channel.gpu, engine_type)
+            .ok_or(status::INVALID_ARGUMENT)?;
+        if channel.runlist_set && channel.runlist != runlist {
+            return Err(status::INVALID_STATE);
+        }
+        let group = self
+            .group(request.client, channel.group)
+            .ok_or(status::INVALID_STATE)?;
+        if !group.legacy && engine.engine_runlist(channel.gpu, ENGINE_GR0) != Some(runlist) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if group.runlist_assigned
+            && self.member_count(request.client, channel.group) != 1
+            && group.runlist != runlist
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(Gp104MediaRequest {
+            gpu: channel.gpu,
+            chid: channel.id,
+            channel_handle: channel.handle,
+            class: request.class,
+            engine: engine_type,
+            descriptor,
+            runlist,
+            instance: channel.instance,
+            group: crate::gpu::video_context_gp104::ContextGroup {
+                client: channel.client,
+                group: channel.group,
+                va_space: channel.space,
+            },
+        })
+    }
+
     /// 0xc3c0 and 0xc3b5: `chandesConstruct_IMPL`, then the class constructor.
     #[inline(never)]
     pub fn object_alloc(
@@ -2593,61 +2732,10 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        // The class descriptor: 0xc3b5 is chosen by its parameters
-        // (`kceGetEngineDescFromAllocParams`), 0xc3c0 by the class alone.
-        let (descriptor, engine_type) = match request.class {
-            c if is_copy_class(c) && request.params.len() >= 8 => {
-                let (version, value) = (word(request.params, 0), word(request.params, 4));
-                let index = match version {
-                    // The field is the copy-engine index.
-                    0 => value,
-                    // The field is an NV2080 engine type: COPY0..COPY19 (9..=28) or
-                    // COMP_DECOMP_COPY0..19 (0x40..=0x53); anything else is ENG_INVALID.
-                    1 => {
-                        if (ENGINE_COPY0..ENGINE_COPY0 + 20).contains(&value) {
-                            value - ENGINE_COPY0
-                        } else if (0x40..0x40 + 20).contains(&value) {
-                            value - 0x40
-                        } else {
-                            return status::INVALID_CLASS;
-                        }
-                    }
-                    _ => return status::INVALID_CLASS,
-                };
-                if index > 0xff {
-                    return status::INVALID_CLASS;
-                }
-                (ENGDESC_COPY | index, ENGINE_COPY0 + index)
-            }
-            // Without full parameters the class is looked up by its id alone
-            // (gpuGetClassByClassId), which selects CE0.
-            c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
-            c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
-                if !request.params.is_empty()
-                    && (request.params.len() < 12 || word(request.params, 0) != 12) =>
-            {
-                return status::INVALID_CLASS;
-            }
-            // _nv046927rm selects decoder zero for C2B0 and C3B0 even when
-            // NV_BSP_ALLOCATION_PARAMETERS.engineInstance is nonzero.
-            CLASS_NVDEC_GP104 | CLASS_NVDEC => (ENGDESC_NVDEC, ENGINE_NVDEC0),
-            CLASS_NVENC_GP104 | CLASS_NVENC => {
-                let instance = if request.params.is_empty() {
-                    0
-                } else {
-                    word(request.params, 8)
-                };
-                if instance > 0xff {
-                    return status::INVALID_CLASS;
-                }
-                (ENGDESC_NVENC | instance, ENGINE_NVENC0 + instance)
-            }
-            _ => return status::INVALID_CLASS,
+        let (descriptor, engine_type) = match request.engine_selection() {
+            Ok(selected) => selected,
+            Err(error) => return error,
         };
-        if !(request.class_on)(request.class, descriptor) {
-            return status::INVALID_CLASS;
-        }
         // GP104 advertises these classes, but has no supported video constructor.
         if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
             return status::NOT_SUPPORTED;

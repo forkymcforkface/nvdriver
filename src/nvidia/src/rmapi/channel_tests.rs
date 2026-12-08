@@ -6145,12 +6145,13 @@ fn video_context_gp104_backing_retries_and_releases_original_placements() {
 #[test]
 fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group() {
     use crate::gpu::video_context_gp104::{
-        ContextAperture, ContextGroup, ContextMapError, FramebufferContextPages,
+        ContextAperture, ContextGroup, ContextMapError, ContextPage, FramebufferContextPages,
         Gp104ContextDescriptors, Gp104ContextMapper, Gp104EncoderOwner,
     };
 
     use crate::rmapi::slab::DefaultAlloc;
 
+    const INSTANCE: u64 = 0x1000;
     const OFFSET: u64 = 0x8000;
     const VA: u64 = 0x1_0040_0000;
     const GROUP: ContextGroup = ContextGroup {
@@ -6196,12 +6197,19 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
             &mut self,
             gpu: u32,
             group: ContextGroup,
-            aperture: ContextAperture,
-            offset: u64,
+            page: ContextPage,
         ) -> Result<u64, ContextMapError> {
             assert_eq!(
-                (gpu, group, aperture, offset),
-                (GPU, GROUP, ContextAperture::Framebuffer, OFFSET)
+                (gpu, group, page),
+                (
+                    GPU,
+                    GROUP,
+                    ContextPage {
+                        aperture: ContextAperture::Framebuffer,
+                        address: OFFSET,
+                        cpu_cache: 2
+                    }
+                )
             );
             assert!(!self.mapped);
             self.mapped = true;
@@ -6214,7 +6222,21 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
             Ok(VA)
         }
 
-        fn unmap_page(&mut self, gpu: u32, group: ContextGroup, va: u64) -> Result<(), NvStatus> {
+        fn unmap_page(
+            &mut self,
+            gpu: u32,
+            group: ContextGroup,
+            va: u64,
+            page: ContextPage,
+        ) -> Result<(), NvStatus> {
+            assert_eq!(
+                page,
+                ContextPage {
+                    aperture: ContextAperture::Framebuffer,
+                    address: OFFSET,
+                    cpu_cache: 2
+                }
+            );
             assert_eq!((gpu, group, va), (GPU, GROUP, VA));
             assert!(self.mapped);
             if self.fail_detach {
@@ -6235,45 +6257,62 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
             Some(vec![0u32; count])
         })
         .unwrap();
+    assert!(owner.ready_media(0xc2b7).is_none());
+    owner.finish_load(|| Ok(())).unwrap();
+    let ready = owner.ready_media(0xc2b7).unwrap();
+    assert_eq!((ready.descriptor(), ready.class()), (0xe97b6c00, 0xc2b7));
+    assert!(owner.ready_media(0xc3b7).is_none());
     for _ in 0..2 {
-        let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
+        let mut backend =
+            descriptors.hardware(GPU, &mut os, INSTANCE, &mut framebuffer, &mut mapper);
         owner
             .allocate(&mut backend, Some(GROUP), 0xc2b7, false)
             .unwrap();
     }
     assert_eq!(
-        descriptors.mapped_address(GROUP, owner.engine_key()),
+        descriptors.mapped_address(GROUP, owner.engine_key(), INSTANCE),
         Some(VA)
     );
     assert_eq!(
-        descriptors.mapped_address(GROUP, owner.engine_key() + 1),
+        descriptors.mapped_address(GROUP, owner.engine_key(), INSTANCE + 0x1000),
         None
     );
     assert_eq!(
-        descriptors.mapped_address(ContextGroup { client: 9, ..GROUP }, owner.engine_key()),
+        descriptors.mapped_address(GROUP, owner.engine_key() + 1, INSTANCE),
+        None
+    );
+    assert_eq!(
+        descriptors.mapped_address(
+            ContextGroup { client: 9, ..GROUP },
+            owner.engine_key(),
+            INSTANCE
+        ),
         None
     );
 
     mapper.fail_detach = true;
-    let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
+    let mut backend = descriptors.hardware(GPU, &mut os, INSTANCE, &mut framebuffer, &mut mapper);
     assert_eq!(
         owner.release(&mut backend, GROUP, false),
         Err(NvStatus(0x65))
     );
     assert!(framebuffer.writable);
     assert_eq!(
-        descriptors.mapped_address(GROUP, owner.engine_key()),
+        descriptors.mapped_address(GROUP, owner.engine_key(), INSTANCE),
         Some(VA)
     );
 
     mapper.fail_detach = false;
-    let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
+    let mut backend = descriptors.hardware(GPU, &mut os, INSTANCE, &mut framebuffer, &mut mapper);
     owner.release(&mut backend, GROUP, false).unwrap();
     assert!(!framebuffer.writable);
     assert!(!mapper.mapped);
-    assert_eq!(descriptors.mapped_address(GROUP, owner.engine_key()), None);
+    assert_eq!(
+        descriptors.mapped_address(GROUP, owner.engine_key(), INSTANCE),
+        None
+    );
     mapper.fail_map_with_retention = true;
-    let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
+    let mut backend = descriptors.hardware(GPU, &mut os, INSTANCE, &mut framebuffer, &mut mapper);
     assert_eq!(
         owner.allocate(&mut backend, Some(GROUP), 0xc2b7, false),
         Err(NvStatus(0x65))
@@ -6284,9 +6323,12 @@ fn video_context_gp104_descriptor_ledger_reuses_only_the_same_engine_and_group()
     );
     assert!(framebuffer.writable);
     assert!(mapper.mapped);
-    assert_eq!(descriptors.mapped_address(GROUP, owner.engine_key()), None);
+    assert_eq!(
+        descriptors.mapped_address(GROUP, owner.engine_key(), INSTANCE),
+        None
+    );
     assert_eq!(owner.retire(), Err(NvStatus::STATE_IN_USE));
-    let mut backend = descriptors.hardware(GPU, &mut os, &mut framebuffer, &mut mapper);
+    let mut backend = descriptors.hardware(GPU, &mut os, INSTANCE, &mut framebuffer, &mut mapper);
     owner.release(&mut backend, GROUP, false).unwrap();
     assert!(!framebuffer.writable);
     assert!(!mapper.mapped);
