@@ -1723,6 +1723,85 @@
           "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
         },
         "gate_adjustments": "All 41 steps passed in the same invocation. Validation used freshly generated reference-dependent ledger files. The EDID test fix was already upstream. No local changes to the production module source."
+      },
+      "76ebb249": {
+        "driver_source": "76ebb2492ebda054806a02996ea3186b3b58d349",
+        "module_sha256": "222d4dafe341287b0d674f5c2eecc88ee7aa2291ab53fa0ccb616aee6f80bd14",
+        "guest_kernel": "5.15.0-204-generic",
+        "guest_ram_mib": 3072,
+        "gp10x_firmware_sha256": "078a9f46aea99e144f9c1a3820ffb63673e0e24bfe800e5e745baf21f079b360",
+        "gate_steps_passed": 41,
+        "gate_revision": "8e28d5724109eb36e58eeb4cc6df5494719ac9cf",
+        "workspace_tests": 2065,
+        "forced_ibt": {
+          "enforced": true,
+          "largest_stack": 1016,
+          "unresolved": 0,
+          "targets_without_endbr": 0
+        },
+        "stock": {
+          "serial_sha256": "ffb2343053943910899e34ca553532f163504258cfd382f7c2d515af2292607c",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2",
+            "P4_CONTEXT_END cuCtxCreate_v2 rc=0",
+            "P4_CONTEXT_BEGIN cuCtxDestroy_v2",
+            "P4_CONTEXT_END cuCtxDestroy_v2 rc=0"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END stock-insmod rc=0",
+            "P4_STEP_END stock-uvm-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=0",
+            "P4_STEP_END native-kernel rc=0",
+            "P4_STEP_END stock-uvm-rmmod rc=0",
+            "P4_STEP_END stock-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "rust": {
+          "serial_sha256": "7d02db70826f2f697f974aaa29cbfee932e5eb700d65995114c5faf06dc9e29f",
+          "nvml": "Tesla P4, 580.178.04, 7680 MiB",
+          "context": [
+            "P4_CONTEXT_BEGIN libcuda.dlopen",
+            "P4_CONTEXT_END libcuda.dlopen rc=0",
+            "P4_CONTEXT_BEGIN cuInit",
+            "P4_CONTEXT_END cuInit rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetByPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetByPCIBusId rc=0",
+            "P4_CONTEXT_BEGIN cuDeviceGetPCIBusId",
+            "P4_CONTEXT_END cuDeviceGetPCIBusId rc=0",
+            "P4_CONTEXT_TARGET bdf=0000:01:00.0 ordinal=0",
+            "P4_CONTEXT_BEGIN cuCtxCreate_v2"
+          ],
+          "workload_steps": [
+            "P4_STEP_END shm-reexec rc=0",
+            "P4_STEP_END drm-insmod rc=0",
+            "P4_STEP_END rust-insmod rc=0",
+            "P4_STEP_END nvidia-smi rc=0",
+            "P4_STEP_END cuda-context rc=137",
+            "P4_STEP_END rust-unbind rc=0",
+            "P4_STEP_END rust-rmmod rc=0",
+            "P4_STEP_END drm-rmmod rc=0"
+          ],
+          "guest_exit": 137,
+          "teardown_exit": 1,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        }
       }
     },
     "userd_fix_before_after": {
@@ -2176,6 +2255,55 @@
       },
       "scoped_ioctls": 42,
       "scoped_trace_sha256": "d36e8ae00e76603712df3b2bc14ca7681de5881a2280b4ddc43ae5c0d0eadebc"
+    }
+  },
+  "archived_gp104_decoder_class_h264": {
+    "driver_source": "ccfca44356e3e257597bce98836bd385d68ac71c",
+    "guest_kernel": "5.15.0-204-generic",
+    "workload": "cuvidCreateDecoder for a stock-encoded four-frame H.264 stream",
+    "gate_steps_passed": 36,
+    "reviewed_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+    "stock": {
+      "serial_sha256": "5c1cb571dae35fb1edd8bc4bd0d4d7157686513df4664f7ee2139573c1142c97",
+      "scoped_trace_sha256": "7f07e1bdefd7f9fe92d9dcf0a6c58ebc7362e437d96edaefcb32cf9ef14d8911",
+      "completed_ioctls": 152,
+      "map_memory_dma": {
+        "sequence": 40,
+        "handle": "0x8000000c",
+        "offset": 0,
+        "bytes": 163840,
+        "flags": 0,
+        "dma_offset": "0x100200000",
+        "status": "0x0"
+      },
+      "requested_decoder_classes": [
+        "0xc2b0"
+      ],
+      "decoded_frames": 4,
+      "yuv_bytes": 393216,
+      "guest_exit": 0,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+    },
+    "rust": {
+      "serial_sha256": "52b3c630692098d86860ff67aa45f7eec807b01c6c3146f08e6a7a96a0949e70",
+      "scoped_trace_sha256": "d7c5014da0d635de92ebd7eceb6abacc2ba48927a3698e562064f3e6e20090ba",
+      "completed_ioctls": 58,
+      "map_memory_dma": {
+        "sequence": 44,
+        "handle": "0x8000000c",
+        "offset": 0,
+        "bytes": 163840,
+        "flags": 0,
+        "dma_offset": "0x0",
+        "status": "0x51"
+      },
+      "requested_decoder_classes": [],
+      "decoded_frames": 0,
+      "yuv_bytes": 0,
+      "guest_exit": 1,
+      "teardown_exit": 0,
+      "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
     }
   }
 }

@@ -275,6 +275,21 @@ VA 0x101460000 and Rust returned 0x120180000. Stock requested class
 `0xc2b0` at sequence 63 and Rust requested `0xc3b0` at sequence 67. Rust
 submitted a picture and timed out mapping its first frame. Stock decoded four.
 
+Upstream `76ebb249`, with its stock-extracted GP10x firmware, passed 41
+validation steps and 2,065 workspace tests. Stock created and destroyed the
+CUDA context. Rust reported 7,680 MiB, resolved the P4 by PCI address, and
+timed out at `cuCtxCreate_v2`. Its guest unbind and module unload commands
+returned zero but the combined teardown check returned one. Host VFIO health
+passed after both guests. The live upstream pin at replay was `b0677500`.
+
+On the H.264 decoder repeat with the corrected Pascal class tables at
+`ccfca443`, stock successfully mapped 0x28000 bytes for handle 0x8000000c
+at VA 0x100200000 and decoded four pictures. Rust failed that same zero-offset
+mapping with RM status 0x51 before allocating a decoder class. Both guests
+unbound and unloaded cleanly. The archive's Pascal TLB poll tested bit 15
+for zero. Stock `_nv040663rm` waits for a set bit. The archive backport
+`61dc3ce0` uses the PDB's actual aperture and the GP104 acknowledgement.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
