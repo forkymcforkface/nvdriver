@@ -222,6 +222,7 @@ pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
 pub mod vbios_devinit;
+pub mod video_context_gp104;
 pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;

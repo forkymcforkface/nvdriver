@@ -459,6 +459,8 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// Owned 4 KiB framebuffer context pages, paired with an in-use flag.
+    gp104_video_pages: KernelVec<(u64, bool)>,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -550,6 +552,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             p4_memory: None,
             num_channels: 0x1000,
+            gp104_video_pages: KernelVec::new(),
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
             dummy_page: 0,
@@ -648,6 +651,7 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
+        self.gp104_video_pages.clear_and_free();
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -3145,6 +3149,10 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> Result<(), i32> {
+        if self.gp104_video_pages.iter().any(|&(_, busy)| busy) {
+            // Preserve the group mappings and their backing until detach succeeds.
+            return Err(-16);
+        }
         if self.has_gp107_graphics() {
             return self.deactivate_signed_p4();
         }
@@ -4928,6 +4936,134 @@ fn write_pramin_word_verified(
         && read(data) == Some(value);
     let restored = write(PRAMIN_WIN_REG, saved) && read(PRAMIN_WIN_REG) == Some(saved);
     verified && restored
+}
+
+impl LiveEngine {
+    /// Installs one already-reserved small-page leaf in a group-owned FBMEM
+    /// page directory. The VAS owner supplies both the reserved VA and the
+    /// encoded mapping attributes. No implicit RM default PDB is created.
+    #[allow(dead_code)]
+    pub(crate) fn map_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), nv_rs_core::gpu::video_context_gp104::ContextMapError> {
+        use nv_rs_core::gpu::video_context_gp104::ContextMapError;
+        let pte = self.gp104_context_pte(pdb, va)?;
+        if self.pramin_read64_checked(pte)? != 0 || leaf & 1 == 0 {
+            return Err(status::INVALID_STATE.into());
+        }
+        let failed_status = match self.pramin_write64_checked(pte, leaf) {
+            Ok(()) => match self.confirm_gp104_context_leaf(pdb, pte, leaf) {
+                Ok(()) => return Ok(()),
+                Err(status) => status,
+            },
+            Err((status, false)) => return Err(status.into()),
+            Err((status, true)) => status,
+        };
+
+        // Once a write might have reached the PTE, retain the framebuffer or
+        // system allocation until a targeted invalidate confirms withdrawal.
+        let withdrawn = self.pramin_write64_checked(pte, 0).is_ok()
+            && self.confirm_gp104_context_leaf(pdb, pte, 0).is_ok();
+        Err(ContextMapError {
+            status: failed_status,
+            retained_va: (!withdrawn).then_some(va),
+        })
+    }
+
+    /// Withdraws a VAS-owned leaf before the framebuffer or OS page is released.
+    #[allow(dead_code)]
+    pub(crate) fn unmap_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        va: u64,
+        leaf: u64,
+    ) -> Result<(), NvStatus> {
+        let pte = self.gp104_context_pte(pdb, va)?;
+        let current = self.pramin_read64_checked(pte)?;
+        if current != 0 && current != leaf {
+            return Err(status::INVALID_STATE);
+        }
+        self.pramin_write64_checked(pte, 0).map_err(|(status, _)| status)?;
+        self.confirm_gp104_context_leaf(pdb, pte, 0)
+    }
+
+    fn gp104_context_pte(&mut self, pdb: u64, va: u64) -> Result<u64, NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        if pdb == 0 || (pdb | va) & 0xfff != 0 || va >= 1 << 49 {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let table = self.walk_v2_pte4k_checked(pdb, va)?.ok_or(status::INVALID_STATE)?;
+        Ok(table + ((va >> 12) & 0x1ff) * 8)
+    }
+
+    fn confirm_gp104_context_leaf(
+        &mut self,
+        pdb: u64,
+        pte: u64,
+        leaf: u64,
+    ) -> Result<(), NvStatus> {
+        self.flush_bus_checked()?;
+        if self.pramin_read64_checked(pte)? != leaf {
+            return Err(status::INVALID_STATE);
+        }
+        self.flush_tlb_checked(pdb, PdbAperture::Video)
+    }
+}
+
+impl nv_rs_core::gpu::video_context_gp104::FramebufferContextPages for LiveEngine {
+    fn allocate_page(&mut self) -> Result<u64, NvStatus> {
+        if !self.active
+            || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        if let Some((offset, busy)) = self.gp104_video_pages.iter_mut().find(|(_, busy)| !*busy) {
+            *busy = true;
+            return Ok(*offset);
+        }
+
+        if !self.gp104_video_pages.reserve_one() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let offset = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        // Reservation above makes the copy infallible on this engine's lock.
+        let _ = self.gp104_video_pages.push((offset, true));
+        Ok(offset)
+    }
+
+    fn clear_page(&mut self, offset: u64) -> Result<(), NvStatus> {
+        if !self.gp104_video_pages.as_slice().contains(&(offset, true)) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        self.pramin_zero_checked(offset, 0x1000)?;
+        self.flush_bus_checked()?;
+        if (0..0x1000)
+            .step_by(4)
+            .any(|word| self.pramin_read32_checked(offset + word) != Some(0))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    fn release_page(&mut self, offset: u64) {
+        if let Some((_, busy)) = self
+            .gp104_video_pages
+            .iter_mut()
+            .find(|(page, _)| *page == offset)
+        {
+            *busy = false;
+        }
+    }
 }
 
 impl Engine for LiveEngine {
