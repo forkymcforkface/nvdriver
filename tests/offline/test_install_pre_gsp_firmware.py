@@ -1,4 +1,5 @@
 """Exercise the installer's pre-GSP firmware staging in a private namespace."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,7 +43,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1"):
+    def exercise(self, staged, extract="1", gp104_runtime=None):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
@@ -56,9 +57,13 @@ class InstallPreGspFirmware(unittest.TestCase):
             if staged:
                 (work / STAGED).mkdir(parents=True, exist_ok=True)
             for name in staged:
-                (work / STAGED / name).write_bytes(b"staged")
+                if name == "gp104-runtime.fw" and gp104_runtime is not None:
+                    shutil.copyfile(gp104_runtime, work / STAGED / name)
+                else:
+                    (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
+import os
 from pathlib import Path
 import sys
 
@@ -108,6 +113,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
 
     def test_extracts_with_no_staging_directory(self):
         self.assert_extracts_missing_packs([], ["all"])
+
+    @unittest.skipUnless(os.environ.get("NV_RS_GP104_PRE_ENCODER_PACK"), "requires the original 34-record pack")
+    def test_refreshes_pre_encoder_gp104_pack(self):
+        args, installed = self.exercise(PACKS, gp104_runtime=os.environ["NV_RS_GP104_PRE_ENCODER_PACK"])
+        self.assertEqual(args, [f"--rm-object /usr/src/{RM_OBJECT} --family gp104-runtime"])
+        self.assertEqual(installed, {
+            name: b"extracted" if name == "gp104-runtime.fw" else b"staged" for name in PACKS
+        })
 
     def test_skips_extraction_when_all_packs_are_staged(self):
         args, installed = self.exercise(PACKS)

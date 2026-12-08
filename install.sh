@@ -225,6 +225,12 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   for family in "${pre_gsp_families[@]}"; do
     if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
       missing_families+=("$family")
+    elif [ "$family" = gp104-runtime ]; then
+      # The previous 580.178.04 runtime pack predates the GP104 encoder records.
+      if printf '%s  %s\n' 22632bb89ccdab31fb857bf617e8abd6ffa5d9d912459d0987f4c36d4df61868 \
+           "$pre_gsp_dir/$family.fw" | sha256sum --check --status; then
+        missing_families+=("$family")
+      fi
     fi
   done
   if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then

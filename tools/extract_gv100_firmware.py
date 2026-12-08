@@ -111,6 +111,11 @@ GP104_WPR_DESCRIPTORS = (
     0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
 )
 
+# GP104 OBJMSENC+218/+230, independent of the WPR clients. The original
+# GP104 binder selects _nv046336rm and _nv046326rm for both encoder instances.
+GP104_NVENC_DESCRIPTORS = (0x114aca0, 0x114add8)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_stat = None
@@ -349,6 +354,7 @@ def main(argv=None) -> int:
                 fam_seen[desc_addr] = rec
         if family_name == "gp104-runtime":
             fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
+            fam_records.extend(descriptor(address) for address in GP104_NVENC_DESCRIPTORS)
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
