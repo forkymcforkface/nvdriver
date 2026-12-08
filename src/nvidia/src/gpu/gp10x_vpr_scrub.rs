@@ -47,7 +47,11 @@ impl From<NvStatus> for Error {
 /// gp102_fb_vpr_scrub_required (fb/gp102.c:35-41).
 pub fn scrub_required<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     io.write32(VPR_INFO, 2)?;
-    Ok(io.read32(VPR_INFO)? & 0x10 != 0)
+    let status = io.read32(VPR_INFO)?;
+    if is_pri_error(status) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(status & 0x10 != 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +183,9 @@ impl<'a> Scrubber<'a> {
 
 fn mask<I: RegisterIo>(io: &mut I, register: u32, bits: u32, value: u32) -> Result<(), NvStatus> {
     let previous = io.read32(register)?;
+    if register == PMC_ENABLE && is_pri_error(previous) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
     io.write32(register, (previous & !bits) | (value & bits))
 }
 
@@ -341,6 +348,7 @@ mod tests {
         writes: Vec<(u32, u32)>,
         pmc: u32,
         vpr_index: u32,
+        vpr_after_boot: Option<u32>,
         locked: bool,
         debug: bool,
         started: bool,
@@ -358,6 +366,7 @@ mod tests {
                 writes: Vec::new(),
                 pmc: 0x4000_2121,
                 vpr_index: 0,
+                vpr_after_boot: None,
                 locked: true,
                 debug: false,
                 started: false,
@@ -385,7 +394,14 @@ mod tests {
             Ok(match offset {
                 0 => 0x1320_00a1,
                 PMC_ENABLE => self.pmc,
-                VPR_INFO if self.vpr_index == 2 => 0x2a | (u32::from(self.locked) << 4),
+                VPR_INFO if self.vpr_index == 2 => {
+                    let status = 0x2a | (u32::from(self.locked) << 4);
+                    if self.started {
+                        self.vpr_after_boot.unwrap_or(status)
+                    } else {
+                        status
+                    }
+                }
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
@@ -523,6 +539,29 @@ mod tests {
         assert_eq!(device.writes, [(VPR_INFO, 2)]);
         device.locked = false;
         assert_eq!(scrub_required(&mut device), Ok(false));
+    }
+
+    #[test]
+    fn rejects_invalid_vpr_and_nvdec_reset_readbacks() {
+        let engine = Engine {
+            base: NVDEC,
+            reset: 1 << 15,
+        };
+        for invalid in [0xbad0_0000, u32::MAX] {
+            let status = crate::rmapi::status::INVALID_STATE;
+            let mut device = Device::new();
+            device.vpr_after_boot = Some(invalid);
+            assert_eq!(
+                scrub(&mut device, &blob(0x200)),
+                Err(Error::Register(status))
+            );
+            assert_eq!(device.pmc & engine.reset, 0);
+
+            let mut device = Device::new();
+            device.pmc = invalid;
+            assert_eq!(enable(&mut device, engine), Err(Error::Register(status)));
+            assert!(device.writes.is_empty());
+        }
     }
 
     #[test]

@@ -235,6 +235,13 @@ impl<'a> AcrFirmware<'a> {
             .start
             .checked_next_multiple_of(0x100)
             .ok_or(Error::Firmware)?;
+        let secure_bytes = self.secure_code.end - self.secure_code.start;
+        let secure_end = secure_offset
+            .checked_add(secure_bytes)
+            .ok_or(Error::Firmware)?;
+        if secure_end as usize > self.image_size() {
+            return Err(Error::Firmware);
+        }
         for word in output.as_chunks_mut::<4>().0 {
             word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
         }
@@ -245,7 +252,7 @@ impl<'a> AcrFirmware<'a> {
             (44, self.non_secure_code.start),
             (48, self.non_secure_code.end - self.non_secure_code.start),
             (52, secure_offset),
-            (56, self.secure_code.end - self.secure_code.start),
+            (56, secure_bytes),
             (64, data_address as u32),
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),
@@ -344,6 +351,33 @@ mod tests {
 #[cfg(test)]
 mod load_signature_tests {
     use super::*;
+
+    #[test]
+    fn boot_descriptor_checks_rounded_secure_dma_span() {
+        let image = [0; 0x400];
+        let signature = [0; 16];
+        let mut output = [0xff; 0x4c];
+        let mut firmware = AcrFirmware {
+            bootloader: &[],
+            boot_address: 0,
+            non_secure_code: 0..0x100,
+            secure_code: 0x201..0x302,
+            dmem: 0x100..0x200,
+            image: &image,
+            signature_offset: 0x100,
+            production: &signature,
+            debug: &signature,
+        };
+        assert_eq!(
+            firmware.boot_descriptor(0x10000, &mut output),
+            Err(Error::Firmware)
+        );
+        assert_eq!(output, [0xff; 0x4c]);
+
+        firmware.secure_code.end -= 1;
+        assert_eq!(firmware.boot_descriptor(0x10000, &mut output), Ok(()));
+        assert_eq!(&output[52..60], &[0, 3, 0, 0, 0, 1, 0, 0]);
+    }
 
     #[test]
     fn load_rejects_a_signature_slot_that_overlaps_descriptor_fields() {

@@ -6,7 +6,7 @@
 use super::gp104_acr::{
     bootstrap_command, check_bootstrap_reply, BootstrapReplyError, GraphicsFalcon,
 };
-use super::registers::RegisterIo;
+use super::{gr_golden::is_pri_error, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 const EMEM_BASE: u32 = 0x100_0000;
@@ -89,6 +89,9 @@ impl Queues {
         for _ in 0..polls {
             let head = io.read32(MSG_HEAD)?;
             let tail = io.read32(MSG_TAIL)?;
+            if is_pri_error(head) || is_pri_error(tail) {
+                return Err(Error::Malformed);
+            }
             if head == tail {
                 wait();
                 continue;
@@ -329,5 +332,14 @@ mod tests {
             bootstrap_graphics(&mut controller, 2, || {}),
             Err(Error::Timeout)
         );
+
+        for invalid in [u32::MAX, 0xbad0_0000] {
+            controller.message_head = invalid;
+            controller.message_tail = invalid;
+            assert_eq!(
+                bootstrap_graphics(&mut controller, 2, || panic!("invalid cursor was polled")),
+                Err(Error::Malformed)
+            );
+        }
     }
 }

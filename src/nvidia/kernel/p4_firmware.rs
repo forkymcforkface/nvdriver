@@ -443,7 +443,11 @@ fn masked_write(
     mask: u32,
     value: u32,
 ) -> Result<(), i32> {
-    let previous = guard.read(reg)?;
+    let previous = if reg == PMC_ENABLE {
+        read_pri_status(guard, reg)?
+    } else {
+        guard.read(reg)?
+    };
     guard.write(reg, (previous & !mask) | (value & mask))
 }
 
@@ -598,13 +602,13 @@ fn instance_image(
 }
 
 fn avoid_protected(guard: &mut LockedGpuRegisters, start: u64, end: u64) -> Result<(), i32> {
-    let selector = guard.read(WPR_INDEX)? & 0xf;
+    let selector = read_pri_status(guard, WPR_INDEX)? & 0xf;
     let result = (|| {
         for index in [2, 4] {
             guard.write(WPR_INDEX, index)?;
-            let lo = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            let lo = u64::from(read_pri_status(guard, WPR_INDEX)? & 0xffff_ff00) << 8;
             guard.write(WPR_INDEX, index + 1)?;
-            let hi = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            let hi = u64::from(read_pri_status(guard, WPR_INDEX)? & 0xffff_ff00) << 8;
             if hi >= lo && start < hi + 0x20000 && lo < end {
                 return Err(-16);
             }
@@ -742,15 +746,15 @@ fn run_falcon_bootloader(
 }
 
 fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
-    let original = guard.read(WPR_INDEX)? & 0xf;
+    let original = read_pri_status(guard, WPR_INDEX)? & 0xf;
     let result = (|| {
         let mut bounds = [(0, 0); 2];
         for (offset, (lo, hi)) in bounds.iter_mut().enumerate() {
             let selector = 2 + 2 * offset as u32;
             guard.write(WPR_INDEX, selector)?;
-            *lo = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            *lo = u64::from(read_pri_status(guard, WPR_INDEX)? & 0xffff_ff00) << 8;
             guard.write(WPR_INDEX, selector + 1)?;
-            *hi = u64::from(guard.read(WPR_INDEX)? & 0xffff_ff00) << 8;
+            *hi = u64::from(read_pri_status(guard, WPR_INDEX)? & 0xffff_ff00) << 8;
             // Stock RM treats an inverted range as disabled. Normalize it so
             // the VBIOS and ACR unload can use different disabled bounds.
             if *hi < *lo {
@@ -1779,7 +1783,7 @@ impl ActiveAcrCycle {
         }
         avoid_protected(aperture.guard, shadow, end)?;
         let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
-        let sec2_pmc = aperture.guard.read(PMC_ENABLE)?;
+        let sec2_pmc = read_pri_status(aperture.guard, PMC_ENABLE)?;
         let pmu_debug = aperture.guard.read(PMU + 0xc08)? & (1 << 20) != 0;
         let unload = AcrFirmware::parse(firmware.unload.bytes(), firmware.unload_boot.bytes())
             .map_err(|_| -22)?;
@@ -2075,7 +2079,7 @@ fn restore_acr_transaction(
 ) -> Result<(), i32> {
     if let Some(mask) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
-        if aperture.guard.read(PMC_ENABLE)? & mask != 0 {
+        if read_pri_status(aperture.guard, PMC_ENABLE)? & mask != 0 {
             return Err(-5);
         }
     }
@@ -2087,7 +2091,7 @@ fn restore_acr_transaction(
     if state.touched_sec2 {
         reset_falcon(aperture.guard, SEC2)?;
         masked_write(aperture.guard, PMC_ENABLE, sec2_mask, 0)?;
-        if aperture.guard.read(PMC_ENABLE)? & sec2_mask != 0 {
+        if read_pri_status(aperture.guard, PMC_ENABLE)? & sec2_mask != 0 {
             return Err(-5);
         }
     }

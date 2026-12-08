@@ -1,5 +1,5 @@
 //! GP104 physical framebuffer topology from the MemorySystem and OBJBUS providers.
-use super::{gr_level, registers::RegisterIo};
+use super::{gr_golden::is_pri_error, gr_level, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 fn active_partition_mask(count: u32, disabled: u32) -> u32 {
@@ -49,7 +49,11 @@ impl Gp104FramebufferGeometry {
         let disabled_fbps = gr_level::fuse_read(io, false, true, 0xd38)? & 0xffff;
         let max_fbps = io.read32(0x2_2438)? & 31;
         let ltc_count = io.read32(crate::mmu::placement::LTC_COUNT)? & 31;
-        let lts_count = ltc_count * (io.read32(0x14_0480)? >> 28);
+        let lts_per_ltc = io.read32(0x14_0480)?;
+        if is_pri_error(lts_per_ltc) {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+        let lts_count = ltc_count * (lts_per_ltc >> 28);
         let cache = io.read32(0x14_058c)?;
         let slice_size_kib = cache & 0xffff;
         let slices_per_ltc = (cache >> 16) & 31;
@@ -66,5 +70,46 @@ impl Gp104FramebufferGeometry {
             ltc_count,
             lts_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct GeometryIo(u32);
+
+    impl RegisterIo for GeometryIo {
+        fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+            Ok(match register {
+                0x14_0480 => self.0,
+                crate::mmu::placement::LTC_COUNT => 4,
+                gr_level::JTAG_REGISTER => 8,
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            unreachable!()
+        }
+    }
+
+    impl gr_level::FuseDiagnostics for GeometryIo {
+        fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn gp104_framebuffer_rejects_invalid_ltc_slice_geometry() {
+        for invalid in [0xbad0_1234, u32::MAX] {
+            assert_eq!(
+                Gp104FramebufferGeometry::read(&mut GeometryIo(invalid), 0),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+        }
+
+        let geometry = Gp104FramebufferGeometry::read(&mut GeometryIo(0x401c_0062), 0).unwrap();
+        assert_eq!(geometry.lts_count, 16);
     }
 }
