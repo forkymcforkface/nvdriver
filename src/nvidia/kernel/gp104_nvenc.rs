@@ -18,7 +18,7 @@ pub(crate) trait FramebufferIo: RegisterIo {
     fn flush_image(&mut self) -> Result<(), NvStatus>;
     fn release_image(&mut self, offset: u64, bytes: u64) -> Result<(), NvStatus>;
     /// Original non-LS _nv028679rm -> _nv028678rm, including the selected reset providers.
-    fn reset_encoder(&mut self, instance: u32) -> Result<(), NvStatus>;
+    fn reset_encoder(&mut self, instance: u32) -> Result<u8, NvStatus>;
     /// The _nv028391rm interface-enable tail followed by OBJMSENC _nv046424rm.
     fn finish_encoder_load(&mut self, instance: u32) -> Result<(), NvStatus>;
     /// Original _nv046446rm unload through the engine owner. Success attests that
@@ -92,7 +92,7 @@ impl FirmwareOwner {
             offset,
             phase: Phase::HardwareAccessPossible,
         });
-        io.reset_encoder(instance)?;
+        let version = io.reset_encoder(instance)?;
         io.write_image(offset, image)?;
         io.flush_image()?;
         // _nv028391rm's non-LS path. The selected OBJMSENC constructor sets
@@ -103,7 +103,8 @@ impl FirmwareOwner {
         unsafe { nv_rs_os_busy_us(1) };
         io.write32(registers.falcon + 0x10, 0xfff2)?;
         io.write32(registers.falcon + 0x1c, 0xfff2)?;
-        registers.boot_framebuffer(io, offset, &segments)?;
+        registers.boot_framebuffer(io, offset, &segments, version)?;
+        registers.interface_enable(io, true)?;
         io.finish_encoder_load(instance)?;
         state.phase = Phase::Started;
         Ok(())
