@@ -3,6 +3,7 @@ use super::{find_bit_token, locate, BitTokenEntry, BitTokenId};
 use crate::gpu::{
     display::REG_PDISP_FUSE_1373A0,
     gddr5x_timings::{DramType, FBPA_FBIO_BROADCAST},
+    gr_golden::is_pri_error,
     registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
@@ -134,7 +135,11 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         return Err(NvStatus(0x40));
     }
 
-    let mode = (io.read32(FBPA_FBIO_BROADCAST)? & 15) as u8;
+    let fbio = io.read32(FBPA_FBIO_BROADCAST)?;
+    if is_pri_error(fbio) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    let mode = (fbio & 15) as u8;
     // The GP104 binder stops at _nv045288rm; later chips add modes 12..15.
     let fallback = if mode < 12 {
         DramType::from_fbio_ddr_mode(mode).nv2080_ram_type()

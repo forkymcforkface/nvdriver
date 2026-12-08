@@ -196,7 +196,11 @@ fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
     io.read32(PMC_ENABLE)?;
     mask(io, engine.base + 0x040, 0, 0)?;
     for _ in 0..1000 {
-        if io.read32(engine.base + 0x10c)? & 6 == 0 {
+        let status = io.read32(engine.base + 0x10c)?;
+        if is_pri_error(status) {
+            return Err(crate::rmapi::status::INVALID_STATE.into());
+        }
+        if status & 6 == 0 {
             let boot = io.read32(0)?;
             return Ok(io.write32(engine.base + 0x084, boot)?);
         }
@@ -356,6 +360,7 @@ mod tests {
         releases: bool,
         refuse_shutdown: bool,
         pmc_after_write: Option<u32>,
+        memory_scrub_status: u32,
         mailbox: u32,
         top: [u32; 6],
     }
@@ -374,6 +379,7 @@ mod tests {
                 releases: true,
                 refuse_shutdown: false,
                 pmc_after_write: None,
+                memory_scrub_status: 0,
                 mailbox: 0,
                 top: [
                     // GR: type 0, a chain of three entries.
@@ -404,6 +410,7 @@ mod tests {
                 }
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
+                o if o == NVDEC + 0x10c => self.memory_scrub_status,
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
                 o if o == NVDEC + 0x100 => u32::from(self.started && self.halts) << 4,
                 o if o == NVDEC + 0x040 && self.started => self.mailbox,
@@ -611,6 +618,19 @@ mod tests {
         let mut unaligned = blob;
         unaligned[0x148 + 5 * 4..][..4].copy_from_slice(&0x101u32.to_le_bytes());
         assert_eq!(Scrubber::parse(&unaligned), None);
+    }
+
+    #[test]
+    fn rejects_pri_error_during_memory_scrub_and_retires_nvdec() {
+        let mut device = Device::new();
+        device.memory_scrub_status = 0xbad0_0000;
+
+        assert_eq!(
+            scrub(&mut device, &blob(0x200)),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!device.started);
+        assert_eq!(device.pmc, 0x4000_2121);
     }
 
     #[test]

@@ -297,7 +297,7 @@ impl Topology {
     fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let chip = GP104_GR;
         let gpc_config = guard.read(0x409604)?;
-        let rop_config = guard.read(0x12006c)?;
+        let rop_config = super::p4_firmware::read_pri_status(guard, 0x12006c)?;
         let gpcs = (gpc_config & 0x1f) as usize;
         let rops = rop_config & 0xff;
         let pci = guard.pci_token();
@@ -322,11 +322,16 @@ impl Topology {
             t.tpcs[gpc] = tpcs as u8;
             t.tpc_total += tpcs as u8;
             t.tpc_max = t.tpc_max.max(tpcs as u8);
+            let mut tpc_mask = 0;
             for ppc in 0..chip.ppc_nr {
                 let mask = guard.read(gpc_register(gpc, 0x0c30 + ppc as u32 * 4))? & 0xff;
                 if mask == 0 {
                     continue;
                 }
+                if tpc_mask & mask != 0 {
+                    return Err(-19);
+                }
+                tpc_mask |= mask;
                 let n = mask.count_ones() as u8;
                 t.ppc_masks[gpc][ppc] = mask as u8;
                 if t.ppc_tpc_min == 0 || t.ppc_tpc_min > n {
@@ -334,7 +339,7 @@ impl Topology {
                 }
                 t.ppc_tpc_max = t.ppc_tpc_max.max(n);
             }
-            if t.tpc_mask(gpc).count_ones() != tpcs {
+            if tpc_mask.count_ones() != tpcs {
                 return Err(-19);
             }
         }

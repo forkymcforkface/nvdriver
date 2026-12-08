@@ -29,6 +29,18 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_call_unless_suspend_revoked(
         pci: *mut core::ffi::c_void,
         callback: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>,
@@ -2064,10 +2076,6 @@ pub(crate) fn p4_pci_accessible(pci: *mut core::ffi::c_void) -> Result<(), i32> 
 
 #[cfg(not(nv_rs_edu_guest))]
 fn retire_p4_bar1(lease: &GpuLease) -> Result<(), i32> {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_node_lock();
-        fn nv_rs_rmapi_node_unlock();
-    }
     let pci = lease.pci_token();
     // Modeset takes the global API lock before the node lock.
     let _api = unsafe { ApiGuard::acquire() };
@@ -2400,13 +2408,6 @@ pub extern "C" fn nv_rs_p4_forget_pending_scrub(_device: *mut core::ffi::c_void)
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    unsafe extern "C" {
-        fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-        fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-        fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
-    }
     unsafe {
         loop {
             match nv_rs_runtime_park_wait(pci) {
@@ -2442,10 +2443,6 @@ fn serve_p4_runtime(
 ) -> Result<(), crate::p4_firmware::P4RuntimeError> {
     use crate::p4_firmware::P4RuntimeError;
 
-    unsafe extern "C" {
-        fn nv_rs_rmapi_node_lock();
-        fn nv_rs_rmapi_node_unlock();
-    }
     unsafe {
         let _api = ApiGuard::acquire();
         p4_pci_accessible(pci).map_err(P4RuntimeError::Uncertain)?;
@@ -2837,11 +2834,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
-        unsafe extern "C" {
-            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        }
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
