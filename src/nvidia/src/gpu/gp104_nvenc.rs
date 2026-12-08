@@ -1,6 +1,6 @@
 //! GP104 non-light-secure NVENC Falcon framebuffer DMA bootstrap.
 use super::registers::RegisterIo;
-use crate::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE};
+use crate::rmapi::status::{INVALID_ARGUMENT, OUT_OF_RANGE};
 use nv_rs_abi::NvStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +92,7 @@ impl EngineRegisters {
         io.write32(base + 0x118, 0x6600)?;
         let imem_bytes = (io.read32(base + 0x108)? & 0x1ff) << 8;
         if segments.code_bytes > imem_bytes {
-            return Err(INVALID_STATE);
+            return Err(OUT_OF_RANGE);
         }
         for offset in (0..segments.code_bytes).step_by(256) {
             io.write32(base + 0x114, offset)?;

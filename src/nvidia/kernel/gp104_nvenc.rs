@@ -54,8 +54,9 @@ impl FirmwareOwner {
             .is_some_and(|image| image.is_some_and(|image| image.phase == Phase::Started))
     }
 
-    /// The caller already owns the per-engine firmware class allocation and its
-    /// GPU operation lock. Linux firmware requests require sleepable context.
+    /// The unpublished runtime worker owns the per-engine class allocation.
+    /// Linux requests run in sleepable context before framebuffer providers
+    /// take their scoped GPU register and allocation locks.
     pub(crate) fn load(
         &mut self,
         pci: *mut core::ffi::c_void,
