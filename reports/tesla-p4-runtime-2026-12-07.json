@@ -1573,6 +1573,67 @@
       "issue_or_pr": "https://github.com/nvdriver/nvdriver/pull/844",
       "scope": "The fix passes the caller's RM control-file token to the pinned USERD block ownership check and keeps the process isolation ID for channel separation.",
       "hardware_outcome": "On both upstream revisions, stock passed context creation and verified 64 seeded kernel words. Rust reported 7,680 MiB, passed CUDA initialization and PCI selection, then reached the same 30-second deadline in cuCtxCreate_v2. The fix did not clear the first context timeout on this card."
+    },
+    "physical_fifo_queue_capture": {
+      "driver_source": "7c68e938bd96b731862815ad6d474884d3851d73",
+      "instrumented_base": "d8de6929",
+      "upstream_checked": "da3531416ff44c4a322235adf5a3eaa2725e3a2f",
+      "repository_gate_revision": "3677116f5c3c37f5d5eef89e2304ec9ab54987b2",
+      "repository_gates_passed": 41,
+      "guest_module_sha256": "77e4586290c1a0253ab9d1ae0952db5f9dfd9babb54c1d240603a24776ad282b",
+      "forced_ibt": true,
+      "correlation_sha256": "e99c3d863d55d573c31f05310a46c969d71176d74de32348bb0c9b0abca06f72",
+      "arms": {
+        "stock": {
+          "serial_sha256": "f7cb6ff9119a6f4bd39072e9a7189506f045bf589b9ecb74f59cb902cd8a5f1b",
+          "userspace_trace_sha256": "5fdaa6f01e603634d9f92745ca14db53d6c31f1e2bb75c3678b9af18d1bf7727",
+          "context_create_rc": 0,
+          "guest_exit": 0,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        },
+        "rust": {
+          "serial_sha256": "35027a5c3c68b0dfb89bdb948d0c0f0900a67c0f5e2b49ecd872347203f6d353",
+          "userspace_trace_sha256": "a27a61ca59c8f160c5970883f650d94428d198c6e4282263668d285ffdd52912",
+          "context_create_rc": null,
+          "guest_exit": 137,
+          "teardown_exit": 0,
+          "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+        }
+      },
+      "observations": {
+        "polls": [
+          1,
+          8
+        ],
+        "matching_userspace_and_driver_ring_addresses_per_poll": 16,
+        "queued_entry_per_channel": 1,
+        "gpu_visible_get_per_channel": 0,
+        "gpu_visible_put_per_channel": 1,
+        "scheduling_disable": "0x0",
+        "used_runlist_mask": "0x61",
+        "channel_status": "0x11000001",
+        "live_fence_page": "0x20540f000",
+        "fence_addresses": [
+          "0x20540ff00",
+          "0x20540ff10",
+          "0x20540ff20",
+          "0x20540ff30",
+          "0x20540ff40",
+          "0x20540ff50",
+          "0x20540ff60",
+          "0x20540ff70",
+          "0x20540ff80",
+          "0x20540ff90",
+          "0x20540ffa0",
+          "0x20540ffb0",
+          "0x20540ffc0",
+          "0x20540ffd0",
+          "0x20540ffe0",
+          "0x20540fff0"
+        ]
+      },
+      "interpretation": "All 16 sampled rings contained a release packet at slot zero. The GPU-visible USERD put index advanced to one and the get index stayed zero at both polls. The successful external mapping contains the fence addresses, but its sampled PTEs stop before their page. The trace does not distinguish failure to schedule from failure to fetch or translate the ring."
     }
   }
 }

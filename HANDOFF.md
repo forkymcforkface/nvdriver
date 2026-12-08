@@ -226,6 +226,16 @@ reached the guest deadline during cleanup. Both post-run host checks passed.
 Upstream change `0d9ca5d2` already contains the GP104 encoder class table.
 The effect of that table on the archive's encoder needs a matched replay.
 
+On the instrumented production branch (`7c68e938`), two physical samples
+during the first CUDA context matched all 16 user and kernel command-ring
+addresses. Each ring contained a release packet. The GPU-visible producer
+index was 1 and the consumer index remained 0 on every channel. The global
+scheduling-disable register was zero. The fence addresses lie in a successful
+UVM mapping, beyond the page-table entries captured by this probe. The next
+discriminator is whether the hardware scheduled the channels and could fetch
+their first entries. Stock completed, Rust reached the guest deadline, and
+both guests unloaded cleanly. See the physical FIFO capture in the P4 report.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
