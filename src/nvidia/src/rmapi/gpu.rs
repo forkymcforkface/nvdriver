@@ -5267,6 +5267,63 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         mapped_size: u64,
     ) -> Option<(u64, usize)> {
+        self.alloc_dma_va_in_window(
+            client,
+            space,
+            dma,
+            memory,
+            gpu,
+            space_pdb,
+            space_id,
+            size,
+            mapped_size,
+            None,
+        )
+    }
+
+    /// Reserve the context page in the actual shared VAS, including any
+    /// caller-derived lower/upper policy limits. Group records cannot be
+    /// consumed as user DMA handles.
+    pub fn reserve_gp104_context_va(
+        &mut self,
+        group: crate::gpu::video_context_gp104::ContextGroup,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        window: memory::Extent,
+    ) -> Option<(u64, usize)> {
+        if window.base > window.last || space_pdb == 0 {
+            return None;
+        }
+        self.alloc_dma_va_in_window(
+            group.client,
+            group.va_space,
+            group.group,
+            0,
+            gpu,
+            space_pdb,
+            space_id,
+            0x1000,
+            0x1000,
+            Some(window),
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_dma_va_in_window(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        size: u64,
+        mapped_size: u64,
+        media_window: Option<memory::Extent>,
+    ) -> Option<(u64, usize)> {
         #[cfg(test)]
         {
             self.alloc_dma_va_calls += 1;
@@ -5322,6 +5379,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             size,
             mapped_size,
             hw_space,
+            media_window,
             |c, h, obj_gpu, s| {
                 if c == 0 {
                     return false;
