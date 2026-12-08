@@ -185,8 +185,11 @@ The IPC backport at `d6547032` (local branch `p4-archive-ipc-export`) passed
 all 36 repository gates, its forced-IBT headless Linux 5.15 module audit,
 and both device-free preflights. In new matched physical runs, stock and Rust
 each created a context, exported a memory handle and an event handle, and
-unloaded cleanly. Both exports returned zero. Child import and use require
-an independent process and were outside this probe.
+unloaded cleanly. Both exports returned zero. A separate matched CUDA matrix passed on
+both arms, including an independent child's event and memory imports,
+device-to-host read, write-back and parent verification. Both guests
+unloaded cleanly. Of 82 top-level result fields, 79 matched. The differences
+were device name, reported CUDA memory, and device attributes.
 
 At 23:21 UTC, the freshness check caught a new series of upstream merges.
 Revision `d827dfe4` includes 20 commits after the physically tested
