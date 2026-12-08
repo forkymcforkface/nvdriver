@@ -600,6 +600,75 @@ impl Io<'_, '_> {
             .check(&mut self.timing, &self.data, line)
     }
 }
+/// Encoder reset uses the same live thread/GPU timeout as BAR2. The caller
+/// owns the register guard for this phase only, outside framebuffer allocation.
+pub(crate) fn reset_encoder(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    registers: nv_rs_core::gpu::gp104_nvenc::EngineRegisters,
+    reset_bit: u8,
+) -> Result<u8, NvStatus> {
+    // The signed graphics route has no Bound aperture to prepare this
+    // timer. with_io's initial configuration is idempotent.
+    with_io(lease, guard, true, |io| {
+        let (gpu_de0, skip_scrub) = unsafe {
+            device_software::with(lease, io.registers, |view| {
+                view.parent.with_image(|image| {
+                    let gpu_de0 = u32::from_le_bytes(image[0xde0..0xde4].try_into().unwrap());
+                    let skip_scrub = [0x917, 0x918, 0x919, 0x926]
+                        .iter()
+                        .any(|&offset| image[offset] != 0);
+                    (gpu_de0, skip_scrub)
+                })
+            })
+        }
+        .map_err(|error| error.kernel)??;
+        Ok(registers.reset_for_boot(&mut EncoderReset(io), reset_bit, gpu_de0, skip_scrub))
+    })
+    .map_err(|_| timeout::INVALID_STATE)?
+}
+
+pub(crate) fn stop_encoder(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    registers: nv_rs_core::gpu::gp104_nvenc::EngineRegisters,
+    reset_bit: u8,
+) -> Result<(), NvStatus> {
+    with_io(lease, guard, false, |io| {
+        Ok(registers.hold_reset(&mut EncoderReset(io), reset_bit))
+    })
+    .map_err(|_| timeout::INVALID_STATE)?
+}
+
+struct EncoderReset<'a, 'gpu, 'thread>(&'a mut Io<'gpu, 'thread>);
+
+impl RegisterIo for EncoderReset<'_, '_, '_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.registers.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.registers.write32(offset, value)
+    }
+}
+
+impl nv_rs_core::gpu::gp104_nvenc::ResetIo for EncoderReset<'_, '_, '_> {
+    fn delay_us(&mut self, usec: u32) {
+        unsafe extern "C" {
+            fn nv_rs_os_busy_us(microseconds: u32);
+        }
+        unsafe { nv_rs_os_busy_us(usec) };
+    }
+
+    fn scrub_timeout_start(&mut self) -> Result<(), NvStatus> {
+        self.0.start_timeout(0, 0)
+    }
+
+    fn scrub_timeout_check(&mut self, line: u32) -> Result<NvStatus, NvStatus> {
+        self.0.check_timeout(line)
+    }
+}
+
 impl bar2_setup::Io for Io<'_, '_> {
     const CONTINUE_BUS_DIAGNOSTICS: bool = true;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {

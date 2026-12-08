@@ -52,6 +52,8 @@ mod ga10x_gsp;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
+mod gp104_nvenc;
+#[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
 #[allow(dead_code)]
 mod gpu;
