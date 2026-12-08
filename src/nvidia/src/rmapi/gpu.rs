@@ -5334,10 +5334,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             device.handle,
             request.channel_handle,
         )?;
-        let pdb = match owned {
-            Some((gpu, dir)) if gpu == request.gpu && !dir.sysmem => dir.address,
+        let (pdb, reservation_pdb) = match owned {
+            Some((gpu, dir)) if gpu == request.gpu && !dir.sysmem && dir.address != 0 => {
+                (dir.address, dir.address)
+            }
             Some(_) => return Err(status::NOT_SUPPORTED),
-            None => default_pdb.ok_or(status::INVALID_STATE)?,
+            None => (
+                default_pdb.filter(|&pdb| pdb != 0).ok_or(status::INVALID_STATE)?,
+                // Ordinary native DMA reservations identify this GPU's shared
+                // default VAS by zero, although RAMFC holds its physical PDB.
+                0,
+            ),
         };
         let (_, _, _, space_id) = resolve_hw_root_in(
             &self.spaces,
@@ -5360,7 +5367,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .reserve_gp104_context_va(
                 group,
                 request.gpu,
-                pdb,
+                reservation_pdb,
                 space_id,
                 memory::Extent {
                     base: low,
@@ -5396,7 +5403,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         space_id: u64,
         window: memory::Extent,
     ) -> Option<(u64, usize)> {
-        if window.base > window.last || space_pdb == 0 {
+        if window.base > window.last {
             return None;
         }
         self.alloc_dma_va_in_window(
