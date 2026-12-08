@@ -332,6 +332,6 @@ pub fn compose(
             arguments: Some(SEC2_EMEM_ARGUMENT),
         },
     )?;
-    output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    crate::le::idx::put_u32_opaque(output, 3 * 24, u32::MAX);
     Ok(region)
 }

@@ -8,6 +8,7 @@ use nv_rs_core::gpu::{
     gp104_wpr::{self, GraphicsFirmware, Sec2Firmware},
     gp10x_vpr_scrub::{self as scrub, Engine as ScrubEngine, Error as ScrubError},
 };
+use nv_rs_core::le::idx;
 
 use crate::{
     dma::LinuxDma,
@@ -262,7 +263,7 @@ impl ContextFlushPage {
     #[inline(never)]
     fn allocate(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let pci = guard.pci_token();
-        let previous_address = guard.read(FLUSH_ADDRESS_REGISTER)?;
+        let previous_address = read_pri_status(guard, FLUSH_ADDRESS_REGISTER)?;
         let mastering_was_enabled = read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER != 0;
         let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
         let backing = match dma.allocate(FLUSH_BYTES, PAGE) {
@@ -410,7 +411,7 @@ fn get_word(bytes: &[u8]) -> u32 {
 
 fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
     for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&aperture.read(address + index as u64 * 4)?.to_le_bytes());
+        idx::put_u32_opaque(word, 0, aperture.read(address + index as u64 * 4)?);
     }
     Ok(())
 }
@@ -524,7 +525,7 @@ fn stage_falcon_bootloader(
     base: u32,
     acr: &AcrFirmware<'_>,
 ) -> Result<(), i32> {
-    let code_capacity = (guard.read(base + 0x108)? & 0x1ff) << 8;
+    let code_capacity = (read_pri_status(guard, base + 0x108)? & 0x1ff) << 8;
     let boot_len = u32::try_from(acr.bootloader.len()).map_err(|_| -22)?;
     if boot_len == 0 || boot_len & 0xff != 0 {
         return Err(-22);
@@ -578,7 +579,7 @@ fn instance_image(
         return Err(-22);
     }
     let store = |image: &mut [u8], offset: usize, value: u64| {
-        image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        idx::put_u64(image, offset, value);
     };
     let root = instance + PAGE;
     store(image, 0x200, root | (1 << 10) | (1 << 11));
@@ -991,8 +992,12 @@ impl ScratchChannel {
         }
         // FIFO post-load places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
-        // The current BAR1 table builder owns one 512 MiB directory.
-        if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
+        // BAR1 must also cover the entire graphics scratch mapping. The
+        // current table builder owns one 512 MiB directory.
+        if !aperture_bytes.is_power_of_two()
+            || aperture_bytes < GRAPHICS_VA + SCRATCH_MAPPED_BYTES as u64
+            || aperture_bytes > 0x20000000
+        {
             return Err(-95);
         }
         let userd_bar_va = (aperture_bytes - PAGE - USERD_POOL_BYTES as u64) & !0xffff;
@@ -1092,7 +1097,7 @@ impl ScratchChannel {
             (0xf8, 0x1000_3080),
             (0xfc, 0x1000_0010),
         ] {
-            ramfc[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            idx::put_u32_opaque(ramfc, offset, value);
         }
 
         let list = &mut memory.bytes_mut()[SCRATCH_MAPPED_BYTES..];
@@ -1103,7 +1108,7 @@ impl ScratchChannel {
             .chunks_exact_mut(4)
             .zip(group.into_iter().chain(entry))
         {
-            slot.copy_from_slice(&value.to_le_bytes());
+            idx::put_u32_opaque(slot, 0, value);
         }
         write_image(aperture, self.data, memory.bytes())?;
         write_image(aperture, self.instance, tables.bytes())?;
