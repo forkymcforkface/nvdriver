@@ -268,6 +268,13 @@ first picture, then entered `cuvidMapVideoFrame64` and reached the guest
 workload deadline. It produced no output digest. PCI unbind completed and
 guest module unload failed. VFIO was free and host taint stayed at 12289.
 
+A scoped H.264 repeat on the same archive showed that the earlier
+`0x51` allocation failure varies between runs. Both constructors returned
+zero on this repeat. At offset 0x60000 for handle 0x8000003a, stock returned
+VA 0x101460000 and Rust returned 0x120180000. Stock requested class
+`0xc2b0` at sequence 63 and Rust requested `0xc3b0` at sequence 67. Rust
+submitted a picture and timed out mapping its first frame. Stock decoded four.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

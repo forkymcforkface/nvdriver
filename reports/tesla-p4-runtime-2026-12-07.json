@@ -2009,6 +2009,59 @@
         "last_api_entry": "cuvidMapVideoFrame64",
         "deadline_exit": 137
       }
+    },
+    "h264_constructor_trace": {
+      "driver_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+      "stock": {
+        "serial_sha256": "d8ae6fcff30219b5a0d7db21fafa0ac02f3b2a587bf8257f5a1cd7adb7d2cea2",
+        "trace_sha256": "a5999d5aa2b35843ff2336d786f98d7687ca62a12dbec1cb5df009aa4b5d5f36",
+        "completed_ioctls": 152,
+        "decoder_class": {
+          "sequence": 63,
+          "class": "0xc2b0",
+          "status": 0
+        },
+        "map_0x8000003a": [
+          {
+            "sequence": 86,
+            "offset": "0x60000",
+            "length": "0x18000",
+            "dma_va": "0x101460000",
+            "rm_status": 0
+          }
+        ],
+        "decoder_create": 0,
+        "first_picture_submit": 0,
+        "last_api": "cuCtxDestroy_v2 returned 0",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "be879d7a6fe8183b118f900d9908eb57e0c06242b5a7628199087af9168ce373",
+        "trace_sha256": "3b026ed59a995698e31af8452dadab9d2c21d95aa4abb21667b39257d87e0f39",
+        "completed_ioctls": 156,
+        "decoder_class": {
+          "sequence": 67,
+          "class": "0xc3b0",
+          "status": 0
+        },
+        "map_0x8000003a": [
+          {
+            "sequence": 90,
+            "offset": "0x60000",
+            "length": "0x18000",
+            "dma_va": "0x120180000",
+            "rm_status": 0
+          }
+        ],
+        "decoder_create": 0,
+        "first_picture_submit": 0,
+        "last_api": "entered cuvidMapVideoFrame64",
+        "guest_exit": 137,
+        "teardown_exit": 1,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      }
     }
   },
   "archived_gp104_enumeration_h264": {
