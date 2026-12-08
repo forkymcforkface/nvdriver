@@ -108,7 +108,11 @@ impl EngineRegisters {
         io.write32(base + 0x104, 0)?;
         // _nv028764rm with the selected +0x1d0 _nv028761rm.
         let cpu_control = io.read32(base + 0x100)?;
-        let start = if cpu_control & 0x40 == 0 { 0x100 } else { 0x130 };
+        let start = if cpu_control & 0x40 == 0 {
+            0x100
+        } else {
+            0x130
+        };
         io.write32(base + start, 2)
     }
 }
@@ -122,7 +126,12 @@ pub trait ResetIo: RegisterIo {
 }
 
 impl EngineRegisters {
-    fn change_enable<S: ResetIo>(self, io: &mut S, mask: u32, enable: bool) -> Result<(), NvStatus> {
+    fn change_enable<S: ResetIo>(
+        self,
+        io: &mut S,
+        mask: u32,
+        enable: bool,
+    ) -> Result<(), NvStatus> {
         let old = io.read32(falcon::PMC_ENABLE)?;
         let value = if enable { old | mask } else { old & !mask };
         io.write32(falcon::PMC_ENABLE, value)?;
@@ -233,7 +242,9 @@ mod tests {
         let segments = ImageSegments::parse(&segment_bytes, 0x1af00).unwrap();
         let mut trace = Trace::default();
         let encoder = EngineRegisters::for_instance(0).unwrap();
-        encoder.boot_framebuffer(&mut trace, 0x3f000000, &segments, 0).unwrap();
+        encoder
+            .boot_framebuffer(&mut trace, 0x3f000000, &segments, 0)
+            .unwrap();
         let mut expected = Vec::from([
             (false, 0x1c8818, 0),
             (true, 0x1c8818, 4),
