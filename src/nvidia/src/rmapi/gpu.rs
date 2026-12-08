@@ -8811,6 +8811,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         retired
     }
 
+    fn gp104_group_retained(&self, client: u32, group: u32) -> bool {
+        self.classes.gp104_media.iter().flatten().any(|binding| {
+            binding.request.group.client == client && binding.request.group.group == group
+        })
+    }
+
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
     fn event(
         &mut self,
@@ -10034,9 +10040,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .channels
                 .share_free(object.client, object.handle),
             Some(Kind::ChannelGroup) => {
-                self.classes
-                    .channels
-                    .group_free(&mut *self.engine, object.client, object.handle)
+                if self.gp104_group_retained(object.client, object.handle) {
+                    return;
+                }
+                self.classes.channels.group_free(self.engine, object.client, object.handle)
             }
             Some(Kind::P2p) => {
                 if let Some(link) = self
@@ -10055,6 +10062,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // An internal child of a channel-class constructor (no entry of its own).
             None => {
                 if object.class == channel::CLASS_GROUP {
+                    if self.gp104_group_retained(object.client, object.handle) {
+                        return;
+                    }
                     self.classes.channels.group_free(
                         &mut *self.engine,
                         object.client,
