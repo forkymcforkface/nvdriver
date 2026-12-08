@@ -1268,42 +1268,15 @@ pub mod mmu_v2_pascal {
     pub fn encode_acknowledged_tlb_invalidate_mmio(
         p: TlbInvalidateParams,
     ) -> impl ExactSizeIterator<Item = MmioOp> {
-        let pdb_lo = (((p.pdb_phys >> 12) as u32) << 4) | ((p.pdb_is_sysmem as u32) << 1);
-        let pdb_hi = ((p.pdb_phys >> 40) as u32) & 0x000f_ffff;
-        let mut inv_val: u32 = 1u32 << 31; // TRIGGER
-        if p.all_va {
-            inv_val |= 1 << 0;
-        }
-        if p.all_pdb {
-            inv_val |= 1 << 1;
-        }
-        inv_val |= ((p.replay_mode as u32) & 0x7) << 3;
-        if p.sys_membar {
-            inv_val |= 1 << 6;
-        }
-        inv_val |= ((p.ack_type as u32) & 0x3) << 7;
-        inv_val |= ((p.cache_level as u32) & 0x7) << 24;
-        [
-            MmioOp::Write32 {
-                reg: NV_PFB_PRI_MMU_INVALIDATE_PDB,
-                val: pdb_lo,
-            },
-            MmioOp::Write32 {
-                reg: NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB,
-                val: pdb_hi,
-            },
-            MmioOp::Write32 {
-                reg: NV_PFB_PRI_MMU_INVALIDATE,
-                val: inv_val,
-            },
-            MmioOp::Poll32 {
-                reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 1 << 15,
-            },
-        ]
-        .into_iter()
-        .skip(2 * usize::from(p.all_pdb))
+        let [pdb_lo, pdb_hi, trigger, _] = encode_tlb_invalidate_mmio(p);
+        let wait_for_ack = MmioOp::Poll32 {
+            reg: NV_PFB_PRI_MMU_CTRL,
+            mask: 1 << 15,
+            expect: 1 << 15,
+        };
+        [pdb_lo, pdb_hi, trigger, wait_for_ack]
+            .into_iter()
+            .skip(2 * usize::from(p.all_pdb))
     }
 
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
