@@ -232,14 +232,8 @@ mod tests {
     fn gp104_encoder_framebuffer_trace_matches_original() {
         // Relocated 580.178.04 _nv028400rm; real GP104 non-LS segment record
         // with stock selected engine interfaces, modeled framebuffer 0x3f000000.
-        let mut segment_bytes = [0; 16];
-        for (bytes, word) in segment_bytes
-            .chunks_exact_mut(4)
-            .zip([0u32, 0x500, 0x1ab00, 0x400])
-        {
-            bytes.copy_from_slice(&word.to_le_bytes());
-        }
-        let segments = ImageSegments::parse(&segment_bytes, 0x1af00).unwrap();
+        let words = [0u32, 0x500, 0x1ab00, 0x400].map(u32::to_le_bytes);
+        let segments = ImageSegments::parse(words.as_flattened(), 0x1af00).unwrap();
         let mut trace = Trace::default();
         let encoder = EngineRegisters::for_instance(0).unwrap();
         encoder
