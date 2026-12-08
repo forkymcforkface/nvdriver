@@ -325,7 +325,7 @@ impl ContextFlushPage {
     }
 
     #[inline(never)]
-    fn restore(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    fn retire(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let pci = guard.pci_token();
         let error = unsafe { nv_rs_pci_quiesce_dma(pci) };
         if error != 0 {
@@ -342,19 +342,19 @@ impl ContextFlushPage {
             .unmap(&self.backing, &self.mapping)
             .map_err(|error| error.0)?;
         self.dma.release(&self.backing).map_err(|error| error.0)?;
-        self.dma.close_in_place().map_err(|error| error.0)?;
-        if self.mastering_was_enabled {
-            let error = unsafe { nv_rs_pci_bus_master(pci, true) };
-            if error != 0 {
-                return Err(error);
-            }
-            if read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER == 0 {
-                return Err(-5);
-            }
-        }
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_00b9, 1) };
-        Ok(())
+        self.dma.close_in_place().map_err(|error| error.0)
     }
+}
+
+fn enable_pci_mastering(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let error = unsafe { nv_rs_pci_bus_master(guard.pci_token(), true) };
+    if error != 0 {
+        return Err(error);
+    }
+    if read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER == 0 {
+        return Err(-5);
+    }
+    Ok(())
 }
 
 struct Aperture<'a> {
@@ -670,7 +670,7 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> 
     let blob =
         unsafe { FirmwareBytes::request(pci, gp104_firmware_file!("nvdec/scrubber"))? };
     let reservation = FirmwareReservation::claim(pci)?;
-    let references = ScrubReferences::acquire(pci)?;
+    let references = RecoveryReferences::acquire(pci)?;
     let mut guard = unsafe { lease.lock_register_io()? };
     let mut io = ScrubIo {
         guard: &mut guard,
@@ -690,7 +690,7 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> 
         }
         Err(ScrubError::StillLocked) => (6, -5),
         Err(ScrubError::ShutdownUnverified(engine)) => {
-            reservation.retain_scrub(engine, references);
+            reservation.retain_recovery(FirmwareRecovery::Scrub(engine), references);
             (7, io_error)
         }
     };
@@ -1497,13 +1497,19 @@ unsafe impl Sync for FirmwareReservations {}
 struct FirmwareSlot {
     device: *mut c_void,
     retained: *mut u8,
-    pending_scrub: Option<(ScrubEngine, ScrubReferences)>,
+    recovery: Option<(FirmwareRecovery, RecoveryReferences)>,
+}
+
+#[derive(Clone, Copy)]
+enum FirmwareRecovery {
+    Scrub(ScrubEngine),
+    RestoreMastering,
 }
 
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     device: core::ptr::null_mut(),
     retained: core::ptr::null_mut(),
-    pending_scrub: None,
+    recovery: None,
 };
 
 static FIRMWARE_RESERVATIONS: FirmwareReservations = FirmwareReservations(UnsafeCell::new(
@@ -1530,7 +1536,7 @@ fn firmware_device(pci: *mut c_void) -> *mut c_void {
 #[repr(u32)]
 pub(crate) enum QuarantineState {
     None = 0,
-    PendingScrub = 1,
+    PendingRecovery = 1,
     RetainedRuntime = 2,
 }
 
@@ -1545,8 +1551,8 @@ pub(crate) fn quarantine_state(pci: *mut c_void) -> QuarantineState {
                 if !slot.retained.is_null() {
                     return QuarantineState::RetainedRuntime;
                 }
-                if slot.pending_scrub.is_some() {
-                    return QuarantineState::PendingScrub;
+                if slot.recovery.is_some() {
+                    return QuarantineState::PendingRecovery;
                 }
             }
         }
@@ -1554,12 +1560,12 @@ pub(crate) fn quarantine_state(pci: *mut c_void) -> QuarantineState {
     })
 }
 
-/// Detach only a scrub record belonging to this exact Linux device. The
+/// Detach only a recovery record belonging to this exact Linux device. The
 /// caller drops the returned references outside its locks.
-fn take_pending_scrub(device: *mut c_void) -> Option<(ScrubEngine, ScrubReferences)> {
+fn take_recovery(device: *mut c_void) -> Option<(FirmwareRecovery, RecoveryReferences)> {
     with_reservations(|slots| {
         let slot = slots.iter_mut().find(|slot| slot.device == device)?;
-        let pending = slot.pending_scrub.take()?;
+        let pending = slot.recovery.take()?;
         if slot.retained.is_null() {
             slot.device = core::ptr::null_mut();
         }
@@ -1568,12 +1574,12 @@ fn take_pending_scrub(device: *mut c_void) -> Option<(ScrubEngine, ScrubReferenc
 }
 
 pub(crate) fn forget_pending_scrub(device: *mut c_void) {
-    drop(take_pending_scrub(device));
+    drop(take_recovery(device));
 }
 
 /// Keeps the module and Linux device identity alive without holding the old
 /// binding's BAR resources across unbind.
-struct ScrubReferences(*mut c_void);
+struct RecoveryReferences(*mut c_void);
 
 unsafe extern "C" {
     fn get_device(device: *mut c_void) -> *mut c_void;
@@ -1582,7 +1588,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_module_put();
 }
 
-impl ScrubReferences {
+impl RecoveryReferences {
     fn acquire(pci: *mut c_void) -> Result<Self, i32> {
         let device = unsafe { get_device(firmware_device(pci)) };
         if device.is_null() {
@@ -1596,7 +1602,7 @@ impl ScrubReferences {
     }
 }
 
-impl Drop for ScrubReferences {
+impl Drop for RecoveryReferences {
     fn drop(&mut self) {
         unsafe {
             put_device(self.0);
@@ -1611,21 +1617,30 @@ pub(crate) fn retry_scrub_retirement(lease: &GpuLease) -> Result<(), i32> {
     let device = firmware_device(pci);
     let pending = with_reservations(|slots| {
         let slot = slots.iter().find(|slot| slot.device == device)?;
-        Some(slot.pending_scrub.as_ref()?.0)
+        Some(slot.recovery.as_ref()?.0)
     });
-    let Some(engine) = pending else {
+    let Some(recovery) = pending else {
         return Ok(());
     };
 
-    let mut io = ScrubIo {
-        guard: &mut guard,
-        error: -5,
+    let (stage, value) = match recovery {
+        FirmwareRecovery::Scrub(engine) => {
+            let mut io = ScrubIo {
+                guard: &mut guard,
+                error: -5,
+            };
+            scrub::retire(&mut io, engine).map_err(|_| io.error)?;
+            (0x4c47_0230, 8)
+        }
+        FirmwareRecovery::RestoreMastering => {
+            enable_pci_mastering(&mut guard)?;
+            (0x4c47_00b9, 1)
+        }
     };
-    scrub::retire(&mut io, engine).map_err(|_| io.error)?;
-    let retired = take_pending_scrub(device);
+    let retired = take_recovery(device);
     drop(guard);
     drop(retired);
-    unsafe { nv_rs_bringup_note(pci, 0x4c47_0230, 8) };
+    unsafe { nv_rs_bringup_note(pci, stage, value) };
     Ok(())
 }
 
@@ -1647,9 +1662,25 @@ impl FirmwareReservation {
         })
     }
 
-    fn retain_scrub(self, engine: ScrubEngine, references: ScrubReferences) {
-        with_reservations(|slots| slots[self.0].pending_scrub = Some((engine, references)));
+    fn retain_recovery(self, recovery: FirmwareRecovery, references: RecoveryReferences) {
+        with_reservations(|slots| slots[self.0].recovery = Some((recovery, references)));
         core::mem::forget(self);
+    }
+
+    // Call only once the register state and every DMA backing have been retired.
+    fn restore_mastering(self, lease: &GpuLease, was_enabled: bool) -> Result<(), i32> {
+        let pci = lease.pci_token();
+        if was_enabled {
+            let restored = unsafe { lease.lock_register_io() }
+                .and_then(|mut guard| enable_pci_mastering(&mut guard));
+            if let Err(error) = restored {
+                let references = RecoveryReferences::acquire(pci)?;
+                self.retain_recovery(FirmwareRecovery::RestoreMastering, references);
+                return Err(error);
+            }
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00b9, 1) };
+        Ok(())
     }
 
     fn retain(&self, allocation: ImageBuffer) {
@@ -1663,7 +1694,7 @@ impl FirmwareReservation {
 impl Drop for FirmwareReservation {
     fn drop(&mut self) {
         with_reservations(|slots| {
-            if slots[self.0].retained.is_null() && slots[self.0].pending_scrub.is_none() {
+            if slots[self.0].retained.is_null() && slots[self.0].recovery.is_none() {
                 slots[self.0] = EMPTY_SLOT;
             }
         });
@@ -1712,7 +1743,9 @@ impl PreparedFirmware {
             if retain {
                 reservation.retain(allocation);
             } else {
+                let mastering_was_enabled = cycle.flush.mastering_was_enabled;
                 unsafe { owner.drop_in_place() };
+                reservation.restore_mastering(lease, mastering_was_enabled)?;
             }
             return Err(error);
         }
@@ -1730,7 +1763,9 @@ impl PreparedFirmware {
             reservation.retain(allocation);
             return Err(error);
         }
+        let mastering_was_enabled = cycle.flush.mastering_was_enabled;
         unsafe { owner.drop_in_place() };
+        reservation.restore_mastering(lease, mastering_was_enabled)?;
         result.map_err(|error| match error {
             P4RuntimeError::Clean(error) | P4RuntimeError::Uncertain(error) => error,
         })
@@ -1925,7 +1960,7 @@ impl ActiveAcrCycle {
             self.sec2_mask,
             &self.state,
         )?;
-        self.flush.restore(aperture.guard)?;
+        self.flush.retire(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
             if aperture.guard.read(PMC_ENABLE)? != self.sec2_pmc {
