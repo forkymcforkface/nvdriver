@@ -90,7 +90,8 @@ cleanup() {
         { [ -n "$bdf" ] && [ -e "/sys/bus/pci/devices/$bdf/driver" ]; }; then
         status=1
     fi
-    if dmesg | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|BUG:|Oops:|Kernel panic'; then
+    # PCI unbind can succeed even when the driver's void remove callback reports an error.
+    if dmesg | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|runtime worker teardown (failed|reported error)|retaining GP104 DMA mappings after an unverified stop|BUG:|Oops:|Kernel panic'; then
         status=1
     fi
     printf 'P4_TEARDOWN_EXIT=%s\n' "$status"
