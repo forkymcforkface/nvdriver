@@ -24,7 +24,7 @@ impl WprInputs {
             // stage_gp104 supplies the address from the primary allocation.
             region_base: 0,
             pmu_debug_word: io.read(falcon::REG_10AC08)?,
-            nvdec_select_word: io.read(falcon::REG_21644)?,
+            nvdec_select_word: Some(io.read(falcon::REG_21644)?),
             pmu_hwcfg: io.read(acr_load::PMU_BASE + HWCFG)?,
             sec2_hwcfg: io.read(acr_load::SEC2_BASE + HWCFG)?,
         }))
@@ -59,7 +59,7 @@ impl Staged {
         let pack = pack.pack().map_err(|err| err.errno())?;
         let inputs = inputs.0;
         let size = wpr_blob::Firmware::Gp104
-            .scratch_bytes(&pack, inputs.nvdec_select_word)
+            .scratch_bytes(&pack, inputs.nvdec_select_word.ok_or(-22)?)
             .map_err(|_| -22)?;
         let scratch = Storage::zeroed(size).ok_or(-12)?;
         let workspace = Storage::zeroed(mem::size_of::<Workspace>())
