@@ -51,6 +51,15 @@ defaults to `/tmp/p4-matrix` inside the guest. Use a directory on the repo mount
 to retain those files. The matrix exercises one GPU, so it does not establish
 cross-device P2P or NCCL parity.
 
+To test NVDEC on its own, replay the four-frame Annex B stream saved by the
+stock run. Pass `--hevc` for HEVC. The probe checks frame counts and writes
+the decoded NV12 frames to `P4_VIDEO_DECODED` for a byte comparison.
+
+```sh
+P4_VIDEO_DECODED=/tmp/replayed.nv12 cuda_nvdec_nvenc_archived \
+    --pci-bdf "$GPU_BDF" --decode-bitstream /path/to/stock-h264.annexb
+```
+
 The [December 7 stock baseline](../../reports/tesla-p4-stock-2026-12-07.json)
 records the matched guest run, invocation results, and input and output hashes.
 
@@ -67,6 +76,9 @@ tests/p4/build_matched_guest.sh
 tests/p4/run_matched_guest.sh preflight-stock
 tests/p4/run_matched_guest.sh preflight-rust
 ```
+
+The matched guest uses 3 GiB of RAM for preflight and physical runs. On the P4
+server, a 6 GiB guest previously triggered the host OOM killer during startup.
 
 The preflight runs attach no GPU. Both verify writable POSIX shared memory,
 child re-execution through `/proc/self/exe`, and CUDA userspace loader

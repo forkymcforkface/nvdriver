@@ -605,14 +605,17 @@ int main(int argc, char **argv) {
         return fflush(stdout) != 0;
     }
     const char *requested_bdf = NULL;
+    const char *decode_file = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--hevc") == 0 && !use_hevc) {
             use_hevc = 1;
+        } else if (strcmp(argv[i], "--decode-bitstream") == 0 && !decode_file && i + 1 < argc) {
+            decode_file = argv[++i];
         } else if (strcmp(argv[i], "--pci-bdf") == 0 && !requested_bdf &&
                    i + 1 < argc && valid_bdf(argv[i + 1])) {
             requested_bdf = argv[++i];
         } else {
-            fprintf(stderr, "usage: %s [--hevc] [--pci-bdf dddd:bb:dd.f] | --write-input\n", argv[0]);
+            fprintf(stderr, "usage: %s [--hevc] [--pci-bdf dddd:bb:dd.f] [--decode-bitstream FILE] | --write-input\n", argv[0]);
             return 2;
         }
     }
@@ -622,7 +625,7 @@ int main(int argc, char **argv) {
     int passed = 1;
 
     const char *archive_path = getenv("P4_VIDEO_INPUT");
-    if (archive_path) {
+    if (!decode_file && archive_path) {
         FILE *archive = fopen(archive_path, "rb");
         if (!archive) {
             perror(archive_path);
@@ -677,14 +680,37 @@ int main(int argc, char **argv) {
     }
 
     /* 2. NVENC Real Hardware H.264 Encode */
-    void *libnvenc = dlopen("libnvidia-encode.so.1", RTLD_NOW);
+    void *libnvenc = decode_file ? NULL : dlopen("libnvidia-encode.so.1", RTLD_NOW);
     uint32_t enc_open_rc = 999, enc_preset_rc = 999, enc_init_rc = 999;
     uint32_t enc_inbuf_rc = 999, enc_bsbuf_rc = 999;
     uint32_t enc_frames = 0, enc_err_rc = 0;
     uint64_t bs_hash = fnv1a_init();
     size_t bs_cap = 256 * 1024;
     size_t bs_len = 0;
-    uint8_t *bs_data = (uint8_t *)malloc(bs_cap);
+    uint8_t *bs_data = NULL;
+    if (decode_file) {
+        FILE *input = fopen(decode_file, "rb");
+        if (input) {
+            long length = fseek(input, 0, SEEK_END) == 0 ? ftell(input) : -1;
+            if (length > 0 && fseek(input, 0, SEEK_SET) == 0) {
+                bs_data = malloc((size_t)length);
+                if (bs_data && fread(bs_data, 1, (size_t)length, input) == (size_t)length &&
+                    fgetc(input) == EOF && !ferror(input)) {
+                    bs_len = (size_t)length;
+                    bs_hash = fnv1a_update(bs_hash, bs_data, bs_len);
+                }
+            }
+            fclose(input);
+        }
+        if (!bs_len) {
+            fprintf(stderr, "Could not read nonempty Annex B bitstream from %s\n", decode_file);
+            free(bs_data);
+            p_cuCtxDestroy(ctx);
+            return 1;
+        }
+    } else {
+        bs_data = malloc(bs_cap);
+    }
 
     if (libnvenc && bs_data) {
         fn_NvEncodeAPICreateInstance p_createInst =
@@ -859,14 +885,14 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (enc_open_rc != 0 || enc_preset_rc != 0 || enc_init_rc != 0 ||
+    if (!decode_file && (enc_open_rc != 0 || enc_preset_rc != 0 || enc_init_rc != 0 ||
         enc_inbuf_rc != 0 || enc_bsbuf_rc != 0 || enc_err_rc != 0 ||
-        enc_frames != NUM_FRAMES || bs_len == 0) {
+        enc_frames != NUM_FRAMES || bs_len == 0)) {
         passed = 0;
     }
 
     const char *bitstream_path = getenv("P4_VIDEO_BITSTREAM");
-    if (bitstream_path && bs_len) {
+    if (!decode_file && bitstream_path && bs_len) {
         FILE *bitstream = fopen(bitstream_path, "wb");
         if (!bitstream) {
             perror(bitstream_path);
@@ -953,16 +979,21 @@ int main(int argc, char **argv) {
     free(bs_data);
     p_cuCtxDestroy(ctx);
 
-    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
-           "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
-           "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
-           "\"nvdec\":{\"parser_rc\":%d,\"parse_rc\":%d,\"eos_rc\":%d,\"last_err\":%d,"
+    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\",",
+           passed ? "true" : "false", codec_name, dev_name, observed_bdf,
+           requested_bdf ? "explicit_bdf" : "ordinal_zero");
+    if (decode_file) {
+        printf("\"nvenc\":null,\"input_bytes\":%zu,\"input_hash\":\"%016llx\",", bs_len, (unsigned long long)bs_hash);
+    } else {
+        printf("\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
+           "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},",
+               enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
+               enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash);
+    }
+    printf("\"nvdec\":{\"parser_rc\":%d,\"parse_rc\":%d,\"eos_rc\":%d,\"last_err\":%d,"
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
-           passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
-           enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
-           enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,
            dst.seq_count, dst.dec_count, dst.disp_count, dst.width, dst.height,
            (unsigned long long)dst.yuv_bytes, (unsigned long long)dst.yuv_hash,

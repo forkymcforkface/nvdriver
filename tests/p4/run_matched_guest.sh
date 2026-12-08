@@ -87,7 +87,7 @@ printf 'Serial log %s\n' "$log"
 (cd "$repo" && sha256sum -c "$guest/inputs.sha256" "$accept/guest/rust-module.sha256") | tee -a "$log"
 set +e
 timeout -k 5 330 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" \
-    -machine "q35,accel=$accel" -cpu "$cpu" -m 6144 -smp 3 \
+    -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 \
     -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none \
     -bios "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
     -kernel "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \

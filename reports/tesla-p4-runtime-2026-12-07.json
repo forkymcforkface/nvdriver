@@ -1794,5 +1794,163 @@
       },
       "interpretation": "All 16 sampled rings contained a release packet at slot zero. The GPU-visible USERD put index advanced to one and the get index stayed zero at both polls. The successful external mapping contains the fence addresses, but its sampled PTEs stop before their page. The trace does not distinguish failure to schedule from failure to fetch or translate the ring."
     }
+  },
+  "stock_derived_gp104_encoder_pack_physical_compute": {
+    "driver_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+    "reviewed_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+    "firmware_sha256": "e3330e95e984433a2b45d368308caa8139b83433d909e70f98bb146c2029a51b",
+    "records": 36,
+    "results": {
+      "stock": {
+        "serial_sha256": "f1ab6922878405a1fa9d3a816435f012a593f92a88abdb92f81782dfb7e79b7e",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      },
+      "rust": {
+        "serial_sha256": "43413a72b00098524b4eb0feb1c141599f17d5e3e0aac283bb4dcde6df57d1b2",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+      }
+    },
+    "matching_result": {
+      "passed": true,
+      "workload": "nvcc_llama_4layer_llm_engine_parity",
+      "device_count": 1,
+      "tp_gpus": 1,
+      "mp_p2p_links_enabled": 0,
+      "mp_all_gpus_synced": true,
+      "generated_tokens": [
+        1974,
+        332,
+        1239,
+        1952,
+        2028,
+        1601,
+        267,
+        37,
+        1402,
+        1911,
+        264,
+        583,
+        708,
+        1559,
+        397,
+        1945,
+        361,
+        1559,
+        397,
+        842,
+        769,
+        822,
+        1914,
+        73,
+        1963,
+        506,
+        802,
+        1744,
+        1728,
+        1829,
+        949,
+        2028
+      ],
+      "prefill_logits_digest": "0x57281b2dc7c256a1",
+      "decode_logits_digest": "0x34c34a51d50cc470",
+      "kv_cache_digest": "0xd87f2a9bd2c19a6f",
+      "mp_allreduce_digest": "0x0000000000000000"
+    },
+    "scope": "Cold boot and pre-existing compute workload using the expanded runtime pack. The guest verified the pack digest. This workload does not use the two new encoder records."
+  },
+  "archived_independent_nvdec": {
+    "h264": {
+      "driver_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+      "reviewed_upstream": "b06775003a8d47c99c7d7d3fe265d51ab9aaf8d4",
+      "bitstream_sha256": "e491aafe436275407d512a30eef47ec1215b81d043f1706e04c49b35161954fa",
+      "stock_decoded_sha256": "c3cfe329ca2fd00fd43ccf123b56fb6de3b21551e0d7adb39af6686b788743a6",
+      "stock": {
+        "serial_sha256": "b99cb2293cbc5b2e006e05db332f07265a33d186567686857cbf957a92ee1566",
+        "guest_exit": 0,
+        "teardown_exit": 0,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "result": {
+          "passed": true,
+          "codec": "h264",
+          "device": "Tesla P4",
+          "pci_bdf": "0000:01:00.0",
+          "selection": "explicit_bdf",
+          "nvenc": null,
+          "input_bytes": 7968,
+          "input_hash": "99a9bcff0644602a",
+          "nvdec": {
+            "parser_rc": 0,
+            "parse_rc": 0,
+            "eos_rc": 0,
+            "last_err": 0,
+            "seq_count": 1,
+            "dec_count": 4,
+            "disp_count": 4,
+            "w": 256,
+            "h": 256,
+            "yuv_bytes": 393216,
+            "yuv_hash": "6f6d951ec8669c51",
+            "first_y": [
+              32,
+              32,
+              32,
+              33,
+              33,
+              33,
+              34,
+              35
+            ]
+          }
+        },
+        "decoder_create_status": 0,
+        "context_destroy_status": 0
+      },
+      "rust": {
+        "serial_sha256": "192bd6627564727146b0154a90a2c57fc09dfdf80fae0c56dc3b767c83d3975a",
+        "guest_exit": 1,
+        "teardown_exit": 1,
+        "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci",
+        "result": {
+          "passed": false,
+          "codec": "h264",
+          "device": "NVIDIA Pascal GP10x",
+          "pci_bdf": "0000:01:00.0",
+          "selection": "explicit_bdf",
+          "nvenc": null,
+          "input_bytes": 7968,
+          "input_hash": "99a9bcff0644602a",
+          "nvdec": {
+            "parser_rc": 0,
+            "parse_rc": 0,
+            "eos_rc": 0,
+            "last_err": 2,
+            "seq_count": 1,
+            "dec_count": 0,
+            "disp_count": 0,
+            "w": 256,
+            "h": 256,
+            "yuv_bytes": 0,
+            "yuv_hash": "cbf29ce484222325",
+            "first_y": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "decoder_create_status": 2,
+        "context_destroy_status": 0
+      },
+      "rust_cleanup": "Device unbind completed. The archived GP107 retirement path refused module unload. The disposable guest powered down and host VFIO was free."
+    }
   }
 }
