@@ -43,12 +43,13 @@ load_rust() {
         (cd /lib/firmware/nvidia/gp104 && sha256sum -c /etc/p4-gp104-linux-firmware.sha256)
     fi
     verify_rust_input p4_rust_sha256 "$module"
-    param_types=$(modinfo -F parmtype "$module") || return 1
+    trace_option=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^p4_open_trace=//p')
     trace=unavailable
-    if printf '%s\n' "$param_types" | grep -Fxq 'open_trace:bool'; then
-        set -- "$@" open_trace=1
-        trace=Y
-    fi
+    case "$trace_option" in
+        1) set -- "$@" open_trace=1; trace=Y ;;
+        0) ;;
+        *) return 1 ;;
+    esac
     step rust-insmod 25 insmod "$module" "$@" \
         runtime_engines=1 bringup=0 driver_version=580.178.04
     params=/sys/module/nvidia_rs/parameters

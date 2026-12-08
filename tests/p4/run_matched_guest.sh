@@ -89,7 +89,12 @@ esac
 rust_args=
 case "$guest_mode" in
     preflight-rust|rust)
-        rust_args=" loglevel=8 p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest p4_runtime_sha256=$runtime_digest"
+        param_types=$(modinfo -F parmtype "$accept/guest/modules/nvidia_rs.ko")
+        trace=0
+        if grep -Fxq 'open_trace:bool' <<<"$param_types"; then
+            trace=1
+        fi
+        rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest p4_runtime_sha256=$runtime_digest"
         ;;
 esac
 context_args=
