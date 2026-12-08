@@ -8691,11 +8691,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn attach_gp104_media(&mut self, request: channel::Gp104MediaRequest) -> Result<(), NvStatus> {
-        if let Some(binding) = self.classes.gp104_media.iter_mut().flatten().find(|binding| {
-            binding.request.gpu == request.gpu
-                && binding.request.group == request.group
-                && binding.request.descriptor == request.descriptor
-        }) {
+        if let Some(binding) = self
+            .classes
+            .gp104_media
+            .iter_mut()
+            .flatten()
+            .find(|binding| {
+                binding.request.gpu == request.gpu
+                    && binding.request.group == request.group
+                    && binding.request.descriptor == request.descriptor
+            })
+        {
             if binding.request.instance != request.instance {
                 return Err(status::OBJECT_NOT_FOUND);
             }
@@ -8703,7 +8709,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return Err(status::INVALID_STATE);
             }
             let result = self.engine.gp104_media_attach(
-                &request, self.os, binding.reservation.pdb, binding.reservation.address,
+                &request,
+                self.os,
+                binding.reservation.pdb,
+                binding.reservation.address,
             );
             return result.map_err(|error| {
                 if error.retained_va.is_some() {

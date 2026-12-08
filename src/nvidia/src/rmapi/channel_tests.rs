@@ -47,6 +47,8 @@ fn test_runlist(engine: u32) -> Option<u32> {
 
 /// The hardware side for tests: a log of every effect, in order.
 pub(super) struct RecordingEngine {
+    media_ready: Option<crate::gpu::video_context_gp104::Gp104ReadyMedia>,
+    media_calls: Vec<(bool, channel::Gp104MediaRequest, u64, u64)>,
     pub present: bool,
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
@@ -71,6 +73,8 @@ pub(super) struct RecordingEngine {
 impl Default for RecordingEngine {
     fn default() -> Self {
         Self {
+            media_ready: None,
+            media_calls: Vec::new(),
             present: true,
             kernel: KernelIds {
                 channel_blocks: 0,
@@ -123,9 +127,43 @@ impl Engine for RecordingEngine {
         self.kernel
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if self.media_ready.is_some() && engine == channel::ENGINE_NVENC0 {
+            return Some(2);
+        }
         self.ce2_runlist
             .filter(|_| engine == channel::ENGINE_COPY0 + 2)
             .or_else(|| test_runlist(engine))
+    }
+    fn gp104_media_ready(&self, gpu: u32, descriptor: u32) -> bool {
+        gpu == GPU
+            && self
+                .media_ready
+                .is_some_and(|ready| ready.descriptor() == descriptor)
+    }
+    fn gp104_media_attach(
+        &mut self,
+        request: &channel::Gp104MediaRequest,
+        _: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), crate::gpu::video_context_gp104::ContextMapError> {
+        self.media_calls.push((true, *request, pdb, va));
+        Ok(())
+    }
+    fn gp104_media_detach(
+        &mut self,
+        request: &channel::Gp104MediaRequest,
+        _: &mut dyn OsMemory,
+        pdb: u64,
+        va: u64,
+    ) -> Result<(), NvStatus> {
+        self.media_calls.push((false, *request, pdb, va));
+        let result = self.result("media_detach");
+        if result == status::OK {
+            Ok(())
+        } else {
+            Err(result)
+        }
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
@@ -678,7 +716,9 @@ impl World {
             0
         );
         // The workload's address space: externally owned, replayable faults.
-        let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+        let space = hex(
+            "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+        );
         assert_eq!(
             self.alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
                 .0,
@@ -691,7 +731,9 @@ impl World {
             status::OK
         );
         // The workload's 2 MiB video memory request (capture record 724).
-        let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+        let mut video = hex(
+            "6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        );
         put(&mut video, 0, client);
         assert_eq!(
             self.alloc_in(client, DEVICE, USERD, memory::CLASS_VIDEO, &video)
@@ -704,7 +746,9 @@ impl World {
     /// A system memory object of `size` bytes as libcuda allocates its error notifiers
     /// (capture record 735).
     fn notifier(&mut self, client: u32, handle: u32, size: u64) -> u32 {
-        let mut params = hex("3300005c0d00000001c000000000000000000000000000000000003a00000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+        let mut params = hex(
+            "3300005c0d00000001c000000000000000000000000000000000003a00000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        );
         put(&mut params, 0, DEVICE);
         params[64..72].copy_from_slice(&size.to_le_bytes());
         self.alloc_in(client, DEVICE, handle, memory::CLASS_SYSTEM, &params)
@@ -4337,6 +4381,151 @@ fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
 }
 
 #[test]
+fn gp104_video_context_alloc_free_close_retains_failed_withdrawal() {
+    use crate::gpu::video_context_gp104::Gp104EncoderOwner;
+
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    let mut encoder = Gp104EncoderOwner::new(0, 3).unwrap();
+    encoder
+        .load_registered_classes(
+            super::providers::class_db::records_for_arch(
+                facts.arch(),
+                facts.class_stage().unwrap(),
+            ),
+            &[],
+            |count| Some(vec![0u32; count]),
+        )
+        .unwrap();
+    encoder.finish_load(|| Ok(())).unwrap();
+    world.engine.media_ready = encoder.ready_media(channel::CLASS_NVENC_GP104);
+    assert!(world.engine.media_ready.is_some());
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+
+    // Use a driver-managed VAS rather than the default fixture's UVM-owned space.
+    assert_eq!(world.free(SPACE), status::OK.0);
+    assert_eq!(
+        world
+            .alloc(DEVICE, SPACE, vaspace::CLASS_VASPACE, &[0; 56])
+            .0,
+        status::OK.0,
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(world.client, SPACE, Some(DIRECTORY)),
+        status::OK,
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        status::OK.0,
+    );
+    let channel_params = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel_params)
+            .0,
+        status::OK.0,
+    );
+    let client = world.client;
+    let instance = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance;
+
+    let reservations = |world: &World| {
+        world
+            .node
+            .classes
+            .memory
+            .dma_mappings
+            .iter()
+            .flatten()
+            .filter(|m| m.client == client && m.space == SPACE && m.dma == TSG && m.memory == 0)
+            .map(|m| (m.base, m.mapped_size))
+            .collect::<Vec<_>>()
+    };
+    let mut params = [0u8; 12];
+    put(&mut params, 0, 12);
+    let (first, second, third) = (0x5c00_0070, 0x5c00_0071, 0x5c00_0072);
+    for handle in [first, second] {
+        assert_eq!(
+            world
+                .alloc(CH0, handle, channel::CLASS_NVENC_GP104, &params)
+                .0,
+            status::OK.0,
+        );
+    }
+    assert_eq!(world.engine.media_calls.len(), 2);
+    let (attaching, request, pdb, va) = world.engine.media_calls[0];
+    assert!(attaching);
+    assert_eq!(
+        (request.class, request.descriptor),
+        (channel::CLASS_NVENC_GP104, channel::ENGDESC_NVENC)
+    );
+    assert_eq!(
+        (
+            request.gpu,
+            request.channel_handle,
+            request.instance,
+            request.runlist
+        ),
+        (GPU, CH0, instance, 2)
+    );
+    assert_eq!(pdb, DIRECTORY.address);
+    assert_eq!(va & 0xfff, 0);
+    assert_eq!(world.engine.media_calls[1].3, va);
+    assert_eq!(reservations(&world), [(va, 0x1000)]);
+
+    world.engine.fail = Some(("media_detach", status::INVALID_STATE));
+    assert_eq!(world.free(first), status::OK.0);
+    assert!(!world.engine.media_calls[2].0);
+    assert_eq!(reservations(&world), [(va, 0x1000)]);
+    assert_eq!(
+        world
+            .alloc(CH0, third, channel::CLASS_NVENC_GP104, &params)
+            .0,
+        status::INVALID_STATE.0,
+    );
+    assert_eq!(world.engine.media_calls.len(), 3);
+
+    world.engine.fail = None;
+    assert_eq!(world.free(second), status::OK.0);
+    assert!(!world.engine.media_calls[3].0);
+    assert_eq!(world.engine.media_calls[3].3, va);
+    assert!(reservations(&world).is_empty());
+    assert_eq!(
+        world
+            .alloc(CH0, third, channel::CLASS_NVENC_GP104, &params)
+            .0,
+        status::OK.0,
+    );
+    assert_eq!(reservations(&world), [(va, 0x1000)]);
+    assert_eq!(
+        world
+            .node
+            .close_full(&mut world.os, &mut world.engine, world.who.owner),
+        1
+    );
+    assert!(!world.engine.media_calls[5].0);
+    assert_eq!(world.engine.media_calls[5].3, va);
+    assert!(reservations(&world).is_empty());
+}
+
+#[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
@@ -5019,7 +5208,9 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
     // Simulate a CE scrub timeout that rebuilds the shared CE3 runlist through RunlistOwner.
     world.engine.scrub_rebuild_runlist = Some(ce3_rl);
     world.engine.fail = Some(("scrub", NvStatus(0x65)));
-    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    let mut video = hex(
+        "6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    );
     put(&mut video, 0, client);
     let scrub_handle = 0x5555_0040;
     assert_eq!(
@@ -5293,7 +5484,9 @@ fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
         world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
@@ -5437,7 +5630,9 @@ fn gv11b_sysmem_userd_resolves_distinct_dma_and_retains_pages_until_channel_free
         world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
@@ -5643,7 +5838,9 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
         world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
@@ -5763,7 +5960,9 @@ fn gv11b_sysmem_userd_cross_gpu_orphan_releases_on_channel_free() {
             .0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE_B, SPACE_B, vaspace::CLASS_VASPACE, &space)
@@ -5824,7 +6023,9 @@ fn gv100_rejects_sysmem_userd() {
         world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
@@ -5884,7 +6085,9 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
         world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
         0
     );
-    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    let space = hex(
+        "0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000",
+    );
     assert_eq!(
         world
             .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
