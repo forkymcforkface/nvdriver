@@ -2247,8 +2247,8 @@ struct ActiveAcrCycle {
 }
 
 impl ActiveAcrCycle {
-    // Keep the temporary Result<Self> out of the long-lived runtime worker's stack frame.
-    // The caller supplies aligned, uninitialized storage for one cycle and owns it on success.
+    /// Initialize the caller's aligned storage only after all fallible preparation succeeds.
+    /// Returning the complete cycle by value would require another copy on the kernel stack.
     #[inline(never)]
     unsafe fn prepare_into(
         owner: *mut Self,
@@ -2259,29 +2259,6 @@ impl ActiveAcrCycle {
         owner_lease: GpuLease,
         pmu_baseline: Option<[u32; 10]>,
     ) -> Result<(), Gp107ClockRunError> {
-        let staged = core::mem::ManuallyDrop::new(Self::prepare(
-            firmware, aperture, shadow, fb_bytes, owner_lease, pmu_baseline,
-        ));
-        let cycle = staged.as_ref().map_err(|error| *error)?;
-        unsafe extern "C" {
-            fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
-        }
-        // Transfer the resources once without a compiler-generated kernel memcpy.
-        unsafe {
-            nv_rs_copy_owned(owner.cast(), (cycle as *const Self).cast(), core::mem::size_of::<Self>())
-        };
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn prepare(
-        firmware: PreparedFirmware,
-        aperture: &mut Aperture<'_>,
-        shadow: u64,
-        fb_bytes: u64,
-        owner_lease: GpuLease,
-        pmu_baseline: Option<[u32; 10]>,
-    ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {
             PMU_REGION_BYTES
@@ -2348,26 +2325,29 @@ impl ActiveAcrCycle {
             .transpose()
             .map_err(Gp107ClockRunError::Fallback)?;
         let flush = ContextFlushPage::allocate(aperture.guard)?;
-        Ok(Self {
-            firmware,
-            shadow,
-            code,
-            instance,
-            scratch,
-            unload_image,
-            page_tables,
-            original,
-            before,
-            sec2_mask,
-            sec2_pmc,
-            state: AcrState::default(),
-            flush,
-            pmu,
-            pmu_running: false,
-            clock: None,
-            pmu_baseline,
-            _owner_lease: owner_lease,
-        })
+        // Each field transfers its ownership directly to the allocated cycle. No
+        // fallible operation can observe a partially initialized owner.
+        unsafe {
+            core::ptr::addr_of_mut!((*owner).firmware).write(firmware);
+            core::ptr::addr_of_mut!((*owner).shadow).write(shadow);
+            core::ptr::addr_of_mut!((*owner).code).write(code);
+            core::ptr::addr_of_mut!((*owner).instance).write(instance);
+            core::ptr::addr_of_mut!((*owner).scratch).write(scratch);
+            core::ptr::addr_of_mut!((*owner).unload_image).write(unload_image);
+            core::ptr::addr_of_mut!((*owner).page_tables).write(page_tables);
+            core::ptr::addr_of_mut!((*owner).original).write(original);
+            core::ptr::addr_of_mut!((*owner).before).write(before);
+            core::ptr::addr_of_mut!((*owner).sec2_mask).write(sec2_mask);
+            core::ptr::addr_of_mut!((*owner).sec2_pmc).write(sec2_pmc);
+            core::ptr::addr_of_mut!((*owner).state).write(AcrState::default());
+            core::ptr::addr_of_mut!((*owner).flush).write(flush);
+            core::ptr::addr_of_mut!((*owner).pmu).write(pmu);
+            core::ptr::addr_of_mut!((*owner).pmu_running).write(false);
+            core::ptr::addr_of_mut!((*owner).clock).write(None);
+            core::ptr::addr_of_mut!((*owner).pmu_baseline).write(pmu_baseline);
+            core::ptr::addr_of_mut!((*owner)._owner_lease).write(owner_lease);
+        }
+        Ok(())
     }
 
     #[inline(never)]
