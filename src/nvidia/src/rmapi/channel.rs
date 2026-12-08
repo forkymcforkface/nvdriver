@@ -1394,6 +1394,14 @@ pub struct ShareRequest<'a> {
     pub params: &'a mut [u8],
 }
 
+/// Process/client isolation key for channel-id block partitioning (`owner_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolationId(pub u64);
+
+/// RM control-file owner token pinned by `rmapi_node.c` for Pascal BAR1 USERD blocks (#833).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserdFileOwner(pub u64);
+
 pub struct ChannelRequest<'a> {
     pub class: u32,
     pub client: u32,
@@ -1409,7 +1417,9 @@ pub struct ChannelRequest<'a> {
     /// Architecture, implementation and revision of the owning GPU, from BOOT0.
     pub architecture: Option<[u32; 3]>,
     /// ChID isolation ID of the RM client.
-    pub owner: u64,
+    pub owner: IsolationId,
+    /// Calling control file pinned by the kernel for Pascal BAR1 USERD blocks.
+    pub userd_owner: UserdFileOwner,
     /// Registered control file owning a client and its revocable BAR1 mappings.
     pub file_owner_of: &'a dyn Fn(u32) -> Option<u64>,
     pub params: &'a mut [u8],
@@ -1543,12 +1553,12 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, file_owner.unwrap_or(0))
+            let foreign = !engine.userd_block_available(gpu, block, request.userd_owner.0)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && (owner_of(channel.client) != Some(request.owner)
+                        && (owner_of(channel.client) != Some(request.owner.0)
                             || (internal_pascal
                                 && channel.pascal_bar1_userd
                                 && (file_owner.is_none()
