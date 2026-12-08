@@ -6,7 +6,7 @@ import json
 import struct
 
 from elftools.elf.elffile import ELFFile
-from unicorn import UC_ARCH_X86, UC_MODE_64, Uc
+from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_64, Uc, UcError
 from unicorn.x86_const import (
     UC_X86_REG_RAX,
     UC_X86_REG_RBP,
@@ -14,6 +14,8 @@ from unicorn.x86_const import (
     UC_X86_REG_RDI,
     UC_X86_REG_RDX,
     UC_X86_REG_RIP,
+    UC_X86_REG_R8,
+    UC_X86_REG_R9,
     UC_X86_REG_RSI,
     UC_X86_REG_RSP,
 )
@@ -25,13 +27,30 @@ GPU, ENCODER, FALCON, OWNER, CHANNEL, CLASSES = (
     DATA + offset for offset in (0, 0x8000, 0x9000, 0x10000, 0x11000, 0x12000)
 )
 ADMISSION = "_nv028380rm"
+RELEASE = "_nv028474rm"
+TRANSACTION_SERVICES = {
+    "_nv039860rm": "lookup",
+    "_nv043694rm": "describe",
+    "_nv043753rm": "attach_gpu",
+    "_nv043692rm": "allocate",
+    "_nv043739rm": "map_cpu",
+    "_nv043773rm": "unmap_cpu",
+    "_nv040021rm": "record",
+    "_nv040013rm": "map_gpu",
+    "_nv040025rm": "detach",
+    "_nv043704rm": "free",
+    "_nv043699rm": "destroy",
+}
+DESCRIPTOR, CPU_MAPPING = DATA + 0x13000, DATA + 0x15000
+GROUP_PARENT, GROUP_CONTEXT, VTABLE = DATA + 0x16000, DATA + 0x17000, DATA + 0x18000
+GROUP_POLICY = STOP + 0x120
 INITIALIZE = "_nv046276rm"
 ATTACH = "_nv021629rm"
 SELECT_PTE = "_nv043743rm"
 SUBROUTINES = (
-    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION,
+    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION, RELEASE, "_nv021732rm",
 )
-NO_EFFECT = ("_nv005245rm", "_nv030167rm", "_nv031390rm", "_nv047869rm", "_nv046745rm")
+NO_EFFECT = ( "_nv030167rm", "_nv031390rm", "_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv047868rm")
 artifact = resolve_580_binary()
 uc = Uc(UC_ARCH_X86, UC_MODE_64)
 
@@ -61,9 +80,13 @@ with artifact.open("rb") as stream:
         else:
             assert kind == 11, (symbol.name, kind)
         struct.pack_into("<i", code, offset, value)
-    for name in NO_EFFECT:
+    for name in (*NO_EFFECT, *TRANSACTION_SERVICES):
         offset = by_name[name]["st_value"]
         code[offset:offset + 3] = b"\x31\xc0\xc3"
+    service_at = {TEXT + by_name[name]["st_value"]: service
+                  for name, service in TRANSACTION_SERVICES.items()}
+    cast_offset = by_name["_nv005245rm"]["st_value"]
+    code[cast_offset:cast_offset + 4] = b"\x48\x89\xf8\xc3"
     uc.mem_map(TEXT, (len(code) + 4095) & ~4095)
     uc.mem_write(TEXT, bytes(code))
 
@@ -72,6 +95,7 @@ uc.mem_map(STACK, 0x10000)
 uc.mem_map(STOP, 4096)
 # The kernel supplies this thunk at link time. Preserve its indirect call target.
 uc.mem_write(STOP + 0x100, b"\xff\xe0")
+uc.mem_write(GROUP_POLICY, b"\x31\xc0\xc3")
 
 
 def write(address, value, width=8):
@@ -90,7 +114,11 @@ def call(name, *arguments):
     uc.reg_write(UC_X86_REG_RSP, STACK + 0xfff8)
     uc.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
     write(STACK + 0xfff8, STOP)
-    uc.emu_start(TEXT + by_name[name]["st_value"], STOP, count=16000)
+    try:
+        uc.emu_start(TEXT + by_name[name]["st_value"], STOP, count=16000)
+    except UcError as exc:
+        pc = uc.reg_read(UC_X86_REG_RIP)
+        raise RuntimeError(f"{name} stopped at text+{pc - TEXT:#x}") from exc
     assert uc.reg_read(UC_X86_REG_RIP) == STOP, name
     return uc.reg_read(UC_X86_REG_RAX) & 0xffffffff
 
@@ -138,6 +166,96 @@ assert call(ADMISSION, GPU, FALCON, CHANNEL, 0xc2b7) == 0x40
 write(FALCON + 0x5d8, 0)
 assert call(ADMISSION, GPU, FALCON, CHANNEL, 0xc2b7) == 0x40
 
+# Use CPU-memory stand-ins at allocator/map boundaries and record the original
+# sequence, including the order of releasing a partly configured descriptor.
+events = []
+state = {"context": 0, "fail": None}
+arg_registers = (
+    UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX,
+    UC_X86_REG_R8, UC_X86_REG_R9,
+)
+
+
+def service(uc, address, _size, operation):
+    a, b, c, d, e, f = (uc.reg_read(reg) for reg in arg_registers)
+    events.append(operation)
+    result = 0x65 if state["fail"] == operation else 0
+    if operation == "lookup":
+        assert a == GPU and b == GROUP_CONTEXT
+        write(c, state["context"])
+    elif not result and operation == "describe":
+        assert (b, c, d, e, f) == (GPU, 0x1000, 0x100, 1, 0)
+        rsp = uc.reg_read(UC_X86_REG_RSP)
+        assert (read(rsp + 8), read(rsp + 16)) == (2, 0x2000000)
+        write(a, DESCRIPTOR)
+    elif operation == "attach_gpu":
+        assert (a, b) == (DESCRIPTOR, 0)
+    elif operation == "allocate":
+        assert a == DESCRIPTOR and b == read(FALCON + 0x5e0)
+        assert read(DESCRIPTOR + 0xa0, 4) == 0x9a
+    elif operation == "map_cpu":
+        assert (a, b, c) == (GPU, DESCRIPTOR, 0)
+        result = 0 if result else CPU_MAPPING
+    elif operation == "unmap_cpu":
+        assert (a, b, c) == (GPU, DESCRIPTOR, 0)
+        assert not any(uc.mem_read(CPU_MAPPING, 0x1000))
+    elif operation == "record":
+        assert (a, b, c) == (GPU, CHANNEL, 0xe97b6c01)
+        assert d in (0, DESCRIPTOR)
+        if not result or d == 0:
+            state["context"] = d
+    elif operation in ("map_gpu", "detach"):
+        assert (a, b, c) == (GPU, CHANNEL, 0xe97b6c01)
+    elif operation in ("free", "destroy"):
+        assert a == DESCRIPTOR
+    uc.reg_write(UC_X86_REG_RAX, result)
+    uc.reg_write(UC_X86_REG_RIP, address + 2)
+
+
+for address, operation in service_at.items():
+    uc.hook_add(UC_HOOK_CODE, service, operation, begin=address, end=address)
+
+write(FALCON + 0x5d8, OWNER)
+write(FALCON + 0x581, 1, 1)
+write(CHANNEL + 0x3a0, 0, 1)
+write(CHANNEL + 0x278, GROUP_PARENT)
+write(GROUP_PARENT + 0x138, GROUP_CONTEXT)
+write(CHANNEL + 0x250, GROUP_CONTEXT)
+write(GROUP_CONTEXT, VTABLE)
+write(VTABLE + 0x1a0, GROUP_POLICY)
+full_sequence = (
+    "lookup", "describe", "attach_gpu", "allocate", "map_cpu", "unmap_cpu", "record", "map_gpu",
+)
+transactions = {}
+for failure in (None, "describe", "attach_gpu", "allocate", "map_cpu", "record", "map_gpu"):
+    events.clear()
+    state.update(context=0, fail=failure)
+    write(FALCON + 0x578, 0, 4)
+    uc.mem_write(CPU_MAPPING, bytes([0xa5]) * 0x1000)
+    actual = call(ADMISSION, GPU, FALCON, CHANNEL, 0xc2b7)
+    expected = 0 if failure is None else 0x1a if failure == "map_cpu" else 0x65
+    assert actual == expected, (failure, hex(actual))
+    if failure is None:
+        assert events == list(full_sequence)
+        assert state["context"] == DESCRIPTOR
+        assert read(FALCON + 0x578, 4) == 1
+    else:
+        prefix = full_sequence[:full_sequence.index(failure) + 1]
+        tail = () if failure == "describe" else ("free", "destroy")
+        if failure == "map_gpu":
+            tail = ("record", *tail)
+        assert events == list(prefix + tail), (failure, events)
+        assert state["context"] == 0
+    transactions[failure or "success"] = {"status": actual, "services": events.copy()}
+
+events.clear()
+state.update(context=DESCRIPTOR, fail=None)
+write(FALCON + 0x578, 1, 4)
+assert call(RELEASE, GPU, FALCON, CHANNEL) == 0
+assert events == ["lookup", "detach", "record", "free", "destroy"]
+assert state["context"] == 0 and read(FALCON + 0x578, 4) == 0
+transactions["release"] = {"status": 0, "services": events.copy()}
+
 with artifact.open("rb") as stream:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -145,9 +263,10 @@ print(json.dumps({
     "passed": True,
     "artifact_sha256": digest,
     "original_functions": SUBROUTINES,
-    "mocked_leaves": NO_EFFECT,
+    "mocked_leaves": (*NO_EFFECT, "_nv005245rm"),
     "cases": cases,
     "admission_cases": 6,
-    "scope": "Owner setup and admission only. The class array is fixture-supplied and no GPU "
-             "context is allocated, published or released.",
+    "transactions": transactions,
+    "scope": "Owner setup, admission and transaction ordering with CPU stand-ins for allocator "
+             "and GPU operations. The class array is fixture-supplied.",
 }, indent=2))
