@@ -46,16 +46,17 @@ def _read_optional_text(path, default):
 
 def _firmware_suffixes():
     # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
-    # (kernel-open/nvidia/ga10x_adapter.c). Without a readable kernel config, accept both.
+    # (kernel-open/nvidia/ga10x_adapter.c). Decoder support is unknown if neither configuration file is readable.
     release = os.uname().release
     config = ''
     try:
         import gzip
-        config = gzip.open('/proc/config.gz', 'rt').read()
+        with gzip.open('/proc/config.gz', 'rt') as stream:
+            config = stream.read()
     except OSError:
         config = _read_optional_text(pathlib.Path(f'/boot/config-{release}'), '')
     if not config:
-        return ['', '.zst', '.xz']
+        return None
     major, minor = (int(x) for x in release.split('.')[:2])
     suffixes = ['']
     if 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' in config:
@@ -75,7 +76,13 @@ def _gsp_firmware_installed(version):
                                             f'/lib/firmware/{release}', '/lib/firmware']
     names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
     suffixes = _firmware_suffixes()
-    return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in suffixes)
+    def present(forms):
+        return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in forms)
+    if suffixes is None:
+        if not present(['']) and present(['.xz', '.zst']):
+            return None
+        return present([''])
+    return present(suffixes)
 
 
 def expected_default_version():
@@ -87,8 +94,13 @@ def expected_default_version():
         ga10x_gsp = _read_optional_text(p / 'ga10x_gsp', 'Y').lower() in ('y', '1', 'true')
         # Mirror auto_default_version_for_abi in kernel/rmapi_node.rs: with ga10x_gsp enabled and
         # no 580.178.04 GSP-RM image installed, a host carrying 580.196.07 images answers 580.196.07.
-        if ga10x_gsp and not _gsp_firmware_installed('580.178.04') and _gsp_firmware_installed('580.196.07'):
-            return b'580.196.07'
+        if ga10x_gsp:
+            older = _gsp_firmware_installed('580.178.04')
+            newer = _gsp_firmware_installed('580.196.07')
+            if older is False and newer is True:
+                return b'580.196.07'
+            if older is not True and newer is not False:
+                return None
         abi = _read_optional_text(p / 'gsp_abi', '620')
         return b'580.178.04' if ga10x_gsp or abi == '580' else b'620.73.04'
     return dv.encode()
@@ -110,11 +122,13 @@ def main():
         b = bytearray(72)
         struct.pack_into('<I', b, 0, ord('2'))
         call(fd, 210, b)
-        check(checks, 'version query', bytes(b[8:]).split(b'\0')[0] == exp_ver)
+        reported = bytes(b[8:]).split(b'\0')[0]
+        allowed = (exp_ver,) if exp_ver is not None else (b'580.178.04', b'580.196.07')
+        check(checks, 'version query', reported in allowed)
         bad = bytearray(72)
         bad[8:12] = b'bad\0'
         expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)
-        check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == exp_ver)
+        check(checks, 'mismatch still copies correct version', bytes(bad[8:]).split(b'\0')[0] == reported)
         if not is_strict_mode():
             n1 = bytearray(72)
             n1[8:19] = b'580.178.04\0'
