@@ -130,6 +130,16 @@ What `./install.sh` does automatically:
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
 
+For Tesla P4, if the GP104 Linux firmware files are missing, point the installer
+at the input tree's `nvidia/gp104` directory. The installer verifies the files
+before copying them to `/lib/firmware/nvidia/gp104`.
+
+```sh
+GP104_LINUX_FIRMWARE_DIR=/path/to/linux-firmware/nvidia/gp104 ./install.sh
+```
+
+Omit the option when those files are already installed or the host has no Tesla P4.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
@@ -314,6 +324,12 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   ```sh
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
+  ```
+  For Tesla P4, also stage any missing GP104 Linux firmware. Pass the input
+  tree's `nvidia/gp104` directory to the staging tool.
+
+  ```sh
+  sudo sh tools/stage_gp104_firmware.sh /path/to/linux-firmware/nvidia/gp104 /lib/firmware
   ```
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 

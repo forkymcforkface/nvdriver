@@ -129,6 +129,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
+    def test_archived_gp104_runtime_is_not_installed(self):
+        args, installed, _, _ = self.exercise([*PACKS, "gp104-runtime.fw"])
+        self.assertEqual(args, [])
+        self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
+
     def test_extraction_opt_out_still_installs_staged_packs(self):
         args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])

@@ -256,10 +256,15 @@ fi
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
+    [ "${fw##*/}" != "gp104-runtime.fw" ] || continue
     rel=${fw#target/firmware/}
     sudo install -d -m 0755 "/lib/firmware/$(dirname "$rel")"
     sudo install -m 0644 "$fw" "/lib/firmware/$rel"
   done
+fi
+# Accept an explicit linux-firmware input without requiring it on other boards.
+if [ -n "${GP104_LINUX_FIRMWARE_DIR:-}" ]; then
+  sudo sh tools/stage_gp104_firmware.sh "$GP104_LINUX_FIRMWARE_DIR" /lib/firmware
 fi
 # Copy GSP firmware blobs into /lib/firmware/nvidia/<ver>/ if found under /usr/src/nvidia*
 # and not already installed.
