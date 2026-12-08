@@ -28,6 +28,7 @@ GPU, ENCODER, FALCON, OWNER, CHANNEL, CLASSES = (
 )
 ADMISSION = "_nv028380rm"
 RELEASE = "_nv028474rm"
+MAP_VAS = "_nv026112rm"
 TRANSACTION_SERVICES = {
     "_nv039860rm": "lookup",
     "_nv043694rm": "describe",
@@ -48,7 +49,7 @@ INITIALIZE = "_nv046276rm"
 ATTACH = "_nv021629rm"
 SELECT_PTE = "_nv043743rm"
 SUBROUTINES = (
-    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION, RELEASE, "_nv021732rm",
+    "_nv028533rm", "_nv028412rm", ATTACH, INITIALIZE, SELECT_PTE, ADMISSION, RELEASE, "_nv021732rm", MAP_VAS,
 )
 NO_EFFECT = ( "_nv030167rm", "_nv031390rm", "_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv047868rm")
 artifact = resolve_580_binary()
@@ -80,11 +81,20 @@ with artifact.open("rb") as stream:
         else:
             assert kind == 11, (symbol.name, kind)
         struct.pack_into("<i", code, offset, value)
-    for name in (*NO_EFFECT, *TRANSACTION_SERVICES):
+    va_services = {
+        "_nv031478rm": "device iteration",
+        "_nv043717rm": "subdevice descriptor",
+        "_nv043720rm": "physical page size",
+        "_nv043721rm": "physical address",
+        "_nv043928rm": "mapping format",
+    }
+    for name in (*NO_EFFECT, *TRANSACTION_SERVICES, *va_services):
         offset = by_name[name]["st_value"]
         code[offset:offset + 3] = b"\x31\xc0\xc3"
     service_at = {TEXT + by_name[name]["st_value"]: service
                   for name, service in TRANSACTION_SERVICES.items()}
+    va_service_at = {TEXT + by_name[name]["st_value"]: service
+                     for name, service in va_services.items()}
     cast_offset = by_name["_nv005245rm"]["st_value"]
     code[cast_offset:cast_offset + 4] = b"\x48\x89\xf8\xc3"
     uc.mem_map(TEXT, (len(code) + 4095) & ~4095)
@@ -108,12 +118,16 @@ def read(address, width=8):
 
 def call(name, *arguments):
     for register, argument in zip(
-        (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX), arguments
+        (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX, UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9), arguments
     ):
         uc.reg_write(register, argument)
     uc.reg_write(UC_X86_REG_RSP, STACK + 0xfff8)
     uc.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
     write(STACK + 0xfff8, STOP)
+    if len(arguments) > 6:
+        uc.reg_write(UC_X86_REG_RSP, STACK + 0xffd8)
+        write(STACK + 0xffd8, STOP)
+        write(STACK + 0xffe0, arguments[6])
     try:
         uc.emu_start(TEXT + by_name[name]["st_value"], STOP, count=16000)
     except UcError as exc:
@@ -256,6 +270,82 @@ assert events == ["lookup", "detach", "record", "free", "destroy"]
 assert state["context"] == 0 and read(FALCON + 0x578, 4) == 0
 transactions["release"] = {"status": 0, "services": events.copy()}
 
+# Stop the original _nv026112rm at its GVASpace allocate call. The bounds
+# and format below come from synthetic VAS and MEMDESC service fixtures.
+MMU, CANONICAL_VAS, MAP_VTABLE = DATA + 0x1a000, DATA + 0x1c000, DATA + 0x1d000
+MAP_GPU, MAP_DUMMY, MAP_RESULT = DATA + 0x1e000, DATA + 0x25000, DATA + 0x26000
+BASE_GET, LIMIT_GET, ALLOCATE_VA = STOP + 0x140, STOP + 0x150, STOP + 0x160
+VAS_GET_OWNER = STOP + 0x170
+for address in (BASE_GET, LIMIT_GET, ALLOCATE_VA):
+    uc.mem_write(address, b"\xc3")
+
+va_request = {}
+
+
+def va_service(uc, address, _size, operation):
+    if operation == "subdevice descriptor":
+        result = uc.reg_read(UC_X86_REG_RDI)
+    elif operation == "physical page size":
+        result = 0x1000
+    elif operation == "physical address":
+        result = 0x100000
+    else:
+        result = 0
+    uc.reg_write(UC_X86_REG_RAX, result)
+    uc.reg_write(UC_X86_REG_RIP, address + 2)
+
+
+def vas_callback(uc, address, _size, boundary):
+    if boundary == "start" or boundary == "limit":
+        uc.reg_write(UC_X86_REG_RAX, va_request[boundary])
+        return
+    a, size, alignment, low, high, page = (uc.reg_read(reg) for reg in arg_registers)
+    assert a == CANONICAL_VAS
+    rsp = uc.reg_read(UC_X86_REG_RSP)
+    va_request["observed"] = [size, alignment, low, high, page, read(rsp + 8)]
+    uc.emu_stop()
+
+
+for address, operation in va_service_at.items():
+    uc.hook_add(UC_HOOK_CODE, va_service, operation, begin=address, end=address)
+for address, boundary in ((BASE_GET, "start"), (LIMIT_GET, "limit"), (ALLOCATE_VA, "allocate")):
+    uc.hook_add(UC_HOOK_CODE, vas_callback, boundary, begin=address, end=address)
+
+write(GPU + 0xcac, 0x20, 4)
+write(GPU + 0x1ed0, MMU)
+write(GPU + 0x1f90, MAP_GPU)
+write(MMU + 0x358, GROUP_POLICY)
+write(CANONICAL_VAS, MAP_VTABLE)
+write(CANONICAL_VAS + 0x50, 0x1000)
+write(MAP_VTABLE + 0x90, VAS_GET_OWNER)
+write(MAP_VTABLE + 0x58, BASE_GET)
+write(MAP_VTABLE + 0x60, LIMIT_GET)
+write(MAP_VTABLE + 0x38, ALLOCATE_VA)
+write(DESCRIPTOR + 0x30, 0x1000)
+vas_cases = []
+for enforced_floor in (False, True):
+    va_request.clear()
+    va_request.update(start=0x200000, limit=0x1ffffffff)
+    write(MAP_DUMMY + 0x12d, int(enforced_floor), 1)
+    # The stock VAS vtable +0x90 normally selects the object that owns the
+    # address ceiling. This fixture returns it without dispatching GPU services.
+    uc.mem_write(VAS_GET_OWNER, b"\xb8" + struct.pack("<I", MAP_RESULT) + b"\xc3")
+    write(MAP_RESULT + 0x78, 0x1ffffffff)
+    for register, argument in zip(arg_registers, (GPU, MAP_DUMMY, CANONICAL_VAS, DESCRIPTOR, STACK + 0x800, 0)):
+        uc.reg_write(register, argument)
+    uc.reg_write(UC_X86_REG_RSP, STACK + 0xffd8)
+    uc.reg_write(UC_X86_REG_RBP, STACK + 0x8000)
+    write(STACK + 0xffd8, STOP)
+    write(STACK + 0xffe0, 0)
+    try:
+        uc.emu_start(TEXT + by_name[MAP_VAS]["st_value"], STOP, count=16000)
+    except UcError as exc:
+        raise RuntimeError(f"VAS request stopped at text+{uc.reg_read(UC_X86_REG_RIP) - TEXT:#x}") from exc
+    assert uc.reg_read(UC_X86_REG_RIP) == ALLOCATE_VA
+    low = 0x100000000 if enforced_floor else va_request["start"]
+    assert va_request["observed"] == [0x1000, 0x1000, low, va_request["limit"], 0x1000, 0]
+    vas_cases.append({"hardware_4g_floor_enabled": enforced_floor, **va_request})
+
 with artifact.open("rb") as stream:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -267,6 +357,7 @@ print(json.dumps({
     "cases": cases,
     "admission_cases": 6,
     "transactions": transactions,
+    "vas_allocation_requests": vas_cases,
     "scope": "Owner setup, admission and transaction ordering with CPU stand-ins for allocator "
              "and GPU operations. The class array is fixture-supplied.",
 }, indent=2))
