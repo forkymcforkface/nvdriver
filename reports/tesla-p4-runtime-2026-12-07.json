@@ -793,6 +793,50 @@
         ],
         "source_inspection": "The observed GP104 signed-runtime branch returns from adapter_start before the generic pmu_bringup path. The only call to runtime_nvenc_boot_all is in that generic path.",
         "remaining_attribution": "The available traces do not distinguish an uninitialized encoder from incorrect engine-to-runlist assignment. A register with the pending bit set identifies the list, but it does not identify an encoder engine or establishing cause."
+      },
+      "encoder_initialization_ioctl_pair": {
+        "runtime_revision": "2843f0c087151389c0c364cb8af72fdc64e97d9c",
+        "upstream_checked": "da3531416ff44c4a322235adf5a3eaa2725e3a2f",
+        "scope": "Userspace ioctl entry and exit during nvEncInitializeEncoder on the same physical P4. Comparison keys are ioctl type, number, RM class or control number, RM status and syscall return. Pointer values and handles are excluded.",
+        "matching_initial_calls": 21,
+        "arms": {
+          "stock": {
+            "trace_sha256": "5214f93ab03b999547218a9dea5bf59c49137daf6b9e94aa0e368e9455bef011",
+            "serial_sha256": "8ff485d339c9bda279e75c1874acde156b3d5d94a0c3abb34a0c2087852fc0cc",
+            "completed_ioctls": 167,
+            "first_differing_allocation_class": "0xc2b7",
+            "allocation_status": 0,
+            "encoder_initialization_status": 0,
+            "frames_locked": 4,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+          },
+          "rust": {
+            "trace_sha256": "155acfdf9653a9cec4230885a463356486f5d0e1d0ea20cbb2d929e20e56db6f",
+            "serial_sha256": "e160f39b5f7c9eb359e1bcc8919245a1297ed54dc3711251cb4d77fb1a26ae9a",
+            "completed_ioctls": 109,
+            "first_differing_allocation_class": "0xc3b7",
+            "allocation_status": 0,
+            "encoder_initialization_status": 20,
+            "frames_locked": 0,
+            "host_after": "healthy: taint=12289, 0000:01:00.0, group 2, bridge pcieport, driver=vfio-pci"
+          }
+        },
+        "rust_last_error_string": "",
+        "rust_nonzero_controls": [
+          {
+            "sequence": 105,
+            "command": "0x20808165",
+            "rm_status": "0x57",
+            "syscall_return": 0
+          },
+          {
+            "sequence": 106,
+            "command": "0x215",
+            "rm_status": "0x1f",
+            "syscall_return": 0
+          }
+        ],
+        "interpretation": "The archive and stock expose different encoder classes to the same NVIDIA library. Upstream 0d9ca5d2 carries the stock GP104 class table. A matched replay is needed to establish the effect on encoder initialization."
       }
     },
     "share_policy_backport": {

@@ -217,6 +217,15 @@ in both runs. The `da353141` module passed its 5.15 forced-IBT audit and
 all 41 repository checks passed with 2,023 workspace tests. QEMU released
 the device and the host health checks passed after both comparisons.
 
+A matched physical trace scoped to `nvEncInitializeEncoder` recorded 167
+completed stock ioctls and 109 on the December 4 archive. After 21 matching
+operations, the NVIDIA library requested encoder class `0xc2b7` on stock
+and `0xc3b7` on Rust. Both allocations succeeded. Stock initialized and
+encoded four frames. Rust returned error 20 with an empty error string and
+reached the guest deadline during cleanup. Both post-run host checks passed.
+Upstream change `0d9ca5d2` already contains the GP104 encoder class table.
+The effect of that table on the archive's encoder needs a matched replay.
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work
