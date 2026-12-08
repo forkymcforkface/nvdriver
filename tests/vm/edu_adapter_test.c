@@ -33,7 +33,7 @@
 #else
 #include <asm/unaligned.h>
 #endif
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced) { (void)dev; (void)dma_quiesced; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }

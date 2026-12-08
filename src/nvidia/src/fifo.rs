@@ -104,6 +104,13 @@ pub(crate) fn acquire_word(p: RamfcParameters) -> u32 {
     let mantissa = (ticks >> exponent).min(65535) as u32;
     0x80000102 | (exponent << 11) | (mantissa << 15)
 }
+pub(crate) fn gpfifo_base_words(va: u64, entries: u32) -> [u32; 2] {
+    [
+        va as u32,
+        ((va >> 32) as u32 & 0xff) | (entries.trailing_zeros() << 16),
+    ]
+}
+
 /// Original028300's selected ordinary creation path. Preserves MMU-owned PDB,
 /// VA-limit/ATS/subcontext words. Failure preserves all already-written bytes;
 /// the caller retains the unpublished instance for recovery, never schedules it.

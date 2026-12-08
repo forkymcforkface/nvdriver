@@ -756,7 +756,7 @@ bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr
                             void **out_dm_ptr, bool *out_needs_sync);
 void *nv_rs_dma_reg_remove(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
-void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
+void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr, void **out_alloc);
 void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void *ctx), void *ctx);
 
 struct nv_rs_rmapi_dma_map {
@@ -837,6 +837,7 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool contiguous;
     bool user_pinned;
+    bool dma_quarantined;
     bool writable;
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
      * exported via DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY). `pages[]` has 0 entries;
@@ -2536,7 +2537,7 @@ static bool nv_rs_rmapi_has_pending_unmap_for_dev_locked(struct device *dev)
  * kernel reads/writes, and DMA admission wait only on pages actually mapped by `dm`,
  * and waits until no detached `dm` belonging to `dev` remains in flight on
  * `nv_rs_rmapi_pending_unmap_list` before returning. */
-static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
+static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev, bool dma_quiesced)
 {
     struct nv_rs_rmapi_dma_map *dm;
     if (!dev)
@@ -2545,11 +2546,19 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
         struct nv_rs_rmapi_alloc *alloc = NULL;
         bool has_map = false;
         bool publish = false;
+        void *owner_alloc;
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        dm = nv_rs_dma_reg_pop_for_dev(dev);
+        dm = nv_rs_dma_reg_pop_for_dev(dev, &owner_alloc);
         if (dm) {
             has_map = nv_rs_rmapi_dma_map_has_mappings(dm);
+            if (has_map && !dma_quiesced) {
+                /* Final destruction still has to drain its maps under this
+                 * lock, even if it already removed the token from the registry. */
+                ((struct nv_rs_rmapi_alloc *)owner_alloc)->dma_quarantined = true;
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                continue;
+            }
             alloc = nv_rs_alloc_reg_retain_any(dm->alloc_token);
             publish = alloc && has_map;
             if (publish) {
@@ -2685,6 +2694,10 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
+    if (alloc->dma_quarantined) {
+        nv_rs_rmapi_alloc_unmap(alloc);
+        return;
+    }
     /* Read the PFN-index charge only after all DMA maps are unpublished so a concurrent
      * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
     sorted_charge = alloc->sorted_pfns_charge;
@@ -9308,6 +9321,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool dma_quiesced = true;
     int minor;
     if (!nv_rs_rmapi_state)
         return;
@@ -9368,11 +9382,20 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
-    if (owner)
+    if (owner) {
         nv_rs_gpu_owner_runtime_stop(owner);
+        if (nv_rs_gpu_owner_runtime_quarantined(owner)) {
+            struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+
+            dma_quiesced = pci && nv_rs_pci_quiesce_dma(pci) == 0;
+            nv_rs_pci_put(pci);
+        }
+    }
     if (dev) {
-        nv_rs_rmapi_allocs_unmap_dev(dev);
-        nv_rs_uvm_unmap_gpu_dev(dev);
+        nv_rs_rmapi_allocs_unmap_dev(dev, dma_quiesced);
+        nv_rs_uvm_retire_gpu_dma(dev, dma_quiesced);
+        if (!dma_quiesced)
+            dev_err(dev, "nvidia_rs: retaining GP104 DMA mappings after an unverified stop\n");
         put_device(dev);
     }
     if (minor >= 0) {

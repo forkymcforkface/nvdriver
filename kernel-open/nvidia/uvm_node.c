@@ -365,7 +365,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
     u32 dead_head;
@@ -383,6 +383,8 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
             break;
+        if (!dma_quiesced)
+            continue; /* Keep the mapping and its page/device references. */
         dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
         put_page(rec.page);
         put_device(rec.dev);
