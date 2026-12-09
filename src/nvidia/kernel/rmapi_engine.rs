@@ -465,6 +465,7 @@ enum SignedP4Stop {
     WaitTsg(usize),
     DisableScheduling,
     SubmitRunlist(usize),
+    WaitBeforeRunlistSubmit(usize),
     WaitRunlist(usize),
     PreemptRunlists,
     WaitRunlists,
@@ -3321,7 +3322,10 @@ impl LiveEngine {
             // same accessible lease. Resume its wait without resubmitting it.
             Err(-110) if matches!(
                 self.signed_p4_stop,
-                SignedP4Stop::WaitTsg(_) | SignedP4Stop::WaitRunlist(_) | SignedP4Stop::WaitRunlists
+                SignedP4Stop::WaitTsg(_)
+                    | SignedP4Stop::WaitBeforeRunlistSubmit(_)
+                    | SignedP4Stop::WaitRunlist(_)
+                    | SignedP4Stop::WaitRunlists
             ) => {
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::adapter_start::p4_pci_accessible(self.pci)?;
@@ -3404,12 +3408,17 @@ impl LiveEngine {
                     } else if (self.used_runlists >> index) & 1 == 0 {
                         SubmitRunlist(index + 1)
                     } else {
-                        let buf = self.runlist_bufs[index][usize::from(self.runlist_flip[index])];
-                        self.flush_bus_checked().map_err(|_| -5)?;
-                        self.write_pascal_register(RUNLIST_BASE_REG, (buf >> 12) as u32)?;
-                        self.write_pascal_register(RUNLIST_SUBMIT_REG, (index as u32) << 20)?;
-                        WaitRunlist(index)
+                        WaitBeforeRunlistSubmit(index)
                     }
+                }
+                WaitBeforeRunlistSubmit(index) => {
+                    // _nv028191rm checks PENDING before calling the submit leaf _nv028203rm.
+                    self.wait_teardown_mask_clear(0x2284 + 8 * index as u64, 1 << 20)?;
+                    let buf = self.runlist_bufs[index][usize::from(self.runlist_flip[index])];
+                    self.flush_bus_checked().map_err(|_| -5)?;
+                    self.write_pascal_register(RUNLIST_BASE_REG, (buf >> 12) as u32)?;
+                    self.write_pascal_register(RUNLIST_SUBMIT_REG, (index as u32) << 20)?;
+                    WaitRunlist(index)
                 }
                 WaitRunlist(index) => {
                     self.wait_teardown_mask_clear(0x2284 + 8 * index as u64, 1 << 20)?;
@@ -6064,8 +6073,12 @@ impl LiveEnginePool {
         vram_probed: bool,
         signed_p4: Option<(&crate::p4_firmware::P4RuntimeResources, u32)>,
     ) -> Result<(), i32> {
-        if self.by_gpu(gpu_id).is_some() {
-            return Ok(());
+        if let Some(engine) = self.by_gpu(gpu_id) {
+            return if signed_p4.is_some() && !engine.has_p4_graphics() {
+                Err(-16)
+            } else {
+                Ok(())
+            };
         }
         if self
             .engines
@@ -6213,7 +6226,10 @@ impl LiveEnginePool {
                 && engine.pci == pci
                 && matches!(
                     engine.signed_p4_stop,
-                    SignedP4Stop::WaitTsg(_) | SignedP4Stop::WaitRunlist(_) | SignedP4Stop::WaitRunlists
+                    SignedP4Stop::WaitTsg(_)
+                        | SignedP4Stop::WaitBeforeRunlistSubmit(_)
+                        | SignedP4Stop::WaitRunlist(_)
+                        | SignedP4Stop::WaitRunlists
                 )
         })
     }
@@ -6974,8 +6990,7 @@ impl LiveEnginePool {
             // Signed P4 keeps the GPU owner after an uncertain shutdown, so
             // an inactive retained engine cannot acknowledge retirement.
             if engine.active || engine.has_p4_graphics() {
-                let flushed = engine.flush_tlb_with_aperture(pdb_phys, aperture).is_ok();
-                confirmed &= flushed || (gpu_id != 0 && !engine.has_p4_graphics());
+                confirmed &= engine.flush_tlb_with_aperture(pdb_phys, aperture).is_ok();
             }
         }
         confirmed

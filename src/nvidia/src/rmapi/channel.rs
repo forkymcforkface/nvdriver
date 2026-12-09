@@ -1123,7 +1123,7 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     compute_preemption: ComputePreemptMode,
-    rc_residency_unknown: bool,
+    residency_unknown: bool,
     compute_preemption_unverified: bool,
     compute_preemption_restore_pending: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
@@ -1704,7 +1704,7 @@ impl<A: RmAlloc> Table<A> {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
-            rc_residency_unknown: false,
+            residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -3590,28 +3590,37 @@ impl<A: RmAlloc> Table<A> {
             Ok(has_main) => has_main,
             Err(status) => return status,
         };
-        if has_main && group.rc_residency_unknown {
-            return status::INVALID_STATE;
-        }
+        let mut residency_unknown = group.residency_unknown;
         let mut result = status::OK;
         let mut restore_failed = false;
         let mut mode_unverified = group.compute_preemption_unverified;
         let mode_applied = if has_main {
             let mut disabled = 0;
-            if group.in_use {
+            if group.in_use || residency_unknown {
                 result = engine.runlist_wait(gpu, group.runlist);
                 if result != status::OK {
                     return result;
                 }
-                for channel in self.members(client, group.handle).filter(|ch| ch.enabled) {
+                // An unconfirmed enable or RC operation can leave a member resident
+                // after its software enabled flag was cleared.
+                for channel in self.channels.iter().flatten().filter(|channel| {
+                    channel.client == client
+                        && channel.group == group.handle
+                        && (residency_unknown || (!channel.retire_pending && channel.enabled))
+                }) {
                     result = engine.disable(gpu, channel.id);
                     if result != status::OK {
                         break;
                     }
-                    disabled += 1;
+                    if !channel.retire_pending && channel.enabled {
+                        disabled += 1;
+                    }
                 }
                 if result == status::OK {
                     result = engine.preempt_group(gpu, group.id, true, None);
+                    if result == status::OK {
+                        residency_unknown = false;
+                    }
                 }
             }
             if result == status::OK {
@@ -3644,6 +3653,7 @@ impl<A: RmAlloc> Table<A> {
                     channel.enabled = false;
                     channel.enable_staged = false;
                     restore_failed = true;
+                    residency_unknown = true;
                     if result == status::OK {
                         result = restore;
                     }
@@ -3659,6 +3669,7 @@ impl<A: RmAlloc> Table<A> {
             if mode_applied {
                 group.compute_preemption = mode;
             }
+            group.residency_unknown = residency_unknown;
             group.compute_preemption_unverified = mode_unverified;
             group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
             group.schedule_pending |= group.compute_preemption_restore_pending;
@@ -4105,7 +4116,7 @@ impl<A: RmAlloc> Table<A> {
         }
         quiesced &= self.submit_runlist(engine, gpu, runlist) == status::OK;
         if let Some(group) = self.group_mut(client, group_handle) {
-            group.rc_residency_unknown = !quiesced;
+            group.residency_unknown = !quiesced;
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -5264,7 +5275,7 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
-                rc_residency_unknown: false,
+                residency_unknown: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
             });
@@ -5643,7 +5654,7 @@ mod unit_tests {
             in_use: false,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
-            rc_residency_unknown: false,
+            residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -5731,6 +5742,72 @@ mod unit_tests {
     }
 
     #[test]
+    fn p4_mode_retry_quiesces_after_uncertain_enable() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        table.group_mut(client, group).unwrap().in_use = true;
+        table.channel_mut(client, handle).unwrap().enabled = true;
+        let slot = table.objects.alloc_slot().unwrap();
+        table.objects[slot] = Some(Object {
+            client,
+            handle: 4,
+            channel: handle,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+        let mut params = [0u8; 32];
+        params[..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&group.to_le_bytes());
+        params[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+        engine.fail_enable = Some(2);
+        assert_eq!(
+            table.set_p4_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert!(table.group(client, group).unwrap().residency_unknown);
+        assert!(!table.channel(client, handle).unwrap().enabled);
+        engine.fail_enable = None;
+        engine.fail_disable = Some(2);
+        params[12..16].copy_from_slice(&0u32.to_le_bytes());
+        engine.preemption_ops.clear();
+
+        assert_eq!(
+            table.set_p4_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_CHANNEL
+        );
+        assert_eq!(engine.preemption_ops, [PreemptionOp::Disable(2)]);
+        assert!(table.group(client, group).unwrap().residency_unknown);
+        assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
+
+        engine.fail_disable = None;
+        engine.preemption_ops.clear();
+        // MAIN can be updated after quiescence, while the schedule retry still
+        // owns reenabling the member whose restoration failed.
+        assert_eq!(
+            table.set_p4_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                PreemptionOp::Disable(2),
+                PreemptionOp::Preempt(1),
+                PreemptionOp::Write(1, ComputePreemptMode::Wfi),
+            ]
+        );
+        assert!(!table.group(client, group).unwrap().residency_unknown);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert!(table.channel(client, handle).unwrap().enabled);
+    }
+
+    #[test]
     fn p4_mode_waits_for_confirmed_rc_quiescence() {
         for fail_preempt in [false, true] {
             let (client, group, handle) = (1, 2, 3);
@@ -5759,21 +5836,41 @@ mod unit_tests {
                 .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1)
                 .is_some());
             assert!(!table.group(client, group).unwrap().in_use);
+            assert!(table.group(client, group).unwrap().residency_unknown);
+            engine.fail_preempt = true;
+            engine.preemption_ops.clear();
             assert_eq!(
                 table.set_p4_compute_preemption(&mut engine, 0, client, &params),
-                status::INVALID_STATE
+                NvStatus(0x65)
             );
+            assert_eq!(
+                engine.preemption_ops,
+                [PreemptionOp::Disable(2), PreemptionOp::Preempt(1)]
+            );
+            assert!(table.group(client, group).unwrap().residency_unknown);
             assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Wfi));
 
             engine.fail_preempt = false;
             engine.fail_submit = None;
-            assert!(table
-                .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1)
-                .is_some());
+            assert_eq!(
+                table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+                status::OK
+            );
+            engine.preemption_ops.clear();
             assert_eq!(
                 table.set_p4_compute_preemption(&mut engine, 0, client, &params),
                 status::OK
             );
+            assert_eq!(
+                engine.preemption_ops,
+                [
+                    PreemptionOp::Disable(2),
+                    PreemptionOp::Preempt(1),
+                    PreemptionOp::Write(1, ComputePreemptMode::Cta),
+                    PreemptionOp::Enable(2),
+                ]
+            );
+            assert!(!table.group(client, group).unwrap().residency_unknown);
             assert_eq!(engine.preemption_mode, Some(ComputePreemptMode::Cta));
         }
     }
@@ -6181,7 +6278,7 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: false,
                 compute_preemption: ComputePreemptMode::Wfi,
-                rc_residency_unknown: false,
+                residency_unknown: false,
                 compute_preemption_unverified: false,
                 compute_preemption_restore_pending: false,
             });
@@ -6430,7 +6527,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
-            rc_residency_unknown: false,
+            residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
@@ -6843,7 +6940,7 @@ mod unit_tests {
             in_use: true,
             schedule_pending: false,
             compute_preemption: ComputePreemptMode::Wfi,
-            rc_residency_unknown: false,
+            residency_unknown: false,
             compute_preemption_unverified: false,
             compute_preemption_restore_pending: false,
         });
