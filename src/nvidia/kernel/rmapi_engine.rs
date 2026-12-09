@@ -3336,6 +3336,11 @@ impl LiveEngine {
         self.clear_pfifo_pbdma_intrs();
         #[cfg(not(nv_rs_edu_guest))]
         crate::adapter_start::p4_pci_accessible(self.pci)?;
+        self.finish_signed_p4_teardown();
+        Ok(())
+    }
+
+    fn finish_signed_p4_teardown(&mut self) {
         self.used_runlists = 0;
         self.clear_and_free();
         self.p4_graphics = None;
@@ -3352,7 +3357,6 @@ impl LiveEngine {
         self.pci = core::ptr::null_mut();
         self.p4_bar0 = false;
         self.signed_p4_stop = SignedP4Stop::NotStarted;
-        Ok(())
     }
 
     #[inline(never)]
@@ -6143,6 +6147,25 @@ impl LiveEnginePool {
             engine.p4_bar0 = false;
         }
         Ok(())
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn discard_removed_p4_runtime(&mut self, gpu_id: u32, pci: *mut c_void) {
+        if let Some(engine) = self.engines.iter_mut().find(|engine| {
+            engine.gpu_id == gpu_id
+                && engine.p4_bar0
+                && (engine.pci == pci
+                    || (engine.pci.is_null() && engine.has_pascal_userd_bar1()))
+        }) {
+            // The drained endpoint can no longer use its BAR1 instance block.
+            // Forget the host ownership without issuing GPU register accesses.
+            engine.active = false;
+            engine.pci = core::ptr::null_mut();
+            engine.disarm_pgraph_irq();
+            engine.bound_irq_handle = core::ptr::null_mut();
+            engine.pascal_userd_bar1 = None;
+            engine.finish_signed_p4_teardown();
+        }
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.

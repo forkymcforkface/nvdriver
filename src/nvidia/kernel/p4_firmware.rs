@@ -1,6 +1,6 @@
 //! Linux firmware ownership and image preparation for the GP104 ACR loader.
 use core::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
-use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::dma::{Backend, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
     gp104_acr::{self, AcrFirmware},
@@ -253,8 +253,8 @@ const PCI_BUS_MASTER: u32 = 0x4;
 /// FIFO teardown. Match the original's zeroed, 32-bit-addressable page.
 struct ContextFlushPage {
     dma: LinuxDma,
-    backing: Backing,
     mapping: DeviceMapping,
+    retired: bool,
     previous_address: u32,
     mastering_recovery: Option<RecoveryReferences>,
 }
@@ -301,8 +301,8 @@ impl ContextFlushPage {
         }
         Ok(Self {
             dma,
-            backing,
             mapping,
+            retired: false,
             previous_address,
             mastering_recovery,
         })
@@ -347,11 +347,13 @@ impl ContextFlushPage {
 
     #[inline(never)]
     fn retire(&mut self) -> Result<(), i32> {
-        self.dma
-            .unmap(&self.backing, &self.mapping)
-            .map_err(|error| error.0)?;
-        self.dma.release(&self.backing).map_err(|error| error.0)?;
-        self.dma.close_in_place().map_err(|error| error.0)
+        if !self.retired {
+            // The caller has established DMA quiescence. Close in one step so
+            // an unfinished retirement cannot replay an already removed mapping.
+            unsafe { self.dma.force_close() }.map_err(|error| error.0)?;
+            self.retired = true;
+        }
+        Ok(())
     }
 }
 
@@ -1507,8 +1509,15 @@ unsafe impl Sync for FirmwareReservations {}
 struct FirmwareSlot {
     device: *mut c_void,
     retained: *mut u8,
-    retry_fifo_wait: bool,
+    retirement: Option<RuntimeRetirement>,
     recovery: Option<(FirmwareRecovery, RecoveryReferences)>,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeRetirement {
+    Engine,
+    Firmware,
+    Bar1,
 }
 
 #[derive(Clone, Copy)]
@@ -1520,7 +1529,7 @@ enum FirmwareRecovery {
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     device: core::ptr::null_mut(),
     retained: core::ptr::null_mut(),
-    retry_fifo_wait: false,
+    retirement: None,
     recovery: None,
 };
 
@@ -1585,8 +1594,38 @@ fn take_recovery(device: *mut c_void) -> Option<(FirmwareRecovery, RecoveryRefer
     })
 }
 
-pub(crate) fn forget_pending_scrub(device: *mut c_void) {
-    drop(take_recovery(device));
+/// The PCI bus notification follows driver unbind and the worker join. Ordinary
+/// unbind keeps the full transaction, including its lease and module pin.
+pub(crate) fn retire_removed_device(device: *mut c_void) {
+    unsafe extern "C" {
+        fn nv_rs_pci_drain_terminal_dma(pci: *mut c_void) -> i32;
+    }
+
+    let retained = with_reservations(|slots| {
+        let (index, slot) = slots.iter().enumerate().find(|(_, slot)| {
+            slot.device == device && !slot.retained.is_null()
+        })?;
+        Some((index, slot.retained.cast::<ActiveAcrCycle>()))
+    });
+    let Some((index, pointer)) = retained else {
+        drop(take_recovery(device));
+        return;
+    };
+
+    // Only this notifier can reach the retained transaction after PCI removal.
+    // A bus notification alone gives no proof that an endpoint stopped DMA.
+    let cycle = unsafe { &mut *pointer };
+    let pci = cycle._owner_lease.pci_token();
+    if unsafe { nv_rs_pci_drain_terminal_dma(pci) } != 0 || cycle.flush.retire().is_err() {
+        return;
+    }
+    unsafe { crate::rmapi_node::discard_removed_p4_runtime(pci) };
+    let slot = with_reservations(|slots| core::mem::replace(&mut slots[index], EMPTY_SLOT));
+    unsafe {
+        pointer.drop_in_place();
+        nv_rs_rom_buffer_free(pointer.cast());
+    }
+    drop(slot);
 }
 
 /// Keeps the module and Linux device identity alive without holding the old
@@ -1698,10 +1737,10 @@ impl FirmwareReservation {
         Ok(())
     }
 
-    fn retain(&self, allocation: ImageBuffer, retry_fifo_wait: bool) {
+    fn retain(&self, allocation: ImageBuffer, retirement: Option<RuntimeRetirement>) {
         with_reservations(|slots| {
             slots[self.0].retained = allocation.ptr.as_ptr();
-            slots[self.0].retry_fifo_wait = retry_fifo_wait;
+            slots[self.0].retirement = retirement;
         });
         // Preserve the exact backing and the rollback state. A caller that
         // observes quarantine must keep the GPU owner from being removed.
@@ -1752,14 +1791,14 @@ impl PreparedFirmware {
             }
         });
         if let Err(error) = aperture.close() {
-            reservation.retain(allocation, false);
+            reservation.retain(allocation, None);
             return Err(error);
         }
         drop(guard);
 
         if let Some((error, retain)) = early_failure {
             if retain {
-                reservation.retain(allocation, false);
+                reservation.retain(allocation, None);
             } else {
                 let mastering_recovery = cycle.flush.mastering_recovery.take();
                 unsafe { owner.drop_in_place() };
@@ -1774,18 +1813,18 @@ impl PreparedFirmware {
             .and_then(|resources| run(&resources));
         match result {
             Err(P4RuntimeError::Uncertain(error)) => {
-                reservation.retain(allocation, false);
+                reservation.retain(allocation, None);
                 return Err(error);
             }
             Err(P4RuntimeError::FifoWaitTimeout) => {
-                reservation.retain(allocation, true);
+                reservation.retain(allocation, Some(RuntimeRetirement::Engine));
                 return Err(-110);
             }
             _ => {}
         }
         if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
-            reservation.retain(allocation, false);
+            reservation.retain(allocation, None);
             return Err(error);
         }
         let mastering_recovery = cycle.flush.mastering_recovery.take();
@@ -1802,41 +1841,45 @@ impl PreparedFirmware {
 /// the slot quarantined until engine, firmware and BAR1 retirement finish.
 pub(crate) fn retry_fifo_retirement(
     pci: *mut c_void,
-    retire_engine: impl FnOnce() -> (Result<(), i32>, bool),
+    retire_engine: impl FnOnce() -> Result<(), i32>,
     retire_bar1: impl FnOnce(&GpuLease) -> Result<(), i32>,
 ) -> Result<(), i32> {
+    use RuntimeRetirement::*;
+
     let device = firmware_device(pci);
-    let (index, pointer) = with_reservations(|slots| {
+    let (index, pointer, mut stage) = with_reservations(|slots| {
         let (index, slot) = slots
-            .iter_mut()
+            .iter()
             .enumerate()
-            .find(|(_, slot)| slot.device == device && slot.retry_fifo_wait)
+            .find(|(_, slot)| slot.device == device && slot.retirement.is_some())
             .ok_or(-2)?;
-        slot.retry_fifo_wait = false;
-        Ok::<_, i32>((index, slot.retained.cast::<ActiveAcrCycle>()))
+        Ok::<_, i32>((index, slot.retained.cast::<ActiveAcrCycle>(), slot.retirement.ok_or(-2)?))
     })?;
     let cycle = unsafe { &mut *pointer };
     if !cycle._owner_lease.matches_pci(pci) {
-        with_reservations(|slots| slots[index].retry_fifo_wait = true);
         return Err(-19);
     }
     crate::adapter_start::p4_pci_accessible(pci)?;
     let lease = cycle._owner_lease.try_clone()?;
-    let (retired, retry_fifo_wait) = retire_engine();
-    if let Err(error) = retired {
-        if retry_fifo_wait {
-            with_reservations(|slots| slots[index].retry_fifo_wait = true);
-        }
-        return Err(error);
+    if matches!(stage, Engine) {
+        retire_engine()?;
+        stage = Firmware;
+        with_reservations(|slots| slots[index].retirement = Some(stage));
     }
-    cycle.stop(&lease)?;
+    if matches!(stage, Firmware) {
+        cycle.stop(&lease)?;
+        with_reservations(|slots| slots[index].retirement = Some(Bar1));
+    }
     retire_bar1(&lease)?;
     let mastering_recovery = cycle.flush.mastering_recovery.take();
     unsafe {
         pointer.drop_in_place();
         nv_rs_rom_buffer_free(pointer.cast());
     }
-    with_reservations(|slots| slots[index].retained = core::ptr::null_mut());
+    with_reservations(|slots| {
+        slots[index].retained = core::ptr::null_mut();
+        slots[index].retirement = None;
+    });
     FirmwareReservation(index).restore_mastering(&lease, mastering_recovery)
 }
 
@@ -1854,6 +1897,9 @@ struct ActiveAcrCycle {
     sec2_pmc: u32,
     state: AcrState,
     flush: ContextFlushPage,
+    restore_window: Option<u32>,
+    registers_restored: bool,
+    transaction_restored: bool,
     _owner_lease: GpuLease,
 }
 
@@ -1928,6 +1974,9 @@ impl ActiveAcrCycle {
             core::ptr::addr_of_mut!((*owner).sec2_pmc).write(sec2_pmc);
             core::ptr::addr_of_mut!((*owner).state).write(AcrState::default());
             core::ptr::addr_of_mut!((*owner).flush).write(flush);
+            core::ptr::addr_of_mut!((*owner).restore_window).write(None);
+            core::ptr::addr_of_mut!((*owner).registers_restored).write(false);
+            core::ptr::addr_of_mut!((*owner).transaction_restored).write(false);
             core::ptr::addr_of_mut!((*owner)._owner_lease).write(owner_lease);
         }
         Ok(())
@@ -2003,31 +2052,47 @@ impl ActiveAcrCycle {
     #[inline(never)]
     fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
-        let mut aperture = Aperture::open(&mut guard)?;
+        let original = match self.restore_window {
+            Some(window) => window,
+            None => {
+                let window = read_pri_status(&mut guard, PRAMIN_WINDOW)?;
+                self.restore_window = Some(window);
+                window
+            }
+        };
+        let mut aperture = Aperture { guard: &mut guard, original, window: None };
         let restored = self.restore(&mut aperture);
-        aperture.close().and(restored)
+        aperture.close().and(restored)?;
+        self.restore_window = None;
+        Ok(())
     }
 
     #[inline(never)]
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
-        self.detach_scratch(aperture.guard)?;
-        let unload = AcrFirmware::parse(
-            self.firmware.unload.bytes(),
-            self.firmware.unload_boot.bytes(),
-        )
-        .map_err(|_| -22)?;
-        restore_acr_transaction(
-            aperture,
-            self.shadow,
-            self.code,
-            self.instance,
-            &unload,
-            &self.unload_image,
-            &self.original,
-            self.before,
-            self.sec2_mask,
-            &self.state,
-        )?;
+        if self.registers_restored {
+            return self.flush.retire();
+        }
+        if !self.transaction_restored {
+            self.detach_scratch(aperture.guard)?;
+            let unload = AcrFirmware::parse(
+                self.firmware.unload.bytes(),
+                self.firmware.unload_boot.bytes(),
+            )
+            .map_err(|_| -22)?;
+            restore_acr_transaction(
+                aperture,
+                self.shadow,
+                self.code,
+                self.instance,
+                &unload,
+                &self.unload_image,
+                &self.original,
+                self.before,
+                self.sec2_mask,
+                &mut self.state,
+            )?;
+            self.transaction_restored = true;
+        }
         self.flush.quiesce(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
@@ -2035,6 +2100,7 @@ impl ActiveAcrCycle {
                 return Err(-5);
             }
         }
+        self.registers_restored = true;
         self.flush.retire()
     }
 }
@@ -2183,7 +2249,7 @@ fn restore_acr_transaction(
     original: &ImageBuffer,
     before: [(u64, u64); 2],
     sec2_mask: u32,
-    state: &AcrState,
+    state: &mut AcrState,
 ) -> Result<(), i32> {
     if let Some(mask) = state.graphics_state {
         masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
@@ -2205,9 +2271,11 @@ fn restore_acr_transaction(
     }
     if state.touched_pmu {
         reset_falcon(aperture.guard, PMU)?;
+        state.touched_pmu = false;
     }
     if state.started {
         unload_protection(aperture, code, instance, unload, unload_image.bytes())?;
+        state.started = false;
     }
 
     let pci = aperture.guard.pci_token();

@@ -56,6 +56,7 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p);
 struct nv_rs_rmapi_dma_map;
 struct nv_rs_rmapi_alloc;
 void nv_rs_pci_retain_removal_dma(struct nv_rs_pci *pci, struct nv_rs_rmapi_dma_map *rm_head,

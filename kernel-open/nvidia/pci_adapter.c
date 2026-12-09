@@ -1232,13 +1232,14 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
     dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
 }
-int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
+static int nv_rs_pci_drain_unbound(struct nv_rs_pci *p, bool cached)
 {
     int error = -EBUSY;
 
     if (!READ_ONCE(p->removed))
         return -EBUSY;
-    if (READ_ONCE(p->removed_dma_drained) || pci_dev_is_disconnected(p->pdev))
+    if ((cached && READ_ONCE(p->removed_dma_drained)) ||
+        pci_dev_is_disconnected(p->pdev))
         return 0;
 
     /* remove() can run under the device lock. Never wait for it here.
@@ -1254,6 +1255,18 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
         device_unlock(&p->pdev->dev);
     }
     return error;
+}
+
+int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_drain_unbound(p, true);
+}
+
+/* Only the terminal PCI bus notifier calls this. A successful drain from an
+ * earlier unbind is stale if a different driver bound the endpoint meanwhile. */
+int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_drain_unbound(p, false);
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)

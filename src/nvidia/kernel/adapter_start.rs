@@ -2396,10 +2396,8 @@ pub extern "C" fn nv_rs_p4_retry_fifo_retirement(_pci: *mut core::ffi::c_void) -
             _pci,
             || unsafe {
                 let _api = ApiGuard::acquire();
-                if let Err(error) = p4_pci_accessible(_pci) {
-                    return (Err(error), false);
-                }
-                crate::rmapi_node::deactivate_runtime_checked(_pci, false)
+                p4_pci_accessible(_pci)?;
+                crate::rmapi_node::deactivate_runtime_checked(_pci, false).0
             },
             retire_p4_bar1,
         );
@@ -2427,9 +2425,9 @@ pub extern "C" fn nv_rs_p4_quarantine_state(_pci: *mut core::ffi::c_void) -> u32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_p4_forget_pending_scrub(_device: *mut core::ffi::c_void) {
+pub extern "C" fn nv_rs_p4_retire_removed_device(_device: *mut core::ffi::c_void) {
     #[cfg(not(nv_rs_edu_guest))]
-    crate::p4_firmware::forget_pending_scrub(_device);
+    crate::p4_firmware::retire_removed_device(_device);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2442,7 +2440,7 @@ fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        crate::rmapi_node::update_parked_p4_telemetry(pci);
                         nv_rs_rmapi_node_unlock();
                     }
                 }
@@ -2483,14 +2481,15 @@ fn serve_p4_runtime(
             Some(framebuffer),
             Some((resources, channels)),
         );
-        nv_rs_rmapi_node_unlock();
-        if let Err(error) = activated {
-            return if crate::rmapi_node::legacy_bar1_retained(pci) {
-                Err(P4RuntimeError::Uncertain(error))
+        let activated = activated.map_err(|error| {
+            if crate::rmapi_node::legacy_bar1_retained(pci) {
+                P4RuntimeError::Uncertain(error)
             } else {
-                Err(P4RuntimeError::Clean(error))
-            };
-        }
+                P4RuntimeError::Clean(error)
+            }
+        });
+        nv_rs_rmapi_node_unlock();
+        activated?;
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let parked = park_legacy_runtime(pci);
         // Stop returns with RM API held. Revocation before readiness leaves

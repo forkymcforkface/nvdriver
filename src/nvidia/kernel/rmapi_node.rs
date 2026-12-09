@@ -2073,32 +2073,73 @@ pub(crate) unsafe fn update_live_telemetry(
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
 ) {
+    unsafe extern "C" {
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    }
+    let _ = unsafe {
+        sample_live_telemetry(pci, mclk_khz, hw_util, hw_power_mw, hw_volt_uv, nv_rs_pci_read32, false)
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn update_parked_p4_telemetry(pci: *mut core::ffi::c_void) {
+    unsafe extern "C" {
+        fn nv_rs_pci_read32_unless_suspend_revoked(
+            pci: *mut core::ffi::c_void,
+            offset: u64,
+            value: *mut u32,
+        ) -> i32;
+    }
+    let _ = unsafe {
+        sample_live_telemetry(pci, 0, None, None, None, nv_rs_pci_read32_unless_suspend_revoked, true)
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn sample_live_telemetry(
+    pci: *mut core::ffi::c_void,
+    mclk_khz: u32,
+    hw_util: Option<(u32, u32)>,
+    hw_power_mw: Option<u32>,
+    hw_volt_uv: Option<u32>,
+    read: unsafe extern "C" fn(*mut core::ffi::c_void, u64, *mut u32) -> i32,
+    checked: bool,
+) -> Option<()> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
         }
         if pci.is_null() {
-            return;
+            return Some(());
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Some(());
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Some(());
         }
         let node = &mut *node_ptr;
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
-            return;
+            return Some(());
         };
-        let rd = |off: u64| -> u32 {
-            let mut v = 0u32;
-            let _ = nv_rs_pci_read32(pci, off, &mut v);
-            v
+        let rd = |off: u64| -> Option<u32> {
+            let mut value = 0;
+            let status = read(pci, off, &mut value);
+            (status == 0 || !checked).then_some(value)
         };
-        let raw_temp = rd(0x2_0400);
+        let raw_temp = rd(0x2_0400)?;
+        let gpc = rd(0x13_2a58)?;
+        let xbar = rd(0x13_6458)?;
+        let sys = rd(0x13_6e58)?;
+        let nvd = rd(0x13_6658)?;
+        let busy_status = if hw_util.is_none() {
+            Some((rd(0x40_0700)?, rd(0x00_2640)?))
+        } else {
+            None
+        };
         if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
             let c = (raw_temp & 0x1ff) as i32;
             if (1..=125).contains(&c) {
@@ -2110,28 +2151,21 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             f.temp_celsius = 0;
         }
-        let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let v = rd(reg);
-            if (v >> 20) == 0xbad || v == u32::MAX {
-                return None;
-            }
+        let nafll_khz = |v: u32| -> Option<u32> {
             let ndiv = (v >> 4) & 0x1ff;
-            if (40..=300).contains(&ndiv) {
-                Some(ndiv * 7_500)
-            } else {
-                None
-            }
+            ((v >> 20) != 0xbad && v != u32::MAX && (40..=300).contains(&ndiv))
+                .then_some(ndiv * 7_500)
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
+        if let Some(khz) = nafll_khz(gpc) {
             f.live_gpc_khz = khz;
         }
-        if let Some(khz) = read_nafll_khz(0x13_6458) {
+        if let Some(khz) = nafll_khz(xbar) {
             f.live_xbar_khz = khz;
         }
-        if let Some(khz) = read_nafll_khz(0x13_6e58) {
+        if let Some(khz) = nafll_khz(sys) {
             f.live_sys_khz = khz;
         }
-        if let Some(khz) = read_nafll_khz(0x13_6658) {
+        if let Some(khz) = nafll_khz(nvd) {
             f.live_nvd_khz = khz;
         }
         if mclk_khz >= 400_000 {
@@ -2148,11 +2182,11 @@ pub(crate) unsafe fn update_live_telemetry(
             let live_mclk_khz = match profile.map(|p| p.id) {
                 Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
-                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+                    (read(pci, u64::from(off), &mut v) == 0).then_some(v)
                 }),
                 Some(ChipId::Gp100) => {
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
-                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
+                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250)?)
                 }
                 _ => None,
             };
@@ -2170,15 +2204,15 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = gpu_pct.min(100);
             f.live_mem_util_pct = mem_pct.min(100);
             f.live_gpu_util_pct
-        } else {
-            let gr_st = rd(0x40_0700);
-            let eng_st = rd(0x00_2640);
+        } else if let Some((gr_st, eng_st)) = busy_status {
             let busy = ((gr_st >> 20) != 0xbad && gr_st != 0)
                 || ((eng_st >> 20) != 0xbad && (eng_st & 0x8000_0000) != 0);
             let sample = if busy { 100u32 } else { 0u32 };
             let u = (f.live_gpu_util_pct + sample) / 2;
             f.live_gpu_util_pct = u;
             u
+        } else {
+            0
         };
         if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
             f.live_power_mw = mw;
@@ -2211,6 +2245,7 @@ pub(crate) unsafe fn update_live_telemetry(
             );
         }
     }
+    Some(())
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2457,6 +2492,24 @@ pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
     unsafe {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
+    }
+}
+
+/// Called after the removed device's worker has joined and its DMA is drained.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn discard_removed_p4_runtime(pci: *mut core::ffi::c_void) {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id != u32::MAX {
+            nv_rs_rmapi_node_lock();
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).discard_removed_p4_runtime(gpu_id, pci);
+            nv_rs_rmapi_node_unlock();
+        }
     }
 }
 

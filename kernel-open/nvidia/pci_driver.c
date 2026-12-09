@@ -1210,10 +1210,11 @@ static struct pci_driver nv_rs_driver = {
 };
 static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
-    /* This also covers removal after an earlier driver unbind. The PCI
-     * device core has finished unbinding the old endpoint and its worker. */
-    if (action == BUS_NOTIFY_REMOVED_DEVICE)
-        nv_rs_p4_forget_pending_scrub(data);
+    /* PCI has finished unbinding the endpoint, including on removal after
+     * an earlier standalone unbind. Free DMA before the IOMMU detaches on
+     * BUS_NOTIFY_REMOVED_DEVICE. */
+    if (action == BUS_NOTIFY_DEL_DEVICE)
+        nv_rs_p4_retire_removed_device(data);
     return NOTIFY_DONE;
 }
 
