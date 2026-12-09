@@ -10235,6 +10235,45 @@ fn gtx_1080_ti_name_strings_match_stock() {
     assert!(short[8..].iter().all(|&b| b == 0));
 }
 
+/// All 58 R580 indices as stock 580.178.04 returns them on a GTX 850M
+/// (GM107, `10de:1391` / `1043:178d`; one GPC with five TPCs).
+#[test]
+fn gr_info_matches_stock_gtx_850m() {
+    use crate::rmapi::gpu::gr_info_for_arch;
+
+    #[rustfmt::skip]
+    const STOCK: [u32; 0x3a] = [
+        0x1, 0x0, 0x0, 0x200, 0x0, 0x10, 0x0, 0x1,
+        0x5, 0x5, 0x0, 0x0, 0x500, 0x40, 0x20, 0xa0,
+        0xa0, 0x20, 0x20, 0x0, 0x1, 0x2, 0x4, 0x5,
+        0x1, 0x4, 0x1, 0x2, 0x2, 0x280, 0x3, 0x1,
+        0x1, 0x0, 0x0, 0x0, 0x0, 0x2, 0x0, 0x0,
+        0x0, 0x0, 0x8, 0x0, 0x1, 0x1, 0x1, 0x0,
+        0x0, 0x0, 0x0, 0x0, 0xf, 0x1, 0x0, 0x0,
+        0x0, 0x0,
+    ];
+
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x1f, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(STOCK.len() as u32).to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 8 * 0x3a];
+    for (i, entry) in nested.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        entry[..4].copy_from_slice(&(i as u32).to_le_bytes());
+    }
+    assert_eq!(
+        gr_info_for_arch([0x110, 7, 0xa2], &fs, &params, &mut nested),
+        status::OK
+    );
+    let got: [u32; 0x3a] = core::array::from_fn(|i| {
+        u32::from_le_bytes(nested[8 * i + 4..8 * i + 8].try_into().unwrap())
+    });
+    assert_eq!(got, STOCK);
+}
+
 #[test]
 fn gv11b_sm72_identity_and_ce_caps_match_xavier() {
     use crate::rmapi::gpu::{

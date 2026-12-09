@@ -4345,6 +4345,20 @@ fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8;
     nested.as_chunks_mut::<8>().0.get_mut(..count)
 }
 
+/// GR info entries where GM107 differs from the GV100 values in `fill_gr_info`,
+/// as stock 580.178.04 returns them on a GTX 850M (`10de:1391`).
+const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
+    Some(match idx {
+        0x00 | 0x14 | 0x1f | 0x20 | 0x2c..=0x2e => 1,
+        0x15 | 0x1b | 0x1c | 0x25 => 2,
+        0x17 => 5,
+        0x19 => 4,
+        0x1d => sm_count * 128,
+        0x23 | 0x28 | 0x2b => 0,
+        _ => return None,
+    })
+}
+
 fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
@@ -4384,6 +4398,10 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,
             _ => 0,
+        };
+        let val = match (arch, gm107_gr_info(idx, sm_count)) {
+            ([0x110, 7, _], Some(gm107)) => gm107,
+            _ => val,
         };
         put(entry, 4, val);
     }
@@ -8568,6 +8586,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
+    // Out of line: inlining the class lookup here pushes `construct` past 1024 bytes of stack.
+    #[inline(never)]
     fn engine_object(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -9729,6 +9749,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
+            | channel::CLASS_NVDEC_GM107
+            | channel::CLASS_NVENC_GM107
             | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC_GP104
