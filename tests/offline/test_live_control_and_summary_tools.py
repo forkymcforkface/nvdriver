@@ -52,9 +52,31 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 values = {"driver_version": version, "gsp_abi": abi}
                 if route is not None:
                     values["ga10x_gsp"] = route
-                with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)):
-                    self.assertEqual(live.expected_default_version(), expected)
+                with (
+                    mock.patch.object(live, "_read_optional_text",
+                                      side_effect=lambda path, default: values.get(path.name, default)),
+                    mock.patch.object(live, "_gsp_firmware_installed", return_value=False),
+                ):
+                    self.assertEqual(live.expected_default_versions(), {expected})
+
+    def test_auto_version_uses_one_decoder_configuration_for_both_releases(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        old, new = b"580.178.04", b"580.196.07"
+        for old_forms, new_forms, allowed in (
+            ((), (".zst",), {old, new}),
+            ((".zst",), (".zst",), {old}),
+            ((".xz",), (".zst",), {old, new}),
+        ):
+            with self.subTest(old_forms=old_forms, new_forms=new_forms), (
+                mock.patch.object(live, "_read_optional_text",
+                                  side_effect=lambda p, d: "auto" if p.name == "driver_version" else d)
+            ), mock.patch.object(live, "_firmware_suffixes", return_value=None), (
+                mock.patch.object(live.os.path, "isfile", side_effect=lambda p: any(
+                    p.endswith("gsp_ga10x.bin" + ext)
+                    for ext in (old_forms if "580.178.04" in p else new_forms)
+                ))
+            ):
+                self.assertEqual(live.expected_default_versions(), allowed)
 
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")
