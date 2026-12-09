@@ -5433,6 +5433,17 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         assert_eq!(r620_resized_control(cmd), Some(r620_sz));
         assert!(control_size_matches(cmd, r620_sz));
     }
+    // R595 sizes that r620_translate maps onto 580; other 595 resizes stay refused.
+    for &(cmd, r595_sz) in &[
+        (0x2080_012fu32, 1_664u32),
+        (0x2080_019f, 400),
+        (0x2080_3002, 13_864),
+    ] {
+        assert!(control_size_matches(cmd, r595_sz));
+    }
+    assert!(!control_size_matches(0x2080_852e, 596));
+    assert!(!control_size_matches(0x2080_a618, 8_632));
+    assert!(!control_size_matches(0x2080_1362, 48));
 
     // Multi-gen GSP-RM bootloader & booter firmware names cover Turing through Blackwell.
     assert!(bootloader_firmware_name(GspFirmwareChipFamily::Ad10x).contains("ad102"));
@@ -10607,6 +10618,24 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
             subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 27_704]);
         assert_eq!(st, 0);
         assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
+        let (st, status_595) =
+            subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 13_864]);
+        assert_eq!(st, 0);
+        assert_eq!(
+            word(&status_595, 0x00),
+            0x3f,
+            "R595 status, boot0 {boot0:#x}"
+        );
+        assert_eq!(
+            status_595[0x20 + 208 + 4],
+            0,
+            "R595 link 0 nvlpwIdx gap zeroed"
+        );
+        assert_eq!(
+            status_595[0x20 + 216 + 4],
+            1,
+            "R595 link 1 phyType at +248+4"
+        );
     }
 }
 
@@ -10863,6 +10892,33 @@ fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
     assert_eq!(gm204.ltc_count, 4);
     assert_eq!(gm204.lts_count, 16);
     assert_eq!(gm204.l2_cache_bytes, 2_097_152);
+}
+
+#[test]
+fn fb_geometry_matches_stock_gtx_850m_ddr3() {
+    // Words read under stock 580.178.04 on a GTX 850M (10de:1391, boot0 0x117110a2); the
+    // expected values are that driver's NV2080_CTRL_CMD_FB_GET_INFO_V2 answers.
+    let words: [u32; 11] = [
+        2,
+        2,
+        0,
+        0,
+        0,
+        2,
+        0x411b_0038,
+        0xbadf_5040,
+        0xbadf_5040,
+        0xbadf_1100,
+        0x0000_0501,
+    ];
+    let geo = FbGeometry::from_registers(0x1171_10a2, &words).unwrap();
+    assert_eq!(geo.bus_width, 128);
+    assert_eq!(geo.ram_type, 0x07); // SDDR3
+    assert_eq!(geo.fbp_count, 2);
+    assert_eq!(geo.fbp_mask, 0x03);
+    assert_eq!(geo.l2_cache_bytes, 2_097_152);
+    assert_eq!(geo.ltc_count, 2);
+    assert_eq!(geo.lts_count, 8);
 }
 
 #[test]
