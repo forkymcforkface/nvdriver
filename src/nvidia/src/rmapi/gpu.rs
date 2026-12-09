@@ -8703,6 +8703,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// Controls of the channel classes and the two device and subdevice commands that
     /// read channel state.
+    #[inline(never)]
     fn channel_control(
         &mut self,
         object: &ObjectRef,
