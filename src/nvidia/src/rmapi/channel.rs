@@ -2414,6 +2414,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let result = engine.enable(channel.gpu, channel.id);
         if result != status::OK {
+            if engine.uses_p4_ramfc(channel.gpu) {
+                if let Some(group) = self.group_mut(client, channel.group) {
+                    group.residency_unknown = true;
+                }
+            }
             return result;
         }
         if let Some(channel) = self.channel_mut(client, handle) {
@@ -3387,6 +3392,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut touched = 0usize;
         let mut bind_err: Option<NvStatus> = None;
+        let mut enable_failed = false;
         for channel in self
             .channels
             .iter_mut()
@@ -3438,6 +3444,7 @@ impl<A: RmAlloc> Table<A> {
                     if result != status::OK {
                         touched += 1;
                         bind_err = Some(result);
+                        enable_failed = true;
                         break;
                     }
                     channel.enabled = true;
@@ -3447,6 +3454,11 @@ impl<A: RmAlloc> Table<A> {
             touched += 1;
         }
         if let Some(err) = bind_err {
+            if enable_failed && engine.uses_p4_ramfc(group.gpu) {
+                if let Some(group) = self.group_mut(client, handle) {
+                    group.residency_unknown = true;
+                }
+            }
             self.rollback_schedule_state(
                 engine,
                 client,
@@ -3509,6 +3521,7 @@ impl<A: RmAlloc> Table<A> {
         let get_bit = |bits: &[u64; 2], idx: usize| -> bool {
             idx < MAX_GROUP_CHANNELS && ((bits[idx >> 6] >> (idx & 63)) & 1) != 0
         };
+        let mut disable_failed = false;
         for (m, channel) in self
             .channels
             .iter_mut()
@@ -3519,7 +3532,7 @@ impl<A: RmAlloc> Table<A> {
         {
             channel.on_runlist = get_bit(was_on_runlist, m);
             if !get_bit(was_enabled, m) && channel.enabled {
-                let _ = engine.disable(channel.gpu, channel.id);
+                disable_failed |= engine.disable(channel.gpu, channel.id) != status::OK;
                 channel.enabled = false;
             }
             if get_bit(did_dec_disable, m) {
@@ -3534,6 +3547,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(group) = self.group_mut(client, handle) {
             group.in_use = was_in_use;
             group.schedule_pending = was_schedule_pending;
+            group.residency_unknown |= disable_failed && engine.uses_p4_ramfc(group.gpu);
         }
     }
 
@@ -5544,6 +5558,9 @@ mod unit_tests {
                 status::OK
             }
         }
+        fn uses_p4_ramfc(&self, _: u32) -> bool {
+            self.preemption_mode.is_some()
+        }
         fn p4_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
             if !self.preemption_owner_available {
                 return Err(status::NOT_SUPPORTED);
@@ -5800,6 +5817,14 @@ mod unit_tests {
             ]
         );
         assert!(!table.group(client, group).unwrap().residency_unknown);
+
+        engine.fail_enable = Some(2);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert!(table.group(client, group).unwrap().residency_unknown);
+        engine.fail_enable = None;
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
             status::OK
