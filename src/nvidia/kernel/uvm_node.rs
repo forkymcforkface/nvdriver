@@ -719,7 +719,8 @@ fn map_peer_bar1(
     };
     let mut cur = 0u64;
     while cur < length {
-        if (base + cur) & (PAGE_2M - 1) == 0
+        if tree.generation == 0
+            && (base + cur) & (PAGE_2M - 1) == 0
             && (bus + cur) & (PAGE_2M - 1) == 0
             && length - cur >= PAGE_2M
         {
@@ -1160,7 +1161,7 @@ impl KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
-                            if (va & (PAGE_2M - 1)) == 0
+                            if !signed && (va & (PAGE_2M - 1)) == 0
                                 && (phys & (PAGE_2M - 1)) == 0
                                 && (seg_len - seg_off) >= PAGE_2M
                             {
@@ -1355,6 +1356,16 @@ impl Backend for KernelUvmBackend {
             tree.hold = TreeHold::Kept;
         }
         Ok(())
+    }
+
+    fn retire_after_external_unmap_failure(&mut self, token: u64) -> Result<(), Unavailable> {
+        if find_tree(token).is_some_and(|tree| tree.generation != 0) {
+            // UNSET detaches the root. Its pins follow the existing invalidate
+            // acknowledgement, including when it arrives after file close.
+            self.destroy_gpu_va_space(token)
+        } else {
+            self.keep_gpu_va_space(token)
+        }
     }
 
     fn external_map_table_full(&mut self, gpu: u8) {
@@ -2801,8 +2812,7 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_roots(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
-        let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
-        for slot in ranges.iter_mut() {
+        for slot in (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
             free_managed_range_slot(slot, true);
         }
         drain_deferred_tlb_and_frees();
@@ -2824,6 +2834,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
                 }
             }
         } else {
+            let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
             for slot in ranges.iter_mut().filter(|slot| slot.pending_free) {
                 free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
                 slot.pending_roots.clear_and_free();

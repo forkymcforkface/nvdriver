@@ -1797,6 +1797,9 @@ pub(crate) unsafe fn bind_channel_context(
                 if !signed || st != status::OK {
                     return (st, info.gpu);
                 }
+                if resources.iter().any(|&(id, va)| id as u16 == 0 && va != 0) {
+                    node.classes.channels.record_main_bind(client, handle);
+                }
             }
         }
         // The signed path publishes bIsContextBound only after PROMOTE_CTX succeeds.
@@ -1854,7 +1857,7 @@ pub(crate) unsafe fn stop_channel_context(
                 let Some(engine) = engines.by_gpu_mut(info.gpu) else {
                     return ChannelStop::Unconfirmed;
                 };
-                if stop_retained_channel(engine, info, info.has_graphics_object) != status::OK {
+                if stop_retained_channel(engine, info, info.main_bound) != status::OK {
                     return ChannelStop::Unconfirmed;
                 }
                 node.classes.channels.record_uvm_stop(client, handle);

@@ -3341,6 +3341,7 @@ impl LiveEngine {
     }
 
     fn finish_signed_p4_teardown(&mut self) {
+        self.signed_pramin_restore.set(None);
         self.used_runlists = 0;
         self.clear_and_free();
         self.p4_graphics = None;

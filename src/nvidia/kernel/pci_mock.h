@@ -76,7 +76,7 @@ struct resource {struct resource *child; resource_size_t start,len; unsigned lon
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,device,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
-bool pcie, pending_timeout, state_saved, save_corrupts_command;
+bool pcie, pending_timeout_once, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
 unsigned int saves;
 int command_read_error, device_status_read_error;
@@ -203,6 +203,10 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 #endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
+    if (p->pending_timeout_once) {
+        p->pending_timeout_once = false;
+        return 0;
+    }
     return !p->pending_timeout;
 }
 static void udelay(unsigned long us) { (void)us; }

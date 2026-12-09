@@ -1266,7 +1266,13 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
  * earlier unbind is stale if a different driver bound the endpoint meanwhile. */
 int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p)
 {
-    return nv_rs_pci_drain_unbound(p, false);
+    int error = nv_rs_pci_drain_unbound(p, false);
+
+    /* The DEL_DEVICE notifier still owns the DMA teardown window. Allow
+     * another transaction wait here, rechecking driver ownership and MASTER. */
+    if (error == -ETIMEDOUT)
+        error = nv_rs_pci_drain_unbound(p, false);
+    return error;
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)

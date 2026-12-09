@@ -1239,6 +1239,7 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
+    pub main_bound: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, and selected for the next runlist image.
@@ -1251,6 +1252,7 @@ pub struct Channel {
     uvm_stopped: bool,
     /// UVM stopped execution without replacing the submitted runlist.
     uvm_runlist_removal_pending: bool,
+    unbind_pending: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -1288,6 +1290,7 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    pub main_bound: bool,
     pub has_graphics_object: bool,
 }
 
@@ -1723,7 +1726,7 @@ impl<A: RmAlloc> Table<A> {
         let group = slot.as_mut().expect("slot is live");
         if self.channels.iter().flatten().any(|ch| {
             ch.retire_pending
-                && ch.uvm_runlist_removal_pending
+                && (ch.uvm_runlist_removal_pending || ch.unbind_pending)
                 && ch.gpu == group.gpu
                 && ch.group == group.id
         }) {
@@ -2356,6 +2359,7 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
+            main_bound: false,
             disables: 0,
             bound: false,
             enabled: false,
@@ -2363,6 +2367,7 @@ impl<A: RmAlloc> Table<A> {
             enable_staged: false,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             flag_3b0,
             rm_group,
             retire_pending: false,
@@ -3400,6 +3405,7 @@ impl<A: RmAlloc> Table<A> {
         let mut touched = 0usize;
         let mut bind_err: Option<NvStatus> = None;
         let mut enable_failed = false;
+        let mut pending_enable = false;
         for channel in self
             .channels
             .iter_mut()
@@ -3424,6 +3430,7 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
+            pending_enable |= skip_enable && was_schedule_pending && !channel.enable_staged;
             let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
             if need_bind {
                 let Ok(word) =
@@ -3437,6 +3444,8 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(result);
                     break;
                 }
+                channel.uvm_runlist_removal_pending |= channel.unbind_pending;
+                channel.unbind_pending = false;
                 channel.bound = true;
                 channel.on_runlist = true;
             }
@@ -3488,7 +3497,7 @@ impl<A: RmAlloc> Table<A> {
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
                 group.compute_preemption_restore_pending &= skip_enable;
-                group.schedule_pending = group.compute_preemption_restore_pending;
+                group.schedule_pending = group.compute_preemption_restore_pending || pending_enable;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -4101,11 +4110,13 @@ impl<A: RmAlloc> Table<A> {
 
         // Keep software runlist membership independent of confirmed hardware retirement.
         let mut quiesced = true;
+        let signed = engine.uses_p4_ramfc(gpu);
         // 1. Disable all channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
+                    ch.uvm_runlist_removal_pending |= signed && ch.on_runlist;
                     ch.enabled = false;
                     ch.on_runlist = false;
                     ch.enable_staged = false;
@@ -4120,7 +4131,8 @@ impl<A: RmAlloc> Table<A> {
         quiesced &= engine.preempt_group(gpu, group_id, true, None) == status::OK;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client
+                if !signed
+                    && ch.client == client
                     && ch.group == group_handle
                     && !ch.uvm_runlist_removal_pending
                 {
@@ -4135,7 +4147,23 @@ impl<A: RmAlloc> Table<A> {
             group.schedule_pending = false;
             group.compute_preemption_restore_pending = false;
         }
-        quiesced &= self.submit_runlist(engine, gpu, runlist) == status::OK;
+        let removed = self.submit_runlist(engine, gpu, runlist) == status::OK;
+        quiesced &= removed;
+        if signed && removed {
+            for ch in self
+                .channels
+                .iter_mut()
+                .flatten()
+                .filter(|ch| ch.client == client && ch.group == group_handle)
+            {
+                ch.uvm_runlist_removal_pending = false;
+                if ch.bound {
+                    ch.unbind_pending = engine.unbind(gpu, ch.id) != status::OK;
+                    ch.bound = ch.unbind_pending;
+                    quiesced &= !ch.bound;
+                }
+            }
+        }
         if let Some(group) = self.group_mut(client, group_handle) {
             group.residency_unknown = !quiesced;
         }
@@ -4399,6 +4427,7 @@ impl<A: RmAlloc> Table<A> {
                     && slot.gpu == gpu_id
                     && slot.group == group_handle
                     && !slot.uvm_runlist_removal_pending
+                    && !slot.unbind_pending
                 {
                     slot.bound = false;
                 }
@@ -4463,21 +4492,32 @@ impl<A: RmAlloc> Table<A> {
         mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
         runlist: u32,
+        removal_confirmed: bool,
     ) {
         for idx in 0..self.channels.len() {
             let Some(ch) = self.channels[idx] else {
                 continue;
             };
-            if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
-                if ch.bound {
-                    let _ = engine.unbind(ch.gpu, ch.id);
+            if ch.retire_pending
+                && ch.gpu == gpu
+                && ch.runlist == runlist
+                && (removal_confirmed || ch.unbind_pending)
+            {
+                if ch.bound
+                    && engine.unbind(ch.gpu, ch.id) != status::OK
+                    && engine.uses_p4_ramfc(gpu)
+                {
+                    let channel = self.channels[idx].as_mut().unwrap();
+                    channel.uvm_runlist_removal_pending = false;
+                    channel.unbind_pending = true;
+                    continue;
                 }
                 engine.instance_free(ch.gpu, ch.id, ch.instance);
                 self.channels[idx] = None;
-                if ch.uvm_runlist_removal_pending
+                if (ch.uvm_runlist_removal_pending || ch.unbind_pending)
                     && !self.channels.iter().flatten().any(|other| {
                         other.retire_pending
-                            && other.uvm_runlist_removal_pending
+                            && (other.uvm_runlist_removal_pending || other.unbind_pending)
                             && other.gpu == gpu
                             && other.group == ch.group
                     })
@@ -4531,14 +4571,16 @@ impl<A: RmAlloc> Table<A> {
         if !has_retired {
             return;
         }
-        if engine.runlist_wait(gpu, runlist) != status::OK {
-            return;
-        }
-        let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
-        if st == status::OK {
+        let needs_removal = self.channels.iter().flatten().any(|ch| {
+            ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist && !ch.unbind_pending
+        });
+        let removed = needs_removal
+            && engine.runlist_wait(gpu, runlist) == status::OK
+            && self.submit_runlist_internal(engine, gpu, runlist).0 == status::OK;
+        if removed {
             engine.runlist_flush(gpu);
-            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
         }
+        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, removed);
     }
 
     pub fn reap_retired_channels(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: u32) {
@@ -4621,6 +4663,15 @@ impl<A: RmAlloc> Table<A> {
         else {
             return;
         };
+        if self.channels[index].is_some_and(|ch| ch.unbind_pending) {
+            if engine.unbind(gpu, id) == status::OK {
+                let channel = self.channels[index].as_mut().unwrap();
+                channel.unbind_pending = false;
+                channel.bound = false;
+                channel.physical = 0;
+            }
+            return;
+        }
         let group_id = self.group(client, group_handle).map(|group| group.id);
         // The members are read from the table at each visit: a local copy of the list
         // needs a zeroed buffer, which the kernel build cannot have on the stack. Nothing
@@ -4665,9 +4716,17 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
-                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
+                        self.finalize_retired_on_runlist_with(
+                            engine, memory_os, gpu, runlist, true,
+                        );
                     } else {
                         removal_confirmed = false;
+                        if engine.uses_p4_ramfc(gpu) {
+                            self.channels[index]
+                                .as_mut()
+                                .unwrap()
+                                .uvm_runlist_removal_pending = true;
+                        }
                         if !submit_attempted {
                             if let Some(channel) = self.channels[index].as_mut() {
                                 channel.on_runlist = on_runlist;
@@ -4683,9 +4742,10 @@ impl<A: RmAlloc> Table<A> {
             if removal_confirmed {
                 engine.runlist_flush(gpu);
                 engine.channel_status(gpu, id);
-                let _ = engine.unbind(gpu, id);
+                let unbound = engine.unbind(gpu, id) == status::OK || !engine.uses_p4_ramfc(gpu);
                 if let Some(channel) = self.channels[index].as_mut() {
-                    channel.bound = false;
+                    channel.bound = !unbound;
+                    channel.unbind_pending = !unbound;
                     channel.uvm_runlist_removal_pending = false;
                 }
             }
@@ -4835,11 +4895,13 @@ impl<A: RmAlloc> Table<A> {
             // updated image without this channel.
             let tsg = self.group(client, group_handle).map_or(0, |group| group.id);
             if let Some(ch) = self.channels[index].as_mut() {
+                ch.uvm_runlist_removal_pending |=
+                    engine.uses_p4_ramfc(channel.gpu) && !ch.unbind_pending && ch.bound;
                 ch.retire_pending = true;
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
-                ch.group = if ch.uvm_runlist_removal_pending {
+                ch.group = if ch.uvm_runlist_removal_pending || ch.unbind_pending {
                     tsg
                 } else {
                     0
@@ -4974,11 +5036,18 @@ impl<A: RmAlloc> Table<A> {
         true
     }
 
+    pub fn record_main_bind(&mut self, client: u32, handle: u32) {
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.main_bound = true;
+        }
+    }
+
     /// Records a confirmed signed P4 stop. A later schedule must neither
     /// enable the channel nor put it back on a runlist before a fresh bind.
     pub fn record_uvm_stop(&mut self, client: u32, channel: u32) {
         if let Some(channel) = self.channel_mut(client, channel) {
             channel.context_bound = false;
+            channel.main_bound = false;
             channel.enabled = false;
             channel.uvm_runlist_removal_pending |= channel.on_runlist;
             channel.on_runlist = false;
@@ -5007,6 +5076,7 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            main_bound: channel.main_bound,
             has_graphics_object: self.objects.iter().flatten().any(|object| {
                 object.client == client
                     && object.channel == channel.handle
@@ -5339,7 +5409,9 @@ mod unit_tests {
                 enable_staged: false,
                 uvm_stopped: false,
                 uvm_runlist_removal_pending: false,
+                unbind_pending: false,
                 context_bound: false,
+                main_bound: false,
                 rm_group: 0,
                 retire_pending: false,
             });
@@ -5414,6 +5486,7 @@ mod unit_tests {
         fail_disable: Option<u32>,
         fail_enable: Option<u32>,
         fail_preempt: bool,
+        fail_unbind: bool,
         preemption_owner_available: bool,
         preemption_mode: Option<ComputePreemptMode>,
         fail_preemption_writes: u8,
@@ -5431,6 +5504,7 @@ mod unit_tests {
                 fail_disable: None,
                 fail_enable: None,
                 fail_preempt: false,
+                fail_unbind: false,
                 preemption_owner_available: true,
                 preemption_mode: None,
                 fail_preemption_writes: 0,
@@ -5526,6 +5600,9 @@ mod unit_tests {
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+            if self.fail_unbind {
+                return status::INVALID_STATE;
+            }
             status::OK
         }
         fn channel_status(&mut self, _: u32, _: u32) -> u32 {
@@ -5616,6 +5693,62 @@ mod unit_tests {
     }
 
     #[test]
+    fn failed_signed_rc_removal_retains_the_channel_for_free() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.fail_submit = Some(status::INVALID_STATE);
+        let mut os = crate::rmapi::channel_tests::TestOs::default();
+        table
+            .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1)
+            .unwrap();
+        let channel = table.channel(client, handle).unwrap();
+        assert!(channel.bound && channel.uvm_runlist_removal_pending);
+        assert_eq!(engine.emitted_channels, 0);
+        table.channel_free(&mut engine, client, handle);
+        assert!(table
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.retire_pending && ch.bound));
+        engine.fail_submit = None;
+        table.recover_retired_channels(&mut engine, 0);
+        assert!(table.channels.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn failed_signed_unbind_retries_without_a_new_runlist_submission() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_mode = Some(ComputePreemptMode::Wfi);
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        table.channel_mut(client, handle).unwrap().physical = 4;
+        engine.fail_unbind = true;
+        table.channel_free(&mut engine, client, handle);
+        let retired = table.channels.iter().flatten().next().unwrap();
+        assert!(retired.retire_pending && retired.bound && retired.unbind_pending);
+        assert_eq!(engine.emitted_channels, 0);
+        let submissions = engine.submits;
+        table.recover_retired_channels(&mut engine, 0);
+        assert!(table.channels.iter().flatten().any(|ch| ch.unbind_pending));
+        engine.fail_unbind = false;
+        table.recover_retired_channels(&mut engine, 0);
+        assert!(table.channels.iter().all(Option::is_none));
+        assert_eq!(engine.submits, submissions);
+    }
+
+    #[test]
     fn confirmed_uvm_stop_waits_for_a_fresh_bind_before_scheduling() {
         let (client, group, stopped, sibling) = (1, 2, 3, 4);
         let mut table = Table::new();
@@ -5645,7 +5778,14 @@ mod unit_tests {
         assert!(!table.channel(client, stopped).unwrap().on_runlist);
         assert!(table.channel(client, sibling).unwrap().on_runlist);
 
+        assert!(!table.group(client, group).unwrap().schedule_pending);
         assert!(table.set_context_bound(client, stopped, true));
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert!(table.group(client, group).unwrap().schedule_pending);
+        assert_eq!(engine.enables, 2);
         assert_eq!(
             table.schedule(&mut engine, &DummyResolver, client, group, &schedule),
             status::OK
@@ -5721,7 +5861,9 @@ mod unit_tests {
             enable_staged: false,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });
@@ -6119,7 +6261,9 @@ mod unit_tests {
             enable_staged: false,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });
@@ -6353,7 +6497,9 @@ mod unit_tests {
                 enable_staged: true,
                 uvm_stopped: false,
                 uvm_runlist_removal_pending: false,
+                unbind_pending: false,
                 context_bound: false,
+                main_bound: false,
                 rm_group: 0,
                 retire_pending: false,
             });
@@ -6602,7 +6748,9 @@ mod unit_tests {
             enable_staged: true,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });
@@ -6680,7 +6828,9 @@ mod unit_tests {
             enable_staged: true,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });
@@ -7055,7 +7205,9 @@ mod unit_tests {
             enable_staged: true,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });
@@ -7098,7 +7250,9 @@ mod unit_tests {
             enable_staged: true,
             uvm_stopped: false,
             uvm_runlist_removal_pending: false,
+            unbind_pending: false,
             context_bound: false,
+            main_bound: false,
             rm_group: 0,
             retire_pending: false,
         });

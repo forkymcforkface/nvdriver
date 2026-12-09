@@ -65,7 +65,7 @@ impl NonContextInit {
         &self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<(GrFloorsweeping, usize), i32> {
-        let fifo_access = guard.read(FIFO_ACCESS)?;
+        let fifo_access = read_pri_status(guard, FIFO_ACCESS)?;
         guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
         let result = self.program(guard);
         if result.is_err() {

@@ -66,6 +66,9 @@ pub fn top_engine<I: RegisterIo>(io: &mut I, kind: u32) -> Result<Option<Engine>
     let (mut base, mut reset, mut found) = (0, None, None);
     for index in 0..64 {
         let data = io.read32(TOP + index * 4)?;
+        if is_pri_error(data) {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
         match data & 3 {
             0 => continue,
             1 => base = data & 0x00ff_f000,
@@ -575,6 +578,19 @@ mod tests {
             let mut device = Device::new();
             device.pmc = invalid;
             assert_eq!(enable(&mut device, engine), Err(Error::Register(status)));
+            assert!(device.writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn top_fault_aborts_before_boot() {
+        for invalid in [0xbad0_0000, 0xbad0_0001, u32::MAX] {
+            let mut device = Device::new();
+            device.top[4] = invalid;
+            assert_eq!(
+                scrub(&mut device, &blob(0x200)),
+                Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            );
             assert!(device.writes.is_empty());
         }
     }

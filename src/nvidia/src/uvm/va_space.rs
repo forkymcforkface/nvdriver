@@ -285,6 +285,11 @@ pub trait Backend {
     /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
     /// (see `channel_stop`).
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+
+    /// All channels stopped, but an external translation still owns backing.
+    fn retire_after_external_unmap_failure(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.keep_gpu_va_space(token)
+    }
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
@@ -1393,11 +1398,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         // An unconfirmed unmap keeps the remaining backing with this root.
         // File teardown still drops its bookkeeping and processes the other GPUs.
-        if !keep
+        let external_failed = !keep
             && self
                 .unmap_maps_within(backend, gpu, Some(token), 0, u64::MAX)
-                .is_err()
-        {
+                .is_err();
+        if external_failed {
             keep = true;
         }
         if keep {
@@ -1425,7 +1430,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if keep {
             self.unstopped_gpus &= !(1 << gpu);
-            backend.keep_gpu_va_space(token)?;
+            if external_failed {
+                backend.retire_after_external_unmap_failure(token)?;
+            } else {
+                backend.keep_gpu_va_space(token)?;
+            }
         } else {
             backend.destroy_gpu_va_space(token)?;
         }
@@ -1490,6 +1499,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_ADDRESS);
         }
         let mut mapped = 0u32;
+        let mut failure = None;
         let mut result = status::OK;
         for index in 0..count as usize {
             let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
@@ -1515,7 +1525,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
-            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            let split_status = match self.unmap_external_in_range(backend, gpu.id, token, base, end)
+            {
+                Ok(status) => status,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
             if split_status != status::OK {
                 if split_status == status::NO_MEMORY {
                     backend.external_map_table_full(gpu.id);
@@ -1528,7 +1545,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            result = match backend.map_external(token, &memory, base, length, offset, &attributes) {
+                Ok(status) => status,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
             if result != status::OK {
                 break;
             }
@@ -1547,16 +1570,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             );
             mapped |= 1 << gpu.id;
         }
-        if result != status::OK {
+        if failure.is_some() || result != status::OK {
             // Tear down only the mappings this call created.
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if let Err(error) = self.unmap_maps_within(backend, gpu, token, base, end) {
+                        failure.get_or_insert(error);
+                    }
                 }
             }
         }
-        Ok(result)
+        failure.map_or(Ok(result), Err)
     }
 
     /// `uvm_api_free` -> `uvm_free`.

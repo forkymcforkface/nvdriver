@@ -375,8 +375,12 @@ struct Aperture<'a> {
 }
 
 impl<'a> Aperture<'a> {
+    fn selector(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+        validate_pri_status(guard.read_unless_suspend_revoked(PRAMIN_WINDOW)?)
+    }
+
     fn open(guard: &'a mut LockedGpuRegisters) -> Result<Self, i32> {
-        let original = read_pri_status(guard, PRAMIN_WINDOW)?;
+        let original = Self::selector(guard)?;
         Ok(Self {
             guard,
             original,
@@ -388,8 +392,8 @@ impl<'a> Aperture<'a> {
         let window = u32::try_from(address >> 16).map_err(|_| -22)?;
         if self.window != Some(window) {
             self.window = None;
-            self.guard.write(PRAMIN_WINDOW, window)?;
-            if read_pri_status(self.guard, PRAMIN_WINDOW)? != window {
+            self.guard.write_unless_suspend_revoked(PRAMIN_WINDOW, window)?;
+            if Self::selector(self.guard)? != window {
                 return Err(-5);
             }
             self.window = Some(window);
@@ -399,17 +403,17 @@ impl<'a> Aperture<'a> {
 
     fn read(&mut self, address: u64) -> Result<u32, i32> {
         let register = self.register(address)?;
-        self.guard.read(register)
+        self.guard.read_unless_suspend_revoked(register)
     }
 
     fn write(&mut self, address: u64, value: u32) -> Result<(), i32> {
         let register = self.register(address)?;
-        self.guard.write(register, value)
+        self.guard.write_unless_suspend_revoked(register, value)
     }
 
     fn close(self) -> Result<(), i32> {
-        self.guard.write(PRAMIN_WINDOW, self.original)?;
-        if self.guard.read(PRAMIN_WINDOW)? != self.original {
+        self.guard.write_unless_suspend_revoked(PRAMIN_WINDOW, self.original)?;
+        if Self::selector(self.guard)? != self.original {
             return Err(-5);
         }
         Ok(())
@@ -742,7 +746,7 @@ fn run_falcon_bootloader(
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
-        if guard.read(base + 0x100)? & 0x10 != 0 {
+        if read_pri_status(guard, base + 0x100)? & 0x10 != 0 {
             let mailbox = guard.read(base + 0x040)?;
             if mailbox != expected {
                 unsafe {
@@ -938,7 +942,10 @@ fn context_method(
 }
 
 pub(super) fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
-    let value = guard.read(register)?;
+    validate_pri_status(guard.read(register)?)
+}
+
+fn validate_pri_status(value: u32) -> Result<u32, i32> {
     if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
         return Err(-5);
     }
@@ -1034,8 +1041,8 @@ impl ScratchChannel {
         let previous_mmu = [
             guard.read(FB_MMU_CTRL)?,
             guard.read(FB_MMU_BUFFER_SIZE)?,
-            guard.read(FB_MMU_WRITE)?,
-            guard.read(FB_MMU_READ)?,
+            read_pri_status(guard, FB_MMU_WRITE)?,
+            read_pri_status(guard, FB_MMU_READ)?,
         ];
         // USERD snooping uses one FIFO-wide BAR1 base. Borrow it only when
         // every runlist described by TOP is idle.
@@ -1800,6 +1807,10 @@ impl PreparedFirmware {
             if retain {
                 reservation.retain(allocation, None);
             } else {
+                if let Err(retire_error) = cycle.flush.retire() {
+                    reservation.retain(allocation, None);
+                    return Err(retire_error);
+                }
                 let mastering_recovery = cycle.flush.mastering_recovery.take();
                 unsafe { owner.drop_in_place() };
                 reservation.restore_mastering(lease, mastering_recovery)?;
@@ -2052,10 +2063,11 @@ impl ActiveAcrCycle {
     #[inline(never)]
     fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
+        crate::adapter_start::p4_pci_accessible(guard.pci_token())?;
         let original = match self.restore_window {
             Some(window) => window,
             None => {
-                let window = read_pri_status(&mut guard, PRAMIN_WINDOW)?;
+                let window = Aperture::selector(&mut guard)?;
                 self.restore_window = Some(window);
                 window
             }
@@ -2063,6 +2075,7 @@ impl ActiveAcrCycle {
         let mut aperture = Aperture { guard: &mut guard, original, window: None };
         let restored = self.restore(&mut aperture);
         aperture.close().and(restored)?;
+        self.flush.retire()?;
         self.restore_window = None;
         Ok(())
     }
@@ -2070,7 +2083,7 @@ impl ActiveAcrCycle {
     #[inline(never)]
     fn restore(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         if self.registers_restored {
-            return self.flush.retire();
+            return Ok(());
         }
         if !self.transaction_restored {
             self.detach_scratch(aperture.guard)?;
@@ -2101,7 +2114,7 @@ impl ActiveAcrCycle {
             }
         }
         self.registers_restored = true;
-        self.flush.retire()
+        Ok(())
     }
 }
 
@@ -2262,7 +2275,7 @@ fn restore_acr_transaction(
     }
     // Both microcontrollers can reference the staging pages. SEC2 must
     // finish resetting before those pages can hold the PMU recovery image.
-    if state.touched_sec2 {
+    if state.touched_sec2 && read_pri_status(aperture.guard, PMC_ENABLE)? & sec2_mask != 0 {
         reset_falcon(aperture.guard, SEC2)?;
         masked_write(aperture.guard, PMC_ENABLE, sec2_mask, 0)?;
         if read_pri_status(aperture.guard, PMC_ENABLE)? & sec2_mask != 0 {

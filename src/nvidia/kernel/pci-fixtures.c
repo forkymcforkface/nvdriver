@@ -308,7 +308,7 @@ int main(void){
  CHECK(nv_rs_pci_drain_terminal_dma(lease)==-EBUSY&&p.master);
  p.driver=NULL;p.pending_timeout=true;
  CHECK(nv_rs_pci_drain_terminal_dma(lease)==-ETIMEDOUT);
- p.pending_timeout=false;
+ p.pending_timeout=false;p.pending_timeout_once=true;
  CHECK(!nv_rs_pci_drain_terminal_dma(lease)&&!p.master);
  p.pending_timeout=true;p.disconnected=true;
  CHECK(!nv_rs_pci_drain_terminal_dma(lease));
