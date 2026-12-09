@@ -11075,9 +11075,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         let src = 0x20 + i * 208;
                         let dst = 0x20 + i * 216;
                         if i > 0 {
-                            params.copy_within(src..src + 208, dst);
+                            crate::le::idx::copy_within(params, src, 208, dst);
                         }
-                        params[dst + 208..dst + 216].fill(0);
+                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
                     }
                 }
                 st
