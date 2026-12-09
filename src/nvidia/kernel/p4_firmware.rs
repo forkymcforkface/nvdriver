@@ -920,7 +920,7 @@ fn context_method(
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     loop {
-        let reply = guard.read(FECS_MAILBOX0)?;
+        let reply = read_pri_status(guard, FECS_MAILBOX0)?;
         if reply & (done | failed) != 0 || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000
         {
             if reply & failed != 0 || reply & done == 0 {

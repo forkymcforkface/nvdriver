@@ -281,7 +281,11 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x100, 2)?;
     let mut halted = false;
     for _ in 0..200_000 {
-        if io.read32(engine.base + 0x100)? & 0x10 != 0 {
+        let status = io.read32(engine.base + 0x100)?;
+        if is_pri_error(status) {
+            return Err(crate::rmapi::status::INVALID_STATE.into());
+        }
+        if status & 0x10 != 0 {
             halted = true;
             break;
         }
@@ -361,6 +365,7 @@ mod tests {
         refuse_shutdown: bool,
         pmc_after_write: Option<u32>,
         memory_scrub_status: u32,
+        cpuctl_fault: Option<u32>,
         mailbox: u32,
         top: [u32; 6],
     }
@@ -380,6 +385,7 @@ mod tests {
                 refuse_shutdown: false,
                 pmc_after_write: None,
                 memory_scrub_status: 0,
+                cpuctl_fault: None,
                 mailbox: 0,
                 top: [
                     // GR: type 0, a chain of three entries.
@@ -412,7 +418,9 @@ mod tests {
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
                 o if o == NVDEC + 0x10c => self.memory_scrub_status,
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
-                o if o == NVDEC + 0x100 => u32::from(self.started && self.halts) << 4,
+                o if o == NVDEC + 0x100 => self
+                    .cpuctl_fault
+                    .unwrap_or(u32::from(self.started && self.halts) << 4),
                 o if o == NVDEC + 0x040 && self.started => self.mailbox,
                 _ => 0,
             })
@@ -631,6 +639,24 @@ mod tests {
         );
         assert!(!device.started);
         assert_eq!(device.pmc, 0x4000_2121);
+    }
+
+    #[test]
+    fn rejects_faults_that_look_like_nvdec_halt_and_recovers() {
+        for fault in [0xbadf_1210, u32::MAX] {
+            let mut device = Device::new();
+            device.cpuctl_fault = Some(fault);
+
+            assert_eq!(
+                scrub(&mut device, &blob(0x200)),
+                Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            );
+            assert_eq!(device.pmc & (1 << 15), 0);
+
+            device.cpuctl_fault = None;
+            device.locked = true;
+            assert_eq!(scrub(&mut device, &blob(0x200)), Ok(()));
+        }
     }
 
     #[test]

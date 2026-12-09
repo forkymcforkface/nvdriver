@@ -38,6 +38,14 @@ impl<'a> VirtualFields<'a> {
     }
 }
 
+fn read_register(io: &mut impl RegisterIo, address: u32) -> Result<u32, NvStatus> {
+    let value = io.read32(address)?;
+    if is_pri_error(value) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(value)
+}
+
 // _nv000354rm reads the V1 Virtual Fields token. With no decoded selector 5,
 // the GP104 HAL _nv060177rm returns the low five bits of the memory strap.
 fn read_strap(
@@ -45,7 +53,7 @@ fn read_strap(
     token: Option<BitTokenEntry>,
     io: &mut impl RegisterIo,
 ) -> Result<u32, NvStatus> {
-    let direct = |io: &mut _| RegisterIo::read32(io, STRAP).map(|word| word & 31);
+    let direct = |io: &mut _| read_register(io, STRAP).map(|word| word & 31);
     // _nv037435rm reads the packed payload even when V1 declares fewer bytes.
     let pointers = token.and_then(|token| match (token.data_version, token.data_size) {
         (1, _) => {
@@ -95,9 +103,9 @@ fn read_strap(
                 // _nv029027rm selects the FUSE aperture. On the posted P4 PF,
                 // _nv029045rm checks JTAG status before reading the fuse word.
                 if (0x21001..0x22000).contains(&address) {
-                    io.read32(REG_PDISP_FUSE_1373A0)?;
+                    read_register(io, REG_PDISP_FUSE_1373A0)?;
                 }
-                io.read32(address)?
+                read_register(io, address)?
             }
             // These selectors reach the zero result in _nv000919rm.
             (0 | 3 | 6 | 7, _) | (_, 3) | (4 | 5, 1 | 2) => 0,
@@ -135,11 +143,7 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         return Err(NvStatus(0x40));
     }
 
-    let fbio = io.read32(FBPA_FBIO_BROADCAST)?;
-    if is_pri_error(fbio) {
-        return Err(crate::rmapi::status::INVALID_STATE);
-    }
-    let mode = (fbio & 15) as u8;
+    let mode = (read_register(io, FBPA_FBIO_BROADCAST)? & 15) as u8;
     // The GP104 binder stops at _nv045288rm; later chips add modes 12..15.
     let fallback = if mode < 12 {
         DramType::from_fbio_ddr_mode(mode).nv2080_ram_type()
@@ -201,4 +205,59 @@ fn group_zero_ram_type(table: &[u8], strap: u32) -> Option<u32> {
         }
     }
     populated.then_some(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StrapRegister {
+        address: u32,
+        value: u32,
+    }
+
+    impl RegisterIo for StrapRegister {
+        fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+            assert_eq!(address, self.address);
+            Ok(self.value)
+        }
+
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("strap discovery must not write registers");
+        }
+    }
+
+    #[test]
+    fn direct_and_virtual_straps_reject_faults_before_decoding() {
+        const VIRTUAL_REGISTER: u32 = 0x1234;
+        let mut rom = [0u8; 48];
+        let token = BitTokenEntry {
+            id: b'V',
+            data_version: 1,
+            data_size: 6,
+            data_ptr: 1,
+        };
+        rom[1..5].copy_from_slice(&[8, 0, 24, 0]);
+        rom[8..14].copy_from_slice(&[1, 3, 1, 5, 0x80, 0]);
+        rom[24..28].copy_from_slice(&[1, 13, 1, 0x30]);
+        rom[28..32].copy_from_slice(&VIRTUAL_REGISTER.to_le_bytes());
+
+        for (token, address) in [(None, STRAP), (Some(token), VIRTUAL_REGISTER)] {
+            let mut io = StrapRegister {
+                address,
+                value: 0xbad0_0103,
+            };
+            assert_eq!(
+                read_strap(&rom, token, &mut io),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            io.value = u32::MAX;
+            assert_eq!(
+                read_strap(&rom, token, &mut io),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            io.value = 3;
+            assert_eq!(read_strap(&rom, token, &mut io), Ok(3));
+        }
+    }
 }

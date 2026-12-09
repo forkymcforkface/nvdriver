@@ -6,6 +6,7 @@ use nv_rs_core::gp104_firmware_file;
 use gp10x_gr_buffers::{ChipGr, GP104_GR};
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
+use super::p4_firmware::read_pri_status;
 use nv_rs_core::rmapi::gpu::GrFloorsweeping;
 use nv_rs_core::gpu::gp10x_gr_buffers;
 pub(crate) use gp10x_gr_buffers::{BUNDLE_BYTES, PAGEPOOL_BYTES};
@@ -74,7 +75,7 @@ impl NonContextInit {
     }
 
     fn program(&self, guard: &mut LockedGpuRegisters) -> Result<(GrFloorsweeping, usize), i32> {
-        let fb_mmu = guard.read(HUB_MMU_CONTROL)?;
+        let fb_mmu = read_pri_status(guard, HUB_MMU_CONTROL)?;
         guard.write(GPC_MMU_CONTROL, fb_mmu & 0xf000_1fff)?;
         guard.write(0x418890, 0)?;
         guard.write(0x418894, 0)?;
@@ -83,7 +84,7 @@ impl NonContextInit {
             (0x100ccc, 0x4188b8),
             (0x100cc4, 0x4188b0),
         ] {
-            let value = guard.read(hub)?;
+            let value = read_pri_status(guard, hub)?;
             guard.write(gpc, value)?;
         }
 
@@ -98,7 +99,7 @@ impl NonContextInit {
         let start = clock.monotonic_ns();
         loop {
             let _ = guard.read(GR_ACTIVITY)?;
-            if super::p4_firmware::read_pri_status(guard, GR_STATUS)? & 1 == 0 {
+            if read_pri_status(guard, GR_STATUS)? & 1 == 0 {
                 break;
             }
             if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
@@ -191,7 +192,7 @@ impl GoldenInit {
             guard.write(word(&record[..4]), word(&record[8..]))?;
         }
         wait_graphics(guard, GR_STATUS, 1)?;
-        let saved_timeout = guard.read(IDLE_TIMEOUT)?;
+        let saved_timeout = read_pri_status(guard, IDLE_TIMEOUT)?;
         guard.write(IDLE_TIMEOUT, 0)?;
         let setup = topology
             .program_context_buffers(guard, buffer_base)
@@ -211,7 +212,7 @@ impl GoldenInit {
             }
             guard.write(0x404488, 0x8000_0000 | word(&record[..4]))?;
         }
-        let value = guard.read(0x419a3c)?;
+        let value = read_pri_status(guard, 0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
         wait_graphics(guard, GR_STATUS, 1)?;
 
@@ -259,7 +260,7 @@ fn wait_graphics(guard: &mut LockedGpuRegisters, status: u32, busy: u32) -> Resu
     let mut clock = LinuxClock;
     let start = clock.monotonic_ns();
     loop {
-        if super::p4_firmware::read_pri_status(guard, status)? & busy == 0 {
+        if read_pri_status(guard, status)? & busy == 0 {
             return Ok(());
         }
         if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
@@ -274,7 +275,7 @@ fn gpc_register(gpc: usize, offset: u32) -> u32 {
 }
 
 fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<(), i32> {
-    let value = super::p4_firmware::read_pri_status(guard, register)?;
+    let value = read_pri_status(guard, register)?;
     guard.write(register, value | bits)
 }
 
@@ -296,8 +297,8 @@ impl Topology {
     /// gf100_gr_oneinit: GPC/TPC/PPC discovery from hardware, then the screen tile map.
     fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let chip = GP104_GR;
-        let gpc_config = guard.read(0x409604)?;
-        let rop_config = super::p4_firmware::read_pri_status(guard, 0x12006c)?;
+        let gpc_config = read_pri_status(guard, 0x409604)?;
+        let rop_config = read_pri_status(guard, 0x12006c)?;
         let gpcs = (gpc_config & 0x1f) as usize;
         let rops = rop_config & 0xff;
         let pci = guard.pci_token();
@@ -313,7 +314,7 @@ impl Topology {
             tpc_total: 0, tpc_max: 0, ppc_tpc_min: 0, ppc_tpc_max: 0, row_offset: 1,
         };
         for gpc in 0..gpcs {
-            let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
+            let tpc_config = read_pri_status(guard, gpc_register(gpc, 0x2608))?;
             let tpcs = tpc_config & 0xff;
             if !(1..=chip.tpc_nr.min(MAX_TPCS_PER_GPC)).contains(&tpcs) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0 + gpc as u32, tpc_config) };
@@ -324,7 +325,7 @@ impl Topology {
             t.tpc_max = t.tpc_max.max(tpcs as u8);
             let mut tpc_mask = 0;
             for ppc in 0..chip.ppc_nr {
-                let mask = guard.read(gpc_register(gpc, 0x0c30 + ppc as u32 * 4))? & 0xff;
+                let mask = read_pri_status(guard, gpc_register(gpc, 0x0c30 + ppc as u32 * 4))? & 0xff;
                 if mask == 0 {
                     continue;
                 }
@@ -454,15 +455,15 @@ impl Topology {
             guard.write(gpc_register(gpc, 0x914), (u32::from(self.row_offset) << 8) | u32::from(self.tpcs[gpc]))?;
             guard.write(gpc_register(gpc, 0x910), 0x0004_0000 | total)?;
             guard.write(gpc_register(gpc, 0x918), zcull_limit)?;
-            pes |= (guard.read(gpc_register(gpc, 0xc50))? & 0xf) << (4 * gpc);
+            pes |= (read_pri_status(guard, gpc_register(gpc, 0xc50))? & 0xf) << (4 * gpc);
         }
         guard.write(0x41bfd4, zcull_limit)?;
         for (source, target) in [(0x100800, 0x4188ac), (0x100804, 0x41833c)] {
-            let value = guard.read(source)?;
+            let value = read_pri_status(guard, source)?;
             guard.write(target, value)?;
         }
         for register in [0x408850, 0x408958] {
-            let value = guard.read(register)?;
+            let value = read_pri_status(guard, register)?;
             guard.write(register, (value & !0xf) | u32::from(self.rops & 0xf))?;
         }
         guard.write(0x4181d0, pes)?;
