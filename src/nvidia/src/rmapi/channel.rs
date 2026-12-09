@@ -5755,7 +5755,9 @@ mod unit_tests {
             engine.preemption_mode = Some(ComputePreemptMode::Wfi);
             engine.fail_preempt = fail_preempt;
 
-            assert!(table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1).is_some());
+            assert!(table
+                .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1)
+                .is_some());
             assert!(!table.group(client, group).unwrap().in_use);
             assert_eq!(
                 table.set_p4_compute_preemption(&mut engine, 0, client, &params),
@@ -5765,7 +5767,9 @@ mod unit_tests {
 
             engine.fail_preempt = false;
             engine.fail_submit = None;
-            assert!(table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1).is_some());
+            assert!(table
+                .rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1)
+                .is_some());
             assert_eq!(
                 table.set_p4_compute_preemption(&mut engine, 0, client, &params),
                 status::OK
