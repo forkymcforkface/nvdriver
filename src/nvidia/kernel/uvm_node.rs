@@ -53,6 +53,9 @@ unsafe extern "C" {
         offset: u32,
         val: u64,
     );
+    fn nv_rs_uvm_clear_p4_pte(
+        dev: *mut c_void, cpu: *mut c_void, dma: u64, coherent: bool, offset: u32, previous: *mut u64,
+    );
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -549,6 +552,50 @@ impl SysmemPageTree {
                 }
             }
         }
+    }
+
+    /// Keep the file's mapping and backing intact if removing its PTEs cannot be confirmed.
+    /// The UVM lock keeps these page-table slots stable until commit or rollback.
+    #[inline(never)]
+    fn unmap_p4_external(&mut self, base: u64, end: u64) -> Result<(), Unavailable> {
+        let mut undo = crate::kernel_vec::AutoKernelVec::<(usize, u32, u64)>::new();
+        let mut va = base;
+        let result = (|| {
+            while va < end {
+                let (i3, i2, i1, i0, ip) = self.indices(va);
+                let p0 = self.pde3(va).and_then(|p3| self.find_child(p3, i3))
+                    .and_then(|p2| self.find_child(p2, i2))
+                    .and_then(|p1| self.find_child(p1, i1))
+                    .ok_or(Unavailable("missing external page directory"))?;
+                let (index, offset, step) = if let Some(pt) = self.find_child(p0, i0) {
+                    (pt, u32::from(ip) * 8, PAGE_4K)
+                } else if va.is_multiple_of(PAGE_2M) && end - va >= PAGE_2M {
+                    // write_pte_2m stores the translation in the first word; the second is zero.
+                    (p0, u32::from(i0) * 16, PAGE_2M)
+                } else {
+                    return Err(Unavailable("external unmap would split a 2 MiB PTE"));
+                };
+                let slot = undo.0.push((index, offset, 0)).ok_or(Unavailable("external PTE undo allocation"))?;
+                let page = &self.pages.as_slice()[index];
+                unsafe {
+                    nv_rs_uvm_clear_p4_pte(self.dev, page.cpu, page.phys, page.coherent, offset,
+                                          &mut undo.0.as_mut_slice()[slot].2);
+                }
+                va += step;
+            }
+            if unsafe { self.flush_tlb() } {
+                Ok(())
+            } else {
+                Err(Unavailable("external unmap invalidate was not confirmed"))
+            }
+        })();
+        if result.is_err() && !undo.0.is_empty() {
+            for &(page, offset, previous) in undo.0.iter() {
+                self.write64(page, offset, previous);
+            }
+            self.defer_invalidation();
+        }
+        result
     }
 
     fn unmap_range(&self, base: u64, length: u64) {
@@ -1417,14 +1464,11 @@ impl Backend for KernelUvmBackend {
         } else {
             None
         };
-        tree.unmap_range(base, length);
-        if !unsafe { tree.flush_tlb() } {
+        if let Err(error) = tree.unmap_p4_external(base, end) {
             if split.is_some() {
                 unsafe { rmapi_node::unpin_uvm_backing(&pin.object) };
             }
-            tree.retirement.defer_flush();
-            unsafe { nv_rs_uvm_schedule_deferred_drain() };
-            return Err(Unavailable("external unmap invalidate was not confirmed"));
+            return Err(error);
         }
         if let Some(spare) = split {
             tree.external_pins.as_mut_slice()[spare] = Some(ExternalPin { start: end, ..pin });
