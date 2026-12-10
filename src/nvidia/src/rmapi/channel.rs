@@ -7342,6 +7342,10 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                residency_unknown: false,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -7381,7 +7385,11 @@ mod unit_tests {
                     enabled: true,
                     on_runlist: true,
                     enable_staged: true,
+                    uvm_stopped: false,
+                    uvm_runlist_removal_pending: false,
+                    unbind_pending: false,
                     context_bound: true,
+                    main_bound: false,
                     rm_group: 0,
                     retire_pending: false,
                 });
