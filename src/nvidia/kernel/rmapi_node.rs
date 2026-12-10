@@ -167,7 +167,13 @@ static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option<[u8; 16]>) {
+pub(crate) unsafe fn ga10x_facts(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    mobile: bool,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -175,10 +181,12 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.mobile = mobile;
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
         }
+        (*node_ptr).gpus.set_mobile(gpu_id, mobile);
     }
 }
 
@@ -1862,10 +1870,7 @@ pub(crate) unsafe fn stop_channel_context(
                 }
                 node.classes.channels.record_uvm_stop(client, handle);
             } else {
-                let _ = node
-                    .classes
-                    .channels
-                    .set_context_bound(client, handle, false);
+                let _ = node.classes.channels.mark_stopped(client, handle);
                 if let Some(engine) = engines.by_gpu_mut(info.gpu) {
                     let _ = stop_retained_channel(engine, info, true);
                 }
@@ -5450,6 +5455,18 @@ pub unsafe extern "C" fn nv_rs_profile_select(
         }
     }
     result
+}
+
+/// Whether the module-configured `driver_version` names a userspace major this build
+/// supports (580/615/620). The C open paths call this before attaching a GPU or handing
+/// out the control node, so an unsupported pair such as 595 userspace on 580 GSP-RM fails
+/// with `-EPROTO` instead of being advertised and stalling the client.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_driver_version_supported() -> bool {
+    let _ver_guard = VersionLockGuard::acquire();
+    let mut buf = [0u8; 64];
+    let len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut buf);
+    nv_rs_core::rmapi::client::driver_version_major_supported(&buf[..len])
 }
 
 /// Sets an optional runtime override for the reported NVIDIA driver version string.

@@ -138,6 +138,7 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
 extern const char *nv_rs_ga10x_gsp_rm(void);
@@ -7398,8 +7399,8 @@ u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *add
     pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
@@ -7426,8 +7427,8 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
     pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
-    bar1_start = pci_resource_start(pdev, 1);
-    bar1_len = pci_resource_len(pdev, 1);
+    bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+    bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || offset > (u64)bar1_len || length > (u64)bar1_len - offset) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_put;
@@ -7921,6 +7922,10 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (!nv_rs_rmapi_driver_version_supported())
+        return -EPROTO;
+#endif
     if (!compat_chardev_major && imajor(inode) == (unsigned int)NV_RS_NV_MAJOR &&
         !smp_load_acquire(&nv_rs_std_major_ready))
         return -ENODEV;
@@ -7975,6 +7980,10 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
     int result;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (!nv_rs_rmapi_driver_version_supported())
+        return -EPROTO;
+#endif
     if (gpu < 0 || gpu >= NV_RS_RMAPI_MAX_GPUS)
         return -ENODEV;
     node = &nv_rs_rmapi_gpu_nodes[gpu];
@@ -8303,8 +8312,8 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
     st = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
     if (*pdev && *pdev != gpu_pdev)
         goto unpin;
-    bar1_start = pci_resource_start(gpu_pdev, 1);
-    bar1_len = pci_resource_len(gpu_pdev, 1);
+    bar1_start = pci_resource_start(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
+    bar1_len = pci_resource_len(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
     st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: outside the BAR1 aperture */
     if (!bar1_start || res->num_ranges == 0 || res->num_ranges > e->scratch_cap)
         goto unpin;
@@ -9233,8 +9242,8 @@ static struct miscdevice nv_rs_rmapi_device = {
 /* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
 static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
 {
-    return (pci_resource_len(pdev, 1) != 0 && addr == pci_resource_start(pdev, 1)) ||
-           (pci_resource_len(pdev, 3) != 0 && addr == pci_resource_start(pdev, 3) + 0x1000000);
+    return (pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1)) != 0 && addr == pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1))) ||
+           (pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)) != 0 && addr == pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2)) + 0x1000000);
 }
 
 /* Bit 0 of nv_rs_rmapi_gpu.reserved: the GPU is the primary device (PDB_PROP_GPU_PRIMARY_DEVICE, the BOOT_MASTER
@@ -9249,7 +9258,7 @@ static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
  * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
 static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 {
-    static const int bars[2] = { 1, 3 };
+    const int bars[2] = { nv_rs_pci_bar_index(pdev, 1), nv_rs_pci_bar_index(pdev, 2) };
     int i;
     if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
         return 1;
@@ -9269,7 +9278,7 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 #endif
     for (i = 0; i < 2; i++) {
         struct resource *res;
-        resource_size_t want = pci_resource_start(pdev, bars[i]) + (bars[i] == 3 ? 0x1000000 : 0);
+        resource_size_t want = pci_resource_start(pdev, bars[i]) + (i == 1 ? 0x1000000 : 0);
         if (pci_resource_len(pdev, bars[i]) == 0)
             continue;
         for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
@@ -9490,10 +9499,10 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .irq = pdev->irq,
         .bar0 = pci_resource_start(pdev, 0),
         .bar0_size = pci_resource_len(pdev, 0),
-        .bar1 = pci_resource_start(pdev, 1),
-        .bar1_size = pci_resource_len(pdev, 1),
-        .bar2 = pci_resource_start(pdev, 3),
-        .bar2_size = pci_resource_len(pdev, 3),
+        .bar1 = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1)),
+        .bar1_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1)),
+        .bar2 = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2)),
+        .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
     };
@@ -9967,6 +9976,11 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
         nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
                                        driver_version ? strlen(driver_version) : 0);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (!nv_rs_rmapi_driver_version_supported())
+            pr_err("nvidia_rs: driver_version=%s is not supported by this GSP ABI; device opens will fail with -EPROTO\n",
+                   driver_version ? driver_version : "auto");
+#endif
     }
     nv_rs_rmapi_pending_unmap_had_busy = false;
 #ifndef NV_RS_PCI_TEST_EDU
@@ -10062,12 +10076,15 @@ int nv_rs_rmapi_node_init(void)
                     unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
                 }
             }
-            if (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered &&
-                THIS_MODULE->mkobj.kobj.parent) {
-                if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
-                                             &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
-                    nv_rs_sysfs_nvidia_linked = true;
-                }
+        }
+        /* Stock nvidia.ko is a module named "nvidia": nvidia-modprobe (as run by libnvidia-ml, and from
+         * 615 on before any open) is gated on access("/sys/module/nvidia/initstate"). Present that name
+         * whenever this module owns the major-195 nodes, through the standard or the compat
+         * (compat_chardev_major, Stage 1 desktop) registration. */
+        if (nv_rs_rmapi_owns_standard_nodes() && THIS_MODULE->mkobj.kobj.parent) {
+            if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+                                         &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
+                nv_rs_sysfs_nvidia_linked = true;
             }
         }
         nv_rs_proc_init();
