@@ -123,6 +123,7 @@ struct ChannelPin {
     va: u64,
     generation: u64,
     rollback_pending: bool,
+    hold_until_tree_retire: bool,
 }
 
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
@@ -647,13 +648,27 @@ static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(1);
 /// address, so nothing a later file does finds or reuses them.
 const KEPT_OWNER: usize = usize::MAX;
 
-/// True when a page tree of `owner` is held or kept (`hold_gpu_va_space`, `keep_gpu_va_space`): its semaphore pools
-/// stay allocated with it.
-fn keeps_memory(owner: usize) -> bool {
+/// True when a page tree of `owner` has an unstopped channel (`hold_gpu_va_space`, `keep_gpu_va_space`):
+/// its semaphore pools stay allocated permanently with it.
+fn holds_or_keeps_memory(owner: usize) -> bool {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     trees
         .iter()
-        .any(|t| t.active && (t.retirement.is_unset() || t.semaphore_retirement_pending || t.hold.keeps_memory()) && t.owner == owner)
+        .any(|t| t.active && t.hold.keeps_memory() && t.owner == owner)
+}
+
+/// Highest root id among active trees of `owner` that only wait for a pending TLB flush.
+fn max_pending_flush_root_id(owner: usize) -> Option<u64> {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees
+        .iter()
+        .filter(|t| {
+            t.active
+                && t.owner == owner
+                && (t.retirement.is_unset() || t.semaphore_retirement_pending)
+        })
+        .map(|t| t.root_id)
+        .max()
 }
 
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
@@ -839,6 +854,9 @@ struct SemPool {
     owner: usize,
     base: u64,
     length: u64,
+    disowned_for_flush: bool,
+    disowned_owner: usize,
+    disowned_max_root_id: u64,
 }
 
 impl SemPool {
@@ -848,6 +866,9 @@ impl SemPool {
             owner: 0,
             base: 0,
             length: 0,
+            disowned_for_flush: false,
+            disowned_owner: 0,
+            disowned_max_root_id: 0,
         }
     }
 }
@@ -943,6 +964,9 @@ impl SemaphorePoolTable {
             owner,
             base,
             length,
+            disowned_for_flush: false,
+            disowned_owner: 0,
+            disowned_max_root_id: 0,
         };
         status::OK
     }
@@ -976,6 +1000,57 @@ impl SemaphorePoolTable {
         for pool in self.pools.iter_mut() {
             if pool.active && pool.owner == owner {
                 pool.owner = KEPT_OWNER;
+            }
+        }
+    }
+
+    fn disown_for_flush(&mut self, owner: usize, base: u64, max_root_id: u64) {
+        if let Some(pool_idx) = self.find_pool(owner, base) {
+            let pool = &mut self.pools.as_mut_slice()[pool_idx];
+            pool.owner = KEPT_OWNER;
+            pool.disowned_for_flush = true;
+            pool.disowned_owner = owner;
+            pool.disowned_max_root_id = max_root_id;
+        }
+    }
+
+    fn disown_all_for_flush(&mut self, owner: usize, max_root_id: u64) {
+        for pool in self.pools.iter_mut() {
+            if pool.active && pool.owner == owner {
+                pool.owner = KEPT_OWNER;
+                pool.disowned_for_flush = true;
+                pool.disowned_owner = owner;
+                pool.disowned_max_root_id = max_root_id;
+            }
+        }
+    }
+
+    fn promote_flush_disowned_to_kept(&mut self, owner: usize) {
+        for pool in self.pools.iter_mut() {
+            if pool.active && pool.disowned_for_flush && pool.disowned_owner == owner {
+                pool.disowned_for_flush = false;
+                pool.disowned_owner = 0;
+                pool.disowned_max_root_id = 0;
+            }
+        }
+    }
+
+    fn release_confirmed_sem_pools(&mut self, trees: &KernelVec<SysmemPageTree>) {
+        for pool_idx in 0..self.pools.len() {
+            let pool = self.pools.as_slice()[pool_idx];
+            if pool.active
+                && pool.disowned_for_flush
+                && !trees.iter().any(|tree| {
+                    tree.active
+                        && tree.owner == pool.disowned_owner
+                        && tree.root_id <= pool.disowned_max_root_id
+                        && (tree.retirement.is_unset()
+                            || tree.semaphore_retirement_pending
+                            || tree.hold.keeps_memory())
+                })
+            {
+                self.free_pool_pages(pool_idx as u32);
+                self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
             }
         }
     }
@@ -1604,6 +1679,7 @@ impl Backend for KernelUvmBackend {
                 va,
                 generation,
                 rollback_pending: false,
+                hold_until_tree_retire: false,
             });
             pin = Some(index);
         }
@@ -1645,6 +1721,12 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.channel_pins.iter().any(|slot| {
+                slot.as_ref()
+                    .is_some_and(|pin| pin.va == va && pin.hold_until_tree_retire)
+            }) {
+                return Ok(());
+            }
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
@@ -1705,6 +1787,21 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        if signed
+            && st != status::OK
+            && unsafe { rmapi_node::channel_has_main_bind(client, handle) }
+            && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id)
+        {
+            for &(id, va) in resources {
+                if id as u16 == 0 && va != 0 {
+                    for slot in tree.channel_pins.iter_mut().flatten() {
+                        if slot.va == va {
+                            slot.hold_until_tree_retire = true;
+                        }
+                    }
+                }
+            }
+        }
         if !signed && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             let _ = unsafe { tree.flush_tlb() };
         }
@@ -1822,9 +1919,11 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         // a held or kept page tree (`hold_gpu_va_space`, `keep_gpu_va_space`) may still map the pool for a channel
-        // that was not confirmed stopped
-        if keeps_memory(owner) {
+        // that was not confirmed stopped; flush-only holds reclaim once the pending TLB invalidation lands
+        if holds_or_keeps_memory(owner) {
             table.disown(owner, base);
+        } else if let Some(max_root_id) = max_pending_flush_root_id(owner) {
+            table.disown_for_flush(owner, base, max_root_id);
         } else {
             table.free(owner, base);
         }
@@ -1955,6 +2054,7 @@ impl Backend for KernelUvmBackend {
                 pending_free: false,
                 pending_roots: KernelVec::new(),
                 untracked_retirement: false,
+                untracked_max_root_id: 0,
                 owner,
                 base,
                 pages: allocated as u32,
@@ -1985,6 +2085,7 @@ impl Backend for KernelUvmBackend {
             pending_free: false,
             pending_roots: KernelVec::new(),
             untracked_retirement: false,
+            untracked_max_root_id: 0,
             owner,
             base,
             pages: pages as u32,
@@ -2157,6 +2258,7 @@ struct ManagedRange {
     pending_free: bool,
     pending_roots: KernelVec<RootAck>,
     untracked_retirement: bool,
+    untracked_max_root_id: u64,
     owner: usize,
     base: u64,
     pages: u32,
@@ -2170,6 +2272,7 @@ impl ManagedRange {
             pending_free: false,
             pending_roots: KernelVec::new(),
             untracked_retirement: false,
+            untracked_max_root_id: 0,
             owner: 0,
             base: 0,
             pages: 0,
@@ -2210,17 +2313,28 @@ fn drain_deferred_tlb_and_frees() -> bool {
         }
     }
     release_confirmed_managed_ranges(trees);
+    let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+    pools.release_confirmed_sem_pools(trees);
     pending
 }
 
 fn release_confirmed_managed_ranges(trees: &KernelVec<SysmemPageTree>) {
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-    for slot in ranges.iter_mut().filter(|slot| slot.pending_free && !slot.untracked_retirement) {
-        if !slot.pending_roots.iter().any(|ack| {
+    for slot in ranges.iter_mut().filter(|slot| slot.pending_free) {
+        let tracked_wait = slot.pending_roots.iter().any(|ack| {
             trees.iter().any(|tree| {
                 tree.active && ack.waits_for(tree.root_id, tree.flush_epoch)
             })
-        }) {
+        });
+        let untracked_wait = slot.untracked_retirement
+            && trees.iter().any(|tree| {
+                tree.active
+                    && tree.root_id <= slot.untracked_max_root_id
+                    && (tree.retirement.needs_flush()
+                        || tree.hold.keeps_memory()
+                        || !tree.confirms_device_generation())
+            });
+        if !tracked_wait && !untracked_wait {
             free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
             slot.pending_roots.clear_and_free();
             *slot = ManagedRange::empty();
@@ -2239,6 +2353,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let total_len = (pages as u64).saturating_mul(PAGE_4K);
     let mut all_flushed = true;
+    let mut max_unflushed_root_id = 0u64;
     for tree in trees.iter_mut() {
         if tree.active && tree.owner == owner {
             if !tree.retirement.is_unset() {
@@ -2263,13 +2378,19 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
                     tree.retirement.defer_flush();
                 }
             }
-            if !flushed && slot.pending_roots.push(RootAck::next(tree.root_id, tree.flush_epoch)).is_none() {
-                // With no receipt storage the backing cannot be proven safe
-                // to free. Keep it until every device has retired.
-                slot.untracked_retirement = true;
+            if !flushed {
+                max_unflushed_root_id = max_unflushed_root_id.max(tree.root_id);
+                if slot.pending_roots.push(RootAck::next(tree.root_id, tree.flush_epoch)).is_none() {
+                    // With no receipt storage track the highest root bound so the
+                    // range is reclaimed once every device at or below it retires.
+                    slot.untracked_retirement = true;
+                }
             }
             all_flushed &= flushed;
         }
+    }
+    if slot.untracked_retirement {
+        slot.untracked_max_root_id = slot.untracked_max_root_id.max(max_unflushed_root_id);
     }
     if all_flushed || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
@@ -2751,10 +2872,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let mut backend = KernelUvmBackend::default();
         let _ = (&mut *file).release(&mut backend);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        let kept = keeps_memory(owner);
+        let kept = holds_or_keeps_memory(owner);
         if kept {
             // a held or kept page tree may still map them (`hold_gpu_va_space`, `keep_gpu_va_space`)
             pools.disown_all_for_owner(owner);
+            pools.promote_flush_disowned_to_kept(owner);
+        } else if let Some(max_root_id) = max_pending_flush_root_id(owner) {
+            pools.disown_all_for_flush(owner, max_root_id);
         } else {
             pools.free_all_for_owner(owner);
         }
@@ -2806,6 +2930,8 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_roots(
         }
     }
     release_confirmed_managed_ranges(trees);
+    let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+    pools.release_confirmed_sem_pools(trees);
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.

@@ -188,6 +188,7 @@ struct nv_rs_pci {
     bool retained_dma;
     bool devinit_dma_retained;
     bool removed_dma_drained;
+    bool iommu_detached;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -1326,13 +1327,44 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
  * earlier unbind is stale if a different driver bound the endpoint meanwhile. */
 int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p)
 {
-    int error = nv_rs_pci_drain_unbound(p, false);
+    int attempt, error;
 
-    /* The DEL_DEVICE notifier still owns the DMA teardown window. Allow
-     * another transaction wait here, rechecking driver ownership and MASTER. */
-    if (error == -ETIMEDOUT)
+    if (!p)
+        return -EINVAL;
+    if (pci_dev_is_disconnected(p->pdev))
+        return 0;
+
+    for (attempt = 0; attempt < 10; attempt++) {
         error = nv_rs_pci_drain_unbound(p, false);
+        if (error == 0 || pci_dev_is_disconnected(p->pdev))
+            return 0;
+        if (error != -ETIMEDOUT && error != -EBUSY)
+            return error;
+        if (attempt + 1 < 10)
+            msleep(20);
+    }
     return error;
+}
+
+void nv_rs_pci_abandon_removal_dma(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    WRITE_ONCE(p->iommu_detached, true);
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)
+    if (p->rm_dma_head || p->external_dma_head || p->uvm_dma_generation) {
+        dev_crit(&p->pdev->dev,
+                 "DMA quiescence unconfirmed before IOMMU detach; abandoning DMA mappings without unmap to prevent UAF\n");
+    }
+    p->rm_dma_head = NULL;
+    p->external_dma_head = NULL;
+    p->uvm_dma_generation = 0;
+    p->uvm_dma_head = 0;
+    if (p->removal_dma_pinned) {
+        p->removal_dma_pinned = false;
+        module_put(THIS_MODULE);
+    }
+#endif
 }
 
 #if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REMOVAL_DMA)
@@ -1354,6 +1386,8 @@ void nv_rs_pci_retain_removal_dma(struct nv_rs_pci *p, struct nv_rs_rmapi_dma_ma
 
 bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *p)
 {
+    if (READ_ONCE(p->iommu_detached))
+        return true;
     if (!p->uvm_dma_generation)
         return true;
     if (nv_rs_pci_drain_removed_dma(p))

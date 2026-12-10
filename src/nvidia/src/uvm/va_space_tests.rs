@@ -33,6 +33,7 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    fail_after: usize,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -69,7 +70,14 @@ impl Mock {
     fn step(&mut self, name: &'static str, text: String) -> NvStatus {
         self.log.push(text);
         match self.fail {
-            Some((failing, result)) if failing == name => result,
+            Some((failing, result)) if failing == name => {
+                if self.fail_after > 0 {
+                    self.fail_after -= 1;
+                    status::OK
+                } else {
+                    result
+                }
+            }
             _ => status::OK,
         }
     }
@@ -155,6 +163,11 @@ impl Backend for Mock {
             tree.hold = TreeHold::Kept;
         }
         Ok(())
+    }
+    fn retire_after_external_unmap_failure(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.log
+            .push(format!("retire_after_external_unmap_failure {token:x}"));
+        self.keep_gpu_va_space(token)
     }
     fn external_map_table_full(&mut self, gpu: u8) {
         self.log.push(format!("external map table full gpu={gpu}"));
@@ -5353,4 +5366,54 @@ fn kernel_file_mmap_uses_the_shared_vma_rules() {
         ),
         Ok(-95)
     );
+}
+
+#[test]
+fn sked_reflected_unmap_failure_retires_va_space_when_channels_stopped() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[
+                (0, &0x4000u64.to_le_bytes()),
+                (8, &0x1000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ]
+        )
+        .0,
+        0
+    );
+    mock.taken();
+    mock.fail = Some(("unmap_sked", status::INVALID_STATE));
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(log
+        .iter()
+        .any(|step| step == "retire_after_external_unmap_failure 101"));
+}
+
+#[test]
+fn semaphore_pool_alloc_failure_on_second_gpu_unmaps_first_gpu_before_free() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.taken();
+    mock.fail = Some(("pool_map_user", status::NO_MEMORY));
+    mock.fail_after = 1;
+    assert_eq!(
+        pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0),
+        status::NO_MEMORY.0
+    );
+    let log = mock.taken();
+    let unmap_pos = log
+        .iter()
+        .position(|step| step == "pool_unmap_user 200000 101")
+        .expect("GPU 0 user mapping must be unmapped before free");
+    let free_pos = log
+        .iter()
+        .position(|step| step == "pool_free 200000")
+        .expect("pool_free must run after unmap");
+    assert!(unmap_pos < free_pos);
 }

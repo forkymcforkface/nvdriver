@@ -1590,9 +1590,12 @@ impl Gv100 {
             if gp104_nonstall::pending(&mut io, sources) != Ok(true) {
                 return false;
             }
-            let _ = gp104_nonstall::service(&mut io, sources, &mut events);
+            let status = gp104_nonstall::service(&mut io, sources, &mut events);
             self.pending.fetch_or(events, Ordering::AcqRel);
-            return true;
+            if events != 0 {
+                return true;
+            }
+            return matches!(status, Ok(nv_rs_abi::NvStatus::OK));
         }
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);

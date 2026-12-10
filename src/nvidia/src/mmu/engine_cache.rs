@@ -1,6 +1,6 @@
 //! Owned CPU engine cache built from a validated GV100 topology snapshot.
 //! Publication means immutable software records, never GPU/channel readiness.
-use super::engine_discovery::{self, EngineRecord, Topology};
+use super::engine_discovery::{self, EngineRecord, Profile, Topology};
 use crate::gpu::{registers::RegisterIo, timeout::GpuId, RuntimeVariant};
 use core::{
     num::NonZeroU32,
@@ -133,6 +133,17 @@ impl<const N: usize> EngineCache<N> {
         variant: RuntimeVariant,
         scratch: &mut Topology,
     ) -> Result<(), BuildFailure> {
+        self.discover_for(owner, io, variant, Profile::Gv100, scratch)
+    }
+
+    pub fn discover_for(
+        &mut self,
+        owner: Owner,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        profile: Profile,
+        scratch: &mut Topology,
+    ) -> Result<(), BuildFailure> {
         let error = |error| BuildFailure {
             error,
             retained_records: self.count,
@@ -147,7 +158,7 @@ impl<const N: usize> EngineCache<N> {
             _ => return Err(error(Error::State)),
         }
         scratch
-            .read_into(io, variant)
+            .read_into_for(io, variant, profile)
             .map_err(|e| error(Error::Discovery(e)))?;
         self.construct(owner, scratch)
     }

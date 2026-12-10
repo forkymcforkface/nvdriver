@@ -104,6 +104,7 @@ static int config_read_error;
 static int dev_infos,dev_warns;
 #define dev_info(d,...) ((void)(d),++dev_infos)
 #define dev_warn(d,...) ((void)(d),++dev_warns)
+#define dev_crit(d,...) ((void)(d))
 #ifdef NV_RS_PCI_TEST_REBAR
 /* Only the ReBAR paths log errors. */
 static int dev_errs;
@@ -239,6 +240,7 @@ static int pci_wait_for_pending_transaction(struct pci_dev *p)
     return !p->pending_timeout;
 }
 static void udelay(unsigned long us) { (void)us; }
+static inline void msleep(unsigned int ms) { (void)ms; }
 static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_EXP_DEVSTA);

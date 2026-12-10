@@ -134,17 +134,70 @@ pub fn pending(io: &mut impl RegisterIo, sources: &Sources) -> Result<bool, NvSt
 }
 
 /// Take a fresh PMC1 sample as Intr+120 does, either in the ISR or in its locked bottom half.
-/// The stock callers `_nv000801rm` and `_nv049718rm` discard Intr+120's aggregate
-/// dispatch status. Keep successful events from other rows when one leaf fails.
+/// Returns the aggregated dispatch status (`NvStatus::OK` or `0xffff` when any leaf failed)
+/// while preserving succeeded events from unaffected routes.
 pub fn service(
     io: &mut impl RegisterIo,
     sources: &Sources,
     events: &mut u32,
-) -> Result<(), NvStatus> {
+) -> Result<NvStatus, NvStatus> {
     sources.with_routes(|routes| {
         crate::gpu::gv100::nonstall::service(io, &ARMED_PF, Some(routes), |io, engine| {
             dispatch(io, engine, events).err().unwrap_or(NvStatus::OK)
         })
-        .map(|_| ())
+        .map(|result| result.status)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockIo {
+        fail_ce: bool,
+    }
+
+    impl RegisterIo for MockIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                0x104 => Ok((1 << 12) | (1 << 16)),
+                0x40_0120 => Ok(2),
+                0x10_4410 => {
+                    if self.fail_ce {
+                        Err(NvStatus(0xffff))
+                    } else {
+                        Ok(2)
+                    }
+                }
+                0x10_440c => Ok(2),
+                _ => Ok(0),
+            }
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn service_reports_leaf_failure_while_preserving_other_events() {
+        let mut sources = Sources {
+            entries: [(Engine::new(84).unwrap(), 12); 9],
+            count: 2,
+        };
+        sources.entries[1] = (Engine::new(15).unwrap(), 16);
+
+        let mut events = 0;
+        let mut ok_io = MockIo { fail_ce: false };
+        assert_eq!(service(&mut ok_io, &sources, &mut events), Ok(NvStatus::OK));
+        assert_eq!(events, (1 << 0) | (1 << 1));
+
+        let mut events = 0;
+        let mut partial_io = MockIo { fail_ce: true };
+        assert_eq!(
+            service(&mut partial_io, &sources, &mut events),
+            Ok(NvStatus(0xffff))
+        );
+        assert_eq!(events, 1 << 0);
+    }
 }

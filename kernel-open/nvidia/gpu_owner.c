@@ -15,6 +15,8 @@
 #include <linux/interrupt.h>
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
+#include <linux/list.h>
+#include <linux/kref.h>
 #include <linux/pci.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -28,6 +30,9 @@ extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
 struct nv_rs_gpu_owner {
+    struct list_head list;
+    struct kref free_ref;
+    struct device *dev;
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
@@ -35,6 +40,8 @@ struct nv_rs_gpu_owner {
     struct mutex diagnostic_open;
     wait_queue_head_t diagnostic_wait;
     bool retiring_dma;
+    bool terminal_deleted;
+    unsigned int unload_retries;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
@@ -65,6 +72,9 @@ struct nv_rs_gpu_owner {
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
+static DEFINE_MUTEX(owner_list_lock);
+static LIST_HEAD(owner_list);
+static atomic_t module_unloading = ATOMIC_INIT(0);
 
 static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
@@ -941,8 +951,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (!pci)
         return -ENODEV;
     p4 = nv_rs_pci_is_tesla_p4(nv_rs_pci_pdev(pci));
-    if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
-               nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)) {
+    if (p4 && smp_load_acquire(&owner->aer_recovering)) {
         nv_rs_pci_put(pci);
         return -EBUSY;
     }
@@ -954,8 +963,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     mutex_lock(&owner->runtime_lock);
     /* AER sets this before stopping the worker under runtime_lock. Keep
      * P4 startup closed after that worker has stopped and until AER resumes. */
-    if (p4 && (smp_load_acquire(&owner->aer_recovering) ||
-               nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)) {
+    if (p4 && smp_load_acquire(&owner->aer_recovering)) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -985,6 +993,17 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return -EBUSY;
+    }
+    if (p4 && nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME) {
+        int retry_err = nv_rs_p4_retry_fifo_retirement(pci);
+
+        if (retry_err ||
+            nv_rs_p4_quarantine_state(pci) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME) {
+            mutex_unlock(&owner->runtime_lock);
+            nv_rs_pci_power_put(pci);
+            nv_rs_pci_put(pci);
+            return -EBUSY;
+        }
     }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
@@ -1286,16 +1305,36 @@ static void unlock_operation(void *opaque)
     struct nv_rs_gpu_owner *owner=opaque;
     mutex_unlock(&owner->operation);
 }
+static void free_owner_kref(struct kref *kref)
+{
+    struct nv_rs_gpu_owner *owner = container_of(kref, struct nv_rs_gpu_owner, free_ref);
+    kfree(owner);
+}
+
+void nv_rs_set_module_unloading(bool unloading)
+{
+    atomic_set(&module_unloading, unloading ? 1 : 0);
+}
+
+bool nv_rs_is_module_unloading(void)
+{
+    return atomic_read(&module_unloading) != 0;
+}
+
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
+    mutex_lock(&owner_list_lock);
+    if (!list_empty(&owner->list))
+        list_del_init(&owner->list);
+    mutex_unlock(&owner_list_lock);
     kfree(owner->gpu);
     kfree(owner->open_device.name);
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
     if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
-    kfree(owner);
+    kref_put(&owner->free_ref, free_owner_kref);
 }
 static void schedule_retry(void *opaque)
 {
@@ -1307,17 +1346,58 @@ static void schedule_retry(void *opaque)
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
-    if (owner->retiring_dma) {
+    if (READ_ONCE(owner->retiring_dma)) {
         bool runtime_dma_done = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
 
         if (!nv_rs_pci_finish_removal_dma(owner->pci) || !runtime_dma_done) {
+            if (nv_rs_is_module_unloading() && ++owner->unload_retries >= 20) {
+                nv_rs_pci_abandon_removal_dma(owner->pci);
+                WRITE_ONCE(owner->retiring_dma, false);
+                nv_rs_gpu_release_driver(owner->gpu);
+                return;
+            }
             schedule_retry(owner);
             return;
         }
-        owner->retiring_dma = false;
+        WRITE_ONCE(owner->retiring_dma, false);
         nv_rs_gpu_release_driver(owner->gpu);
     } else {
         nv_rs_gpu_retry_cleanup(owner->gpu);
+    }
+}
+
+void nv_rs_gpu_owner_terminal_delete(struct device *dev)
+{
+    nv_rs_p4_retire_removed_device(dev);
+    for (;;) {
+        struct nv_rs_gpu_owner *cur;
+        struct nv_rs_gpu_owner *owner = NULL;
+
+        mutex_lock(&owner_list_lock);
+        list_for_each_entry(cur, &owner_list, list) {
+            if (cur->dev == dev && !cur->terminal_deleted &&
+                kref_get_unless_zero(&cur->free_ref)) {
+                cur->terminal_deleted = true;
+                owner = cur;
+                break;
+            }
+        }
+        mutex_unlock(&owner_list_lock);
+        if (!owner)
+            break;
+
+        cancel_delayed_work_sync(&owner->retry);
+        if (READ_ONCE(owner->retiring_dma)) {
+            bool runtime_dma_done;
+
+            (void)nv_rs_pci_drain_terminal_dma(owner->pci);
+            runtime_dma_done = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
+            if (!nv_rs_pci_finish_removal_dma(owner->pci) || !runtime_dma_done)
+                nv_rs_pci_abandon_removal_dma(owner->pci);
+            WRITE_ONCE(owner->retiring_dma, false);
+            nv_rs_gpu_release_driver(owner->gpu);
+        }
+        kref_put(&owner->free_ref, free_owner_kref);
     }
 }
 int nv_rs_gpu_owner_queue_init(void)
@@ -1352,6 +1432,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     if (nv_rs_gpu_state_align() > ARCH_KMALLOC_MINALIGN || nv_rs_gpu_state_size() > 65536) return -EINVAL;
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
+    INIT_LIST_HEAD(&owner->list);
+    kref_init(&owner->free_ref);
     owner->pci = pci;
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
@@ -1380,6 +1462,10 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
         return error;
     }
     owner->registered=true;owner->owns_pci=true;
+    owner->dev=device;
+    mutex_lock(&owner_list_lock);
+    list_add(&owner->list, &owner_list);
+    mutex_unlock(&owner_list_lock);
     *result = owner;
     return 0;
 }
@@ -1552,7 +1638,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     unlock_operation(owner);
     runtime_dma_done = nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
     if (!nv_rs_pci_finish_removal_dma(owner->pci) || !runtime_dma_done) {
-        owner->retiring_dma = true;
+        WRITE_ONCE(owner->retiring_dma, true);
         schedule_retry(owner);
     } else {
         nv_rs_gpu_release_driver(owner->gpu);

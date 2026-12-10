@@ -2431,6 +2431,12 @@ pub extern "C" fn nv_rs_p4_retire_removed_device(_device: *mut core::ffi::c_void
     crate::p4_firmware::retire_removed_device(_device);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_p4_retire_all_for_unload() {
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::p4_firmware::retire_all_for_unload();
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {

@@ -1757,7 +1757,7 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
-        use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
+        use nv_rs_core::rmapi::channel::PromoteEntry;
         use nv_rs_core::rmapi::slab::VecStorage;
         use nv_rs_core::rmapi::status;
 
@@ -1772,7 +1772,7 @@ pub(crate) unsafe fn bind_channel_context(
         }
         if let Some(eng) = engines.by_gpu_mut(info.gpu) {
             if eng.active && !resources.is_empty() {
-                let st = if signed {
+                let (st, pointer_uncertain) = if signed {
                     // _nv046776rm allocates the PROMOTE_CTX parameters before
                     // binding the existing descriptors at their UVM addresses.
                     let mut entries = kernel_alloc::RmapiVec::new();
@@ -1789,7 +1789,7 @@ pub(crate) unsafe fn bind_channel_context(
                             return (status::INSUFFICIENT_RESOURCES, info.gpu);
                         }
                     }
-                    eng.promote_ctx(
+                    eng.promote_ctx_checked(
                         info.gpu,
                         info.group_id,
                         info.id,
@@ -1797,16 +1797,22 @@ pub(crate) unsafe fn bind_channel_context(
                         entries.as_slice(),
                     )
                 } else {
-                    eng.bind_gr_context_addresses(
-                        info.instance,
-                        resources.iter().take(4).map(|&(id, va)| (id as u16, va)),
+                    (
+                        eng.bind_gr_context_addresses(
+                            info.instance,
+                            resources.iter().take(4).map(|&(id, va)| (id as u16, va)),
+                        ),
+                        false,
                     )
                 };
+                if signed
+                    && (st == status::OK || pointer_uncertain)
+                    && resources.iter().any(|&(id, va)| id as u16 == 0 && va != 0)
+                {
+                    node.classes.channels.record_main_bind(client, handle);
+                }
                 if !signed || st != status::OK {
                     return (st, info.gpu);
-                }
-                if resources.iter().any(|&(id, va)| id as u16 == 0 && va != 0) {
-                    node.classes.channels.record_main_bind(client, handle);
                 }
             }
         }
@@ -1817,6 +1823,21 @@ pub(crate) unsafe fn bind_channel_context(
                 .set_context_bound(client, handle, true);
         }
         (nv_rs_core::rmapi::status::OK, info.gpu)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_has_main_bind(client: u32, handle: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr)
+            .classes
+            .channels
+            .channel_info(client, handle)
+            .is_some_and(|info| info.main_bound)
     }
 }
 

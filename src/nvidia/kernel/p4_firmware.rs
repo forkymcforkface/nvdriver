@@ -561,8 +561,8 @@ impl ContextFlushPage {
         if error != 0 {
             return Err(error);
         }
-        guard.write(FLUSH_ADDRESS_REGISTER, self.previous_address)?;
-        if guard.read(FLUSH_ADDRESS_REGISTER)? != self.previous_address
+        guard.write_unless_suspend_revoked(FLUSH_ADDRESS_REGISTER, self.previous_address)?;
+        if guard.read_unless_suspend_revoked(FLUSH_ADDRESS_REGISTER)? != self.previous_address
             || read_pri_status(guard, PCI_COMMAND)? & PCI_BUS_MASTER != 0
         {
             // LinuxDma retains the mapping when the device can still reach it.
@@ -650,9 +650,25 @@ fn get_word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+fn check_snapshot_aperture(aperture: &mut Aperture<'_>) -> Result<(), i32> {
+    validate_pri_status(aperture.guard.read_unless_suspend_revoked(0)?)?;
+    let expected = aperture.window.ok_or(-5)?;
+    if Aperture::selector(aperture.guard)? != expected {
+        return Err(-5);
+    }
+    Ok(())
+}
+
 fn read_snapshot(aperture: &mut Aperture<'_>, address: u64, bytes: &mut [u8]) -> Result<(), i32> {
     for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
-        idx::put_u32_opaque(word, 0, aperture.read(address + index as u64 * 4)?);
+        let value = aperture.read(address + index as u64 * 4)?;
+        if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+            check_snapshot_aperture(aperture)?;
+        }
+        idx::put_u32_opaque(word, 0, value);
+    }
+    if bytes.len() >= 4 {
+        check_snapshot_aperture(aperture)?;
     }
     Ok(())
 }
@@ -688,9 +704,9 @@ fn masked_write(
     let previous = if reg == PMC_ENABLE {
         read_pri_status(guard, reg)?
     } else {
-        guard.read(reg)?
+        guard.read_unless_suspend_revoked(reg)?
     };
-    guard.write(reg, (previous & !mask) | (value & mask))
+    guard.write_unless_suspend_revoked(reg, (previous & !mask) | (value & mask))
 }
 
 // Reset bit from the device's TOP table, as decoded by Linux v6.8 Nouveau
@@ -1168,7 +1184,7 @@ fn context_method(
 }
 
 pub(super) fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
-    validate_pri_status(guard.read(register)?)
+    validate_pri_status(guard.read_unless_suspend_revoked(register)?)
 }
 
 fn validate_pri_status(value: u32) -> Result<u32, i32> {
@@ -1435,15 +1451,15 @@ impl ScratchChannel {
     #[inline(never)]
     fn restore_mmu(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let [control, size, write, read] = self.previous_mmu;
-        let write_back = guard.write(FB_MMU_WRITE, write);
-        let read_back = guard.write(FB_MMU_READ, read);
+        let write_back = guard.write_unless_suspend_revoked(FB_MMU_WRITE, write);
+        let read_back = guard.write_unless_suspend_revoked(FB_MMU_READ, read);
         let size_back = masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size);
         let control_back = masked_write(guard, FB_MMU_CTRL, 0x1800, control);
         write_back.and(read_back).and(size_back).and(control_back)?;
-        if guard.read(FB_MMU_CTRL)? & 0x1800 != control & 0x1800
-            || guard.read(FB_MMU_WRITE)? != write
-            || guard.read(FB_MMU_READ)? != read
-            || guard.read(FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
+        if guard.read_unless_suspend_revoked(FB_MMU_CTRL)? & 0x1800 != control & 0x1800
+            || guard.read_unless_suspend_revoked(FB_MMU_WRITE)? != write
+            || guard.read_unless_suspend_revoked(FB_MMU_READ)? != read
+            || guard.read_unless_suspend_revoked(FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
         {
             return Err(-5);
         }
@@ -1742,6 +1758,7 @@ unsafe impl Sync for FirmwareReservations {}
 struct FirmwareSlot {
     device: *mut c_void,
     retained: *mut u8,
+    retained_module_pin: bool,
     retirement: Option<RuntimeRetirement>,
     recovery: Option<(FirmwareRecovery, RecoveryReferences)>,
 }
@@ -1757,11 +1774,13 @@ enum RuntimeRetirement {
 enum FirmwareRecovery {
     Scrub(ScrubEngine),
     RestoreMastering,
+    RestorePraminWindow { window: u32, restore_mastering: bool },
 }
 
 const EMPTY_SLOT: FirmwareSlot = FirmwareSlot {
     device: core::ptr::null_mut(),
     retained: core::ptr::null_mut(),
+    retained_module_pin: false,
     retirement: None,
     recovery: None,
 };
@@ -1827,13 +1846,44 @@ fn take_recovery(device: *mut c_void) -> Option<(FirmwareRecovery, RecoveryRefer
     })
 }
 
+unsafe extern "C" {
+    fn nv_rs_pci_drain_terminal_dma(pci: *mut c_void) -> i32;
+}
+
+fn retire_retained_slot(index: usize, pointer: *mut ActiveAcrCycle) {
+    let cycle = unsafe { &mut *pointer };
+    let pci = cycle._owner_lease.pci_token();
+    let quiesced = unsafe { nv_rs_pci_drain_terminal_dma(pci) } == 0
+        && cycle.flush.as_mut().is_none_or(|f| f.retire().is_ok());
+    if !quiesced {
+        // IOMMU detach or unload cannot wait indefinitely on an unconfirmed PCI endpoint.
+        // Drop the module pin/device reference in RecoveryReferences, then leak the 4 KiB
+        // flush page cleanly instead of calling dma_unmap while DMA may still target it.
+        if let Some(mut flush) = cycle.flush.take() {
+            drop(flush.mastering_recovery.take());
+            core::mem::forget(flush);
+        }
+    }
+    unsafe { crate::rmapi_node::discard_removed_p4_runtime(pci) };
+    let (mut slot, module_pin) = with_reservations(|slots| {
+        let mut removed = core::mem::replace(&mut slots[index], EMPTY_SLOT);
+        let pin = core::mem::take(&mut removed.retained_module_pin);
+        (removed, pin)
+    });
+    let _ = &mut slot;
+    unsafe {
+        pointer.drop_in_place();
+        nv_rs_rom_buffer_free(pointer.cast());
+    }
+    drop(slot);
+    if module_pin {
+        unsafe { nv_rs_gpu_module_put() };
+    }
+}
+
 /// The PCI bus notification follows driver unbind and the worker join. Ordinary
 /// unbind keeps the full transaction, including its lease and module pin.
 pub(crate) fn retire_removed_device(device: *mut c_void) {
-    unsafe extern "C" {
-        fn nv_rs_pci_drain_terminal_dma(pci: *mut c_void) -> i32;
-    }
-
     let retained = with_reservations(|slots| {
         let (index, slot) = slots.iter().enumerate().find(|(_, slot)| {
             slot.device == device && !slot.retained.is_null()
@@ -1845,20 +1895,30 @@ pub(crate) fn retire_removed_device(device: *mut c_void) {
         return;
     };
 
-    // Only this notifier can reach the retained transaction after PCI removal.
-    // A bus notification alone gives no proof that an endpoint stopped DMA.
-    let cycle = unsafe { &mut *pointer };
-    let pci = cycle._owner_lease.pci_token();
-    if unsafe { nv_rs_pci_drain_terminal_dma(pci) } != 0 || cycle.flush.retire().is_err() {
-        return;
+    // Only this notifier or module-unload fallback can retire a retained transaction
+    // after unbind/removal.
+    retire_retained_slot(index, pointer);
+}
+
+pub(crate) fn retire_all_for_unload() {
+    for index in 0..crate::gpu_registry::MAX_GPUS {
+        let retained = with_reservations(|slots| {
+            let slot = &slots[index];
+            (!slot.retained.is_null()).then(|| slot.retained.cast::<ActiveAcrCycle>())
+        });
+        if let Some(pointer) = retained {
+            retire_retained_slot(index, pointer);
+            continue;
+        }
+        let recovery = with_reservations(|slots| {
+            let pending = slots[index].recovery.take();
+            if slots[index].retained.is_null() {
+                slots[index].device = core::ptr::null_mut();
+            }
+            pending
+        });
+        drop(recovery);
     }
-    unsafe { crate::rmapi_node::discard_removed_p4_runtime(pci) };
-    let slot = with_reservations(|slots| core::mem::replace(&mut slots[index], EMPTY_SLOT));
-    unsafe {
-        pointer.drop_in_place();
-        nv_rs_rom_buffer_free(pointer.cast());
-    }
-    drop(slot);
 }
 
 /// Keeps the module and Linux device identity alive without holding the old
@@ -1920,6 +1980,20 @@ pub(crate) fn retry_scrub_retirement(lease: &GpuLease) -> Result<(), i32> {
             enable_pci_mastering(&mut guard)?;
             (0x4c47_00b9, 1)
         }
+        FirmwareRecovery::RestorePraminWindow {
+            window,
+            restore_mastering,
+        } => {
+            guard.write_unless_suspend_revoked(PRAMIN_WINDOW, window)?;
+            if validate_pri_status(guard.read_unless_suspend_revoked(PRAMIN_WINDOW)?)? != window {
+                return Err(-5);
+            }
+            if restore_mastering {
+                enable_pci_mastering(&mut guard)?;
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_00b9, 1) };
+            }
+            (0x4c47_00ba, window)
+        }
     };
     let retired = take_recovery(device);
     drop(guard);
@@ -1971,8 +2045,10 @@ impl FirmwareReservation {
     }
 
     fn retain(&self, allocation: ImageBuffer, retirement: Option<RuntimeRetirement>) {
+        let pinned = unsafe { nv_rs_gpu_module_get() };
         with_reservations(|slots| {
             slots[self.0].retained = allocation.ptr.as_ptr();
+            slots[self.0].retained_module_pin = pinned;
             slots[self.0].retirement = retirement;
         });
         // Preserve the exact backing and the rollback state. A caller that
@@ -2010,6 +2086,7 @@ impl PreparedFirmware {
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }?;
         let mut aperture = Aperture::open(&mut guard)?;
+        let original_window = aperture.original;
         let cycle = match unsafe {
             ActiveAcrCycle::prepare_into(owner, self, &mut aperture, shadow, fb_bytes, owner_lease)
         } {
@@ -2025,9 +2102,38 @@ impl PreparedFirmware {
             }),
             Err(pmu::StartError::Stop(error)) => Some((error, true)),
         };
-        if let Err(error) = aperture.close() {
+        if let Err(close_error) = aperture.close() {
+            drop(guard);
+            if matches!(early_failure, Some((_, false)))
+                && cycle.flush.as_mut().is_none_or(|f| f.retire().is_ok())
+            {
+                if let Some(references) =
+                    cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take())
+                {
+                    unsafe { owner.drop_in_place() };
+                    reservation.retain_recovery(
+                        FirmwareRecovery::RestorePraminWindow {
+                            window: original_window,
+                            restore_mastering: true,
+                        },
+                        references,
+                    );
+                    return Err(close_error);
+                }
+                if let Ok(references) = RecoveryReferences::acquire(pci) {
+                    unsafe { owner.drop_in_place() };
+                    reservation.retain_recovery(
+                        FirmwareRecovery::RestorePraminWindow {
+                            window: original_window,
+                            restore_mastering: false,
+                        },
+                        references,
+                    );
+                    return Err(close_error);
+                }
+            }
             reservation.retain(allocation, None);
-            return Err(error);
+            return Err(close_error);
         }
         drop(guard);
 
@@ -2035,11 +2141,12 @@ impl PreparedFirmware {
             if retain {
                 reservation.retain(allocation, None);
             } else {
-                if let Err(retire_error) = cycle.flush.retire() {
+                if let Err(retire_error) = cycle.flush.as_mut().map_or(Ok(()), |f| f.retire()) {
                     reservation.retain(allocation, None);
                     return Err(retire_error);
                 }
-                let mastering_recovery = cycle.flush.mastering_recovery.take();
+                let mastering_recovery =
+                    cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take());
                 unsafe { owner.drop_in_place() };
                 reservation.restore_mastering(lease, mastering_recovery)?;
             }
@@ -2066,7 +2173,8 @@ impl PreparedFirmware {
             reservation.retain(allocation, None);
             return Err(error);
         }
-        let mastering_recovery = cycle.flush.mastering_recovery.take();
+        let mastering_recovery =
+            cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take());
         unsafe { owner.drop_in_place() };
         reservation.restore_mastering(lease, mastering_recovery)?;
         result.map_err(|error| match error {
@@ -2110,15 +2218,19 @@ pub(crate) fn retry_fifo_retirement(
         with_reservations(|slots| slots[index].retirement = Some(Bar1));
     }
     retire_bar1(&lease)?;
-    let mastering_recovery = cycle.flush.mastering_recovery.take();
+    let mastering_recovery = cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take());
     unsafe {
         pointer.drop_in_place();
         nv_rs_rom_buffer_free(pointer.cast());
     }
-    with_reservations(|slots| {
+    let module_pin = with_reservations(|slots| {
         slots[index].retained = core::ptr::null_mut();
         slots[index].retirement = None;
+        core::mem::take(&mut slots[index].retained_module_pin)
     });
+    if module_pin {
+        unsafe { nv_rs_gpu_module_put() };
+    }
     FirmwareReservation(index).restore_mastering(&lease, mastering_recovery)
 }
 
@@ -2135,7 +2247,7 @@ struct ActiveAcrCycle {
     sec2_mask: u32,
     sec2_pmc: u32,
     state: AcrState,
-    flush: ContextFlushPage,
+    flush: Option<ContextFlushPage>,
     restore_window: Option<u32>,
     registers_restored: bool,
     transaction_restored: bool,
@@ -2229,7 +2341,7 @@ impl ActiveAcrCycle {
             core::ptr::addr_of_mut!((*owner).sec2_mask).write(sec2_mask);
             core::ptr::addr_of_mut!((*owner).sec2_pmc).write(sec2_pmc);
             core::ptr::addr_of_mut!((*owner).state).write(AcrState::default());
-            core::ptr::addr_of_mut!((*owner).flush).write(flush);
+            core::ptr::addr_of_mut!((*owner).flush).write(Some(flush));
             core::ptr::addr_of_mut!((*owner).restore_window).write(None);
             core::ptr::addr_of_mut!((*owner).registers_restored).write(false);
             core::ptr::addr_of_mut!((*owner).transaction_restored).write(false);
@@ -2270,7 +2382,7 @@ impl ActiveAcrCycle {
         let acr = data.load_ucode.parse(&data.load_boot)?;
         let unload = AcrFirmware::parse(data.unload.bytes(), data.unload_boot.bytes())
             .map_err(|_| -22)?;
-        self.flush.program(aperture.guard)?;
+        self.flush.as_ref().ok_or(-5)?.program(aperture.guard)?;
         start_acr_transaction(
             aperture,
             self.shadow,
@@ -2330,7 +2442,9 @@ impl ActiveAcrCycle {
         let mut aperture = Aperture { guard: &mut guard, original, window: None };
         let restored = self.restore(&mut aperture);
         aperture.close().and(restored)?;
-        self.flush.retire()?;
+        if let Some(flush) = self.flush.as_mut() {
+            flush.retire()?;
+        }
         self.restore_window = None;
         Ok(())
     }
@@ -2365,10 +2479,12 @@ impl ActiveAcrCycle {
             )?;
             self.transaction_restored = true;
         }
-        self.flush.quiesce(aperture.guard)?;
+        self.flush.as_ref().ok_or(-5)?.quiesce(aperture.guard)?;
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
-            aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
-            if aperture.guard.read(PMC_ENABLE)? != self.sec2_pmc {
+            aperture
+                .guard
+                .write_unless_suspend_revoked(PMC_ENABLE, self.sec2_pmc)?;
+            if aperture.guard.read_unless_suspend_revoked(PMC_ENABLE)? != self.sec2_pmc {
                 return Err(-5);
             }
         }

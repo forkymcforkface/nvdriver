@@ -1404,7 +1404,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let mut keep = self.unstopped_gpus >> gpu & 1 != 0;
+        let unstopped = self.unstopped_gpus >> gpu & 1 != 0;
+        let mut keep = unstopped;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
@@ -1415,11 +1416,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         // An unconfirmed unmap keeps the remaining backing with this root.
         // File teardown still drops its bookkeeping and processes the other GPUs.
-        let external_failed = !keep
+        let mut unmap_failed = !keep
             && self
                 .unmap_maps_within(backend, gpu, Some(token), 0, u64::MAX)
                 .is_err();
-        if external_failed {
+        if unmap_failed {
             keep = true;
         }
         if keep {
@@ -1435,6 +1436,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             .unmap_sked_reflected(token, range.start, length)
                             .is_err()
                     {
+                        unmap_failed = true;
                         keep = true;
                     }
                     *owner = None;
@@ -1447,7 +1449,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if keep {
             self.unstopped_gpus &= !(1 << gpu);
-            if external_failed {
+            if !unstopped && unmap_failed {
                 backend.retire_after_external_unmap_failure(token)?;
             } else {
                 backend.keep_gpu_va_space(token)?;
@@ -1874,6 +1876,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         // for_each_va_space_gpu: kernel mapping, then the user mapping where a GPU VA
         // space is registered.
+        let mut mapped_user = 0u64;
         for slot in 0..MAX_GPUS {
             let Some(gpu) = self.gpus[slot] else { continue };
             result = backend.semaphore_pool_map_kernel(base, gpu.properties.id)?;
@@ -1881,6 +1884,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if let Some(token) = gpu.va_space {
                     result =
                         self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
+                    if result == status::OK {
+                        mapped_user |= 1u64 << slot;
+                    }
                 }
             }
             if result != status::OK {
@@ -1888,6 +1894,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result != status::OK {
+            for (slot, entry) in self.gpus.iter().enumerate() {
+                if (mapped_user >> slot) & 1 != 0
+                    && let Some(token) = entry.and_then(|gpu| gpu.va_space)
+                {
+                    backend.semaphore_pool_unmap_user(base, token)?;
+                }
+            }
             backend.semaphore_pool_free(base)?;
             self.remove_range(index);
         }

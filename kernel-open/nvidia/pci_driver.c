@@ -1214,7 +1214,7 @@ static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action,
      * an earlier standalone unbind. Free DMA before the IOMMU detaches on
      * BUS_NOTIFY_REMOVED_DEVICE. */
     if (action == BUS_NOTIFY_DEL_DEVICE)
-        nv_rs_p4_retire_removed_device(data);
+        nv_rs_gpu_owner_terminal_delete(data);
     return NOTIFY_DONE;
 }
 
@@ -1225,6 +1225,7 @@ static struct notifier_block nv_rs_pci_bus_notifier = {
 int nv_rs_pci_driver_register(void)
 {
     int error;
+    nv_rs_set_module_unloading(false);
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
     if (!nv_rs_sriov_wq)
@@ -1263,9 +1264,11 @@ fail_power:
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_set_module_unloading(true);
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     bus_unregister_notifier(&pci_bus_type, &nv_rs_pci_bus_notifier);
+    nv_rs_p4_retire_all_for_unload();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();

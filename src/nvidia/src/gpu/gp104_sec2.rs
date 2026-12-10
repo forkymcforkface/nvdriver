@@ -46,7 +46,7 @@ impl Ring {
         if entry[6] != 0
             || start < EMEM_BASE
             || end > EMEM_BASE + 0x1_0000
-            || size < 32
+            || size < 36
             || (start | size) & 3 != 0
         {
             return Err(Error::Malformed);
@@ -341,5 +341,18 @@ mod tests {
                 Err(Error::Malformed)
             );
         }
+
+        let mut too_small = Sec2::new();
+        too_small.memory[0x8c] = 32;
+        assert_eq!(
+            bootstrap_graphics(&mut too_small, 10, || {}),
+            Err(Error::Malformed)
+        );
+        assert_eq!(too_small.started, 0);
+
+        let mut minimal = Sec2::new();
+        minimal.memory[0x8c] = 36;
+        assert_eq!(bootstrap_graphics(&mut minimal, 10, || {}), Ok(()));
+        assert_eq!(minimal.started, 2);
     }
 }

@@ -80,6 +80,32 @@ static void check_p4_removal_dma(bool disconnect)
     }
 }
 
+static void check_p4_abandon_removal_dma(void)
+{
+    struct pci_dev p = initial();
+    struct nv_rs_pci *old;
+    struct nv_rs_rmapi_dma_map *rm = (void *)&p;
+    struct nv_rs_rmapi_alloc *external_dma = (void *)&p.dev;
+    unsigned int before_rm = rm_releases;
+    unsigned int before_uvm = uvm_releases;
+
+    p.device = 0x1bb3;
+    p.pcie = true;
+    p.pending_timeout = true;
+    CHECK(!nv_rs_pci_open(&p, &old));
+    nv_rs_pci_retain_removal_dma(old, rm, external_dma, 91, 17);
+    CHECK(!nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 1);
+    nv_rs_pci_abandon_removal_dma(old);
+    CHECK(fixture_pci_module_refs == 0);
+    CHECK(!old->rm_dma_head && !old->external_dma_head);
+    CHECK(!old->uvm_dma_generation && !old->uvm_dma_head);
+    CHECK(rm_releases == before_rm && uvm_releases == before_uvm);
+    CHECK(nv_rs_pci_finish_removal_dma(old));
+    nv_rs_pci_mark_removed(old);
+    nv_rs_pci_put(old);
+    clean(&p);
+}
+
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -363,5 +389,6 @@ int main(void){
  CHECK(nv_rs_uvm_generation_tag(UINT32_MAX)==UINT64_C(0x100000000));
  check_p4_removal_dma(false);
  check_p4_removal_dma(true);
+ check_p4_abandon_removal_dma();
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }
