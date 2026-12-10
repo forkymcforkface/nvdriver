@@ -91,11 +91,15 @@ MINION_BUNDLES = (0x1143968,)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
-#                     _nv052098rm (0x1143768 PMU LS)
+#                     _nv052098rm (0x1143768 PMU LS), _nv052066rm (0x11432e0 GP104 Devinit PMU loader),
+#                     _nv055720rm (0x11404c8 SEC2 LS), _nv052124rm (0x114b120 PMU LS sig)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0, 0x11404c8),
+}
+LEGACY_FAMILY_DIRECT = {
+    "gp10x": (0x114b120,),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -334,6 +338,12 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

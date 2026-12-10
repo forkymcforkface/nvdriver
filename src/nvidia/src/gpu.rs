@@ -82,6 +82,7 @@ pub mod gp100_inforom;
 pub mod gp104_acr;
 pub mod gp104_framebuffer;
 pub mod gp104_nonstall;
+pub mod gp104_pmu_init;
 pub mod gp104_sec2;
 pub mod gp104_wpr;
 pub mod gp106_acr;

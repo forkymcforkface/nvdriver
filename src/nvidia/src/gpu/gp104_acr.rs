@@ -23,6 +23,19 @@ pub struct AcrFirmware<'a> {
     signature_offset: usize,
     production: &'a [u8],
     debug: &'a [u8],
+    stock_load: bool,
+}
+
+/// Raw GP10x OBJACR+0x1f0 assets from NVIDIA driver 580.178.04 bundle `0x1143150`.
+/// The separate SEC2 bootloader is identical in NVIDIA's tagged bundle and
+/// the installed GP104 Linux firmware container.
+pub struct StockLoad<'a> {
+    pub image: &'a [u8],
+    pub layout: &'a [u8],
+    pub production: &'a [u8],
+    pub debug: &'a [u8],
+    pub patch_location: &'a [u8],
+    pub patch_index: &'a [u8],
 }
 
 struct Container<'a> {
@@ -115,6 +128,53 @@ impl<'a> AcrFirmware<'a> {
             signature_offset,
             production: signature(8)?,
             debug: signature(0)?,
+            stock_load: false,
+        })
+    }
+
+    /// Decode NVIDIA's raw tagged high-security image with the shared GP10x Linux
+    /// SEC2 bootloader container. Region and signature preparation then use
+    /// the same code as the legacy Linux image.
+    #[inline(never)]
+    pub fn parse_stock_load(load: &StockLoad<'a>, bootloader: &'a [u8]) -> Result<Self, Error> {
+        if load.layout.len() != 36
+            || load.production.len() != 16
+            || load.debug.len() != 16
+            || load.patch_location.len() != 4
+            || load.patch_index.len() != 4
+            || u32_at(load.layout, 16)? != 1
+            || u32_at(load.patch_index, 0)? != 0
+        {
+            return Err(Error::Firmware);
+        }
+        let part = |offset, length| {
+            segment(
+                u32_at(load.layout, offset)?,
+                u32_at(load.layout, length)?,
+                load.image.len(),
+            )
+        };
+        let non_secure_code = part(0, 4)?;
+        let secure_code = part(20, 24)?;
+        let dmem = part(8, 12)?;
+        let signature_offset = u32_at(load.patch_location, 0)? as usize;
+        if signature_offset < dmem.start as usize
+            || signature_offset.checked_add(16).ok_or(Error::Firmware)? > dmem.end as usize
+        {
+            return Err(Error::Firmware);
+        }
+        let (bootloader, boot_address) = parse_bootloader(bootloader)?;
+        Ok(Self {
+            bootloader,
+            boot_address,
+            non_secure_code,
+            secure_code,
+            dmem,
+            image: load.image,
+            signature_offset,
+            production: load.production,
+            debug: load.debug,
+            stock_load: true,
         })
     }
 
@@ -167,7 +227,7 @@ impl<'a> AcrFirmware<'a> {
             (0x220, (protected >> 8) as u32),
             (0x224, (end >> 8) as u32),
             (0x228, 1),
-            (0x22c, 0xf),
+            (0x22c, if self.stock_load { 0xc } else { 0xf }),
             (0x230, 0xc),
             (0x234, 2),
             (0x238, (shadow >> 8) as u32),
@@ -215,7 +275,11 @@ impl<'a> AcrFirmware<'a> {
     }
 
     pub const fn boot_descriptor_bytes(&self) -> usize {
-        0x4c
+        if self.stock_load {
+            0x54
+        } else {
+            0x4c
+        }
     }
 
     /// Packed v1 Falcon bootloader DMEM record, interpreted by the signed
@@ -367,6 +431,7 @@ mod load_signature_tests {
             signature_offset: 0x100,
             production: &signature,
             debug: &signature,
+            stock_load: false,
         };
         assert_eq!(
             firmware.boot_descriptor(0x10000, &mut output),
@@ -394,16 +459,70 @@ mod load_signature_tests {
             signature_offset: 0x310,
             production: &signature,
             debug: &signature,
+            stock_load: false,
         };
+        for stock_load in [false, true] {
+            firmware.stock_load = stock_load;
+            firmware.signature_offset = 0x310;
+            assert_eq!(
+                firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
+                Err(Error::Firmware)
+            );
+            firmware.signature_offset = 0x180;
+            assert_eq!(
+                firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
+                Ok(())
+            );
+            assert_eq!(output[0x180..0x190], signature);
+            assert_eq!(
+                firmware.boot_descriptor_bytes(),
+                if stock_load { 0x54 } else { 0x4c }
+            );
+        }
+    }
+
+    #[test]
+    fn stock_load_parses_tagged_acr_and_boot_descriptor() {
+        let mut boot = [0u8; 24 + 24 + 0x100];
+        boot[..12].copy_from_slice(&[0xde, 0x10, 0x00, 0x00, 1, 0, 0, 0, 0x30, 0x01, 0x00, 0x00]);
+        boot[12..24].copy_from_slice(&[24, 0, 0, 0, 48, 0, 0, 0, 0, 1, 0, 0]);
+        boot[24..28].copy_from_slice(&2u32.to_le_bytes());
+        boot[32..36].copy_from_slice(&0u32.to_le_bytes());
+        boot[36..40].copy_from_slice(&0x100u32.to_le_bytes());
+
+        let image = [0x11u8; 0x500];
+        let mut layout = [0u8; 36];
+        layout[0..4].copy_from_slice(&0u32.to_le_bytes());
+        layout[4..8].copy_from_slice(&0x100u32.to_le_bytes());
+        layout[8..12].copy_from_slice(&0x200u32.to_le_bytes());
+        layout[12..16].copy_from_slice(&0x300u32.to_le_bytes());
+        layout[16..20].copy_from_slice(&1u32.to_le_bytes());
+        layout[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+        layout[24..28].copy_from_slice(&0x100u32.to_le_bytes());
+
+        let production = [0xa5u8; 16];
+        let debug = [0x5au8; 16];
+        let load = StockLoad {
+            image: &image,
+            layout: &layout,
+            production: &production,
+            debug: &debug,
+            patch_location: &0x380u32.to_le_bytes(),
+            patch_index: &0u32.to_le_bytes(),
+        };
+        let acr = AcrFirmware::parse_stock_load(&load, &boot).unwrap();
+        assert_eq!(acr.boot_address, 0x200);
+        assert_eq!(acr.boot_descriptor_bytes(), 0x54);
+        let mut out = [0u8; 0x500];
+        acr.prepare_load(0x40000, 0x80000, 0x40000, false, &mut out)
+            .unwrap();
+        assert_eq!(&out[0x380..0x390], &production);
         assert_eq!(
-            firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
-            Err(Error::Firmware)
+            u32::from_le_bytes(out[0x200 + 0x22c..0x200 + 0x230].try_into().unwrap()),
+            0xc
         );
-        firmware.signature_offset = 0x180;
-        assert_eq!(
-            firmware.prepare_load(0x40000, 0x80000, 0x40000, false, &mut output),
-            Ok(())
-        );
-        assert_eq!(output[0x180..0x190], signature);
+        let mut desc = [0xffu8; 0x54];
+        acr.boot_descriptor(0x1_0000, &mut desc).unwrap();
+        assert_eq!(&desc[0x4c..0x54], &[0; 8]);
     }
 }

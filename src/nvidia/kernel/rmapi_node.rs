@@ -2138,16 +2138,15 @@ unsafe fn sample_live_telemetry(
             let status = read(pci, off, &mut value);
             (status == 0 || !checked).then_some(value)
         };
+        use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+
+        let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
+        let chip_id = profile_for_arch_impl(
+            (boot_id.boot0_arch >> 4) as u8,
+            boot_id.boot0_impl as u8,
+        )
+        .map(|p| p.id);
         let raw_temp = rd(0x2_0400)?;
-        let gpc = rd(0x13_2a58)?;
-        let xbar = rd(0x13_6458)?;
-        let sys = rd(0x13_6e58)?;
-        let nvd = rd(0x13_6658)?;
-        let busy_status = if hw_util.is_none() {
-            Some((rd(0x40_0700)?, rd(0x00_2640)?))
-        } else {
-            None
-        };
         if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
             let c = (raw_temp & 0x1ff) as i32;
             if (1..=125).contains(&c) {
@@ -2159,35 +2158,77 @@ unsafe fn sample_live_telemetry(
         } else {
             f.temp_celsius = 0;
         }
+        if f.temp_celsius == 0 {
+            let tsense = rd(u64::from(
+                nv_rs_core::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_0,
+            ))?;
+            if let Ok(temp) = nv_rs_core::gpu::thermal_power::NvTemp::decode_tsense_0x200f8(0, tsense)
+            {
+                let c = temp.whole_celsius();
+                if (1..=125).contains(&c) {
+                    f.temp_celsius = c;
+                }
+            }
+        }
         let nafll_khz = |v: u32| -> Option<u32> {
             let ndiv = (v >> 4) & 0x1ff;
             ((v >> 20) != 0xbad && v != u32::MAX && (40..=300).contains(&ndiv))
                 .then_some(ndiv * 7_500)
         };
-        if let Some(khz) = nafll_khz(gpc) {
-            f.live_gpc_khz = khz;
+        if chip_id == Some(ChipId::Gp104) {
+            if let Some(ctrl) = rd(0x1e_0200) {
+                if (ctrl >> 20) != 0xbad && ctrl != u32::MAX && (ctrl & 0x0001_0001) == 0x0001_0001
+                {
+                    if let Some(khz) = rd(0x1e_0258).and_then(nafll_khz) {
+                        f.live_gpc_khz = khz;
+                    }
+                }
+            }
+            struct TelemetryRegIo<'a>(&'a dyn Fn(u64) -> Option<u32>);
+            impl nv_rs_core::gpu::registers::RegisterIo for TelemetryRegIo<'_> {
+                fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                    (self.0)(u64::from(offset)).ok_or(nv_rs_abi::NvStatus(0xffff))
+                }
+                fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED)
+                }
+            }
+            let mut reg_io = TelemetryRegIo(&rd);
+            if let Ok(Ok(khz)) =
+                nv_rs_core::gpu::pmu_level::clock_domain_13_khz(&mut reg_io, false, false)
+            {
+                if khz > 0 {
+                    f.live_sys_khz = khz;
+                }
+            }
+        } else {
+            let gpc = rd(0x13_2a58)?;
+            let xbar = rd(0x13_6458)?;
+            let sys = rd(0x13_6e58)?;
+            let nvd = rd(0x13_6658)?;
+            if let Some(khz) = nafll_khz(gpc) {
+                f.live_gpc_khz = khz;
+            }
+            if let Some(khz) = nafll_khz(xbar) {
+                f.live_xbar_khz = khz;
+            }
+            if let Some(khz) = nafll_khz(sys) {
+                f.live_sys_khz = khz;
+            }
+            if let Some(khz) = nafll_khz(nvd) {
+                f.live_nvd_khz = khz;
+            }
         }
-        if let Some(khz) = nafll_khz(xbar) {
-            f.live_xbar_khz = khz;
-        }
-        if let Some(khz) = nafll_khz(sys) {
-            f.live_sys_khz = khz;
-        }
-        if let Some(khz) = nafll_khz(nvd) {
-            f.live_nvd_khz = khz;
-        }
+        let busy_status = if hw_util.is_none() {
+            Some((rd(0x40_0700)?, rd(0x00_2640)?))
+        } else {
+            None
+        };
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
-
-            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            let profile = profile_for_arch_impl(
-                (boot_id.boot0_arch >> 4) as u8,
-                boot_id.boot0_impl as u8,
-            );
-            let live_mclk_khz = match profile.map(|p| p.id) {
+            let live_mclk_khz = match chip_id {
                 Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
                     (read(pci, u64::from(off), &mut v) == 0).then_some(v)

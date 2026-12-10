@@ -2543,11 +2543,20 @@ fn try_p4_signed_runtime(
     let channels = nv_rs_core::fifo::init::capacity(profile.max_channels, limit)
         .map_err(status_errno)?
         .channels;
-    let (fb_bytes, debug) = {
+    let (fb_bytes, debug, pmu_hwcfg, sec2_hwcfg) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        let read_hwcfg = |guard: &mut crate::gpu::LockedGpuRegisters, reg: u32| -> Result<u32, i32> {
+            let value = guard.read(reg)?;
+            if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+                return Err(-5);
+            }
+            Ok(value)
+        };
         (
             nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?,
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
+            read_hwcfg(&mut guard, 0x10_a108)?,
+            read_hwcfg(&mut guard, 0x8_7108)?,
         )
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
@@ -2559,18 +2568,28 @@ fn try_p4_signed_runtime(
         return Err(-19);
     }
     unsafe { p4_firmware::scrub_protected_video(lease)? };
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let reserve = p4_firmware::max_reserved_span();
+    let shadow = fb_bytes.checked_sub(reserve).ok_or(-19)? & !0xf_ffffu64;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
-    if shadow <= runtime_floor {
+    if shadow <= runtime_floor || shadow.checked_add(reserve).is_none_or(|end| end > fb_bytes) {
         return Ok(false);
     }
-    let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp104_gr::NonContextInit::request(pci) } {
         Ok(graphics) => graphics,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    let firmware = match unsafe { p4_firmware::prepare(pci, shadow, protected, debug) } {
+    let firmware = match unsafe {
+        p4_firmware::prepare(
+            pci,
+            shadow,
+            debug,
+            Some(p4_firmware::PmuFirmwareRegisters {
+                pmu_hwcfg,
+                sec2_hwcfg,
+            }),
+        )
+    } {
         Ok(firmware) => firmware,
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),

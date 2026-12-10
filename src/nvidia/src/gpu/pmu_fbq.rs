@@ -55,6 +55,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+const PASCAL_HPQ_HEAD: u32 = 0x10_a4a0;
+const PASCAL_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -335,6 +337,7 @@ struct Pending {
 }
 
 pub struct Transport {
+    command_heads: [u32; 2],
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -366,7 +369,19 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's Pascal framebuffer queues use the `0x10_a4a0` / `0x10_a4a4` command doorbells.
+    pub fn for_pascal() -> Self {
+        Self::with_command_heads([PASCAL_HPQ_HEAD, PASCAL_LPQ_HEAD])
+    }
+
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
             memory: None,
             ready: false,
             failed: false,
@@ -385,9 +400,13 @@ impl Default for Transport {
             last_execute_published: false,
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -416,6 +435,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.memory = None;
+        self.region_sent = false;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -560,7 +580,7 @@ impl Transport {
                 let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
                 io.surface_read(source, target)?;
             }
-            io.read32(pending.queue.head())?;
+            io.read32(self.command_head(pending.queue))?;
             if let Some(memory) = self.memory.as_mut() {
                 memory
                     .release(u32::from(pending.heap_offset))
@@ -665,24 +685,40 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
+        if index >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
         let heap_offset = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
             _ => return Err(NOT_SUPPORTED),
         };
-        self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        if index >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
         let (header, _) =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
                 .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        let staged = io
+            .surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)
+            .and_then(|()| io.bus_flush());
+        if let Err(error) = staged {
+            // The queue head still names the same slot. Firmware cannot
+            // consume a request that has not been published.
+            memory
+                .release(u32::from(heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+            return Err(error);
+        }
+        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            // Io guarantees that a failed write did not publish the slot.
+            memory
+                .release(u32::from(heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+            return Err(error);
+        }
+        self.last_sequence = sequence;
         self.last_execute_published = true;
         self.pending = Some(Pending {
             queue,
@@ -752,6 +788,24 @@ impl Transport {
         status
     }
 
+    /// _nv016743rm step 1: register the ACR WPR header region with the PMU
+    /// before issuing the first Falcon bootstrap request.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        if status == NvStatus::OK {
+            self.region_sent = true;
+        }
+        Ok(status)
+    }
+
     fn falcon_request_body<S: Io>(
         &mut self,
         io: &mut S,
@@ -771,15 +825,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if !self.region_sent && self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

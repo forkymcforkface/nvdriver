@@ -25,9 +25,13 @@
 // ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
 
-use super::lsf_entry::{BootstrapOwner, Entry, Loader, Policy};
+use super::lsf_entry::{BootstrapOwner, Entry, Loader, Placement, Policy};
 use super::lsf_image::Signature;
-use super::wpr_blob::{FALCON_FECS, FALCON_GPCCS, FALCON_SEC2};
+use super::pmu_ls_start::ARGUMENT_BYTES;
+use super::wpr_blob::{
+    dmem_bytes, BOOT_DESCRIPTOR_BYTES, FALCON_FECS, FALCON_GPCCS, FALCON_PMU, FALCON_SEC2,
+    LSB_HEADER_BYTES, WPR_HEADER_BYTES,
+};
 
 const FIRST_LSB: u32 = 0x300;
 const WPR_ALIGNMENT: u32 = 0x4_0000;
@@ -54,6 +58,23 @@ pub struct Sec2Firmware<'a> {
     pub descriptor: &'a [u8],
     pub image: &'a [u8],
     pub signature: &'a [u8],
+}
+
+/// The Falcon 0 records selected from the GP10x PMU firmware pack.
+#[derive(Clone, Copy)]
+pub struct PmuFirmware<'a> {
+    pub layout: &'a [u8],
+    pub image: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// The version-matched controllers and their Falcon HWCFG register values.
+#[derive(Clone, Copy)]
+pub struct PmuWprClients<'a> {
+    pub pmu: PmuFirmware<'a>,
+    pub sec2: Sec2Firmware<'a>,
+    pub pmu_hwcfg: u32,
+    pub sec2_hwcfg: u32,
 }
 
 struct Client<'a> {
@@ -185,7 +206,10 @@ fn sec2(input: Sec2Firmware<'_>) -> Result<Client<'_>, Error> {
         .data_offset
         .checked_add(loader.data_size)
         .ok_or(Error::Firmware)?;
-    if image_bytes as usize != input.image.len()
+    if loader.bootloader_size == 0
+        || loader.app_size == 0
+        || loader.code_size == 0
+        || image_bytes as usize != input.image.len()
         || loader.app_start < loader.bootloader_size
         || (loader.app_start | loader.code_offset | loader.data_offset) & 255 != 0
         || code_end > loader.data_offset
@@ -334,4 +358,324 @@ pub fn compose(
     )?;
     crate::le::idx::put_u32_opaque(output, 3 * 24, u32::MAX);
     Ok(region)
+}
+
+/// Build the GP104 protected layout with graphics and NVIDIA's PMU/SEC2
+/// firmware pair, in the order of those clients in NVIDIA's WPR table.
+/// Producing this shadow image does not authenticate or start any Falcon.
+pub fn compose_with_pmu(
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controllers: PmuWprClients<'_>,
+    wpr_address: u64,
+    output: &mut [u8],
+) -> Result<u32, Error> {
+    const SEC2_ARGUMENT_BYTES: u32 = 0x78;
+    if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
+        return Err(Error::Placement);
+    }
+    if signed_for(controllers.pmu.signature, FALCON_PMU)?.version() != 2
+        || signed_for(controllers.sec2.signature, FALCON_SEC2)?.version() != 2
+    {
+        return Err(Error::Firmware);
+    }
+    let sec2_arguments = dmem_bytes(controllers.sec2_hwcfg)
+        .checked_sub(SEC2_ARGUMENT_BYTES)
+        .ok_or(Error::Placement)?;
+    let pmu_bytes = u32::try_from(controllers.pmu.image.len()).map_err(|_| Error::Firmware)?;
+    let next = next_entry(FIRST_LSB, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
+    let next = next_entry(next, inspect_graphics(fecs, FALCON_FECS)?)?;
+    let next = next_entry(next, pmu_bytes)?;
+    let next = next_entry(next, inspect_sec2(controllers.sec2)?)?;
+    let region = aligned(next, WPR_ALIGNMENT)?;
+    wpr_address
+        .checked_add(u64::from(region))
+        .ok_or(Error::Placement)?;
+    let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
+    for byte in output.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    let next = write_graphics(gpccs, FALCON_GPCCS, FIRST_LSB, 0, wpr_address, output)?;
+    let next = write_graphics(fecs, FALCON_FECS, next, 1, wpr_address, output)?;
+    let pmu = write_pmu_entry(
+        controllers.pmu,
+        next,
+        2,
+        wpr_address,
+        controllers.pmu_hwcfg,
+        output,
+    )?;
+    write_sec2(
+        controllers.sec2,
+        pmu.next_offset,
+        3,
+        wpr_address,
+        output,
+        Bootstrap {
+            lazy: false,
+            dma_context: SEC2_UCODE_DMA,
+            arguments: Some(sec2_arguments),
+        },
+    )?;
+    crate::le::idx::put_u32_opaque(output, 4 * WPR_HEADER_BYTES, u32::MAX);
+    Ok(region)
+}
+
+/// Serialize a GP104 Falcon 0 record at the caller's WPR table index and
+/// placement cursor. The caller provides the protected GPU base and the
+/// Falcon configuration word read from PMU register `0x10a108`.
+pub fn write_pmu_entry(
+    firmware: PmuFirmware<'_>,
+    cursor: u32,
+    index: usize,
+    protected_base: u64,
+    hwcfg: u32,
+    output: &mut [u8],
+) -> Result<Placement, Error> {
+    if firmware.layout.len() != 0x3ac || word(firmware.layout, 8)? != 4 {
+        return Err(Error::Firmware);
+    }
+    let client = monolithic(firmware, FALCON_PMU)?;
+    let Client {
+        signature,
+        loader,
+        image_bytes,
+        ..
+    } = client;
+    let arguments = dmem_bytes(hwcfg)
+        .checked_sub(ARGUMENT_BYTES as u32)
+        .filter(|offset| *offset >= loader.data_size)
+        .ok_or(Error::Placement)?;
+    let mut entry = Entry::from_loader(
+        signature,
+        loader,
+        image_bytes,
+        Policy {
+            bootstrap_owner: BootstrapOwner::Seven,
+            falcon_3a2: false,
+            owner_513: false,
+        },
+    );
+    let placement = entry.place(cursor).map_err(|_| Error::Placement)?;
+    if protected_base & 255 != 0
+        || protected_base
+            .checked_add(u64::from(placement.next_offset))
+            .is_none()
+    {
+        return Err(Error::Placement);
+    }
+    let header_start = index.checked_mul(WPR_HEADER_BYTES).ok_or(Error::Output)?;
+    let header_end = header_start
+        .checked_add(WPR_HEADER_BYTES)
+        .ok_or(Error::Output)?;
+    let lsb = placement.lsb_offset as usize;
+    if header_end > lsb || placement.next_offset as usize > output.len() {
+        return Err(Error::Output);
+    }
+
+    let (headers, records) = output.split_at_mut(lsb);
+    entry
+        .write_headers(
+            &mut headers[header_start..header_end],
+            &mut records[..LSB_HEADER_BYTES],
+            true,
+        )
+        .map_err(|_| Error::Output)?;
+    let boot_start = placement.bootloader_data_offset as usize;
+    entry
+        .write_boot_descriptor(
+            protected_base,
+            0,
+            Some(arguments),
+            &mut output[boot_start..boot_start + BOOT_DESCRIPTOR_BYTES],
+        )
+        .map_err(|_| Error::Placement)?;
+    let image_start = placement.image_offset as usize;
+    for (destination, source) in output[image_start..image_start + firmware.image.len()]
+        .iter_mut()
+        .zip(firmware.image)
+    {
+        *destination = core::hint::black_box(*source);
+    }
+    Ok(placement)
+}
+
+#[inline(always)]
+fn monolithic(firmware: PmuFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
+    let signature = signed_for(firmware.signature, id)?;
+    let loader = Loader::parse(firmware.layout).map_err(|_| Error::Firmware)?;
+    let image_bytes = u32::try_from(firmware.image.len()).map_err(|_| Error::Firmware)?;
+    let app_end = loader
+        .app_start
+        .checked_add(loader.app_size)
+        .ok_or(Error::Firmware)?;
+    let code_end = loader
+        .code_offset
+        .checked_add(loader.code_size)
+        .ok_or(Error::Firmware)?;
+    let data_end = loader
+        .data_offset
+        .checked_add(loader.data_size)
+        .ok_or(Error::Firmware)?;
+    if app_end != image_bytes
+        || (loader.app_start | loader.code_offset | loader.data_offset | image_bytes) & 255 != 0
+        || loader.bootloader_size == 0
+        || loader.bootloader_size > loader.app_start
+        || loader.code_size == 0
+        || loader.data_size == 0
+        || code_end > loader.data_offset
+        || data_end > loader.app_size
+    {
+        return Err(Error::Firmware);
+    }
+    Ok(Client {
+        signature,
+        loader,
+        image_bytes,
+        parts: [firmware.image, &[], &[]],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec;
+
+    fn sig_for(falcon_id: u32, version: u32) -> [u8; 192] {
+        let mut sig = [0u8; 192];
+        sig[72..76].copy_from_slice(&falcon_id.to_le_bytes());
+        sig[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sig[80..84].copy_from_slice(&version.to_le_bytes());
+        sig
+    }
+
+    fn graphics_fixture(falcon_id: u32, sig: &[u8; 192]) -> ([u8; 64 + 0x100], [u8; 0x100]) {
+        let mut bl = [0u8; 64 + 0x100];
+        bl[12..16].copy_from_slice(&24u32.to_le_bytes());
+        bl[16..20].copy_from_slice(&64u32.to_le_bytes());
+        bl[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+        bl[24..28].copy_from_slice(&0u32.to_le_bytes());
+        bl[36..40].copy_from_slice(&0x100u32.to_le_bytes());
+        let _ = (falcon_id, sig);
+        (bl, [0x22u8; 0x100])
+    }
+
+    #[test]
+    fn sec2_rejects_empty_bootloader_app_and_code() {
+        let mut desc = [0u8; 132];
+        desc[0..4].copy_from_slice(&132u32.to_le_bytes());
+        desc[96..100].copy_from_slice(&0x100u32.to_le_bytes());
+        desc[100..104].copy_from_slice(&0x200u32.to_le_bytes());
+        desc[120..124].copy_from_slice(&0x100u32.to_le_bytes());
+        desc[124..128].copy_from_slice(&0x100u32.to_le_bytes());
+        desc[128..132].copy_from_slice(&0x100u32.to_le_bytes());
+        let sig = sig_for(FALCON_SEC2, 2);
+        let image = vec![0u8; 0x300];
+        assert!(matches!(
+            sec2(Sec2Firmware {
+                descriptor: &desc,
+                image: &image,
+                signature: &sig
+            }),
+            Err(Error::Firmware)
+        ));
+        desc[84..88].copy_from_slice(&0x100u32.to_le_bytes());
+        desc[120..124].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            sec2(Sec2Firmware {
+                descriptor: &desc,
+                image: &image,
+                signature: &sig
+            }),
+            Err(Error::Firmware)
+        ));
+    }
+
+    #[test]
+    fn compose_with_pmu_writes_four_clients_and_terminator() {
+        let fecs_sig = sig_for(FALCON_FECS, 2);
+        let gpccs_sig = sig_for(FALCON_GPCCS, 2);
+        let pmu_sig = sig_for(FALCON_PMU, 2);
+        let sec2_sig = sig_for(FALCON_SEC2, 2);
+        let (fecs_bl, fecs_code) = graphics_fixture(FALCON_FECS, &fecs_sig);
+        let (gpccs_bl, gpccs_code) = graphics_fixture(FALCON_GPCCS, &gpccs_sig);
+
+        let mut pmu_layout = vec![0u8; 0x3ac];
+        pmu_layout[8..12].copy_from_slice(&4u32.to_le_bytes());
+        pmu_layout[0x58..0x5c].copy_from_slice(&0x100u32.to_le_bytes()); // bl_sz
+        pmu_layout[0x5c..0x60].copy_from_slice(&0u32.to_le_bytes()); // bl_imem
+        pmu_layout[0x64..0x68].copy_from_slice(&0x100u32.to_le_bytes()); // app_start
+        pmu_layout[0x68..0x6c].copy_from_slice(&0x200u32.to_le_bytes()); // app_size
+        pmu_layout[0x70..0x74].copy_from_slice(&0x100u32.to_le_bytes()); // app_entry
+        pmu_layout[0x78..0x7c].copy_from_slice(&0u32.to_le_bytes()); // code_off
+        pmu_layout[0x7c..0x80].copy_from_slice(&0x100u32.to_le_bytes()); // code_sz
+        pmu_layout[0x80..0x84].copy_from_slice(&0x100u32.to_le_bytes()); // data_off
+        pmu_layout[0x84..0x88].copy_from_slice(&0x100u32.to_le_bytes()); // data_sz
+        let pmu_image = vec![0x33u8; 0x300];
+
+        let mut sec2_desc = [0u8; 132];
+        sec2_desc[0..4].copy_from_slice(&132u32.to_le_bytes());
+        sec2_desc[84..88].copy_from_slice(&0x100u32.to_le_bytes());
+        sec2_desc[96..100].copy_from_slice(&0x100u32.to_le_bytes());
+        sec2_desc[100..104].copy_from_slice(&0x200u32.to_le_bytes());
+        sec2_desc[120..124].copy_from_slice(&0x100u32.to_le_bytes());
+        sec2_desc[124..128].copy_from_slice(&0x100u32.to_le_bytes());
+        sec2_desc[128..132].copy_from_slice(&0x100u32.to_le_bytes());
+        let sec2_image = vec![0x44u8; 0x300];
+
+        let mut output = vec![0xffu8; WPR_ALIGNMENT as usize];
+        let region = compose_with_pmu(
+            GraphicsFirmware {
+                bootloader: &fecs_bl,
+                instructions: &fecs_code,
+                data: &fecs_code,
+                signature: &fecs_sig,
+            },
+            GraphicsFirmware {
+                bootloader: &gpccs_bl,
+                instructions: &gpccs_code,
+                data: &gpccs_code,
+                signature: &gpccs_sig,
+            },
+            PmuWprClients {
+                pmu: PmuFirmware {
+                    layout: &pmu_layout,
+                    image: &pmu_image,
+                    signature: &pmu_sig,
+                },
+                sec2: Sec2Firmware {
+                    descriptor: &sec2_desc,
+                    image: &sec2_image,
+                    signature: &sec2_sig,
+                },
+                pmu_hwcfg: 0x400e_0100,
+                sec2_hwcfg: 0x400e_0100,
+            },
+            0x1_0000_0000,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(region, WPR_ALIGNMENT);
+        assert_eq!(
+            u32::from_le_bytes(output[0..4].try_into().unwrap()),
+            FALCON_GPCCS
+        );
+        assert_eq!(
+            u32::from_le_bytes(output[24..28].try_into().unwrap()),
+            FALCON_FECS
+        );
+        assert_eq!(
+            u32::from_le_bytes(output[48..52].try_into().unwrap()),
+            FALCON_PMU
+        );
+        assert_eq!(
+            u32::from_le_bytes(output[72..76].try_into().unwrap()),
+            FALCON_SEC2
+        );
+        assert_eq!(
+            u32::from_le_bytes(output[96..100].try_into().unwrap()),
+            u32::MAX
+        );
+    }
 }
