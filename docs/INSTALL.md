@@ -142,11 +142,18 @@ What `./install.sh` does automatically:
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
 
-When the running kernel enforces module signatures or lockdown, the installer
-keeps loaded modules in place if it cannot verify a rollback image against
-that policy. An upgrade that needs to unload those modules stops before
-teardown. For that upgrade, run the installer from a maintenance boot where
-the modules it needs to replace are unloaded.
+The installer requires a readable, permissive module signature and lockdown
+policy and an unsigned image with a matching loaded-module build ID
+before replacing a loaded companion it might need to restore. The build ID
+does not verify an appended module signature. If the policy is unreadable, make
+the running kernel's policy available, including lockdown status in securityfs.
+If rollback still cannot be verified, use a maintenance boot with the
+affected modules unloaded.
+
+The installer also checks that it can recreate any existing device aliases
+before it starts teardown. If a stock NVIDIA UVM or DRM module conflicts
+with a mounted NVDRIVER alias, arrange a maintenance state with the
+conflicting module or alias absent before running the installer.
 
 #### Common `./install.sh` options
 

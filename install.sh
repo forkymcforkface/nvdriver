@@ -307,22 +307,46 @@ module_build_id_matches() (
     *.zst) zstd -dc -- "$image" ;;
     *) cat -- "$image" ;;
   esac > "$scratch/module" || return 1
+  # An appended signature is verified separately from module policy and the ELF.
+  # A malformed signature can prevent loading even under a permissive policy.
+  tail -c 28 -- "$scratch/module" > "$scratch/module-tail" || return 1
+  if printf '~Module signature appended~\n' | cmp -s - "$scratch/module-tail"; then
+    echo "Cannot verify rollback image $image: the kernel must validate its appended signature. Leaving the module loaded." >&2
+    return 1
+  fi
   objcopy --dump-section ".note.gnu.build-id=$scratch/build-id" \
     "$scratch/module" /dev/null 2>/dev/null &&
     [ -s "$scratch/build-id" ] && cmp -s "$loaded_note" "$scratch/build-id"
 )
-rollback_signatures_required() {
-  grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
-    grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null
+rollback_signature_policy() {
+  if grep -qx Y /sys/module/module/parameters/sig_enforce 2>/dev/null ||
+     grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null; then
+    printf '%s\n' enforced
+  elif grep -qx N /sys/module/module/parameters/sig_enforce 2>/dev/null &&
+       grep -Fq '[none]' /sys/kernel/security/lockdown 2>/dev/null; then
+    printf '%s\n' permissive
+  else
+    printf '%s\n' unknown
+  fi
 }
 matching_module_image() {
-  local module=$1 image saved loaded_version loaded_note
+  local module=$1 image saved loaded_note
   image=$(modinfo -n "$module" 2>/dev/null) || return 1
   [ -f "$image" ] && [ -r "$image" ] || return 1
   # The loaded build ID identifies the ELF, while the signature is appended.
   # Checking the signer name cannot establish the running kernel's trust.
-  if rollback_signatures_required; then
-    echo "Cannot verify rollback image $image against the running kernel's module signature policy. Leaving $module loaded." >&2
+  case "$(rollback_signature_policy)" in
+    enforced)
+      echo "Cannot verify rollback image $image against the running kernel's module signature policy. Leaving $module loaded." >&2
+      return 1 ;;
+    unknown)
+      echo "Cannot verify rollback image $image: module signature or lockdown policy is unreadable. Leaving $module loaded." >&2
+      echo "Make the running kernel's policy readable (including securityfs lockdown status), or use a maintenance boot with $module unloaded." >&2
+      return 1 ;;
+  esac
+  loaded_note="/sys/module/$module/notes/.note.gnu.build-id"
+  if [ ! -r "$loaded_note" ]; then
+    echo "Cannot verify loaded $module: no readable build ID is available for rollback." >&2
     return 1
   fi
   case "$image" in
@@ -330,17 +354,7 @@ matching_module_image() {
     *) saved="$rollback_dir/$module.ko" ;;
   esac
   cp -- "$image" "$saved" || return 1
-  loaded_note="/sys/module/$module/notes/.note.gnu.build-id"
-  if [ -r "$loaded_note" ]; then
-    module_build_id_matches "$saved" "$loaded_note" || return 1
-  else
-    loaded_version=$(cat "/sys/module/$module/srcversion" 2>/dev/null) || loaded_version=
-    if [ -z "$loaded_version" ]; then
-      echo "Cannot verify loaded $module: no build ID or srcversion is available for rollback." >&2
-      return 1
-    fi
-    [ "$(modinfo -F srcversion "$saved" 2>/dev/null)" = "$loaded_version" ] || return 1
-  fi
+  module_build_id_matches "$saved" "$loaded_note" || return 1
   printf '%s\n' "$saved"
 }
 reload_module() {
@@ -356,7 +370,10 @@ restore_gpu_binding() {
   local attempt attempts=5 next_minor actual_minor
   # Legacy PF probe can be rejected while deferred teardown drains.
   for ((attempt=1; attempt<=attempts; attempt++)); do
-    [ ! -e "$dev" ] || break
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
     if [ -L "/sys/bus/pci/devices/$bdf/driver" ]; then
       echo "Could not restore $bdf: another PCI driver is bound." >&2
       return 1
@@ -372,7 +389,10 @@ restore_gpu_binding() {
       fi
       break
     fi
-    [ ! -e "$dev" ] || break
+    if [ -e "$dev" ]; then
+      echo "Could not verify the new binding for $bdf. It may be draining." >&2
+      return 2
+    fi
     if ((attempt < attempts)); then
       sleep 1
     fi
@@ -396,7 +416,7 @@ restore_gpu_binding() {
 }
 restore_prepared_devices() {
   local i dev bdf alias name loaded minor mounted_alias expected_vfs actual_vfs
-  local nodes_ok=1 restore_drm=0 have_registered_gpu=0
+  local nodes_ok=1 restore_drm=0 have_registered_gpu=0 bind_status unverified_binding=0
   local aliases_to_restore=() devices_to_restore=("${prepared[@]}")
   local -A restore_by_minor=() draining_prepared=()
   if ! loaded=$(lsmod); then
@@ -462,7 +482,10 @@ restore_prepared_devices() {
       continue
     fi
     unset 'draining_prepared[$dev]'
-    if ! restore_gpu_binding "$dev" "$minor"; then
+    bind_status=0
+    restore_gpu_binding "$dev" "$minor" || bind_status=$?
+    if [ "$bind_status" != 0 ]; then
+      if [ "$bind_status" = 2 ]; then unverified_binding=1; fi
       nodes_ok=0
       break
     fi
@@ -493,7 +516,8 @@ restore_prepared_devices() {
         break
       fi
     done
-    if [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; then
+    if [ "$unverified_binding" = 1 ] ||
+       { [ "${#saved_minors[@]}" -gt 0 ] && [ "$have_registered_gpu" = "0" ]; }; then
       echo "Leaving nvidia_rs_drm unloaded until a GPU binding is restored." >&2
       nodes_ok=0
     elif ! reload_module nvidia_rs_drm "${replacement_images[nvidia_rs_drm]}"; then
@@ -525,10 +549,13 @@ restore_prepared_devices() {
       aliases_to_restore+=("$alias")
     fi
   done
-  if [ "${#aliases_to_restore[@]}" -ne 0 ] &&
-     ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
-    echo "Could not restore the previous /dev/nvidia device aliases." >&2
-    nodes_ok=0
+  if [ "${#aliases_to_restore[@]}" -ne 0 ]; then
+    if [ "$unverified_binding" = 1 ]; then
+      echo "Leaving device aliases unmounted until the PCI binding is verified." >&2
+    elif ! sudo bash tools/bind_dev_nodes.sh --bind --only "${aliases_to_restore[@]}"; then
+      echo "Could not restore the previous /dev/nvidia device aliases." >&2
+      nodes_ok=0
+    fi
   fi
   for name in "${!native_bdfs[@]}"; do
     bdf=${native_bdfs[$name]}
@@ -642,6 +669,23 @@ if [ -n "${replacement_images[nvidia_rs_drm]:-}" ]; then
     fi
   done
 fi
+restore_persistence_before_teardown() {
+  [ "$PERSISTENCED_WAS_ACTIVE" = 1 ] || return 0
+  local state
+  if [ "$persistence_stop_returned" = 1 ] &&
+     state=$(systemctl show -p ActiveState --value nvidia-persistenced 2>/dev/null); then
+    case "$state" in
+      active) return 0 ;;
+      inactive|failed)
+        if ! sudo systemctl start nvidia-persistenced; then
+          echo "Could not restart nvidia-persistenced. Check systemctl status nvidia-persistenced." >&2
+        fi
+        return ;;
+    esac
+  fi
+  echo "nvidia-persistenced was active before installation." >&2
+  echo "Wait for any stop job to finish, then check the service and restore it before retrying." >&2
+}
 if command -v systemctl >/dev/null 2>&1; then
   if ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced); then
     echo "ABORT: cannot read the nvidia-persistenced state before device teardown." >&2
@@ -650,12 +694,16 @@ if command -v systemctl >/dev/null 2>&1; then
   case "$persistence_state" in
     inactive|failed) ;;
     active)
+      persistence_stop_returned=0
+      trap 'restore_persistence_before_teardown; clear_rollback_images' EXIT
       PERSISTENCED_WAS_ACTIVE=1
-      if ! sudo timeout -k 5 30 systemctl stop nvidia-persistenced ||
+      if sudo timeout -k 5 30 systemctl stop nvidia-persistenced; then
+        persistence_stop_returned=1
+      fi
+      if [ "$persistence_stop_returned" != 1 ] ||
          ! persistence_state=$(systemctl show -p ActiveState --value nvidia-persistenced) ||
          [[ "$persistence_state" != inactive && "$persistence_state" != failed ]]; then
-        echo "ABORT: cannot confirm nvidia-persistenced stopped. It was active before installation." >&2
-        echo "Wait for any stop job to finish, then check the service and restore it before retrying." >&2
+        echo "ABORT: cannot confirm nvidia-persistenced stopped." >&2
         exit 1
       fi ;;
     *)
@@ -909,6 +957,35 @@ compressed_gr_bytes() {
     *.xz) timeout 5s xz -dc --memlimit-decompress=64MiB -- "$path" ;;
   esac 2>/dev/null | head -c "$limit" | wc -c
 }
+kernel_xz_firmware_issue() {
+  local listing
+  listing=$(LC_ALL=C XZ_DEFAULTS= XZ_OPT= timeout 5s xz --robot --list -vv -- "$1" 2>/dev/null) || {
+    printf '%s\n' unknown
+    return
+  }
+  awk -F '\t' -v bcj="$xz_bcj_filters" '
+    $1 == "block" {
+      if ($16 ~ /(^| )--delta([= ]|$)/) unsupported = 1
+      else if ($16 !~ /^--lzma2(=[^ ]+)?$/) {
+        count = split($16, filters, " ")
+        if (count != 2 || filters[2] !~ /^--lzma2(=[^ ]+)?$/ ||
+            index(bcj, " " filters[1] " ") == 0) unknown = 1
+      }
+    }
+    $1 == "totals" { streams = $2; check = $7 }
+    END {
+      if (streams != 1) print "unknown"
+      else if (check == "CRC64" || check == "SHA-256") print "unsupported XZ integrity check"
+      else if (unsupported) print "unsupported XZ filter"
+      else if (unknown || (check != "None" && check != "CRC32")) print "unknown"
+    }' <<<"$listing"
+}
+xz_bcj_filters=" "
+for filter in X86 POWERPC IA64 ARM ARMTHUMB ARM64 SPARC RISCV; do
+  if grep -qx "CONFIG_XZ_DEC_$filter=y" <<<"$firmware_config"; then
+    xz_bcj_filters+="--${filter,,} "
+  fi
+done
 firmware_suffixes=("")
 if grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; then
   firmware_suffixes+=(.zst)
@@ -930,10 +1007,21 @@ for dev in /sys/bus/pci/devices/*; do
     for suffix in "${firmware_suffixes[@]}"; do
       for fwroot in "${firmware_roots[@]}"; do
         path="$fwroot/nvidia/gp107/gr/$asset$suffix"
-        if usable_firmware_file "$path"; then
-          selected=$path
-          break 2
+        usable_firmware_file "$path" || continue
+        if [ "$suffix" = .xz ]; then
+          xz_issue=$(kernel_xz_firmware_issue "$path") || xz_issue=unknown
+          case "$xz_issue" in
+            unknown)
+              echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset. Could not verify XZ decoder compatibility for $path." >&2
+              continue 3 ;;
+            "") ;;
+            *)
+              echo "WARN: Skipping $path: $xz_issue." >&2
+              continue ;;
+          esac
         fi
+        selected=$path
+        break 2
       done
     done
     if [ -n "$selected" ]; then

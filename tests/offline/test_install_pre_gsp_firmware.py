@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+SANDBOX_PATH = "/usr/bin:/bin"
 PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp107-acr.fw", "gp107-pmu.fw", "gp107-nvenc.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
@@ -194,7 +195,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", *, bulk_fails=False, existing_encoder=False, truncated=(), nonctx=None, nonctx_warning=False, gr_asset="sw_nonctx.bin", compressed_xz=False, **settings):
+    def exercise(self, staged, extract="1", *, bulk_fails=False, existing_encoder=False, truncated=(), nonctx=None, nonctx_warning=False, gr_asset="sw_nonctx.bin", compressed_xz=False, xz_checks=None, xz_filters=None, xz_diagnostic=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
@@ -204,7 +205,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "boot").mkdir()
             if compressed_xz:
                 release = subprocess.check_output(["uname", "-r"], text=True).strip()
-                (work / "boot" / f"config-{release}").write_text("CONFIG_FW_LOADER_COMPRESS_XZ=y\n")
+                (work / "boot" / f"config-{release}").write_text("CONFIG_FW_LOADER_COMPRESS_XZ=y\nCONFIG_XZ_DEC_X86=y\n")
             if settings.get("STOCK_WITH_ALIAS") == "1":
                 (work / "sys/module/nvidia_uvm").mkdir(parents=True)
             if nonctx is not None:
@@ -216,7 +217,10 @@ class InstallPreGspFirmware(unittest.TestCase):
                     gr = work / "firmware" / directory / "nvidia/gp107/gr"
                     gr.mkdir(parents=True)
                     if compressed_xz:
-                        (gr / (gr_asset + ".xz")).write_bytes(lzma.compress(b"x" * size, check=lzma.CHECK_CRC32))
+                        check = (xz_checks or {}).get(directory, lzma.CHECK_CRC32)
+                        (gr / (gr_asset + ".xz")).write_bytes(
+                            lzma.compress(b"x" * size, check=check, filters=xz_filters)
+                        )
                     else:
                         (gr / gr_asset).write_bytes(b"x" * size)
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
@@ -265,7 +269,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--ro-bind", str(work / "src"), "/usr/src",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
-                "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "PATH", SANDBOX_PATH, "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
                 *options,
@@ -280,6 +284,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             if nonctx is not None:
                 self.assertEqual(f"GP107 CUDA needs nvidia/gp107/gr/{gr_asset}" in proc.stderr,
                                  nonctx_warning, proc.stderr)
+            if xz_diagnostic is not None:
+                self.assertIn(xz_diagnostic, proc.stderr)
             interrupted = settings.get("OPTIONAL_COPY") in {
                 "interrupted", "interrupted_create", "interrupted_cleanup",
             }
@@ -458,7 +464,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         _, installed, _, _ = self.exercise(PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="cleanup_fails")
         self.assertEqual(installed["gp107-nvenc.fw"], pack_contents("gp107-nvenc.fw", "staged"))
 
-    @unittest.skipUnless(shutil.which("xz"), "requires xz")
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
     def test_compressed_ctx_requires_complete_decoded_rows(self):
         for size in (1, 12, 4096 * 12, 4097 * 12):
             with self.subTest(size=size):
@@ -466,6 +472,44 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     PACKS, nonctx=[("", size)], gr_asset="sw_ctx.bin",
                     compressed_xz=True, nonctx_warning=size in (1, 4097 * 12),
                 )
+
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
+    def test_compressed_ctx_warns_for_unsupported_xz_check(self):
+        self.exercise(
+            PACKS, nonctx=[("", 12)], gr_asset="sw_ctx.bin",
+            compressed_xz=True, xz_checks={"": lzma.CHECK_CRC64},
+            xz_diagnostic="unsupported XZ integrity check", nonctx_warning=True,
+        )
+
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
+    def test_compressed_ctx_with_supported_bcj_filter(self):
+        self.exercise(
+            PACKS, nonctx=[("", 12)], gr_asset="sw_ctx.bin", compressed_xz=True,
+            xz_filters=[{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2}],
+        )
+
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
+    def test_compressed_ctx_rejects_delta(self):
+        self.exercise(
+            PACKS, nonctx=[("", 12)], gr_asset="sw_ctx.bin", compressed_xz=True,
+            xz_filters=[{"id": lzma.FILTER_DELTA}, {"id": lzma.FILTER_LZMA2}],
+            xz_diagnostic="unsupported XZ filter", nonctx_warning=True,
+        )
+
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
+    def test_compressed_ctx_retries_after_decoder_rejection(self):
+        self.exercise(
+            PACKS, nonctx=[("updates", 12), ("", 12)], gr_asset="sw_ctx.bin",
+            compressed_xz=True, xz_checks={"updates": lzma.CHECK_CRC64},
+            xz_diagnostic="unsupported XZ integrity check",
+        )
+
+    @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
+    def test_compressed_ctx_does_not_retry_after_parser_rejection(self):
+        self.exercise(
+            PACKS, nonctx=[("updates", 1), ("", 12)], gr_asset="sw_ctx.bin",
+            compressed_xz=True, nonctx_warning=True,
+        )
 
     def test_cleanup_retry_preserves_ownership_when_rmdir_fails(self):
         _, installed, _, _ = self.exercise(
