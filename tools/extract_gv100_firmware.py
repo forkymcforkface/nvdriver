@@ -199,11 +199,72 @@ def parse_args(argv=None):
                         default=ROOT / "reports/gv100-firmware-pack.json")
     parser.add_argument("--check", action="store_true",
                         help="fail if the existing container or manifest would change")
+    parser.add_argument("--verify-pack", type=Path, default=None,
+                        help="verify an existing firmware container against --family without reading --rm-object")
     return parser.parse_args(argv)
+
+
+def _expected_family_spec(family: str):
+    if family == "gv100":
+        return (
+            set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
+            set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT),
+        )
+    if family in LEGACY_FAMILY_BUNDLES:
+        return (
+            set(LEGACY_FAMILY_BUNDLES[family]),
+            set(LEGACY_FAMILY_DIRECT.get(family, ())),
+        )
+    raise SystemExit(f"--verify-pack requires a single family, got {family!r}")
+
+
+def verify_pack(pack_path: Path, family: str) -> None:
+    expected_bundles, expected_direct = _expected_family_spec(family)
+    if not pack_path.is_file():
+        raise SystemExit(f"firmware pack not found: {pack_path}")
+    blob = pack_path.read_bytes()
+    if len(blob) < 48:
+        raise SystemExit(f"firmware pack truncated header: {pack_path}")
+    if blob[:8] != MAGIC:
+        raise SystemExit(f"firmware pack bad magic: {pack_path}")
+    version, count = struct.unpack_from("<II", blob, 8)
+    if version != 1 or blob[16:48] != bytes.fromhex(DIGEST):
+        raise SystemExit(f"firmware pack version or source digest mismatch: {pack_path}")
+    table_end = 48 + 64 * count
+    if count == 0 or table_end > len(blob):
+        raise SystemExit(f"firmware pack truncated record table: {pack_path}")
+    seen_bundles = set()
+    seen_descriptors = set()
+    for index in range(count):
+        off = 48 + 64 * index
+        descriptor_id, bundle, tag, decoded_size, stored_bytes, flags, pay_off, reserved = (
+            struct.unpack_from("<8I", blob, off)
+        )
+        stored_sha256 = blob[off + 32 : off + 64]
+        if reserved != 0 or pay_off < table_end or (pay_off % 8) != 0:
+            raise SystemExit(f"firmware pack invalid record header at {index}: {pack_path}")
+        if pay_off + stored_bytes > len(blob):
+            raise SystemExit(f"firmware pack payload overflow at {index}: {pack_path}")
+        payload = blob[pay_off : pay_off + stored_bytes]
+        if hashlib.sha256(payload).digest() != stored_sha256:
+            raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
+        if bundle != 0:
+            seen_bundles.add(bundle)
+        seen_descriptors.add(descriptor_id)
+    missing_bundles = sorted(expected_bundles - seen_bundles)
+    missing_direct = sorted(expected_direct - seen_descriptors)
+    if missing_bundles or missing_direct:
+        raise SystemExit(
+            f"firmware pack {pack_path} missing required {family} records "
+            f"(bundles={[hex(x) for x in missing_bundles]}, direct={[hex(x) for x in missing_direct]})"
+        )
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.verify_pack is not None:
+        verify_pack(arguments.verify_pack, arguments.family)
+        return 0
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"

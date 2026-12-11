@@ -1305,6 +1305,8 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    pub retired_client: u32,
+    pub retired_handle: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2420,6 +2422,8 @@ impl<A: RmAlloc> Table<A> {
             flag_3b0,
             rm_group,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -2473,6 +2477,9 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        if let Some(channel) = self.channel_mut(client, handle) {
+            channel.bound = true;
+        }
         let result = engine.enable(channel.gpu, channel.id);
         if result != status::OK {
             if engine.uses_p4_ramfc(channel.gpu) {
@@ -2483,7 +2490,6 @@ impl<A: RmAlloc> Table<A> {
             return result;
         }
         if let Some(channel) = self.channel_mut(client, handle) {
-            channel.bound = true;
             channel.enabled = true;
             channel.on_runlist = true;
             channel.enable_staged = true;
@@ -3650,8 +3656,10 @@ impl<A: RmAlloc> Table<A> {
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
             if !get_bit(was_bound, m) && channel.bound {
-                let _ = engine.unbind(channel.gpu, channel.id);
-                channel.bound = false;
+                let unbound = engine.unbind(channel.gpu, channel.id) == status::OK
+                    || !engine.uses_p4_ramfc(channel.gpu);
+                channel.bound = !unbound;
+                channel.unbind_pending |= !unbound;
             }
         }
         if let Some(group) = self.group_mut(client, handle) {
@@ -5050,6 +5058,8 @@ impl<A: RmAlloc> Table<A> {
                 ch.uvm_runlist_removal_pending |=
                     engine.uses_p4_ramfc(channel.gpu) && !ch.unbind_pending && ch.bound;
                 ch.retire_pending = true;
+                ch.retired_client = client;
+                ch.retired_handle = handle;
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
@@ -5251,6 +5261,18 @@ impl<A: RmAlloc> Table<A> {
                     && object.engine == ENGINE_GR0
             }),
         })
+    }
+
+    pub fn retired_channel_gpu(&self, client: u32, handle: u32) -> Option<u32> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|channel| {
+                channel.retire_pending
+                    && channel.retired_client == client
+                    && channel.retired_handle == handle
+            })
+            .map(|channel| channel.gpu)
     }
 }
 
@@ -5589,6 +5611,8 @@ mod unit_tests {
                 main_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retired_client: 0,
+                retired_handle: 0,
             });
         }
 
@@ -6066,6 +6090,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
     }
 
@@ -6467,6 +6493,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
 
         eng2.fail_submit = None;
@@ -6707,6 +6735,8 @@ mod unit_tests {
                 main_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retired_client: 0,
+                retired_handle: 0,
             });
         }
 
@@ -6962,6 +6992,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -7043,6 +7075,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -7424,6 +7458,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -7470,6 +7506,8 @@ mod unit_tests {
             main_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retired_client: 0,
+            retired_handle: 0,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -7590,6 +7628,8 @@ mod unit_tests {
                     main_bound: false,
                     rm_group: 0,
                     retire_pending: false,
+                    retired_client: 0,
+                    retired_handle: 0,
                     system_roots: None,
                 });
             }

@@ -228,7 +228,8 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_families=(gv100 gm20x gp100 gp10x)
   missing_families=()
   for family in "${pre_gsp_families[@]}"; do
-    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+    if [ ! -f "$pre_gsp_dir/$family.fw" ] || \
+       ! python3 tools/extract_gv100_firmware.py --verify-pack "$pre_gsp_dir/$family.fw" --family "$family" >/dev/null 2>&1; then
       missing_families+=("$family")
     fi
   done
@@ -236,19 +237,33 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
     missing_families=(all)
   fi
   if [ "${#missing_families[@]}" -gt 0 ]; then
+    found_object=0
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
+        found_object=1
         for family in "${missing_families[@]}"; do
           echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
+          if ! python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family"; then
             echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+            if [ "$family" = "gp10x" ] || [ "$family" = "all" ]; then
+              echo "WARN: Stage-1 PMU firmware (gp10x.fw) was not refreshed/installed." >&2
+            fi
+          fi
         done
         break
       fi
     done
+    if [ "$found_object" -eq 0 ]; then
+      for family in "${missing_families[@]}"; do
+        if [ "$family" = "gp10x" ] || [ "$family" = "all" ]; then
+          echo "WARN: gp10x.fw requires refresh and no 580.178.04 nv-kernel.o_binary was found; Stage-1 PMU firmware was not installed." >&2
+          break
+        fi
+      done
+    fi
   fi
 fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
@@ -257,6 +272,14 @@ if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
     [ "${fw##*/}" != "gp104-runtime.fw" ] || continue
+    if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
+      fw_family=${fw##*/}
+      fw_family=${fw_family%.fw}
+      if ! python3 tools/extract_gv100_firmware.py --verify-pack "$fw" --family "$fw_family" >/dev/null 2>&1; then
+        echo "WARN: skipping stale or invalid firmware pack $fw; Stage-1 PMU or family firmware was not installed." >&2
+        continue
+      fi
+    fi
     rel=${fw#target/firmware/}
     sudo install -d -m 0755 "/lib/firmware/$(dirname "$rel")"
     sudo install -m 0644 "$fw" "/lib/firmware/$rel"

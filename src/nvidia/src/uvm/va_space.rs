@@ -354,7 +354,7 @@ pub trait Backend {
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<ChannelResourceUnmap, Unavailable>;
     /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
     /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
     fn bind_channel(
@@ -507,6 +507,12 @@ impl ManagedPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelResourceUnmap {
+    Unmapped,
+    Retained,
+}
+
 /// `uvm_va_range_type_t` with the state each type carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeKind {
@@ -523,6 +529,11 @@ pub enum RangeKind {
         runlist_id: u32,
         tsg: Option<u32>,
         descriptor: u64,
+    },
+    /// Channel VA kept occupied after detach because the backend retained the pin until the
+    /// GPU VA space retires.
+    RetainedChannel {
+        gpu: u8,
     },
     /// The GPU is cleared when its GPU VA space goes away; the range stays.
     SkedReflected {
@@ -1462,6 +1473,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         } else {
             backend.destroy_gpu_va_space(token)?;
         }
+        for index in (0..self.range_count).rev() {
+            if matches!(
+                self.ranges[index].as_ref().map(|r| &r.kind),
+                Some(RangeKind::RetainedChannel { gpu: owner }) if *owner == gpu
+            ) {
+                self.remove_range(index);
+            }
+        }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
@@ -1673,9 +1692,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     backend.unmap_sked_reflected(token, base, length)?;
                 }
             }
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {
-                return Ok(status::INVALID_ADDRESS)
-            }
+            RangeKind::Managed { .. }
+            | RangeKind::Channel { .. }
+            | RangeKind::RetainedChannel { .. } => return Ok(status::INVALID_ADDRESS),
         }
         self.remove_range(index);
         Ok(status::OK)
@@ -2182,14 +2201,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
+                let mut retain = false;
                 if let Some(token) = self.gpu_va_space(channel.gpu) {
-                    backend.unmap_channel_resource(
+                    retain = backend.unmap_channel_resource(
                         token,
                         range.start,
                         range.end - range.start + 1,
-                    )?;
+                    )? == ChannelResourceUnmap::Retained;
                 }
-                self.remove_range(index);
+                if retain {
+                    range.kind = RangeKind::RetainedChannel { gpu: channel.gpu };
+                    self.ranges[index] = Some(range);
+                } else {
+                    self.remove_range(index);
+                }
             } else {
                 self.ranges[index] = Some(range);
             }
@@ -2238,14 +2263,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
+                let mut retain = false;
                 if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
-                    backend.unmap_channel_resource(
+                    retain = backend.unmap_channel_resource(
                         va_token,
                         range.start,
                         range.end - range.start + 1,
-                    )?;
+                    )? == ChannelResourceUnmap::Retained;
                 }
-                self.remove_range(range_idx);
+                if retain {
+                    range.kind = RangeKind::RetainedChannel { gpu };
+                    self.ranges[range_idx] = Some(range);
+                } else {
+                    self.remove_range(range_idx);
+                }
             } else {
                 self.ranges[range_idx] = Some(range);
             }

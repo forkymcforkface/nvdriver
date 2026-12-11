@@ -1971,6 +1971,11 @@ pub(crate) unsafe fn stop_channel_context(
                     let _ = stop_retained_channel(engine, info, true);
                 }
             }
+        } else if let Some(gpu) = node.classes.channels.retired_channel_gpu(client, handle) {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            if engines.uses_signed_p4_runtime(gpu) {
+                return ChannelStop::Unconfirmed;
+            }
         }
         ChannelStop::Stopped
     }

@@ -712,6 +712,73 @@ class TestExtractGv100Firmware(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
 
+    def test_verify_pack_checks_family_requirements_and_digests_without_rm_object(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_recs(bundles, directs):
+            recs = []
+            for idx, b in enumerate(bundles):
+                recs.append({
+                    "descriptor": 0x1000 + idx,
+                    "bundle": b,
+                    "tag": 1,
+                    "decoded_size": 4,
+                    "stored_bytes": 4,
+                    "flags": 0,
+                    "stored": b"abcd",
+                })
+            for d in directs:
+                recs.append({
+                    "descriptor": d,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": 4,
+                    "stored_bytes": 4,
+                    "flags": 0,
+                    "stored": b"efgh",
+                })
+            return recs
+
+        with tempfile.TemporaryDirectory() as td:
+            gp10x_pack = Path(td) / "gp10x.fw"
+            valid_blob = mod.pack_container(
+                make_recs(mod.LEGACY_FAMILY_BUNDLES["gp10x"], mod.LEGACY_FAMILY_DIRECT["gp10x"])
+            )
+            gp10x_pack.write_bytes(valid_blob)
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--verify-pack", str(gp10x_pack), "--family", "gp10x"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            stale_blob = mod.pack_container(make_recs(mod.LEGACY_FAMILY_BUNDLES["gp10x"], ()))
+            gp10x_pack.write_bytes(stale_blob)
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--verify-pack", str(gp10x_pack), "--family", "gp10x"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("0x114b120", proc.stderr)
+
+            corrupt = bytearray(valid_blob)
+            corrupt[-1] ^= 0xff
+            gp10x_pack.write_bytes(bytes(corrupt))
+            proc = subprocess.run(
+                [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                 "--verify-pack", str(gp10x_pack), "--family", "gp10x"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

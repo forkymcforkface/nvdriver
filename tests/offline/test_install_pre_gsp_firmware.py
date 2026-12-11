@@ -50,7 +50,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", **settings):
+    def exercise(self, staged, extract="1", extract_fail=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
@@ -63,16 +63,27 @@ class InstallPreGspFirmware(unittest.TestCase):
             obj.touch()
             if staged:
                 (work / STAGED).mkdir(parents=True, exist_ok=True)
-            for name in staged:
-                (work / STAGED / name).write_bytes(b"staged")
+            if isinstance(staged, dict):
+                for name, data in staged.items():
+                    (work / STAGED / name).write_bytes(data)
+            else:
+                for name in staged:
+                    (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys
 
+if "--verify-pack" in sys.argv:
+    pack = Path(sys.argv[sys.argv.index("--verify-pack") + 1])
+    raise SystemExit(0 if pack.is_file() and pack.read_bytes() in (b"staged", b"extracted") else 1)
+
 with Path("extract-args").open("a") as log:
     print(*sys.argv[1:], file=log)
 family = sys.argv[-1]
+fail_target = {extract_fail!r}
+if fail_target and family in (fail_target, "all"):
+    raise SystemExit(1)
 stage = Path({str(STAGED)!r})
 stage.mkdir(parents=True, exist_ok=True)
 for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
@@ -98,6 +109,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
             config = work / "modprobe.conf"
+            self._last_stderr = proc.stderr
             return (args.read_text().splitlines() if args.exists() else [], installed,
                     (work / "modprobe-args").read_text().splitlines(),
                     config.read_text() if config.exists() else None)
@@ -162,6 +174,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
+
+
+    def test_refreshes_stale_gp10x_pack_and_warns_when_refresh_fails(self):
+        staged = {name: (b"stale" if name == "gp10x.fw" else b"staged") for name in PACKS}
+        args, installed, _, _ = self.exercise(staged)
+        self.assertEqual(args, [f"--rm-object /usr/src/{RM_OBJECT} --family gp10x"])
+        self.assertEqual(installed, {
+            name: (b"extracted" if name == "gp10x.fw" else b"staged") for name in PACKS
+        })
+
+        args, installed, _, _ = self.exercise(staged, extract_fail="gp10x")
+        self.assertEqual(args, [f"--rm-object /usr/src/{RM_OBJECT} --family gp10x"])
+        self.assertNotIn("gp10x.fw", installed)
+        self.assertIn("Stage-1 PMU firmware (gp10x.fw) was not refreshed/installed", self._last_stderr)
 
 
 if __name__ == "__main__":

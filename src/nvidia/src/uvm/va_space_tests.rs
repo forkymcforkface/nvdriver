@@ -49,6 +49,7 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    retain_channel_unmaps: bool,
 }
 
 struct MockTree {
@@ -247,10 +248,13 @@ impl Backend for Mock {
         token: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
-        Ok(())
+        if self.retain_channel_unmaps {
+            return Ok(ChannelResourceUnmap::Retained);
+        }
+        Ok(ChannelResourceUnmap::Unmapped)
     }
     fn bind_channel(
         &mut self,
@@ -5465,4 +5469,106 @@ fn sked_reflected_unmap_failure_retires_va_space_when_channels_stopped() {
     assert!(log
         .iter()
         .any(|step| step == "retire_after_external_unmap_failure 101"));
+}
+
+#[test]
+fn retained_channel_unmap_holds_va_until_gpu_va_space_removal() {
+    let (mut file, mut mock) = ready();
+    mock.channels.push((
+        0x60,
+        None,
+        vec![ChannelResource {
+            descriptor: 0x9001,
+            size: 0x2000,
+            alignment: 0x1000,
+            ..Default::default()
+        }],
+    ));
+    mock.retain_channel_unmaps = true;
+    mock.fail = Some(("bind_channel", status::INVALID_STATE));
+    assert_ne!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x2_0560_0000, 0x1_0000),
+        0
+    );
+    mock.fail = None;
+    let va_space = file.va_space().unwrap();
+    assert!(va_space
+        .ranges()
+        .any(|range| matches!(range.kind, RangeKind::RetainedChannel { gpu: 0 })));
+
+    // External range, semaphore pool, SKED reflected, and free must not reuse or remove the VA.
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
+    );
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ALLOC_SEMAPHORE_POOL,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
+    );
+    assert_ne!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[
+                (0, &0x2_0560_0000u64.to_le_bytes()),
+                (8, &0x2000u64.to_le_bytes())
+            ],
+        )
+        .0,
+        0
+    );
+    assert_ne!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[
+                (0, &0x2_0560_0000u64.to_le_bytes()),
+                (8, &0x2000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0,
+        0
+    );
+
+    // Once the GPU VA space is unregistered, the retained channel range is cleared and reusable.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    assert!(file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .all(|range| !matches!(range.kind, RangeKind::RetainedChannel { .. })));
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
+    );
 }

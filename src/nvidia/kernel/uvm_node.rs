@@ -16,8 +16,9 @@ use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
+    map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelResourceUnmap,
+    ChannelStop, Environment, GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma,
+    FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
@@ -1831,13 +1832,13 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             if tree.channel_pins.iter().any(|slot| {
                 slot.as_ref()
                     .is_some_and(|pin| pin.va == va && pin.hold_until_tree_retire)
             }) {
-                return Ok(());
+                return Ok(ChannelResourceUnmap::Retained);
             }
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
@@ -1848,7 +1849,7 @@ impl Backend for KernelUvmBackend {
                 tree.finish_channel_retirement(index);
             }
         }
-        Ok(())
+        Ok(ChannelResourceUnmap::Unmapped)
     }
 
     fn bind_channel(
