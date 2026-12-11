@@ -836,7 +836,12 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
+    let posted = if device == TESLA_P4 {
+        vbios_devinit::gp104_posted(&mut crate::gpu::RevocationCheckedLockedIo(guard))
+    } else {
+        vbios_devinit::gp104_posted(guard)
+    }
+    .ok_or(-5)?;
     if !posted || progress == DevinitProgress::LaunchIncomplete {
         let firmware = firmware.as_ref().map_err(|e| match e {
             crate::firmware_pack::Error::Request(status) => *status,
@@ -847,7 +852,13 @@ pub(crate) fn gp104_runtime_vram(
     } else {
         reconcile_gp104_bus(guard)?;
     }
-    vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+    if device == TESLA_P4 {
+        vbios_devinit::gp104_posted_vram_bytes(&mut crate::gpu::RevocationCheckedLockedIo(guard))
+    } else {
+        vbios_devinit::gp104_posted_vram_bytes(guard)
+    }
+    .map(Some)
+    .ok_or(-5)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -866,9 +877,10 @@ pub(crate) fn gp104_framebuffer_facts(
 
     let prom = capture_gp104_prom(guard)?;
     let bytes = prom.as_slice();
-    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(bytes, guard).map_err(|_| -5)?;
+    let mut io = crate::gpu::RevocationCheckedLockedIo(guard);
+    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(bytes, &mut io).map_err(|_| -5)?;
     // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
-    let geometry = Gp104FramebufferGeometry::read(guard, ram_type)
+    let geometry = Gp104FramebufferGeometry::read(&mut io, ram_type)
         .map_err(crate::adapter_start::status_errno)?;
     // Use the same readable PROM as BIT RAM decoding. The later signed-client
     // startup must not make properties depend on another BAR0 PROM read.

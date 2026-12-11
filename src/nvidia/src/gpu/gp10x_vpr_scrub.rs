@@ -247,7 +247,11 @@ fn write_code<I: Io>(
 fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<(), Error> {
     // gm200_flcn_fw_signature (falcon/gm200.c:330-349), debug register of gm107_nvdec_flcn.
     enable(io, engine)?;
-    let debug = io.read32(engine.base + 0xd00)? & 0x0010_0000 != 0;
+    let debug_reg = io.read32(engine.base + 0xd00)?;
+    if is_pri_error(debug_reg) {
+        return Err(Error::Register(crate::rmapi::status::INVALID_STATE));
+    }
+    let debug = debug_reg & 0x0010_0000 != 0;
     // nvkm_falcon_reset (falcon/base.c:242-252).
     disable(io, engine)?;
     enable(io, engine)?;
@@ -362,6 +366,7 @@ mod tests {
         vpr_after_boot: Option<u32>,
         locked: bool,
         debug: bool,
+        debug_reg_override: Option<u32>,
         started: bool,
         halts: bool,
         releases: bool,
@@ -382,6 +387,7 @@ mod tests {
                 vpr_after_boot: None,
                 locked: true,
                 debug: false,
+                debug_reg_override: None,
                 started: false,
                 halts: true,
                 releases: true,
@@ -420,7 +426,9 @@ mod tests {
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
                 o if o == NVDEC + 0x10c => self.memory_scrub_status,
-                o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
+                o if o == NVDEC + 0xd00 => self
+                    .debug_reg_override
+                    .unwrap_or(u32::from(self.debug) << 20),
                 o if o == NVDEC + 0x100 => self
                     .cpuctl_fault
                     .unwrap_or(u32::from(self.started && self.halts) << 4),
@@ -730,6 +738,15 @@ mod tests {
 
     #[test]
     fn debug_fuse_selects_the_debug_signature() {
+        let mut device = Device::new();
+        for invalid in [0xbad0_0001, u32::MAX] {
+            device.debug_reg_override = Some(invalid);
+            assert_eq!(
+                scrub(&mut device, &blob(0x100)),
+                Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+            );
+        }
+
         let mut device = Device::new();
         device.debug = true;
         assert_eq!(scrub(&mut device, &blob(0x100)), Ok(()));

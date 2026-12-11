@@ -1833,6 +1833,13 @@ impl nv_rs_core::gpu::gr_level::FuseDiagnostics for LockedGpuRegisters {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::gr_level::FuseDiagnostics for crate::gpu::RevocationCheckedLockedIo<'_> {
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        self.0.jtag_asserted()
+    }
+}
+
 /// Note codes for Maxwell (`GM107`–`GM206`) & Pascal (`GP100`–`GP108`) pre-GSP bring-up.
 const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
@@ -2539,7 +2546,7 @@ fn serve_p4_runtime(
             Some((resources, channels)),
         );
         let activated = activated.map_err(|error| {
-            if crate::rmapi_node::legacy_bar1_retained(pci) {
+            if crate::rmapi_node::p4_activation_retained(pci) || p4_pci_accessible(pci).is_err() {
                 P4RuntimeError::Uncertain(error)
             } else {
                 P4RuntimeError::Clean(error)
@@ -2602,18 +2609,19 @@ fn try_p4_signed_runtime(
     let (fb_bytes, debug, pmu_hwcfg, sec2_hwcfg) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         let read_hwcfg = |guard: &mut crate::gpu::LockedGpuRegisters, reg: u32| -> Result<u32, i32> {
-            let value = guard.read(reg)?;
+            let value = guard.read_unless_suspend_revoked(reg)?;
             if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
                 return Err(-5);
             }
             Ok(value)
         };
-        (
-            nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?,
-            guard.read(0x8_7408)? & 0x0010_0000 != 0,
-            read_hwcfg(&mut guard, 0x10_a108)?,
-            read_hwcfg(&mut guard, 0x8_7108)?,
-        )
+        let debug = read_hwcfg(&mut guard, 0x8_7408)? & 0x0010_0000 != 0;
+        let pmu_hwcfg = read_hwcfg(&mut guard, 0x10_a108)?;
+        let sec2_hwcfg = read_hwcfg(&mut guard, 0x8_7108)?;
+        let mut checked = crate::gpu::RevocationCheckedLockedIo(&mut guard);
+        let fb_bytes =
+            nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut checked).ok_or(-5)?;
+        (fb_bytes, debug, pmu_hwcfg, sec2_hwcfg)
     };
     let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
     if fb_bytes <= 512 << 20 {
@@ -2700,6 +2708,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &post)?;
             crate::devinit_bringup::gp104_framebuffer_facts(&mut guard)?
         };
+        p4_pci_accessible(pci)?;
         return if try_p4_signed_runtime(lease, profile, framebuffer)? {
             Ok(())
         } else {

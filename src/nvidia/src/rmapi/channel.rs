@@ -321,6 +321,12 @@ pub trait Engine {
     /// End of a phase: the BAR2 unmap (and the flush the original ends the phase with).
     fn instance_end(&mut self, gpu: u32, instance: Instance, phase: Phase);
 
+    /// End of a phase, returning an error status if flushing or restoring the aperture fails.
+    fn instance_end_checked(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
+        self.instance_end(gpu, instance, phase);
+        status::OK
+    }
+
     /// Zeroes `bytes` bytes at `offset` of the mapped instance block (the first 0x200
     /// bytes before the RAMFC slots, `_nv028300rm`). Level 4.
     fn instance_zero(&mut self, gpu: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus;
@@ -2560,9 +2566,12 @@ impl<A: RmAlloc> Table<A> {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
-        engine.instance_end(gpu, instance, Phase::Directory);
+        let end_status = engine.instance_end_checked(gpu, instance, Phase::Directory);
         if result != status::OK {
             return Err(result);
+        }
+        if end_status != status::OK {
+            return Err(end_status);
         }
         // `_nv028300rm`.
         let policy = engine.ramfc_policy(gpu);
@@ -2592,9 +2601,12 @@ impl<A: RmAlloc> Table<A> {
                 ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
             };
         }
-        engine.instance_end(gpu, instance, Phase::Ramfc);
+        let end_status = engine.instance_end_checked(gpu, instance, Phase::Ramfc);
         if result != status::OK {
             return Err(result);
+        }
+        if end_status != status::OK {
+            return Err(end_status);
         }
         // `_nv040419rm`: never skipped for USERD in video memory; integrated sysmem USERD has no
         // BAR2 window so zero its slot via the kernel mapping before scheduling.
@@ -2630,9 +2642,12 @@ impl<A: RmAlloc> Table<A> {
                 (0x0c, physical.userd_words[1]),
             ],
         );
-        engine.instance_end(gpu, instance, Phase::Userd);
+        let end_status = engine.instance_end_checked(gpu, instance, Phase::Userd);
         if result != status::OK {
             return Err(result);
+        }
+        if end_status != status::OK {
+            return Err(end_status);
         }
         if system_roots.is_empty() {
             Ok(None)
@@ -6528,6 +6543,9 @@ mod unit_tests {
             fn instance_end(&mut self, g: u32, i: Instance, p: Phase) {
                 self.inner.instance_end(g, i, p);
             }
+            fn instance_end_checked(&mut self, g: u32, i: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_end_checked(g, i, p)
+            }
             fn instance_zero(&mut self, g: u32, i: Instance, o: u32, b: u32) -> NvStatus {
                 self.inner.instance_zero(g, i, o, b)
             }
@@ -6760,6 +6778,9 @@ mod unit_tests {
             }
             fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
                 self.inner.instance_end(g, inst, p);
+            }
+            fn instance_end_checked(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_end_checked(g, inst, p)
             }
             fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, b: u32) -> NvStatus {
                 self.inner.instance_zero(g, inst, o, b)
@@ -7182,6 +7203,9 @@ mod unit_tests {
             }
             fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
                 self.inner.instance_end(g, inst, p);
+            }
+            fn instance_end_checked(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_end_checked(g, inst, p)
             }
             fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, b: u32) -> NvStatus {
                 self.inner.instance_zero(g, inst, o, b)

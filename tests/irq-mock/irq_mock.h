@@ -49,9 +49,9 @@ static void spin_lock_init(spinlock_t *lock) { lock->locked = false; }
 } while (0)
 struct device {int unused;};
 struct pci_dev {struct device dev;bool msix_enabled,msi_enabled,is_p4;};
-struct nv_rs_pci {struct pci_dev pdev;bool removed,suspend_revoked;int refs;};
+struct nv_rs_pci {struct pci_dev pdev;bool removed,suspend_revoked;int refs;unsigned int revoke_after_checks;};
 static bool nv_rs_pci_is_tesla_p4(const struct pci_dev *pdev){return pdev->is_p4;}
-static bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci){return pci->suspend_revoked;}
+static bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci){if(pci->revoke_after_checks&&--pci->revoke_after_checks==0)pci->suspend_revoked=true;return pci->suspend_revoked;}
 static struct pci_dev*to_pci_dev(struct device*d){return (struct pci_dev*)d;}
 static int module_refs,allocated_vectors,requested_handlers,syncs,enables,disables,intx_disabled;
 static int fail_alloc,fail_request=-1,vector_result=2,choose_mode=PCI_IRQ_MSIX,module_available=1;

@@ -2069,18 +2069,41 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct PciPromRegs {
+struct PciPromRegs<'a> {
     pci: *mut core::ffi::c_void,
+    checked: bool,
+    revoked_err: Option<&'a core::cell::Cell<Option<i32>>>,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
+impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         unsafe extern "C" {
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_read32_unless_suspend_revoked(
+                pci: *mut core::ffi::c_void,
+                offset: u64,
+                value: *mut u32,
+            ) -> i32;
+        }
+        if self.revoked_err.is_some_and(|cell| cell.get().is_some()) {
+            return Err(nv_rs_abi::NvStatus(0x25));
         }
         let mut v = 0u32;
-        if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut v) } != 0 {
+        let rc = unsafe {
+            if self.checked {
+                nv_rs_pci_read32_unless_suspend_revoked(self.pci, u64::from(offset), &mut v)
+            } else {
+                nv_rs_pci_read32(self.pci, u64::from(offset), &mut v)
+            }
+        };
+        if rc != 0 {
+            if self.checked
+                && let Some(cell) = self.revoked_err
+                && cell.get().is_none()
+            {
+                cell.set(Some(rc));
+            }
             return Err(nv_rs_abi::NvStatus(0x25));
         }
         Ok(v)
@@ -2096,8 +2119,14 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
 unsafe fn populate_live_inforom(
     pci: *mut core::ffi::c_void,
     props: &mut nv_rs_core::rmapi::gpu::GpuProps,
+    checked: bool,
+    revoked_err: Option<&core::cell::Cell<Option<i32>>>,
 ) {
-    let mut regs = PciPromRegs { pci };
+    let mut regs = PciPromRegs {
+        pci,
+        checked,
+        revoked_err,
+    };
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
@@ -2193,6 +2222,11 @@ pub(crate) unsafe fn activate_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_read32_unless_suspend_revoked(
+                pci: *mut core::ffi::c_void,
+                offset: u64,
+                value: *mut u32,
+            ) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2287,7 +2321,7 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_oem_version = oem;
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
-            populate_live_inforom(pci, &mut f.props);
+            populate_live_inforom(pci, &mut f.props, false, None);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
                 fn nv_rs_pci_bar0_info(
@@ -2595,6 +2629,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_read32_unless_suspend_revoked(
+                pci: *mut core::ffi::c_void,
+                offset: u64,
+                value: *mut u32,
+            ) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2617,6 +2656,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         )?;
         let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let client = Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last });
+        let signed = signed_p4.is_some();
+        let revoked_err = core::cell::Cell::new(None);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2625,21 +2666,38 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp104_fb_geometry = Some(framebuffer.geometry);
             }
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
-                facts.gp104_topology =
-                    crate::gpu::with_pci_registers(pci, |io| read_p4_topology(io));
+                facts.gp104_topology = if signed {
+                    let (topology, err) =
+                        crate::gpu::with_pci_registers_unless_suspend_revoked(pci, |io| {
+                            read_p4_topology(io)
+                        });
+                    if revoked_err.get().is_none() {
+                        revoked_err.set(err);
+                    }
+                    topology
+                } else {
+                    crate::gpu::with_pci_registers(pci, |io| read_p4_topology(io))
+                };
             }
-            let rd = |off: u64| -> u32 {
-                let mut v = 0u32;
-                let _ = nv_rs_pci_read32(pci, off, &mut v);
-                v
-            };
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
-                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                let rc = if signed {
+                    if revoked_err.get().is_some() {
+                        return None;
+                    }
+                    nv_rs_pci_read32_unless_suspend_revoked(pci, off, &mut v)
+                } else {
+                    nv_rs_pci_read32(pci, off, &mut v)
+                };
+                if rc != 0 {
+                    if signed && revoked_err.get().is_none() {
+                        revoked_err.set(Some(rc));
+                    }
                     return None;
                 }
                 Some(v)
             };
+            let rd = |off: u64| -> u32 { try_rd(off).unwrap_or(0) };
             facts.video = client;
             facts.vram_total_bytes = total_vram;
             if let Some((resources, _)) = signed_p4 {
@@ -2658,7 +2716,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
                 // `_ROM` fallback succeeds and provides them.
                 let mut acpi_ok = false;
-                if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
+                if (!signed || revoked_err.get().is_none())
+                    && let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096)
+                {
                     unsafe extern "C" {
                         fn nv_rs_rom_acpi_read(
                             pci: *mut core::ffi::c_void,
@@ -2744,8 +2804,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     }
                 }
             }
-            if profile.id.is_pascal() {
-                let ecc_ctl = rd(0x9a_050c);
+            if profile.id.is_pascal()
+                && let Some(ecc_ctl) = try_rd(0x9a_050c)
+            {
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
@@ -2757,9 +2818,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
             }
             refresh_live_fb_geometry(facts, &rd);
-            populate_live_inforom(pci, &mut facts.props);
+            populate_live_inforom(pci, &mut facts.props, signed, Some(&revoked_err));
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+        }
+        if signed {
+            let accessible = revoked_err
+                .get()
+                .map_or_else(|| crate::adapter_start::p4_pci_accessible(pci), Err);
+            if let Err(err) = accessible {
+                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.video = None;
+                    facts.gp104_topology = None;
+                    facts.gp104_fb_geometry = None;
+                    facts.gr_fs = None;
+                }
+                if let Some(engine) = engines.by_gpu_mut(gpu_id) {
+                    engine.active = false;
+                }
+                return Err(err);
+            }
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
@@ -2796,6 +2874,17 @@ pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
     unsafe {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn p4_activation_retained(pci: *mut core::ffi::c_void) -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).p4_activation_retained(gpu_id)
     }
 }
 

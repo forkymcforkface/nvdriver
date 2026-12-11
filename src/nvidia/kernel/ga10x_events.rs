@@ -1535,6 +1535,11 @@ impl RegisterIo for IrqRegisters {
     }
 }
 
+struct TopOutcome {
+    handled: bool,
+    rearm: bool,
+}
+
 impl Gv100 {
     // Serialize the PFIFO method interrupt mask transition with register users.
     // Only IRQ-safe MMIO runs under the PF's raw lock.
@@ -1608,27 +1613,58 @@ impl Gv100 {
 
     /// Hard IRQ: clears our sources, posts nothing; `got` slots into `pending`. A pending bit whose source we cannot
     /// find would send the MSI again at once: that engine's events stay off.
-    fn top(&self) -> bool {
+    fn top(&self) -> TopOutcome {
         let pci = self.pci.load(Ordering::Relaxed);
         self.irqs.fetch_add(1, Ordering::Relaxed);
         if let Some(sources) = &self.p4 {
             let mut events = 0;
             let mut io = IrqRegisters(pci);
-            if gp104_nonstall::pending(&mut io, sources) != Ok(true) {
-                return false;
+            match gp104_nonstall::pending(&mut io, sources) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return TopOutcome {
+                        handled: false,
+                        rearm: true,
+                    };
+                }
+                Err(_) => {
+                    return TopOutcome {
+                        handled: false,
+                        rearm: false,
+                    };
+                }
             }
             let status = gp104_nonstall::service(&mut io, sources, &mut events);
             self.pending.fetch_or(events, Ordering::AcqRel);
             if events != 0 {
-                return true;
+                return TopOutcome {
+                    handled: true,
+                    rearm: status.is_ok(),
+                };
             }
-            return matches!(status, Ok(nv_rs_abi::NvStatus::OK));
+            return match status {
+                Ok(nv_rs_abi::NvStatus::OK) => TopOutcome {
+                    handled: true,
+                    rearm: true,
+                },
+                Ok(_) => TopOutcome {
+                    handled: false,
+                    rearm: true,
+                },
+                Err(_) => TopOutcome {
+                    handled: false,
+                    rearm: false,
+                },
+            };
         }
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
         let p = raw & mask;
         if p == 0 || raw == u32::MAX {
-            return false;
+            return TopOutcome {
+                handled: false,
+                rearm: false,
+            };
         }
         let (mut got, mut stuck) = (0u32, 0u32);
         if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
@@ -1661,7 +1697,10 @@ impl Gv100 {
         if got != 0 {
             self.pending.fetch_or(got, Ordering::AcqRel);
         }
-        true
+        TopOutcome {
+            handled: true,
+            rearm: true,
+        }
     }
 
     fn mask_hw(&self) -> i32 {
@@ -1719,11 +1758,11 @@ impl Gv100 {
 unsafe extern "C" fn gv100_top(ctx: *mut c_void, _vector: u32) -> u32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let handled = e.top();
-        if handled || e.p4.is_some() {
+        let outcome = e.top();
+        if outcome.rearm {
             e.rearm();
         }
-        if !handled {
+        if !outcome.handled {
             return NONE;
         }
         if e.pending.load(Ordering::Acquire) != 0 {
@@ -1824,7 +1863,7 @@ unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
         wr(pci, MSI_REARM, 0);
         if pending {
             WAKE_THREAD
-        } else if a == HANDLED || ours || left != 0 {
+        } else if a == HANDLED || ours.handled || left != 0 {
             HANDLED
         } else {
             NONE

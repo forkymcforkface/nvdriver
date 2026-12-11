@@ -257,10 +257,7 @@ impl PmuIo<'_, '_> {
     }
 
     fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.aperture
-            .guard
-            .read_unless_suspend_revoked(offset)
-            .map_err(|_| IO_ERROR)
+        read_pri_unless_revoked(self.aperture.guard, offset).map_err(|_| IO_ERROR)
     }
 
     fn register_pri(&mut self, offset: u32) -> Result<u32, NvStatus> {

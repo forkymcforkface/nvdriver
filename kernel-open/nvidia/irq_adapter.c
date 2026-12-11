@@ -51,6 +51,11 @@ static irqreturn_t nv_rs_irq_top(int number, void *cookie)
         return IRQ_NONE;
     /* Serialize vectors, including forced IRQ threads on PREEMPT_RT. */
     spin_lock_irqsave(&owner->top_lock, flags);
+    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci) ||
+        p4_irq_revoked(owner)) {
+        spin_unlock_irqrestore(&owner->top_lock, flags);
+        return IRQ_NONE;
+    }
     result = owner->ops.top(owner->context, v->index);
     spin_unlock_irqrestore(&owner->top_lock, flags);
     if (result == NV_RS_IRQ_HANDLED) return IRQ_HANDLED;

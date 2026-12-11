@@ -179,7 +179,11 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!(attempt_flags[0] & PCI_IRQ_LEGACY));
  masks = c.masks;
  expected_retired = irq;
- pci.suspend_revoked = true;
+ int tops_before = c.tops;
+ pci.revoke_after_checks = 2;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
+ assert(c.tops == tops_before && pci.suspend_revoked);
+ pci.revoke_after_checks = 0;
  assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
  assert(handlers[0].thread(100, handlers[0].cookie) == IRQ_NONE);
  c.mask_error = -EIO;

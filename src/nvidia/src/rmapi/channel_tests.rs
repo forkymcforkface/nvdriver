@@ -150,6 +150,11 @@ impl Engine for RecordingEngine {
         self.log
             .push(format!("end {:x} {phase:?}", instance.address));
     }
+    fn instance_end_checked(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
+        self.log
+            .push(format!("end {:x} {phase:?}", instance.address));
+        self.result("end")
+    }
     fn instance_flush(&mut self, _: u32, _: Instance) {}
     fn instance_write64(
         &mut self,
@@ -3782,6 +3787,7 @@ fn provider_failures_leave_no_object() {
     for (name, failure) in [
         ("instance-alloc", status::NO_MEMORY),
         ("write", status::INVALID_STATE),
+        ("end", status::INVALID_STATE),
         ("zero", status::INVALID_STATE),
         ("modify", status::INVALID_STATE),
         ("userd-clear", status::NOT_SUPPORTED),

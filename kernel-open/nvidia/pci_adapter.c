@@ -175,6 +175,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    raw_spinlock_t irq_revoke_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -554,10 +555,13 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
 void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 {
     bool needs_drain;
+    unsigned long irq_flags;
 
     if (!p) return;
     mutex_lock(&p->access);
+    raw_spin_lock_irqsave(&p->irq_revoke_lock, irq_flags);
     WRITE_ONCE(p->removed, true);
+    raw_spin_unlock_irqrestore(&p->irq_revoke_lock, irq_flags);
     needs_drain = p->retained_dma || (p->bar2 && nv_rs_pci_is_tesla_p4(p->pdev));
     /* Record quiescence while this binding still owns the function. */
     if (needs_drain && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev)) {
@@ -1020,6 +1024,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     atomic_set(&p->pm_runtime_err_done_seq, 0);
     p->pm_runtime_err_can_retry = NULL;
 #endif
+    raw_spin_lock_init(&p->irq_revoke_lock);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
     raw_spin_lock_init(&p->fifo_context_irq);
@@ -1115,11 +1120,15 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p)
 
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 {
+    unsigned long irq_flags;
+
     if (!p)
         return;
     mutex_lock(&p->access);
+    raw_spin_lock_irqsave(&p->irq_revoke_lock, irq_flags);
     p->suspend_dma_gen++;
     WRITE_ONCE(p->suspend_dma_revoked, true);
+    raw_spin_unlock_irqrestore(&p->irq_revoke_lock, irq_flags);
     if (!READ_ONCE(p->removed))
         pci_clear_master(p->pdev);
     mutex_unlock(&p->access);
@@ -1127,12 +1136,16 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
 {
     bool was_revoked;
+    unsigned long irq_flags;
+
     if (!p)
         return false;
     mutex_lock(&p->access);
+    raw_spin_lock_irqsave(&p->irq_revoke_lock, irq_flags);
     was_revoked = p->suspend_dma_revoked;
     p->suspend_dma_gen++;
     WRITE_ONCE(p->suspend_dma_revoked, false);
+    raw_spin_unlock_irqrestore(&p->irq_revoke_lock, irq_flags);
     mutex_unlock(&p->access);
     return was_revoked;
 }
@@ -2099,11 +2112,25 @@ int nv_rs_pci_flush32(struct nv_rs_pci *p, u64 offset, u32 *value)
  * RMWs still require chip-specific locking by the HAL. */
 static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
+    unsigned long flags;
+
     if (!p || !value || (offset & 3)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    if (p->length < 4 || offset > p->length - 4) return -ERANGE;
+    raw_spin_lock_irqsave(&p->irq_revoke_lock, flags);
+    if (READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev)) {
+        raw_spin_unlock_irqrestore(&p->irq_revoke_lock, flags);
+        return -ENODEV;
+    }
+    if (READ_ONCE(p->suspend_dma_revoked)) {
+        raw_spin_unlock_irqrestore(&p->irq_revoke_lock, flags);
+        return -EIO;
+    }
+    if (p->length < 4 || offset > p->length - 4) {
+        raw_spin_unlock_irqrestore(&p->irq_revoke_lock, flags);
+        return -ERANGE;
+    }
     if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);
+    raw_spin_unlock_irqrestore(&p->irq_revoke_lock, flags);
     return 0;
 }
 int nv_rs_pci_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)

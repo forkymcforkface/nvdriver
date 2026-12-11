@@ -1087,6 +1087,25 @@ impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {
     }
 }
 
+/// Register I/O view over `LockedGpuRegisters` that fails with `-EIO` once suspend DMA/MMIO is revoked.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct RevocationCheckedLockedIo<'a>(pub(crate) &'a mut LockedGpuRegisters);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedLockedIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.0
+            .read_unless_suspend_revoked(offset)
+            .map_err(|_| nv_rs_abi::NvStatus(0xffff))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.0
+            .write_unless_suspend_revoked(offset, value)
+            .map_err(|_| nv_rs_abi::NvStatus(0xffff))
+    }
+}
+
 /// Owns GPU storage, the transitive PCI lease and module code through every
 /// process-context MMIO call. No raw PCI pointer or escaping LinuxPci lease is
 /// exposed. Non-Send/non-Sync, like its GpuLease. Same final module-context
@@ -1675,6 +1694,54 @@ pub(crate) unsafe fn with_pci_registers<T>(
     op: impl FnOnce(&mut DirectPciRegIo) -> T,
 ) -> T {
     op(&mut DirectPciRegIo(pci))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_pci_registers_unless_suspend_revoked<T>(
+    pci: *mut c_void,
+    op: impl FnOnce(&mut RevocationCheckedPciRegIo) -> T,
+) -> (T, Option<i32>) {
+    let mut io = RevocationCheckedPciRegIo { pci, err: None };
+    let result = op(&mut io);
+    (result, io.err)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct RevocationCheckedPciRegIo {
+    pci: *mut c_void,
+    pub err: Option<i32>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::registers::RegisterIo for RevocationCheckedPciRegIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        if self.err.is_some() {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        let mut value = 0u32;
+        let rc = unsafe {
+            nv_rs_pci_read32_unless_suspend_revoked(self.pci, u64::from(offset), &mut value)
+        };
+        if rc != 0 {
+            self.err = Some(rc);
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.err.is_some() {
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        let rc = unsafe {
+            nv_rs_pci_write32_unless_suspend_revoked(self.pci, u64::from(offset), value)
+        };
+        if rc != 0 {
+            self.err = Some(rc);
+            return Err(nv_rs_abi::NvStatus(0x40));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct DirectPciRegIo(*mut c_void);

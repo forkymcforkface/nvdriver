@@ -2541,6 +2541,22 @@ pub(crate) struct P4RuntimeResources {
 }
 
 impl P4RuntimeResources {
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Self {
+        Self {
+            vram_limit: 0,
+            template: 0,
+            template_bytes: 0,
+            globals: 0,
+            global_bytes: 0,
+            graphics_runlist: 0,
+            floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping {
+                gpc_mask: 0,
+                tpc_masks: [0; 8],
+            },
+        }
+    }
+
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
         let va = GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64;
         let bundle = u64::from(BUNDLE_BYTES);
