@@ -2346,6 +2346,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         let node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
+        if iface.retained_channel_device_retired(retained_channel) {
+            return nv_rs_core::uvm::status::INVALID_STATE.0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let channel = iface.retained_channel_info(retained_channel);
         #[cfg(not(nv_rs_edu_guest))]
         let pde3 = match channel {
