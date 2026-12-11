@@ -98,6 +98,7 @@ pub mod gp106_wpr;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_vpr_scrub;
 pub mod gr_fecs_start;
+pub mod gr_global_buffers;
 pub mod gr_golden;
 pub mod gr_images;
 pub mod gr_init;

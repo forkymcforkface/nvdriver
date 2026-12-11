@@ -63,7 +63,13 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         live = _load("live_control_test", "tools/live_control_test.py")
         old, new = b"580.178.04", b"580.196.07"
         for old_forms, new_forms, allowed in (
+            (("",), ("",), {old}),
+            (("",), (".zst",), {old}),
+            ((), ("",), {new}),
+            ((), (), {old}),
             ((), (".zst",), {old, new}),
+            ((".zst",), ("",), {old, new}),
+            ((".zst",), (), {old}),
             ((".zst",), (".zst",), {old}),
             ((".xz",), (".zst",), {old, new}),
         ):
@@ -77,6 +83,26 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 ))
             ):
                 self.assertEqual(live.expected_default_versions(), allowed)
+        for old_forms, new_forms, allowed in (
+            ((), (".zst",), {new}),
+            ((".zst",), (".zst",), {old}),
+            ((), (), {old}),
+        ):
+            with self.subTest(suffixes=("", ".zst"), old_forms=old_forms, new_forms=new_forms), (
+                mock.patch.object(live, "_read_optional_text",
+                                  side_effect=lambda p, d: "auto" if p.name == "driver_version" else d)
+            ), mock.patch.object(live, "_firmware_suffixes", return_value=["", ".zst"]), (
+                mock.patch.object(live.os.path, "isfile", side_effect=lambda p: any(
+                    p.endswith("gsp_ga10x.bin" + ext)
+                    for ext in (old_forms if "580.178.04" in p else new_forms)
+                ))
+            ):
+                self.assertEqual(live.expected_default_versions(), allowed)
+        values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "N"}
+        with mock.patch.object(live, "_read_optional_text",
+                               side_effect=lambda path, default: values.get(path.name, default)), \
+                mock.patch.object(live, "_gsp_firmware_installed", side_effect=AssertionError):
+            self.assertEqual(live.expected_default_versions(), {b"620.73.04"})
 
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")

@@ -412,15 +412,13 @@ pub(crate) unsafe fn prepare(
         validate_acr_dma(&recovery)?;
         let storage = ImageBuffer::allocate(core::mem::size_of::<PreparedFirmwareData>())?;
         let ptr = storage.ptr.cast::<PreparedFirmwareData>().as_ptr();
-        unsafe {
-            core::ptr::addr_of_mut!((*ptr).load_ucode).write(load_ucode);
-            core::ptr::addr_of_mut!((*ptr).load_boot).write(load_boot);
-            core::ptr::addr_of_mut!((*ptr).shadow).write(shadow);
-            core::ptr::addr_of_mut!((*ptr).load).write(load);
-            core::ptr::addr_of_mut!((*ptr).unload).write(unload);
-            core::ptr::addr_of_mut!((*ptr).unload_boot).write(unload_boot);
-            core::ptr::addr_of_mut!((*ptr).has_pmu).write(has_pmu);
-        }
+        core::ptr::addr_of_mut!((*ptr).load_ucode).write(load_ucode);
+        core::ptr::addr_of_mut!((*ptr).load_boot).write(load_boot);
+        core::ptr::addr_of_mut!((*ptr).shadow).write(shadow);
+        core::ptr::addr_of_mut!((*ptr).load).write(load);
+        core::ptr::addr_of_mut!((*ptr).unload).write(unload);
+        core::ptr::addr_of_mut!((*ptr).unload_boot).write(unload_boot);
+        core::ptr::addr_of_mut!((*ptr).has_pmu).write(has_pmu);
         Ok(PreparedFirmware(storage))
     }
 }

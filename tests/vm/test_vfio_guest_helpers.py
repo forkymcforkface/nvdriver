@@ -463,6 +463,23 @@ class Hole64Tests(unittest.TestCase):
             self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0"], sysfs=root), 512)
             self.assertEqual(vfio.hole64_gb_for(["0000:b8:00.0", "0000:15:00.0"], sysfs=root), 1024)
 
+    def test_pcie_switch_only_for_bars_up_to_64g(self) -> None:
+        # SeaBIOS misplaces a 128 GiB BAR behind the virtual x3130 switch ("can't claim; no compatible
+        # bridge window"), so GPUs with a BAR larger than 64 GiB get their own root ports.
+        small = [16 << 20, 0, 16 << 30, 0, 32 << 20]
+        gb202 = [64 << 20, 0, 128 << 30, 0, 32 << 20]
+        a100 = [16 << 20, 0, 64 << 30, 0, 32 << 20]
+        with tempfile.TemporaryDirectory() as td:
+            root = self._sysfs(td, {"0000:01:00.0": small, "0000:02:00.0": small,
+                                    "0000:15:00.0": gb202, "0000:b8:00.0": gb202,
+                                    "0000:81:00.0": a100, "0000:82:00.0": a100})
+            self.assertTrue(vfio.use_pcie_switch(["0000:81:00.0", "0000:82:00.0"], sysfs=root))
+            self.assertTrue(vfio.use_pcie_switch(["0000:01:00.0", "0000:02:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:15:00.0", "0000:b8:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:01:00.0", "0000:b8:00.0"], sysfs=root))
+            self.assertFalse(vfio.use_pcie_switch(["0000:01:00.0"], sysfs=root))
+            self.assertTrue(vfio.use_pcie_switch(["0000:01:00.0", "0000:09:00.0"], sysfs=root))
+
     def test_unreadable_resource_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
@@ -515,6 +532,15 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("vfio-pci,host=0000:b2:00.0,bus=sw_dn0", joined)
         self.assertIn("vfio-pci,host=0000:b3:00.0,bus=sw_dn1", joined)
         self.assertIn("q35-pcihost.pci-hole64-size=128G", joined)
+
+    def test_multi_gpu_without_switch_gets_one_root_port_each(self) -> None:
+        cmd = self._cmd(["0000:15:00.0", "0000:b8:00.0"], hole64_gb=1024, pcie_switch=False)
+        joined = " ".join(cmd)
+        self.assertNotIn("x3130-upstream", joined)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1", joined)
+        self.assertIn("pcie-root-port,id=rp1,slot=2,chassis=2", joined)
+        self.assertIn("vfio-pci,host=0000:15:00.0,bus=rp0", joined)
+        self.assertIn("vfio-pci,host=0000:b8:00.0,bus=rp1", joined)
 
     def test_boot_artifacts_and_mounts_are_wired(self) -> None:
         joined = " ".join(self._cmd(["0000:01:00.0"]))
@@ -651,6 +677,123 @@ class StageBusyboxTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 vfio.stage_busybox(self.fs, src=src)
             self.assertIn("ldd failed while inspecting busybox", str(ctx.exception))
+
+
+class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
+    """ensure_vfio_bound must refuse non-NVIDIA or non-display PCI devices before unbinding."""
+
+    def _mkdev(
+        self,
+        sysfs: Path,
+        bdf: str,
+        vendor: str,
+        pci_class: str,
+        *,
+        iommu_members: list[str] | None = None,
+    ) -> Path:
+        dev = sysfs / "bus/pci/devices" / bdf
+        dev.mkdir(parents=True, exist_ok=True)
+        (dev / "vendor").write_text(vendor + "\n")
+        (dev / "class").write_text(pci_class + "\n")
+        if iommu_members is not None:
+            grp = dev / "iommu_group/devices"
+            grp.mkdir(parents=True, exist_ok=True)
+            for m in iommu_members:
+                (grp / m).mkdir(exist_ok=True)
+        return dev
+
+    def test_accepts_nvidia_vga_and_3d_controller_with_nvidia_audio_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, "0000:26:00.0", "0x10de", "0x030000")
+            self._mkdev(sysfs, "0000:26:00.1", "0x10de", "0x040300")
+            self._mkdev(sysfs, "0000:b3:00.0", "0x10de", "0x030200")
+            vfio.validate_nvidia_gpu_device(
+                "0000:26:00.0", ["0000:26:00.0", "0000:26:00.1"], sys_root=sysfs
+            )
+            vfio.validate_nvidia_gpu_device("0000:b3:00.0", ["0000:b3:00.0"], sys_root=sysfs)
+
+    def test_refuses_nvme_and_nic_before_calling_sh_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:01:00.0", "0x144d", "0x010802", iommu_members=["0000:01:00.0"]
+            )
+            self._mkdev(
+                sysfs, "0000:04:00.0", "0x8086", "0x020000", iommu_members=["0000:04:00.0"]
+            )
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                for bdf in ("0000:01:00.0", "0000:04:00.0"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        vfio.ensure_vfio_bound(bdf, sys_root=sysfs)
+                    self.assertIn("not an NVIDIA display/compute GPU", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_refuses_nvidia_audio_function_as_primary_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs,
+                "0000:26:00.1",
+                "0x10de",
+                "0x040300",
+                iommu_members=["0000:26:00.0", "0000:26:00.1"],
+            )
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_vfio_bound("0000:26:00.1", sys_root=sysfs)
+                self.assertIn("not an NVIDIA display/compute GPU", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_refuses_non_nvidia_same_slot_sibling_in_iommu_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs,
+                "0000:26:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:26:00.0", "0000:26:00.1"],
+            )
+            self._mkdev(sysfs, "0000:26:00.1", "0x8086", "0x040300")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_vfio_bound("0000:26:00.0", sys_root=sysfs)
+                self.assertIn("non-NVIDIA device", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_multi_bdf_refuses_second_invalid_group_before_unbinding_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            # First GPU is valid and bound to another driver.
+            dev1 = self._mkdev(
+                sysfs,
+                "0000:26:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:26:00.0"],
+            )
+            drv_dir = sysfs / "bus/pci/drivers/nouveau"
+            drv_dir.mkdir(parents=True)
+            (dev1 / "driver").symlink_to(drv_dir)
+
+            # Second GPU has a foreign-vendor same-slot sibling.
+            self._mkdev(
+                sysfs,
+                "0000:27:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:27:00.0", "0000:27:00.1"],
+            )
+            self._mkdev(sysfs, "0000:27:00.1", "0x8086", "0x040300")
+
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs
+                    )
+                self.assertIn("non-NVIDIA device", str(ctx.exception))
+                mock_sh.assert_not_called()
 
 
 if __name__ == "__main__":

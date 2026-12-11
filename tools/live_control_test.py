@@ -46,6 +46,8 @@ def _read_optional_text(path, default):
 
 def _firmware_suffixes():
     # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
+    """Versions the driver may answer; more than one only when firmware loader support is unknown."""
+    # Compressed forms the kernel's firmware loader reads, as in nv_rs_firmware_installed
     # (kernel-open/nvidia/ga10x_adapter.c). Decoder support is unknown if neither configuration file is readable.
     release = os.uname().release
     config = ''
@@ -79,6 +81,7 @@ def _gsp_firmware_installed(version, suffixes):
 
 
 def expected_default_versions():
+    """Versions the driver may answer; more than one only when firmware loader support is unknown."""
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
     if not dv or dv == 'auto':

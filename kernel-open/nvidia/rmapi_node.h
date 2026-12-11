@@ -4,6 +4,7 @@
 struct device;
 struct pci_dev;
 struct nv_rs_gpu_owner;
+struct nv_rs_pci;
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
@@ -40,6 +41,7 @@ struct nv_rs_rmapi_gpu_desc {
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
@@ -65,6 +67,11 @@ struct nv_rs_rmapi_dma_map;
 struct nv_rs_rmapi_alloc;
 void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head,
                                struct nv_rs_rmapi_alloc *external_head);
+void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
+bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
+#endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
