@@ -6247,28 +6247,44 @@ fn retired_channel_gpu_tracks_deferred_channel_by_original_client_and_handle() {
         .channels
         .channel_info(world.client, CH0)
         .is_none());
+    assert!(world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
     assert_eq!(
         world
-            .node
-            .classes
-            .channels
-            .retired_channel_gpu(world.client, CH0),
-        Some(GPU)
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
     );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_info(world.client, CH0)
+        .is_some());
+    assert!(world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(0, CH0, |_| true));
     world.engine.fail = None;
     world
         .node
         .classes
         .channels
         .recover_retired_channels(&mut world.engine, GPU);
-    assert_eq!(
-        world
-            .node
-            .classes
-            .channels
-            .retired_channel_gpu(world.client, CH0),
-        None
-    );
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
 }
 
 #[test]
@@ -6329,8 +6345,8 @@ fn signed_p4_schedule_rollback_and_joined_enable_failure_preserve_bound_state() 
                 .node
                 .classes
                 .channels
-                .retired_channel_gpu(world.client, CH0),
-            if p4_ramfc { Some(GPU) } else { None }
+                .has_retired_channel(world.client, CH0, |gpu| gpu == GPU),
+            p4_ramfc
         );
     }
 

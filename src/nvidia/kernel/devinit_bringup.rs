@@ -737,7 +737,7 @@ fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
     let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
     for (index, word) in prom.as_mut_slice().chunks_exact_mut(4).enumerate() {
-        let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
+        let value = guard.read_unless_suspend_revoked(rom::PROM_BASE + index as u32 * 4)?;
         word.copy_from_slice(&value.to_le_bytes());
     }
     Ok(prom)

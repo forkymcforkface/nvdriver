@@ -5263,16 +5263,20 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
-    pub fn retired_channel_gpu(&self, client: u32, handle: u32) -> Option<u32> {
-        self.channels
-            .iter()
-            .flatten()
-            .find(|channel| {
+    pub fn has_retired_channel(
+        &self,
+        client: u32,
+        handle: u32,
+        mut matches_gpu: impl FnMut(u32) -> bool,
+    ) -> bool {
+        client != 0
+            && handle != 0
+            && self.channels.iter().flatten().any(|channel| {
                 channel.retire_pending
                     && channel.retired_client == client
                     && channel.retired_handle == handle
+                    && matches_gpu(channel.gpu)
             })
-            .map(|channel| channel.gpu)
     }
 }
 

@@ -1473,13 +1473,14 @@ static void retry_worker(struct work_struct *work)
 
         if (!removal_dma_done || !runtime_dma_done) {
             if (nv_rs_is_module_unloading() && ++owner->unload_retries >= 20) {
+                nv_rs_pci_mark_iommu_detached(owner->pci);
                 if (!removal_dma_done)
                     nv_rs_pci_abandon_removal_dma(owner->pci);
-                if (runtime_dma_done) {
-                    WRITE_ONCE(owner->retiring_dma, false);
-                    nv_rs_gpu_release_driver(owner->gpu);
-                    return;
-                }
+                if (!runtime_dma_done)
+                    (void)nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
+                WRITE_ONCE(owner->retiring_dma, false);
+                nv_rs_gpu_release_driver(owner->gpu);
+                return;
             }
             schedule_retry(owner);
             return;
@@ -1545,13 +1546,17 @@ void nv_rs_gpu_owner_terminal_delete(struct device *dev)
             if (drain_err != 0 || !removal_dma_done || !runtime_dma_done) {
                 nv_rs_pci_mark_iommu_detached(owner->pci);
                 nv_rs_pci_abandon_removal_dma(owner->pci);
+                if (!runtime_dma_done)
+                    (void)nv_rs_gpu_pm_retry_dma_leases(nv_rs_pci_gpu_id(owner->pci));
             }
             WRITE_ONCE(owner->retiring_dma, false);
             nv_rs_gpu_release_driver(owner->gpu);
+            nv_rs_pci_mark_iommu_detached(owner->pci);
         } else if (atomic_xchg(&owner->cleanup_retry_pending, 0) != 0) {
             if (nv_rs_pci_drain_terminal_dma(owner->pci) != 0)
                 nv_rs_pci_mark_iommu_detached(owner->pci);
             nv_rs_gpu_retry_cleanup(owner->gpu);
+            nv_rs_pci_mark_iommu_detached(owner->pci);
         }
         kref_put(&owner->free_ref, free_owner_kref);
     }

@@ -250,7 +250,8 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
         if bundle != 0:
             seen_bundles.add(bundle)
-        seen_descriptors.add(descriptor_id)
+        else:
+            seen_descriptors.add(descriptor_id)
     missing_bundles = sorted(expected_bundles - seen_bundles)
     missing_direct = sorted(expected_direct - seen_descriptors)
     if missing_bundles or missing_direct:

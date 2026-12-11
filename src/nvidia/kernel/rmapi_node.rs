@@ -1971,11 +1971,14 @@ pub(crate) unsafe fn stop_channel_context(
                     let _ = stop_retained_channel(engine, info, true);
                 }
             }
-        } else if let Some(gpu) = node.classes.channels.retired_channel_gpu(client, handle) {
-            let engines = &*ptr::addr_of!(LIVE_ENGINES);
-            if engines.uses_signed_p4_runtime(gpu) {
-                return ChannelStop::Unconfirmed;
-            }
+        }
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        if node
+            .classes
+            .channels
+            .has_retired_channel(client, handle, |gpu| engines.uses_signed_p4_runtime(gpu))
+        {
+            return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped
     }
@@ -2227,11 +2230,6 @@ pub(crate) unsafe fn activate_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-            fn nv_rs_pci_read32_unless_suspend_revoked(
-                pci: *mut core::ffi::c_void,
-                offset: u64,
-                value: *mut u32,
-            ) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2634,11 +2632,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-            fn nv_rs_pci_read32_unless_suspend_revoked(
-                pci: *mut core::ffi::c_void,
-                offset: u64,
-                value: *mut u32,
-            ) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2869,17 +2862,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
     }
     Ok(())
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
-    unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-    }
-    unsafe {
-        let gpu_id = nv_rs_pci_gpu_id(pci);
-        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
-    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

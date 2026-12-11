@@ -5324,9 +5324,7 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            if let Err(error) = self.pramin_zero_pascal_checked(dummy, 0x1000) {
-                return self.abort_legacy_activation(error);
-            }
+            self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
@@ -7543,7 +7541,11 @@ impl LiveEngine {
                     self.pramin_write32(data + off, 0);
                 }
             }
-            self.flush_bus();
+            if signed_p4 {
+                let _ = self.flush_pascal_bar1();
+            } else {
+                self.flush_bus();
+            }
             return Err(mapped);
         }
 
@@ -7781,9 +7783,7 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            if let Err(error) = self.pramin_zero_pascal_checked(dummy, 0x1000) {
-                return self.abort_legacy_activation(error);
-            }
+            self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
@@ -7964,6 +7964,7 @@ impl LiveEngine {
                 crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id, Some(&sources))
             } != 0
             {
+                self.irq_handle = raw;
                 return self.abort_legacy_activation(-5);
             }
             self.irq_handle = raw;
@@ -10080,12 +10081,6 @@ impl LiveEnginePool {
             return Err(-5);
         }
         Ok(())
-    }
-
-    pub(crate) fn legacy_bar1_retained(&self, gpu_id: u32) -> bool {
-        self.engines
-            .iter()
-            .any(|engine| engine.gpu_id == gpu_id && engine.has_pascal_userd_bar1())
     }
 
     pub(crate) fn p4_activation_retained(&self, gpu_id: u32) -> bool {
