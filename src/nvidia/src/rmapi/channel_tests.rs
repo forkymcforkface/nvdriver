@@ -6252,9 +6252,21 @@ fn retired_channel_gpu_tracks_deferred_channel_by_original_client_and_handle() {
         .classes
         .channels
         .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
+    const OTHER_TSG: u32 = 0x5c00_0051;
     assert_eq!(
         world
-            .channel(COPY_TSG, CH0, &ChannelParams::workload(1, 0, 0))
+            .alloc(
+                DEVICE,
+                OTHER_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(OTHER_TSG, CH0, &ChannelParams::workload(1, 0, 0))
             .0,
         0
     );

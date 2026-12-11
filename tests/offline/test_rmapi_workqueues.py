@@ -68,6 +68,7 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *lease);
 
 static bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *p) { (void)p; return true; }
 static void nv_rs_pci_abandon_removal_dma(struct nv_rs_pci *p) { (void)p; }
+static void nv_rs_pci_mark_iommu_detached(struct nv_rs_pci *p) { (void)p; }
 static bool nv_rs_is_module_unloading(void) { return false; }
 
 static bool nv_rs_gpu_pm_retry_dma_leases(unsigned gpu)

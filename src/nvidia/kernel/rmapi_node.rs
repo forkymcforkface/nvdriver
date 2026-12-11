@@ -2632,6 +2632,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_read32_unless_suspend_revoked(
+                pci: *mut core::ffi::c_void,
+                offset: u64,
+                value: *mut u32,
+            ) -> i32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
