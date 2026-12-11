@@ -414,6 +414,7 @@ to the driver's `unbind` file. Preparation stops the runtime worker and
 blocks new runtime starts until the next bind. Only proceed with unbind if
 preparation succeeds. If preparation is interrupted or times out, the driver
 keeps the device bound while the worker retires, and the write can be retried.
+A retry does not clear a quarantine.
 
 If installation leaves a GPU alias unmounted after failed preparation, unbind,
 or rollback, save the alias command and PCI address printed by the installer.
@@ -449,8 +450,10 @@ only those three flags and keeping every other option, including
 using the [namespace launcher command](#failed-to-initialize-nvml-gpu-access-blocked-by-the-operating-system).
 
 If firmware retirement fails and the driver reports that a reboot is required,
-it retains the hardware backing and keeps the module pinned. Reboot before
-trying to bind this GPU again or unload the module.
+`dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored
+runtime error) while the device is still bound. The driver retains the hardware
+backing and keeps the module pinned. Reboot before trying to bind this GPU
+again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
