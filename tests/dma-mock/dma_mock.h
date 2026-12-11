@@ -44,7 +44,7 @@ static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
 static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
 static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}
 static int mock_quiesce_error;
-#define dev_warn_ratelimited dev_warn
+#define dev_warn_ratelimited(device, format, ...) do { (void)(device); (void)(format); } while (0)
 static inline int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){if(!p)return -EINVAL;if(p->removed)return -ENODEV;return mock_quiesce_error;}
 static inline int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p){return p ? mock_quiesce_error : -EINVAL;}
 static unsigned mock_live_allocations,mock_alloc_calls,mock_free_calls,mock_device_barriers,mock_cpu_barriers;
@@ -65,6 +65,11 @@ static unsigned mock_leak_reports,mock_leak_reported_allocations;
 #define dev_warn(device,format,count) do{(void)(device);mock_leak_reports++;mock_leak_reported_allocations=(count);}while(0)
 #define mb() do {atomic_thread_fence(memory_order_seq_cst);mock_full_barriers++;} while(0)
 #define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;}while(0)
+#define THIS_MODULE ((void *)1)
+static unsigned mock_module_pins;
+static bool mock_module_unloading;
+static inline bool try_module_get(void *m){(void)m;if(mock_module_unloading)return false;mock_module_pins++;return true;}
+static inline void module_put(void *m){(void)m;assert(mock_module_pins);mock_module_pins--;}
 #endif
 
 /* Model single aligned accesses; protocol ordering is asserted separately. */

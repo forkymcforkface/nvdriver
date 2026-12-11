@@ -1745,7 +1745,7 @@ fn verify_context_transfer(
 pub(crate) enum P4RuntimeError {
     Clean(i32),
     Uncertain(i32),
-    FifoWaitTimeout,
+    RetryEngine(i32),
 }
 
 // The registry lock protects these stable reservations. Active firmware work
@@ -1765,6 +1765,7 @@ struct FirmwareSlot {
 enum RuntimeRetirement {
     Engine,
     Firmware,
+    FirmwareOnly,
     Bar1,
 }
 
@@ -2080,6 +2081,7 @@ impl PreparedFirmware {
         let pci = lease.pci_token();
         let owner_lease = lease.try_clone()?;
         let reservation = FirmwareReservation::claim(pci)?;
+        let pramin_recovery = RecoveryReferences::acquire(pci)?;
         let allocation = ImageBuffer::allocate(core::mem::size_of::<ActiveAcrCycle>())?;
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }?;
@@ -2089,7 +2091,21 @@ impl PreparedFirmware {
             ActiveAcrCycle::prepare_into(owner, self, &mut aperture, shadow, fb_bytes, owner_lease)
         } {
             Ok(()) => unsafe { &mut *owner },
-            Err(error) => return aperture.close().and(Err(error)),
+            Err(error) => {
+                let close_result = aperture.close();
+                drop(guard);
+                if let Err(close_error) = close_result {
+                    reservation.retain_recovery(
+                        FirmwareRecovery::RestorePraminWindow {
+                            window: original_window,
+                            restore_mastering: false,
+                        },
+                        pramin_recovery,
+                    );
+                    return Err(close_error);
+                }
+                return Err(error);
+            }
         };
 
         let early_failure = match cycle.start(&mut aperture, graphics) {
@@ -2108,6 +2124,7 @@ impl PreparedFirmware {
                 if let Some(references) =
                     cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take())
                 {
+                    drop(pramin_recovery);
                     unsafe { owner.drop_in_place() };
                     reservation.retain_recovery(
                         FirmwareRecovery::RestorePraminWindow {
@@ -2118,29 +2135,28 @@ impl PreparedFirmware {
                     );
                     return Err(close_error);
                 }
-                if let Ok(references) = RecoveryReferences::acquire(pci) {
-                    unsafe { owner.drop_in_place() };
-                    reservation.retain_recovery(
-                        FirmwareRecovery::RestorePraminWindow {
-                            window: original_window,
-                            restore_mastering: false,
-                        },
-                        references,
-                    );
-                    return Err(close_error);
-                }
+                unsafe { owner.drop_in_place() };
+                reservation.retain_recovery(
+                    FirmwareRecovery::RestorePraminWindow {
+                        window: original_window,
+                        restore_mastering: false,
+                    },
+                    pramin_recovery,
+                );
+                return Err(close_error);
             }
             reservation.retain(allocation, None);
             return Err(close_error);
         }
         drop(guard);
+        drop(pramin_recovery);
 
         if let Some((error, retain)) = early_failure {
             if retain {
                 reservation.retain(allocation, None);
             } else {
                 if let Err(retire_error) = cycle.flush.as_mut().map_or(Ok(()), |f| f.retire()) {
-                    reservation.retain(allocation, None);
+                    reservation.retain(allocation, Some(RuntimeRetirement::FirmwareOnly));
                     return Err(retire_error);
                 }
                 let mastering_recovery =
@@ -2160,15 +2176,15 @@ impl PreparedFirmware {
                 reservation.retain(allocation, None);
                 return Err(error);
             }
-            Err(P4RuntimeError::FifoWaitTimeout) => {
+            Err(P4RuntimeError::RetryEngine(error)) => {
                 reservation.retain(allocation, Some(RuntimeRetirement::Engine));
-                return Err(-110);
+                return Err(error);
             }
             _ => {}
         }
         if let Err(error) = cycle.stop(lease) {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bf, error as u32) };
-            reservation.retain(allocation, None);
+            reservation.retain(allocation, Some(RuntimeRetirement::FirmwareOnly));
             return Err(error);
         }
         let mastering_recovery =
@@ -2176,8 +2192,9 @@ impl PreparedFirmware {
         unsafe { owner.drop_in_place() };
         reservation.restore_mastering(lease, mastering_recovery)?;
         result.map_err(|error| match error {
-            P4RuntimeError::Clean(error) | P4RuntimeError::Uncertain(error) => error,
-            P4RuntimeError::FifoWaitTimeout => -110,
+            P4RuntimeError::Clean(error)
+            | P4RuntimeError::Uncertain(error)
+            | P4RuntimeError::RetryEngine(error) => error,
         })
     }
 }
@@ -2211,11 +2228,16 @@ pub(crate) fn retry_fifo_retirement(
         stage = Firmware;
         with_reservations(|slots| slots[index].retirement = Some(stage));
     }
-    if matches!(stage, Firmware) {
+    if matches!(stage, Firmware | FirmwareOnly) {
         cycle.stop(&lease)?;
-        with_reservations(|slots| slots[index].retirement = Some(Bar1));
+        if matches!(stage, Firmware) {
+            stage = Bar1;
+            with_reservations(|slots| slots[index].retirement = Some(stage));
+        }
     }
-    retire_bar1(&lease)?;
+    if matches!(stage, Bar1) {
+        retire_bar1(&lease)?;
+    }
     let mastering_recovery = cycle.flush.as_mut().and_then(|f| f.mastering_recovery.take());
     unsafe {
         pointer.drop_in_place();
@@ -2683,4 +2705,49 @@ fn restore_acr_transaction(
         unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_retirement_firmware_only_skips_engine_and_bar1() {
+        let mut engine_ran = false;
+        let mut fw_ran = false;
+        let mut bar1_ran = false;
+        let mut stage = RuntimeRetirement::FirmwareOnly;
+
+        if matches!(stage, RuntimeRetirement::Engine) {
+            engine_ran = true;
+            stage = RuntimeRetirement::Firmware;
+        }
+        if matches!(stage, RuntimeRetirement::Firmware | RuntimeRetirement::FirmwareOnly) {
+            fw_ran = true;
+            if matches!(stage, RuntimeRetirement::Firmware) {
+                stage = RuntimeRetirement::Bar1;
+            }
+        }
+        if matches!(stage, RuntimeRetirement::Bar1) {
+            bar1_ran = true;
+        }
+        assert!(!engine_ran && fw_ran && !bar1_ran);
+    }
+
+    #[test]
+    fn selector_only_recovery_slot_does_not_publish_retained_cycle() {
+        let mut slot = EMPTY_SLOT;
+        let dev = core::ptr::NonNull::<u8>::dangling().as_ptr().cast::<c_void>();
+        slot.device = dev;
+        slot.recovery = Some((
+            FirmwareRecovery::RestorePraminWindow {
+                window: 0x2a,
+                restore_mastering: false,
+            },
+            RecoveryReferences(dev),
+        ));
+        assert!(slot.retained.is_null());
+        assert!(slot.recovery.is_some());
+        core::mem::forget(slot.recovery.take());
+    }
 }

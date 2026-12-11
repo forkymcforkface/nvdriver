@@ -48,7 +48,6 @@ typedef uint64_t resource_size_t;
 static unsigned int fixture_pci_module_refs;
 static bool fixture_pci_module_going;
 #define THIS_MODULE NULL
-#define try_module_get(m) ((void)(m), ++fixture_pci_module_refs, true)
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
 #define try_module_get(m) (!fixture_pci_module_going && (__module_get(m), true))
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)

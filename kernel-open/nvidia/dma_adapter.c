@@ -158,10 +158,8 @@ static void context_destroy(struct nv_rs_dma_context *ctx)
         ctx->retention_slot = false;
         atomic_dec(&nv_rs_dma_abandoned);
     }
-#ifndef NV_RS_DMA_HOST_FIXTURE
     if (ctx->module_pinned)
         module_put(THIS_MODULE);
-#endif
     if (!ctx->pci_abandoned)
         context_release_owner(ctx->device, ctx->pci);
     kfree(ctx);
@@ -269,6 +267,13 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
      * new owner while the device may still be mastering DMA. */
     quiesce_err = nv_rs_pci_quiesce_retained_dma(pci);
     if (quiesce_err) {
+        if (!ctx->module_pinned) {
+            if (try_module_get(THIS_MODULE))
+                ctx->module_pinned = true;
+            else
+                dev_warn_ratelimited(ctx->device,
+                         "nvidia_rs: module reference not taken while unloading; failed-quiesce context is not pinned\n");
+        }
         mutex_unlock(&ctx->lock);
         dev_warn_ratelimited(ctx->device,
                  "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
@@ -281,13 +286,13 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
      * rmmod must fail while the retained memory still exists, instead of
      * dropping it and resetting the accounting on the next load. A healthy
      * context keeps the counter until it closes and releases the token. */
-#ifndef NV_RS_DMA_HOST_FIXTURE
-    if (try_module_get(THIS_MODULE))
-        ctx->module_pinned = true;
-    else
-        dev_warn_ratelimited(ctx->device,
-                 "nvidia_rs: module reference not taken while unloading; retained set is not pinned\n");
-#endif
+    if (!ctx->module_pinned) {
+        if (try_module_get(THIS_MODULE))
+            ctx->module_pinned = true;
+        else
+            dev_warn_ratelimited(ctx->device,
+                     "nvidia_rs: module reference not taken while unloading; retained set is not pinned\n");
+    }
     ctx->retention_slot = false;
     if (atomic_read(&nv_rs_dma_abandoned) == NV_RS_DMA_MAX_ABANDONED)
         dev_warn(ctx->device,

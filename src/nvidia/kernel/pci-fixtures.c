@@ -8,12 +8,18 @@ static unsigned int checks;
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
-static struct nv_rs_rmapi_dma_map *retired_rm;
+static struct nv_rs_rmapi_dma_map *retired_rm, *abandoned_rm;
 static struct nv_rs_rmapi_alloc *retired_external_dma;
 static struct device *retired_uvm_dev;
 static u64 retired_uvm_generation;
 static u32 retired_uvm_head;
-static unsigned int rm_releases, uvm_releases;
+static unsigned int rm_releases, rm_abandons, uvm_releases;
+
+void nv_rs_rmapi_abandon_gpu_dma(struct nv_rs_rmapi_dma_map *head)
+{
+    abandoned_rm = head;
+    rm_abandons++;
+}
 
 void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head,
                                struct nv_rs_rmapi_alloc *external_head)
@@ -87,8 +93,10 @@ static void check_p4_abandon_removal_dma(void)
     struct nv_rs_rmapi_dma_map *rm = (void *)&p;
     struct nv_rs_rmapi_alloc *external_dma = (void *)&p.dev;
     unsigned int before_rm = rm_releases;
+    unsigned int before_abandons = rm_abandons;
     unsigned int before_uvm = uvm_releases;
 
+    abandoned_rm = NULL;
     p.device = 0x1bb3;
     p.pcie = true;
     p.pending_timeout = true;
@@ -97,6 +105,8 @@ static void check_p4_abandon_removal_dma(void)
     CHECK(!nv_rs_pci_finish_removal_dma(old) && fixture_pci_module_refs == 1);
     nv_rs_pci_abandon_removal_dma(old);
     CHECK(fixture_pci_module_refs == 0);
+    CHECK(rm_abandons == before_abandons + 1 && abandoned_rm == rm);
+    CHECK(old->iommu_detached);
     CHECK(!old->rm_dma_head && !old->external_dma_head);
     CHECK(!old->uvm_dma_generation && !old->uvm_dma_head);
     CHECK(rm_releases == before_rm && uvm_releases == before_uvm);
@@ -333,7 +343,17 @@ int main(void){
  p.driver=&other;pci_set_master(&p);
  CHECK(nv_rs_pci_drain_terminal_dma(lease)==-EBUSY&&p.master);
  p.driver=NULL;p.pending_timeout=true;
- CHECK(nv_rs_pci_drain_terminal_dma(lease)==-ETIMEDOUT);
+ CHECK(nv_rs_pci_drain_terminal_dma(lease)==-ETIMEDOUT&&!lease->removed_dma_drained);
+ p.pending_timeout=false;
+ nv_rs_pci_retain_removal_dma(lease,(void*)&p,(void*)&p.dev,55,9);
+ CHECK(!nv_rs_pci_drain_terminal_dma(lease)&&lease->removed_dma_drained&&!p.master);
+ p.pending_timeout=true;
+ {
+  unsigned int rm_before=rm_releases,uvm_before=uvm_releases;
+  CHECK(nv_rs_pci_drain_terminal_dma(lease)==-ETIMEDOUT&&!lease->removed_dma_drained);
+  CHECK(!nv_rs_pci_finish_removal_dma(lease)&&rm_releases==rm_before&&uvm_releases==uvm_before);
+ }
+ nv_rs_pci_abandon_removal_dma(lease);
  p.pending_timeout=false;p.pending_timeout_once=true;
  CHECK(!nv_rs_pci_drain_terminal_dma(lease)&&!p.master);
  p.pending_timeout=true;p.disconnected=true;
@@ -367,12 +387,13 @@ int main(void){
  CHECK(nv_rs_pci_quiesce_dma(lease)==-ENODEV);
  p.driver=NULL;
  CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-ETIMEDOUT);
- CHECK(p.region==1&&p.references==2&&fixture_pci_module_refs==0);
+ CHECK(p.region==1&&p.references==2&&fixture_pci_module_refs==1);
  p.pending_timeout=false;p.driver=&other;p.master=true;
  CHECK(nv_rs_pci_quiesce_retained_dma(lease)==-EBUSY&&p.master);
  p.driver=NULL;
  CHECK(!nv_rs_pci_quiesce_retained_dma(lease)&&!p.master);
  nv_rs_pci_put(lease);
+ CHECK(fixture_pci_module_refs==0);
  clean(&p);
 
  /* The DMA owner blocks unload from activation through drain or disconnect. */

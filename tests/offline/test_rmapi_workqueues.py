@@ -22,7 +22,7 @@ struct device { bool tree_backing, cpu_dma, rmapi_dma; };
 struct nv_rs_pci { struct device dev; };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
-struct nv_rs_gpu_owner { void *pci; void *gpu; struct delayed_work retry; bool retiring_dma; };
+struct nv_rs_gpu_owner { void *pci; void *gpu; struct delayed_work retry; bool retiring_dma; unsigned int unload_retries; int cleanup_retry_pending; };
 
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
@@ -34,6 +34,7 @@ struct nv_rs_gpu_owner { void *pci; void *gpu; struct delayed_work retry; bool r
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = false; } while (0)
 #define msecs_to_jiffies(ms) (ms)
 #define atomic_read(x) (*(x))
+#define atomic_set(x, v) (*(x) = (v))
 #define wait_event(q, condition) assert(condition)
 
 static bool drained, timer_pending, nv_rs_uvm_lock;
@@ -64,6 +65,10 @@ static void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 }
 void nv_rs_uvm_retire_pci_dma(struct device *dev);
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *lease);
+
+static bool nv_rs_pci_finish_removal_dma(struct nv_rs_pci *p) { (void)p; return true; }
+static void nv_rs_pci_abandon_removal_dma(struct nv_rs_pci *p) { (void)p; }
+static bool nv_rs_is_module_unloading(void) { return false; }
 
 static bool nv_rs_gpu_pm_retry_dma_leases(unsigned gpu)
 {

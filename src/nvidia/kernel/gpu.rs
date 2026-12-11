@@ -1314,6 +1314,18 @@ impl KernelGpu {
         Ok(())
     }
     fn close_dma(&mut self) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_pci_is_iommu_detached(pci: *mut c_void) -> bool;
+        }
+        if unsafe { nv_rs_pci_is_iommu_detached(self.pci.as_ptr()) } {
+            if let Some(dma) = self.retained_devinit_dma.get_mut().take() {
+                core::mem::forget(dma);
+            }
+            if let Some(dma) = self.dma.take() {
+                core::mem::forget(dma);
+            }
+            return Ok(());
+        }
         if let Some(dma) = self.retained_devinit_dma.get_mut().as_mut() {
             let status = unsafe { nv_rs_pci_drain_removed_dma(self.pci.as_ptr()) };
             if status != 0 {

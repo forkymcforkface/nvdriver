@@ -2001,11 +2001,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_drain_removed_dma(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_pci_is_iommu_detached(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_rmapi_retire_pci_dma(pci: *mut core::ffi::c_void);
         fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     }
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     engines.retire_removed_pci(gpu_id, |pci| {
+        if unsafe { nv_rs_pci_is_iommu_detached(pci) } {
+            unsafe { nv_rs_pci_put(pci) };
+            return true;
+        }
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
             return false;
         }
@@ -2933,14 +2938,16 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     }
                 }
             }
-            let retry_fifo_wait = stopped == Err(-110)
-                && engines.signed_p4_fifo_wait_pending(gpu_id, pci);
+            let retry_engine = match stopped {
+                Err(err) => engines.signed_p4_retryable_stop(gpu_id, pci, err),
+                Ok(()) => false,
+            };
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
             if stopped.is_ok() {
                 crate::uvm_interface_ffi::reclaim_retired_engine_backings();
             }
-            return (stopped, retry_fifo_wait);
+            return (stopped, retry_engine);
         }
     }
     (Err(-19), false)

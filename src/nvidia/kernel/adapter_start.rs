@@ -2553,10 +2553,10 @@ fn serve_p4_runtime(
         // it held as well. Checked teardown balances it and skips GPU MMIO
         // on revocation, allowing the signed owner to quarantine its backing.
         let stopped = parked.and_then(|()| p4_pci_accessible(pci));
-        let (retired, retry_fifo_wait) =
+        let (retired, retry_engine) =
             crate::rmapi_node::deactivate_runtime_checked(pci, stopped.is_err());
         match (stopped, retired) {
-            (Ok(()), Err(-110)) if retry_fifo_wait => Err(P4RuntimeError::FifoWaitTimeout),
+            (Ok(()), Err(err)) if retry_engine => Err(P4RuntimeError::RetryEngine(err)),
             (Ok(()), result) => result.map_err(P4RuntimeError::Uncertain),
             (Err(error), _) => Err(P4RuntimeError::Uncertain(error)),
         }

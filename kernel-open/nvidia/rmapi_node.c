@@ -756,6 +756,7 @@ static u64 nv_rs_rmapi_total_max_pages(void)
 #define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
+#define NV_RS_STATUS_INVALID_STATE 0x40
 #define NV_RS_STATUS_NO_MEMORY 0x51
 #define NV_RS_STATUS_NOT_SUPPORTED 0x56
 #define NV_RS_STATUS_OBJECT_NOT_FOUND 0x57
@@ -978,8 +979,10 @@ struct nv_rs_rmapi_alloc {
  * teardown, final-release unmaps, and failed new-batch rollbacks. */
 static u64 nv_rs_rmapi_total_atomic_pins;
 static u32 nv_rs_rmapi_total_pending_dma_unmaps;
+static u32 nv_rs_rmapi_total_abandoned_dma;
 static bool nv_rs_rmapi_pending_unmap_had_busy;
 static LIST_HEAD(nv_rs_rmapi_pending_unmap_list);
+static LIST_HEAD(nv_rs_rmapi_abandoned_dma_list);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_pending_unmap_wq);
 #ifndef NV_RS_PCI_TEST_EDU
 static bool nv_rs_rmapi_events_stopping;
@@ -2793,6 +2796,34 @@ static void nv_rs_rmapi_put_dma_retirement_ref(struct nv_rs_rmapi_alloc *alloc)
         nv_rs_rmapi_alloc_destroy(alloc, charge);
 }
 
+void nv_rs_rmapi_abandon_gpu_dma(struct nv_rs_rmapi_dma_map *head)
+{
+    bool kick_events = false;
+
+    if (!head)
+        return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    while (head) {
+        struct nv_rs_rmapi_dma_map *dm = head;
+
+        head = dm->retirement_next;
+        dm->retirement_next = NULL;
+        if (!list_empty(&dm->pending_unmap_node)) {
+            list_del_init(&dm->pending_unmap_node);
+            if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+                nv_rs_rmapi_total_pending_dma_unmaps--;
+            list_add(&dm->pending_unmap_node, &nv_rs_rmapi_abandoned_dma_list);
+            nv_rs_rmapi_total_abandoned_dma++;
+        }
+    }
+    if (nv_rs_rmapi_pending_unmap_had_busy) {
+        nv_rs_rmapi_pending_unmap_had_busy = false;
+        kick_events = true;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_pending_unmap_wake(kick_events);
+}
+
 void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head,
                                struct nv_rs_rmapi_alloc *external_head)
 {
@@ -4271,6 +4302,13 @@ static void nv_rs_dma_sync_range_dev(void *dm_ptr, void *ctx_ptr)
     nv_rs_dma_sync_range(dm_ptr, ctx_ptr, true);
 }
 
+static inline u32 nv_rs_rmapi_pending_dma_status(int pend)
+{
+    if (pend == -EIO)
+        return NV_RS_STATUS_INVALID_STATE;
+    return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+}
+
 static int nv_rs_rmapi_has_pending_dma_unmap_locked(struct nv_rs_rmapi_alloc *alloc,
                                                     u64 start_pg, u64 pg_count);
 
@@ -4303,7 +4341,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                                                                     end_pg - start_pg + 1);
 
                 if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
+                    rc = nv_rs_rmapi_pending_dma_status(pend);
                 else if (pend > 0)
                     rc = NV_RS_STATUS_BUSY_RETRY;
             }
@@ -4380,7 +4418,7 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
                                                                     end_pg - start_pg + 1);
 
                 if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
+                    rc = nv_rs_rmapi_pending_dma_status(pend);
                 else if (pend > 0)
                     rc = NV_RS_STATUS_BUSY_RETRY;
             }
@@ -5368,9 +5406,9 @@ static int nv_rs_rmapi_range_overlaps_dma_map_checked(struct nv_rs_rmapi_alloc *
     return rc;
 }
 
-/* Returns 1 if `[start_pg, start_pg + pg_count)` overlaps (or cannot be proved disjoint from)
- * any in-flight unlocked DMA unmap on `nv_rs_rmapi_pending_unmap_list`, or 0 if disjoint.
- * Never returns -ENOMEM so callers always treat pending DMA teardown as retryable (`BUSY_RETRY`). */
+/* Returns 1 if `[start_pg, start_pg + pg_count)` overlaps any in-flight unlocked DMA unmap on
+ * `nv_rs_rmapi_pending_unmap_list` (`BUSY_RETRY`), -EIO if it overlaps any abandoned entry on
+ * `nv_rs_rmapi_abandoned_dma_list` (`INVALID_STATE`), or 0 if disjoint. */
 static int nv_rs_rmapi_has_pending_dma_unmap_budget_locked(struct nv_rs_rmapi_alloc *alloc,
                                                     u64 start_pg, u64 pg_count, size_t *scan_budget)
 {
@@ -5378,18 +5416,28 @@ static int nv_rs_rmapi_has_pending_dma_unmap_budget_locked(struct nv_rs_rmapi_al
 
     if (!alloc || alloc->external_dma || !pg_count || start_pg >= alloc->count)
         return 0;
-    if (nv_rs_rmapi_total_pending_dma_unmaps == 0)
-        return 0;
-    list_for_each_entry(dm, &nv_rs_rmapi_pending_unmap_list, pending_unmap_node) {
-        struct nv_rs_rmapi_alloc *owner = dm->pending_owner_alloc;
-        int rc;
+    if (nv_rs_rmapi_total_pending_dma_unmaps != 0) {
+        list_for_each_entry(dm, &nv_rs_rmapi_pending_unmap_list, pending_unmap_node) {
+            struct nv_rs_rmapi_alloc *owner = dm->pending_owner_alloc;
+            int rc;
 
-        if (!owner || owner->external_dma)
-            continue;
-        rc = nv_rs_rmapi_range_overlaps_dma_map_checked(alloc, start_pg, pg_count, owner, dm, scan_budget);
-        if (rc != 0) {
-            nv_rs_rmapi_pending_unmap_had_busy = true;
-            return 1;
+            if (!owner || owner->external_dma)
+                continue;
+            rc = nv_rs_rmapi_range_overlaps_dma_map_checked(alloc, start_pg, pg_count, owner, dm, scan_budget);
+            if (rc != 0) {
+                nv_rs_rmapi_pending_unmap_had_busy = true;
+                return 1;
+            }
+        }
+    }
+    if (nv_rs_rmapi_total_abandoned_dma != 0) {
+        list_for_each_entry(dm, &nv_rs_rmapi_abandoned_dma_list, pending_unmap_node) {
+            struct nv_rs_rmapi_alloc *owner = dm->pending_owner_alloc;
+
+            if (!owner || owner->external_dma)
+                continue;
+            if (nv_rs_rmapi_range_overlaps_dma_map_checked(alloc, start_pg, pg_count, owner, dm, scan_budget) != 0)
+                return -EIO;
         }
     }
     return 0;
@@ -5996,7 +6044,7 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
                                                                 end_pg - start_pg + 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -6052,7 +6100,7 @@ u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
                                                                 end_pg - start_pg + 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -6146,7 +6194,7 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
             int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg, 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -6212,7 +6260,7 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
             int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg, 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -6343,7 +6391,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         if (pend != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            return nv_rs_rmapi_pending_dma_status(pend);
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
@@ -6484,7 +6532,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         u32 admit_rc;
 
         if (pend != 0) {
-            rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            rc = nv_rs_rmapi_pending_dma_status(pend);
         } else if ((admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, dm, req_start,
                                                                       req_count,
                                                                       cand_needs_sync)) != 0) {
@@ -6583,7 +6631,7 @@ static noinline u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
                 int pend = nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, pg, 1, scan_budget);
 
                 if (pend != 0) {
-                    rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+                    rc = nv_rs_rmapi_pending_dma_status(pend);
                     break;
                 }
             }
@@ -6698,7 +6746,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         if (pend != 0) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            return nv_rs_rmapi_pending_dma_status(pend);
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
@@ -6819,7 +6867,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             u32 admit_rc;
 
             if (pend != 0) {
-                rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (!created && (admit_rc = nv_rs_rmapi_dma_can_admit_range_budget_locked(alloc, dm, 0,
                                                                           alloc->count,
                                                                           cand_needs_sync, &scan_budget)) != 0) {
@@ -7691,7 +7739,7 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64
             int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, offset >> PAGE_SHIFT, 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -7737,7 +7785,7 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32
             int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, offset >> PAGE_SHIFT, 1);
 
             if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
+                rc = nv_rs_rmapi_pending_dma_status(pend);
             } else if (pend > 0) {
                 rc = NV_RS_STATUS_BUSY_RETRY;
             } else {
@@ -10314,8 +10362,10 @@ void nv_rs_rmapi_node_exit(void)
             nv_rs_rmapi_alloc_destroy(rem, charge);
         nv_rs_rmapi_total_atomic_pins = 0;
         nv_rs_rmapi_total_pending_dma_unmaps = 0;
+        nv_rs_rmapi_total_abandoned_dma = 0;
         nv_rs_rmapi_pending_unmap_had_busy = false;
         INIT_LIST_HEAD(&nv_rs_rmapi_pending_unmap_list);
+        INIT_LIST_HEAD(&nv_rs_rmapi_abandoned_dma_list);
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }

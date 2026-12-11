@@ -9855,17 +9855,18 @@ impl LiveEnginePool {
         }
     }
 
-    pub(crate) fn signed_p4_fifo_wait_pending(&self, gpu_id: u32, pci: *mut c_void) -> bool {
+    pub(crate) fn signed_p4_retryable_stop(&self, gpu_id: u32, pci: *mut c_void, err: i32) -> bool {
         self.engines.iter().any(|engine| {
             engine.gpu_id == gpu_id
                 && engine.pci == pci
-                && matches!(
-                    engine.signed_p4_stop,
+                && match engine.signed_p4_stop {
                     SignedP4Stop::WaitTsg(_)
-                        | SignedP4Stop::WaitBeforeRunlistSubmit(_)
-                        | SignedP4Stop::WaitRunlist(_)
-                        | SignedP4Stop::WaitRunlists
-                )
+                    | SignedP4Stop::WaitBeforeRunlistSubmit(_)
+                    | SignedP4Stop::WaitRunlist(_)
+                    | SignedP4Stop::WaitRunlists => err == -110,
+                    SignedP4Stop::RestoreBar1 | SignedP4Stop::Finalize => true,
+                    _ => false,
+                }
         })
     }
 
@@ -21747,5 +21748,28 @@ mod tests {
         let (gv_cursor, _, _) = gv100_vram_window(12 * 1024 * 1024);
         assert_eq!(gv100.vram_cursor, gv_cursor - 0x1000);
         assert!(gv100.runlist_bufs.iter().flatten().all(|&a| a == 0));
+    }
+
+    #[test]
+    fn signed_p4_retryable_stop_includes_bar1_restore_and_finalize() {
+        let mut pool = LiveEnginePool::new();
+        let mock = MockPraminGuard::install();
+        pool.engines[0].gpu_id = 7;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].p4_bar0 = true;
+
+        pool.engines[0].signed_p4_stop = SignedP4Stop::Prepare;
+        assert!(!pool.signed_p4_retryable_stop(7, mock.pci(), -110));
+
+        pool.engines[0].signed_p4_stop = SignedP4Stop::WaitRunlists;
+        assert!(pool.signed_p4_retryable_stop(7, mock.pci(), -110));
+        assert!(!pool.signed_p4_retryable_stop(7, mock.pci(), -5));
+
+        pool.engines[0].signed_p4_stop = SignedP4Stop::RestoreBar1;
+        assert!(pool.signed_p4_retryable_stop(7, mock.pci(), -5));
+        assert!(pool.signed_p4_retryable_stop(7, mock.pci(), -110));
+
+        pool.engines[0].signed_p4_stop = SignedP4Stop::Finalize;
+        assert!(pool.signed_p4_retryable_stop(7, mock.pci(), -19));
     }
 }

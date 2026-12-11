@@ -67,6 +67,7 @@ struct nv_rs_rmapi_dma_map;
 struct nv_rs_rmapi_alloc;
 void nv_rs_rmapi_finish_gpu_dma(struct nv_rs_rmapi_dma_map *head,
                                struct nv_rs_rmapi_alloc *external_head);
+void nv_rs_rmapi_abandon_gpu_dma(struct nv_rs_rmapi_dma_map *head);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);

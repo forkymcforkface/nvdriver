@@ -94,18 +94,21 @@ static void abandon_pci_on_quarantine(void)
  CHECK(device.refs==2&&device.dma_users==1);
  CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
  CHECK(nv_rs_dma_map(c,&b,&m)==0);
- /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
+ /* If PCIe DMA quiescence fails, abandon_pci must fail closed, retain the PCI lease, and pin the module once. */
+ unsigned int pins_before=mock_module_pins;
  mock_quiesce_error=-ETIMEDOUT;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
+ CHECK(c->module_pinned&&mock_module_pins==pins_before+1);
  CHECK(mock_live_allocations==before+1);
  device.removed=true;
  CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
- CHECK(device.refs==2&&device.dma_users==1&&mock_live_allocations==before+1);
+ CHECK(device.refs==2&&device.dma_users==1&&c->module_pinned&&mock_module_pins==pins_before+1&&mock_live_allocations==before+1);
  mock_quiesce_error=0;
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  device.removed=false;
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(c->module_pinned&&mock_module_pins==pins_before+1);
  CHECK(mock_live_allocations==before+1);
  /* Idempotent second call must not underflow refs; abandonment is terminal for all DMA operations. */
  CHECK(nv_rs_dma_context_abandon_pci(c)==0);

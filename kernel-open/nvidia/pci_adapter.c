@@ -1272,8 +1272,11 @@ static int nv_rs_pci_quiesce_dma_context(struct nv_rs_pci *p, bool retained)
         return retained ? nv_rs_pci_drain_removed_dma(p) : -ENODEV;
     } else {
         error = nv_rs_pci_quiesce_dma_locked(p);
-        if (error && retained)
+        if (error && retained) {
+            if (!p->dma_module_pin && try_module_get(THIS_MODULE))
+                p->dma_module_pin = true;
             nv_rs_pci_track_retained_dma_locked(p);
+        }
     }
     mutex_unlock(&p->access);
     return error;
@@ -1293,6 +1296,8 @@ void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
 {
     kref_get(&p->refs);
     mutex_lock(&p->access);
+    if (!p->dma_module_pin && try_module_get(THIS_MODULE))
+        p->dma_module_pin = true;
     nv_rs_pci_track_retained_dma_locked(p);
     mutex_unlock(&p->access);
 }
@@ -1353,6 +1358,9 @@ int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p)
         return -EINVAL;
     if (pci_dev_is_disconnected(p->pdev))
         return 0;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->removed_dma_drained, false);
+    mutex_unlock(&p->access);
 
     for (attempt = 0; attempt < 10; attempt++) {
         error = nv_rs_pci_drain_unbound(p, false);
@@ -1366,6 +1374,17 @@ int nv_rs_pci_drain_terminal_dma(struct nv_rs_pci *p)
     return error;
 }
 
+void nv_rs_pci_mark_iommu_detached(struct nv_rs_pci *p)
+{
+    if (p)
+        WRITE_ONCE(p->iommu_detached, true);
+}
+
+bool nv_rs_pci_is_iommu_detached(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->iommu_detached);
+}
+
 void nv_rs_pci_abandon_removal_dma(struct nv_rs_pci *p)
 {
     if (!p)
@@ -1376,6 +1395,7 @@ void nv_rs_pci_abandon_removal_dma(struct nv_rs_pci *p)
         dev_crit(&p->pdev->dev,
                  "DMA quiescence unconfirmed before IOMMU detach; abandoning DMA mappings without unmap to prevent UAF\n");
     }
+    nv_rs_rmapi_abandon_gpu_dma(p->rm_dma_head);
     p->rm_dma_head = NULL;
     p->external_dma_head = NULL;
     p->uvm_dma_generation = 0;
