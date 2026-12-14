@@ -1170,6 +1170,21 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
     Err(-110)
 }
 
+/// `GR_FIFO` (`0x400500`) access enabled, the value the FECS boot interrupt ack writes back.
+const GR_FIFO_ACCESS_ENABLED: u32 = 0x0001_0001;
+
+/// Classifies the diagnostic `GR_FIFO` readback after the FECS boot interrupt ack. Returns the
+/// value for note `4c4701b4` (the word read, or the errno of a failed read) and the verdict for
+/// note `4c4702a0`: 0 = reads `0x00010001`, 1 = readable but different, 2 = PRI-error or
+/// all-ones word (not a value), 3 = the read itself failed.
+fn gr_fifo_readback_verdict(read: Result<u32, i32>) -> (u32, u32) {
+    match read {
+        Ok(value) if nv_rs_core::gpu::gr_golden::checked_pri_status(value).is_none() => (value, 2),
+        Ok(value) => (value, u32::from(value != GR_FIFO_ACCESS_ENABLED)),
+        Err(error) => (error as u32, 3),
+    }
+}
+
 // After the ready message, query the firmware instead of assuming the
 // context sizes from a later GPU. Nouveau v6.8 nvkm/engine/gr/gf100.c.
 #[inline(never)]
@@ -1177,7 +1192,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
     // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
     // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
-    // (GP104) and the GP107 path leave it clear, so this is a no-op there.
+    // Ti (GP104) raises it too; the GP107 path leaves it clear, so this is a no-op there.
     let pending = read_pri_status(guard, 0x409c18)?;
     if pending != 0 {
         let code = guard.read(FECS + 0x818)?;
@@ -1185,6 +1200,15 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
         guard.write(0x409c20, pending)?;
         guard.write(FECS + 0x858, u32::MAX)?;
         guard.write(0x400100, 0x0008_0000)?;
+        // The GR stall interrupt leaves GR FIFO access off until the host turns it back on.
+        // Port of gp104-1080 commit 161cb870: without this write golden init stalls on GP104/GP106.
+        guard.write(0x400500, 0x0001_0001)?;
+        // Diagnostic only: the write above is the fix, so a failed readback must not fail boot.
+        let (raw, verdict) = gr_fifo_readback_verdict(guard.read(0x400500));
+        unsafe {
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_01b4, raw);
+            nv_rs_bringup_note(guard.pci_token(), 0x4c47_02a0, verdict);
+        }
     }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
@@ -2450,6 +2474,17 @@ fn acr_framebuffer_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gr_fifo_readback_is_classified_not_trusted() {
+        assert_eq!(gr_fifo_readback_verdict(Ok(0x0001_0001)), (0x0001_0001, 0));
+        assert_eq!(gr_fifo_readback_verdict(Ok(0x0001_0000)), (0x0001_0000, 1));
+        assert_eq!(gr_fifo_readback_verdict(Ok(0)), (0, 1));
+        for word in [u32::MAX, 0xbad0_0100, 0xbadf_1100] {
+            assert_eq!(gr_fifo_readback_verdict(Ok(word)), (word, 2), "{word:#x}");
+        }
+        assert_eq!(gr_fifo_readback_verdict(Err(-5)), (-5i32 as u32, 3));
+    }
 
     const SHADOW: u64 = 0x40_0000;
     const SCRATCH: u64 = 0x80_0000;
