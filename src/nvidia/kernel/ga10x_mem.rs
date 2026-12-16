@@ -282,19 +282,25 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    fn try_window(&self, fb: u64) -> Result<u32, i32> {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
         let reg = if self.v3 {
             XAL_EP_BAR0_WINDOW
         } else {
             PBUS_BAR0_WINDOW
         };
-        if self.regs.rd(reg) != want {
-            self.regs.wr(reg, want);
-            let _ = self.regs.rd(reg);
+        if self.regs.try_rd(reg)? != want {
+            self.regs.try_wr(reg, want)?;
+            let _ = self.regs.try_rd(reg)?;
         }
-        PRAMIN + (fb & 0xffff) as u32
+        Ok(PRAMIN + (fb & 0xffff) as u32)
+    }
+
+    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
+    fn window(&self, fb: u64) -> u32 {
+        self.try_window(fb)
+            .unwrap_or(PRAMIN + (fb & 0xffff) as u32)
     }
 
     pub fn rd32(&self, fb: u64) -> u32 {
@@ -303,7 +309,7 @@ impl Ga10xMem {
     }
 
     pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_rd(a)
     }
 
@@ -313,7 +319,7 @@ impl Ga10xMem {
     }
 
     pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_wr(a, v)
     }
 

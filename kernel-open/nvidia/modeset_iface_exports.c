@@ -132,8 +132,7 @@ extern int nv_rs_nvkms_validate_set_lut(u64 address, u32 size, u32 device_handle
                                         u32 disp_handle, u32 head);
 extern int nv_rs_nvkms_validate_check_lut_notifier(u64 address, u32 size, u32 device_handle,
                                                    u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle,
-                                                  u32 disp_handle, u32 head_mask);
+extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_validate_declare_dynamic_dpy_interest(u64 address, u32 size,
                                                              u32 device_handle, u32 disp_handle,
                                                              u32 dpy_id);

@@ -19,6 +19,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
+#include <linux/fdtable.h>
 #include <linux/file.h>
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
 #include <linux/iosys-map.h>
@@ -418,6 +419,11 @@ struct nv_rs_drm_device {
 	bool mode_config_inited;
 	bool is_placeholder;
 	bool removing;
+	struct mutex master_lock;
+	struct drm_file *active_master_file;
+	struct file *active_master_filp;
+	atomic_t master_pid;
+	atomic64_t master_start_time;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -2022,6 +2028,100 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	return ret;
 }
 
+extern bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *pdev,
+				       const struct sg_table *sgt,
+				       struct page *const *pages,
+				       u32 page_count);
+
+struct nv_rs_drm_nvkms_sgt_rel {
+	struct drm_gem_object *obj;
+	struct device *dma_dev;
+	struct sg_table *sgt;
+};
+
+static void nv_rs_drm_nvkms_sgt_release(void *priv)
+{
+	struct nv_rs_drm_nvkms_sgt_rel *rel = priv;
+
+	if (!rel)
+		return;
+	if (rel->sgt) {
+		if (rel->dma_dev)
+			dma_unmap_sgtable(rel->dma_dev, rel->sgt,
+					  DMA_BIDIRECTIONAL, 0);
+		sg_free_table(rel->sgt);
+		kfree(rel->sgt);
+	}
+	if (rel->obj)
+		drm_gem_object_put(rel->obj);
+	kfree(rel);
+}
+
+static int nv_rs_export_nvkms_sysmem_pages(struct drm_device *dev,
+					   struct nv_rs_drm_device *nv_dev,
+					   struct drm_gem_object *obj,
+					   struct nv_rs_gem_object *nv_gem,
+					   u32 export_fd)
+{
+	struct nv_rs_drm_nvkms_sgt_rel *rel;
+	struct sg_table *sgt;
+	int ret;
+
+	if (!nv_kms.export_dmabuf_sgt_fd)
+		return -EOPNOTSUPP;
+	if (!nv_dev->kms_dev || !nv_dev->pdev ||
+	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1)))
+		return -EINVAL;
+
+	rel = kzalloc(sizeof(*rel), GFP_KERNEL);
+	if (!rel)
+		return -ENOMEM;
+
+	sgt = drm_prime_pages_to_sg(dev, nv_gem->kms_mem->pages,
+				    nv_gem->kms_mem->page_count);
+	if (IS_ERR(sgt)) {
+		kfree(rel);
+		return PTR_ERR(sgt);
+	}
+
+	ret = dma_map_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		kfree(rel);
+		return ret;
+	}
+
+	if (nv_rs_rmapi_sgt_needs_sync(nv_dev->pdev, sgt,
+				       nv_gem->kms_mem->pages,
+				       nv_gem->kms_mem->page_count)) {
+		ret = -EOPNOTSUPP;
+		goto err_unmap;
+	}
+
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto err_unmap;
+	}
+
+	drm_gem_object_get(obj);
+	rel->obj = obj;
+	rel->dma_dev = &nv_dev->pdev->dev;
+	rel->sgt = sgt;
+	return nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev, sgt, obj->size,
+					   export_fd,
+					   nv_rs_drm_nvkms_sgt_release, rel,
+					   THIS_MODULE);
+
+err_unmap:
+	dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL,
+			  DMA_ATTR_SKIP_CPU_SYNC);
+	sg_free_table(sgt);
+	kfree(sgt);
+	kfree(rel);
+	return ret;
+}
+
 static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *data,
 					       struct drm_file *file_priv)
 {
@@ -2053,7 +2153,13 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 			ret = -EFAULT;
 			goto out;
 		}
-		if (nv_kms.export_memory_fd)
+		if (nv_gem->kms_mem->rm_mem_handle == 0 &&
+		    !nv_gem->kms_mem->is_vidmem &&
+		    nv_gem->kms_mem->pages &&
+		    nv_gem->kms_mem->page_count > 0)
+			ret = nv_rs_export_nvkms_sysmem_pages(dev, nv_dev, obj,
+							      nv_gem, export_fd);
+		else if (nv_kms.export_memory_fd)
 			ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
 						      nv_gem->kms_mem, export_fd);
 		else
@@ -3133,14 +3239,6 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	return 0;
 }
 
-static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
-	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
-	.atomic_commit = drm_atomic_helper_commit,
-};
-
-/* ---- Planes ---- */
-
 /*
  * The helper callbacks below receive the atomic state container, which newer
  * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
@@ -3152,6 +3250,107 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 #else
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
+
+static u64 nv_rs_drm_current_start_time(void)
+{
+	struct task_struct *leader;
+	u64 start_time;
+
+	rcu_read_lock();
+	leader = READ_ONCE(current->group_leader);
+	start_time = (u64)(leader ? leader : current)->start_boottime;
+	rcu_read_unlock();
+	return start_time;
+}
+
+static void nv_rs_drm_clear_master_locked(struct nv_rs_drm_device *nv_dev)
+{
+	u32 prev_pid = (u32)atomic_xchg(&nv_dev->master_pid, 0);
+	u64 prev_start = (u64)atomic64_xchg(&nv_dev->master_start_time, 0);
+
+	if ((prev_pid != 0 || prev_start != 0) && nv_kms.set_drm_master)
+		nv_kms.set_drm_master(nv_dev->gpu_id, 0, 0);
+}
+
+static int nv_rs_drm_match_master_filp(const void *target, struct file *f,
+				       unsigned fd)
+{
+	(void)fd;
+	return f == target ? 1 : 0;
+}
+
+static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev)
+{
+	if (!nv_dev)
+		return;
+	mutex_lock(&nv_dev->master_lock);
+	nv_dev->active_master_file = NULL;
+	nv_dev->active_master_filp = NULL;
+	nv_rs_drm_clear_master_locked(nv_dev);
+	mutex_unlock(&nv_dev->master_lock);
+}
+
+static int nv_rs_drm_atomic_commit(struct drm_device *dev,
+				   nv_rs_drm_atomic_state_t *state,
+				   bool nonblock)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+	/* DRM core enforces drm_is_current_master(file_priv) before invoking
+	 * .atomic_commit from userspace (current->mm != NULL), which allows both
+	 * the root DRM master and DRM lessees and can race with master transfer.
+	 * Under master_lock, verify that current->files holds the active root
+	 * master's exact struct file * (resolved from active_master_file after
+	 * DRM open completes) so neither a stale pre-transfer master nor a lessee
+	 * can replace the root compositor's desktop boost (while logind
+	 * SCM_RIGHTS fd-passing preserves the exact struct file *). */
+	if (nv_dev && current->mm != NULL && current->files != NULL) {
+		u32 pid = (u32)task_tgid_nr(current);
+		u64 start_time = nv_rs_drm_current_start_time();
+
+		if (unlikely(pid != 0 &&
+			     ((u32)atomic_read(&nv_dev->master_pid) != pid ||
+			      (u64)atomic64_read(&nv_dev->master_start_time) != start_time))) {
+			struct file *master_filp;
+
+			mutex_lock(&nv_dev->master_lock);
+			master_filp = nv_dev->active_master_filp;
+			if (!master_filp && nv_dev->active_master_file != NULL) {
+				/* On initial open (from_open=true), drm_master_open()
+				 * calls master_set before drm_open_helper() assigns
+				 * file_priv->filp. Resolve and cache it once open
+				 * has completed. */
+				master_filp = READ_ONCE(nv_dev->active_master_file->filp);
+				if (master_filp)
+					nv_dev->active_master_filp = master_filp;
+			}
+			if (!nv_dev->removing &&
+			    nv_dev->active_master_file != NULL &&
+			    master_filp != NULL &&
+			    iterate_fd(current->files, 0,
+				       nv_rs_drm_match_master_filp,
+				       master_filp) != 0 &&
+			    ((u32)atomic_read(&nv_dev->master_pid) != pid ||
+			     (u64)atomic64_read(&nv_dev->master_start_time) != start_time)) {
+				atomic64_set(&nv_dev->master_start_time, (s64)start_time);
+				atomic_set(&nv_dev->master_pid, (int)pid);
+				if (nv_kms.set_drm_master)
+					nv_kms.set_drm_master(nv_dev->gpu_id,
+							      pid, start_time);
+			}
+			mutex_unlock(&nv_dev->master_lock);
+		}
+	}
+	return drm_atomic_helper_commit(dev, state, nonblock);
+}
+
+static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
+	.fb_create     = nv_rs_fb_create,
+	.atomic_check  = drm_atomic_helper_check,
+	.atomic_commit = nv_rs_drm_atomic_commit,
+};
+
+/* ---- Planes ---- */
 
 /* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
 #ifndef DRM_PLANE_NO_SCALING
@@ -4120,13 +4319,62 @@ static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 
 static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 
-	(void)dev;
+	if (nv_dev) {
+		mutex_lock(&nv_dev->master_lock);
+		if (nv_dev->active_master_file == file_priv) {
+			nv_dev->active_master_file = NULL;
+			nv_dev->active_master_filp = NULL;
+			nv_rs_drm_clear_master_locked(nv_dev);
+		}
+		mutex_unlock(&nv_dev->master_lock);
+	}
 	if (issuer_id && nv_kms.release_issuer_permissions)
 		nv_kms.release_issuer_permissions(issuer_id);
 	kfree(file_priv->driver_priv);
 	file_priv->driver_priv = NULL;
+}
+
+static void nv_rs_drm_master_set(struct drm_device *dev,
+				 struct drm_file *file_priv,
+				 bool from_open)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+	if (!nv_dev)
+		return;
+	mutex_lock(&nv_dev->master_lock);
+	if (nv_dev->active_master_file != file_priv) {
+		nv_dev->active_master_file = file_priv;
+		/* During initial open (from_open=true), drm_open_helper() has not yet
+		 * assigned file_priv->filp; defer capture until the first post-open
+		 * commit under master_lock. */
+		nv_dev->active_master_filp =
+			(!from_open && file_priv) ? READ_ONCE(file_priv->filp) : NULL;
+		nv_rs_drm_clear_master_locked(nv_dev);
+	} else if (!from_open && file_priv && !nv_dev->active_master_filp) {
+		nv_dev->active_master_filp = READ_ONCE(file_priv->filp);
+	}
+	mutex_unlock(&nv_dev->master_lock);
+}
+
+static void nv_rs_drm_master_drop(struct drm_device *dev,
+				  struct drm_file *file_priv)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+	if (!nv_dev)
+		return;
+	mutex_lock(&nv_dev->master_lock);
+	if (nv_dev->active_master_file == file_priv ||
+	    nv_dev->active_master_file == NULL) {
+		nv_dev->active_master_file = NULL;
+		nv_dev->active_master_filp = NULL;
+		nv_rs_drm_clear_master_locked(nv_dev);
+	}
+	mutex_unlock(&nv_dev->master_lock);
 }
 
 static void nv_rs_drm_release(struct drm_device *dev)
@@ -4135,6 +4383,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 	if (!nv_dev)
 		return;
+	nv_rs_drm_clear_master(nv_dev);
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
 		drm_kms_helper_poll_fini(dev);
@@ -4157,6 +4406,8 @@ static struct drm_driver nv_rs_drm_driver = {
 				     DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.open                      = nv_rs_drm_open,
 	.postclose                 = nv_rs_drm_postclose,
+	.master_set                = nv_rs_drm_master_set,
+	.master_drop               = nv_rs_drm_master_drop,
 	.release                   = nv_rs_drm_release,
 	.fops                      = &nv_rs_drm_fops,
 	.ioctls                    = nv_rs_drm_ioctls,
@@ -4275,6 +4526,9 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		return -ENOMEM;
 	}
 	INIT_LIST_HEAD(&nv_dev->link);
+	mutex_init(&nv_dev->master_lock);
+	atomic_set(&nv_dev->master_pid, 0);
+	atomic64_set(&nv_dev->master_start_time, 0);
 
 	nv_dev->gpu_id = gpu_id;
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
@@ -4371,6 +4625,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 {
 	if (!nv_dev)
 		return;
+	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
@@ -4424,6 +4679,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		mutex_unlock(&nv_rs_drm_reg_lock);
 		return;
 	}
+	nv_rs_drm_clear_master(found);
 
 	nv_rs_drm_unplug_locked(found, dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);

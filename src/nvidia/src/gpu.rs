@@ -25,6 +25,7 @@ pub mod capability_contract;
 pub mod cbc_compbit;
 pub mod chip_arch;
 pub mod cilp_preempt;
+pub mod class_db_580;
 pub mod class_list_gmc;
 pub mod clock_assemble;
 pub mod clock_cache;

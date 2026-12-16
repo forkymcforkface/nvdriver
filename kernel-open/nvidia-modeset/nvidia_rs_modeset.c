@@ -114,6 +114,8 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
 					    u32 h_instance);
 extern void nv_rs_irq_stats_dump(void);
+/* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
+extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -166,8 +168,7 @@ extern int nv_rs_nvkms_validate_set_lut(u64 address, u32 size, u32 device_handle
 					u32 disp_handle, u32 head);
 extern int nv_rs_nvkms_validate_check_lut_notifier(u64 address, u32 size, u32 device_handle,
 						   u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle,
-						  u32 disp_handle, u32 head_mask);
+extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_validate_declare_dynamic_dpy_interest(u64 address, u32 size,
 							     u32 device_handle, u32 disp_handle,
 							     u32 dpy_id);
@@ -7473,6 +7474,11 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
+static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
+{
+	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
+}
+
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size)
 {
@@ -7517,6 +7523,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->revoke_permissions      = kms_revoke_permissions;
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
+	out_ops->set_drm_master          = kms_set_drm_master;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);
@@ -9147,52 +9154,108 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* [D] stock IdleBaseChannel (.text+0x1cb0, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM,
+ * for an unknown device handle (handle 0 included) or a caller that is neither the modeset owner
+ * (pDevEvo[0x4e]) nor the sub-owner. nv_rs_nvkms_perm_has is called under f->lock, as the other
+ * SUB_OWNER-admitting gates do; it matches a committed SUB_OWNER acquire by this file on this GPU, where stock
+ * matches the device handle (pDevEvo's sub-owner is one open device). Stock also admits a
+ * privileged open (pOpenDev byte +0xe50), but only NVKMS's internal one has that flag, never an ioctl client. */
+static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
+{
+	struct nv_rs_kms_device_slot *dev;
+	bool owner;
+
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, device_handle);
+	owner = dev && (nv_rs_modeset_is_owner_locked(f, dev) ||
+			nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */));
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	return owner;
+}
+
+/* [D] stock 580.178.04 (.text+0x1cb0) skips heads whose committed activeDpys is empty and polls every selected
+ * head until all are idle or 2 s passed. hs->active is that committed state. A head without a window channel
+ * (win_ready false) has no main layer to wait on; stock never has an active head in that state, so it is skipped. */
+static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	u32 get = readl(ctrl + 0x000U);
+
+	/* An all-ones read means the device is gone: never idle. */
+	return get != ~0U && get == readl(ctrl + 0x004U);
+}
+
+#define NV_RS_KMS_IDLE_TIMEOUT_US 2000000LL
+
+/* NvKmsIdleBaseChannelParams, 36 bytes: request {deviceHandle, subDevicesPerHead[4]} at +0, reply
+ * {stopSubDevicesPerHead[4]} at +20, the heads still busy at the timeout. The ioctl succeeds either way.
+ * [D] Stock waits 200 s instead of 2 s when pDevEvo field 0x272 is neither 0 nor 7 (a simulation platform
+ * in nvExceedsTimeoutUSec; not applicable to real GPUs).
+ * [D] Stock does not stop the busy channels: IdleBaseChannelAll() only reports them, whatever its comment says.
+ * [D] Stock decides "busy" per hw head from RM NVC370 GET_CHANNEL_INFO (state != IDLE) on the main layer
+ * channel, and an RM failure counts as idle; a head with a headSurface channel (this driver has none) is
+ * judged by its flip queue alone. Here the window channel's PUT (+0x000) != GET (+0x004) is used,
+ * the offsets of NVC37E/NVC57E/NVC67E_PUT/GET and of this file's own nvdisp_pb_wait_idle(); a failed
+ * (all-ones) read counts as busy instead. */
 static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
-	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, headMask */
+	u32 req[5] = { 0, 0, 0, 0, 0 }, stop[4];
 	struct nv_rs_kms_device *kms_dev = NULL;
-	u32 head, zero = 0;
+	ktime_t deadline;
+	bool all_idle;
+	u32 head;
 	int rc;
 
 	if (!p->address || p->size != 36u)
 		return -EINVAL;
 	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_idle_base_channel(p->address, p->size, req[0], req[1], req[2]);
+	rc = nv_rs_nvkms_validate_idle_base_channel(p->address, p->size, req[0]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
-		return -EINVAL;
-	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
-		return -ENODEV;
-	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
-		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
-		return -ENODEV;
+	if (!nv_rs_modeset_file_is_owner(f, req[0]))
+		return -EPERM;
+	/* The handle was freed since the owner check: unknown handle, as above. */
+	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev))
+		return -EPERM;
+	/* [D] stock returns TRUE with the reply zeroed when the device has no display (no pDispEvo). */
+	if (!kms_dev) {
+		memset(stop, 0, sizeof(stop));
+		goto reply;
 	}
-	for (head = 0; head < kms_dev->num_heads && head < NV_RS_KMS_MAX_HEADS; head++) {
-		void __iomem *win_ctrl;
-		int tries;
-
-		if (!(req[2] & BIT(head)))
-			continue;
-		win_ctrl = kms_dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
-		for (tries = 0; tries < 500; tries++) {
-			if (readl(win_ctrl + 0x000U) == readl(win_ctrl + 0x004U))
-				break;
-			udelay(100);
-		}
-		if (tries >= 500) {
+	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
+	for (;;) {
+		all_idle = true;
+		memset(stop, 0, sizeof(stop));
+		mutex_lock(&nv_rs_kms_lock);
+		/* Stock reports success with an empty reply when there is no display hardware to poll. */
+		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ETIMEDOUT;
+			break;
 		}
+		for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
+			if (!(req[1 + head] & 1u) || !kms_dev->heads[head].active ||
+			    !kms_dev->win_ready[head])
+				continue;
+			if (!kms_head_base_idle(kms_dev, head)) {
+				stop[head] = 1u;
+				all_idle = false;
+			}
+		}
+		/* The lock is dropped while waiting so a busy channel does not stall other ioctls. */
+		mutex_unlock(&nv_rs_kms_lock);
+		if (all_idle || ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(100, 200);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
 	kms_close_device(kms_dev);
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 32u, &zero, sizeof(zero)))
+	/* shortcut: PUT/GET stands in for the RM channel state; switch to NVC370 GET_CHANNEL_INFO once the
+	 * display RM control object (NVC372_DISPLAY_SW) is allocated by this driver. */
+reply:
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, stop, sizeof(stop)))
 		return -EFAULT;
 	return 0;
 }

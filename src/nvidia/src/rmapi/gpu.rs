@@ -2777,6 +2777,9 @@ pub struct GpuFacts {
     /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
     /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
     pub vbios_pwr_limits: Option<crate::rmapi::nvml_ctrl::PwrLimits>,
+    /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
+    /// used for live pre-GSP board power telemetry.
+    pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
@@ -3075,6 +3078,7 @@ impl GpuFacts {
             power_limit_mw: default_pwr_mw,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
+            vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -7421,6 +7425,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let entry = self.entries[slot].as_ref()?;
         (entry.kind == Kind::ContextDma && entry.instance != 0)
             .then(|| (entry.instance, self.entry_ids.get(slot)))
+    }
+
+    /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
+    pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::ContextDma).then(|| self.entry_ids.get(slot))
     }
 
     fn mem_mapper_semsurf_id(&self, client: u32, handle: u32) -> Option<u64> {
@@ -14036,12 +14047,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
-            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)` (0 on GV100).
+            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)`
+            // (`SLI_GPU_BOOST_SYNC`, set to 1 by `_nv005850rm` on discrete Maxwell/Pascal/GV100).
             CMD_PERF_GET_BYTE_353 => {
                 if params.is_empty() {
                     return NvStatus(0x3a);
                 }
-                params[0] = 0;
+                let [architecture, implementation, _] = gpu.arch();
+                params[0] = ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation);
                 status::OK
             }
             // `_nv058385rm` (`0x2080a030`, 4 bytes): `param[0] = (*(perf+0x337) != 0)`.
@@ -14181,6 +14194,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
+            // `_nv022208rm` -> `_nv030737rm` (`0x0080028c`, 12 bytes):
+            // `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`.
+            ctrl_ext::CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::dev_gpu_get_sparse_texture_compute_mode(
+                    params,
+                    architecture,
+                    implementation,
+                    gpu.vram_total_bytes,
+                )
+            }
             // `_nv022162rm` (`0x0080180d`, 12 bytes): the OBJDMA flags `_nv005860rm` sets for
             // the chip index.
             ctrl_ext::CMD_DEV_DMA_GET_CAPS => ctrl_ext::dev_dma_get_caps(
@@ -14257,6 +14281,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_PARAMETER;
                 }
                 status::OK
+            }
+            // `_nv058100rm` (`0x20800a80`, 16 bytes): `perf+0x8f1f0`, `perf+0x355`, `perf+0x353`.
+            ctrl_ext::CMD_INTERNAL_PERF_GET_8F1F0 => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::internal_perf_get_8f1f0(
+                    params,
+                    ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation),
+                )
             }
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {

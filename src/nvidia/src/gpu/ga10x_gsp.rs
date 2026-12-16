@@ -3679,6 +3679,136 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`, 1 B: `NvBool bNotifyEachChannelInTSG`).
+pub const CMD_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xa06f_0108;
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` (`0xa06f_0113`, 4 B: `NvU32 contextId`).
+pub const CMD_CHANNEL_GET_CONTEXT_ID: u32 = 0xa06f_0113;
+/// `sizeof(NvNotification)` (`nvgputypes.h:57-64`).
+pub const NV_NOTIFICATION_BYTES: usize = 16;
+/// `ROBUST_CHANNEL_GR_EXCEPTION` (`nverror.h:37`), written to `info32` by `SET_ERROR_NOTIFIER`.
+pub const ROBUST_CHANNEL_GR_EXCEPTION: u32 = 13;
+/// `notifierStatus` (`0xffff`) written by `krcErrorSetNotifier_IMPL`.
+pub const ERROR_NOTIFIER_STATUS: u16 = 0xffff;
+
+/// Encodes a 16-byte `NvNotification` record matching stock `notifyFillNvNotification`
+/// (`method_notification.c:154-186` in 580.178.04 & 620.73.04):
+/// - `+0..+4`: `timeStamp.nanoseconds[0]` = high 32 bits of `time_ns`
+/// - `+4..+8`: `timeStamp.nanoseconds[1]` = low 32 bits of `time_ns`
+/// - `+8..+12`: `info32`
+/// - `+12..+14`: `info16`
+/// - `+14..+16`: `status` (callers must write bytes `0..14` before `14..16` with a release fence).
+pub const fn encode_nv_notification(
+    time_ns: u64,
+    info32: u32,
+    info16: u16,
+    status: u16,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    let hi = (time_ns >> 32) as u32;
+    let lo = time_ns as u32;
+    [
+        hi as u8,
+        (hi >> 8) as u8,
+        (hi >> 16) as u8,
+        (hi >> 24) as u8,
+        lo as u8,
+        (lo >> 8) as u8,
+        (lo >> 16) as u8,
+        (lo >> 24) as u8,
+        info32 as u8,
+        (info32 >> 8) as u8,
+        (info32 >> 16) as u8,
+        (info32 >> 24) as u8,
+        info16 as u8,
+        (info16 >> 8) as u8,
+        status as u8,
+        (status >> 8) as u8,
+    ]
+}
+
+/// Formats slot 0 of a channel's error notifier for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`
+/// (`ROBUST_CHANNEL_GR_EXCEPTION`, `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`).
+pub const fn error_notifier_record(
+    time_ns: u64,
+    engine_nv2080: u32,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    encode_nv_notification(
+        time_ns,
+        ROBUST_CHANNEL_GR_EXCEPTION,
+        engine_nv2080 as u16,
+        ERROR_NOTIFIER_STATUS,
+    )
+}
+
+/// Returns `(prefix_len, tail_len)` for writing a 16-byte `NvNotification` at `addr` so that
+/// `status` (`+14..+16`) is never published before `info16` (`+12..+14`): 4-byte-aligned addresses
+/// publish `info16 + status` together (`12 + 4`), while unaligned addresses write `info16` in the
+/// 14-byte prefix and `status` in the 2-byte tail (`14 + 2`).
+pub const fn notifier_prefix_tail(addr: u64) -> (usize, usize) {
+    if addr.is_multiple_of(4) {
+        (12, 4)
+    } else {
+        (14, 2)
+    }
+}
+
+/// Writes `bytes` to VRAM starting at `addr` using checked 4-byte-aligned `rd32`/`wr32` accesses.
+/// Returns the last written 4-byte-aligned address when `bytes` is non-empty.
+pub fn write_vram_bytes<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    bytes: &[u8],
+) -> core::result::Result<Option<u64>, E> {
+    let mut cur = addr;
+    let mut pos = 0usize;
+    let mut last_word = None;
+    while pos < bytes.len() {
+        let word_addr = cur & !3;
+        let byte_in_word = (cur & 3) as usize;
+        let take = (4 - byte_in_word).min(bytes.len() - pos);
+        let word = if take == 4 {
+            crate::le::idx::u32(bytes, pos)
+        } else {
+            let mut buf = [0u8; 4];
+            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr)?);
+            crate::le::idx::copy(
+                &mut buf[byte_in_word..byte_in_word + take],
+                &bytes[pos..pos + take],
+            );
+            crate::le::idx::u32(&buf, 0)
+        };
+        wr32(word_addr, word)?;
+        last_word = Some(word_addr);
+        cur = cur.saturating_add(take as u64);
+        pos += take;
+    }
+    Ok(last_word)
+}
+
+/// Writes a 16-byte `NvNotification` record to VRAM at `addr` (aligned or unaligned) using
+/// checked 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status`
+/// with a release fence and performing a same-device readback of the final written word so
+/// posted PCI writes are drained before reporting success.
+pub fn write_vram_notification_ordered<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    rec: &[u8; NV_NOTIFICATION_BYTES],
+) -> core::result::Result<(), E> {
+    let (prefix_len, _) = notifier_prefix_tail(addr);
+    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len])?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    if let Some(last_word) = write_vram_bytes(
+        &mut rd32,
+        &mut wr32,
+        addr + prefix_len as u64,
+        &rec[prefix_len..],
+    )? {
+        let _ = rd32(last_word)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -8177,5 +8307,134 @@ mod tests {
         assert_eq!(walk(&f, target), (5, 0, 0));
         assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
         assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
+    }
+
+    #[test]
+    fn nva06f_error_notifier_and_context_id_match_openrm() {
+        // Export table sizes & CPU-side (non-ROUTE_TO_PHYSICAL) flags in both 580 and GMC ABIs
+        // (`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL = 0x40` in stock 580/620 `control.h`).
+        const ROUTE_TO_PHYSICAL: u32 = 0x40;
+        for abi in [crate::rmapi::abi::Abi::R580, crate::rmapi::abi::Abi::Gmc] {
+            let get_cid =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_GET_CONTEXT_ID).unwrap();
+            assert_eq!(get_cid.param_size, 4);
+            assert_eq!(get_cid.flags & ROUTE_TO_PHYSICAL, 0);
+
+            let set_err =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_SET_ERROR_NOTIFIER).unwrap();
+            assert_eq!(set_err.param_size, 1);
+            assert_eq!(set_err.flags & ROUTE_TO_PHYSICAL, 0);
+        }
+
+        // `notifyFillNvNotification` places TimeHi in nanoseconds[0] (+0) and TimeLo in
+        // nanoseconds[1] (+4), then info32 (+8), info16 (+12), status (+14).
+        let rec = error_notifier_record(0x0123_4567_89ab_cdef, 0x0009);
+        assert_eq!(rd32(&rec, 0).unwrap(), 0x0123_4567);
+        assert_eq!(rd32(&rec, 4).unwrap(), 0x89ab_cdef);
+        assert_eq!(rd32(&rec, 8).unwrap(), ROBUST_CHANNEL_GR_EXCEPTION);
+        assert_eq!(rd16(&rec, 12).unwrap(), 0x0009);
+        assert_eq!(rd16(&rec, 14).unwrap(), ERROR_NOTIFIER_STATUS);
+
+        // Confirm `gsp_route` handles both controls host-side and `ga10x_objects` provides
+        // `set_error_notifier` with write-status propagation and host-retired channel gating.
+        let route = include_str!("../../kernel/gsp_route.rs");
+        assert!(route.contains("fw::CMD_CHANNEL_GET_CONTEXT_ID"));
+        assert!(route.contains("fw::CMD_CHANNEL_SET_ERROR_NOTIFIER"));
+        assert!(route.contains("objs::retire_channels_host("));
+        let objs = include_str!("../../kernel/ga10x_objects.rs");
+        assert!(objs.contains("pub(crate) fn set_error_notifier("));
+        assert!(objs.contains("pub(crate) fn retire_channels_host("));
+        assert!(objs.contains("fn write_notifier_slot("));
+    }
+
+    #[test]
+    fn write_vram_notification_ordered_preserves_info16_before_status_at_every_alignment() {
+        assert_eq!(notifier_prefix_tail(0), (12, 4));
+        assert_eq!(notifier_prefix_tail(51), (14, 2));
+
+        let rec = error_notifier_record(0x1122_3344_5566_7788, 0x0009);
+        for off in [0u64, 1, 2, 3, 4, 51] {
+            let vram = std::cell::RefCell::new([0xaau8; 96]);
+            let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();
+            let ops = std::cell::RefCell::new(std::vec::Vec::<(bool, u64)>::new());
+            let base = 16 + off;
+            write_vram_notification_ordered::<i32>(
+                |addr| {
+                    assert_eq!(addr & 3, 0, "rd32 must be 4-byte aligned");
+                    ops.borrow_mut().push((false, addr));
+                    let i = addr as usize;
+                    let b = vram.borrow();
+                    Ok(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]))
+                },
+                |addr, word| {
+                    assert_eq!(addr & 3, 0, "wr32 must be 4-byte aligned");
+                    ops.borrow_mut().push((true, addr));
+                    let i = addr as usize;
+                    let mut v = vram.borrow_mut();
+                    v[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                    let b = base as usize;
+                    let info16 = [v[b + 12], v[b + 13]];
+                    let status = [v[b + 14], v[b + 15]];
+                    writes.push((addr, word, info16, status));
+                    Ok(())
+                },
+                base,
+                &rec,
+            )
+            .unwrap();
+
+            let vram = vram.into_inner();
+            let b = base as usize;
+            // Exact record written and every neighboring sentinel byte untouched.
+            assert_eq!(&vram[b..b + NV_NOTIFICATION_BYTES], &rec);
+            assert!(vram[..b].iter().all(|&x| x == 0xaa));
+            assert!(vram[b + NV_NOTIFICATION_BYTES..].iter().all(|&x| x == 0xaa));
+
+            // Before `status` moves off the sentinel `[0xaa, 0xaa]`, `info16` must already equal `rec[12..14]`.
+            let first_status_change = writes
+                .iter()
+                .position(|(_, _, _, status)| *status != [0xaa, 0xaa])
+                .expect("status must be written");
+            assert_eq!(writes[first_status_change].2, [rec[12], rec[13]]);
+
+            // The final operation must be a same-device readback of the final written word to drain posted PCI writes.
+            let ops = ops.into_inner();
+            let last_written_word = writes.last().unwrap().0;
+            assert_eq!(ops.last(), Some(&(false, last_written_word)));
+        }
+
+        // Write and readback failures must propagate immediately without continuing writes.
+        let mut wr_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| Ok(0),
+            |_, _| {
+                wr_calls += 1;
+                if wr_calls == 2 {
+                    Err(-19)
+                } else {
+                    Ok(())
+                }
+            },
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(wr_calls, 2);
+
+        let mut rd_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| {
+                rd_calls += 1;
+                Err(-19)
+            },
+            |_, _| Ok(()),
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(
+            rd_calls, 1,
+            "readback failure after aligned writes must propagate"
+        );
     }
 }

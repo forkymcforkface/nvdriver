@@ -300,6 +300,13 @@ pub(crate) struct Ga10xGpu {
     /// runlist, PBDMA list) for GRCE partner & async copy-engine selection (`ga10x_kchan`).
     pub engines: [nv_rs_core::gpu::kchan::DeviceInfoEngine; 64],
     pub num_engines: usize,
+    /// NV0080 GET_CLASSLIST(_V2) is answered from the 580.178.04 CPU-RM class database (`gsp_route::class_list_580`);
+    /// set once in `boot_rm`, only where the evidence holds (AD106 GeForce with display, 580 path) and GSP-RM's own
+    /// list was read in full. `false`: GSP-RM's list (gated off, or the boot query failed: PMU class unknown).
+    pub class_list_580: bool,
+    /// `_nv042134rm`: GSP-RM's own class list had the PMU's class when asked once at boot (meaningful only with
+    /// `class_list_580`).
+    pub gsp_lists_pmu_class: bool,
     /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
@@ -697,6 +704,11 @@ impl Ga10xGpu {
             gpu_ctrl_status,
             root_ctrl_status,
         }
+    }
+
+    /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`).
+    fn transport_running(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).running }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -1757,6 +1769,71 @@ impl Ga10xGpu {
         Ok(())
     }
 
+    /// `_nv042134rm` (580.178.04, once at state init of a GSP client) [A]: GSP-RM's own GET_CLASSLIST_V2 (0x800292,
+    /// 804 B) on the internal client and device; whether it lists the PMU's class decides `_nv013518rm`'s re-add.
+    /// A failed or short answer re-adds nothing (stock logs and returns the status); a timeout with the transport still
+    /// running keeps GSP-RM's list (the late reply is dropped as stale).
+    #[inline(never)]
+    fn gsp_lists_pmu_class(&mut self) -> Result<Option<bool>, i32> {
+        use nv_rs_core::gpu::class_list_gmc::{CLASSLIST_MAX, boot_class_list_probe};
+        let (c, d) = (self.mem.info.client, self.mem.info.device);
+        // (found, status, errno, published); a stopped transport is decided after the borrow of the reply ends
+        let (found, st, e, published) =
+            match self.rm_control_in_scratch(c, d, 0x0080_0292, 4 + 4 * CLASSLIST_MAX, |_| Ok(())) {
+                Ok((0, None)) => (None, 0x40, 0, false), // NV_ERR_INVALID_STATE: no full copy-back
+                Ok((st, b)) => (boot_class_list_probe(st, b, true).unwrap_or(None), st, 0, false),
+                Err((e, published)) => (None, 0, e, published),
+            };
+        let decision = boot_class_list_probe(0, None, self.transport_running()).map(|_| found);
+        // a timeout with the transport still running keeps GSP-RM's list: the request is recorded as stale
+        // (`Ga10xGsp::wait`), so its late reply is dropped by sequence; only a stopped transport fails bring-up
+        ga10x_gsp::note(
+            self.pci,
+            b"class list: GSP-RM lists the PMU class (0 no, 1 yes, 2 unknown: GSP-RM's list is used, 3 transport stopped: bring-up fails), status, errno, published\0",
+            decision.map_or(3, |f| f.map_or(2, u64::from)),
+            u64::from(st),
+            e as u64,
+            u64::from(published),
+        );
+        decision.map_err(|_| if e != 0 { e } else { ENODEV })
+    }
+
+    /// Decides once per bring-up whether NV0080 GET_CLASSLIST(_V2) uses the 580.178.04 CPU-RM list: only where its
+    /// evidence holds ([O] AD106M GeForce with display; `!gmc()` is the 580 path, any profile sets it). Headless,
+    /// non-GeForce (L4/L40/L40S: `_nv030928rm` GRID-displayless predicate) and other AD10x chips keep GSP-RM's
+    /// answer, as does a board whose boot query of GSP-RM's own list failed (PMU class unknown).
+    #[inline(never)]
+    fn class_list_580_boot(&mut self, pci: &PciInfo) -> Result<(), i32> {
+        self.class_list_580 = false;
+        self.gsp_lists_pmu_class = false;
+        let id = self.boot_id();
+        if self.gmc() || id.architecture != 0x190 || id.implementation != 6 || self.display_fused_off() {
+            return Ok(());
+        }
+        let Some(product) =
+            nv_rs_core::hardware::product(pci.device, pci.subsystem_vendor, pci.subsystem_device)
+        else {
+            ga10x_gsp::note(
+                self.pci,
+                b"class list: unknown product, GSP-RM's list is used (device, subvendor, subdevice)\0",
+                u64::from(pci.device),
+                u64::from(pci.subsystem_vendor),
+                u64::from(pci.subsystem_device),
+                0,
+            );
+            return Ok(());
+        };
+        if !product.name.starts_with("NVIDIA GeForce") {
+            return Ok(());
+        }
+        // a stopped transport fails bring-up (boot_rm's error path tears GSP-RM down); other failures keep GSP-RM's list
+        if let Some(found) = self.gsp_lists_pmu_class()? {
+            self.gsp_lists_pmu_class = found;
+            self.class_list_580 = true;
+        }
+        Ok(())
+    }
+
     /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (0x20801112): baseIndex, numEntries, bMore, then 32 entries of
     /// { engineData[16|17|18] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
     #[inline(never)]
@@ -1972,6 +2049,7 @@ impl Ga10xGpu {
         self.sys.open(self.pci)?;
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
+        self.class_list_580_boot(&pci)?;
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
         if !self.display_fused_off()
@@ -2055,7 +2133,18 @@ impl Ga10xGpu {
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
-        Ok(())
+        // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
+        nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
+            ga10x_gsp::error(
+                self.pci,
+                b"GSP-RM transport stopped during bring-up: GPU not published\0",
+                0,
+                0,
+                0,
+                0,
+            );
+            ENODEV
+        })
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown
@@ -3245,13 +3334,17 @@ fn rm_control_reply(
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
-    let _guard       = crate::gsp_bringup::test_quarantine_lock();
-    let mut device   = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-    let mut scratch  = std::vec![0; SCRATCH_BYTES];
-    let gpu          = device.get();
-    gpu.gpu_id  = gpu_id;
-    gpu.gsp     = gsp;
+fn with_test_control_gpu_in_slot<T>(
+    slot_idx: usize,
+    gpu_id: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut scratch = std::vec![0; SCRATCH_BYTES];
+    let gpu = device.get();
+    gpu.gpu_id = gpu_id;
+    gpu.gsp = gsp;
     gpu.scratch = scratch.as_mut_ptr();
 
     struct ActiveSlot(&'static Slot);
@@ -3261,7 +3354,7 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
             self.0.state.store(FREE, Ordering::Release);
         }
     }
-    let slot = &SLOTS[0];
+    let slot = &SLOTS[slot_idx];
     assert_eq!(slot.state.load(Ordering::Acquire), FREE);
     let _active = ActiveSlot(slot);
     slot.gpu.store(gpu, Ordering::Relaxed);
@@ -3283,6 +3376,26 @@ pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
     slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
     slot.state
         .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
+}
+
+#[cfg(test)]
+pub(crate) fn with_two_test_control_gpus<T>(
+    gpu_a: u32,
+    gpu_b: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let gsp_ptr = gsp as *mut Ga10xGsp;
+    with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
+        with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
+    })
 }
 
 #[cfg(test)]

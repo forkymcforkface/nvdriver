@@ -1341,14 +1341,21 @@ pub(crate) fn retry(
                 modeset_out[modeset_n] = pm;
                 modeset_n += 1;
             }
-        } else if e.has_pending_kcb() && modeset_n < modeset_out.len() {
-            modeset_out[modeset_n] = PendingModeset {
-                gpu_id: g.gpu_id,
-                vblank_heads: 0,
-                plug_mask: 0,
-                unplug_mask: 0,
-            };
-            modeset_n += 1;
+        } else {
+            if crate::gsp_route::has_deferred_kcbs(g.gpu_id)
+                && !crate::gsp_route::flush_deferred_kcbs(g, g.gpu_id)
+            {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
+            if e.has_pending_kcb() && modeset_n < modeset_out.len() {
+                modeset_out[modeset_n] = PendingModeset {
+                    gpu_id: g.gpu_id,
+                    vblank_heads: 0,
+                    plug_mask: 0,
+                    unplug_mask: 0,
+                };
+                modeset_n += 1;
+            }
         }
     });
     for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {

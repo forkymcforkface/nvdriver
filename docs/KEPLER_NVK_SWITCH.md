@@ -1,6 +1,6 @@
 # NVIDIA Vulkan on Kepler: use NVK, not the proprietary driver
 
-Date: 2026-12-10
+Measurements: 2026-12-10; upstream status rechecked: 2026-12-16
 Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
 Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
@@ -167,12 +167,21 @@ storage-buffer dispatch path the probes exercise.  Because the corrected simple
 probes have not been rerun, that path's correctness remains unestablished; they
 also do not explain the crash.
 
-That still makes the 470 line worth REA, for a different reason. The 470
-module is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly, and
-the 470 `.run` ships the complete **UVM** source, including Kepler's page-table
-implementation and the `hwref/kepler/gk104/dev_mmu.h` bit layout, while the
-per-chip HAL is a function-pointer table whose bodies carry diagnostic names.
-So a Kepler HAL is a bounded REA target with a published oracle for half of it.
+The 470 line has now been analyzed in merged #1238/#1608: per-chip
+compute/graphics/channel/copy class sets, media-class identities, chip tuples,
+HAL surface and slots, exact GK104 dispatch-body names, addresses, sizes, and
+slot mappings, GR binding, V1 MMU geometry, and the complete RM-control
+catalogue are committed.  The
+module remains unstripped with 38,640 `_nv*rm` symbols, and the 470 `.run`
+ships the complete **UVM** source, including Kepler's page-table implementation
+and the `hwref/kepler/gk104/dev_mmu.h` bit layout.
+
+This is **metadata analysis and partial recovery, not Kepler runtime
+support**.  Media-class per-chip mapping and GK210 recovery remain incomplete,
+and upstream still has no Kepler admission, complete HAL port, or runtime path.
+Those remain the implementation and qualification work.  The host-specific
+recommendation is unchanged: use NVK for Kepler Vulkan rather than the
+proprietary driver.
 
 Two points for the clean-room driver:
 

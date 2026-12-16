@@ -1706,17 +1706,9 @@ pub extern "C" fn nv_rs_nvkms_validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head_mask: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_idle_base_channel(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head_mask,
-    )
-    .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_idle_base_channel(address, size, device_handle)
+        .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
