@@ -25,9 +25,10 @@ use crate::gpu::gsp_rpc::{
     NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_HEAD_0, NV_PGSP_MSGQ_TAIL_0,
     NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES, RPC_MAX_LENGTH,
 };
+use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
 use crate::gpu::gsp_sequencer::opcode;
-use crate::gpu::nvkv::{GmcApiHeader, GMCAPI_HEADER_BYTES};
 use crate::gpu::registers::RegisterIo;
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 /// Default command queue bytes (`0x40000` = 256 KiB = 1 header page + 63 message pages).
@@ -118,18 +119,18 @@ impl GspStaticInfo {
             return false;
         }
         let gid_off = crate::gpu::ga10x_gsp::static_info::GID;
-        let gid_len = rd_u32_le(buf, gid_off + 8) as usize;
+        let gid_len = idx::u32(buf, gid_off + 8) as usize;
         let Some(uuid) =
             crate::gpu::ga10x_gsp::decode_gid_uuid(gid_len, &buf[gid_off + 12..gid_off + 12 + 256])
         else {
             return false;
         };
-        copy_bytes_novec(&mut out.gpu_uuid, &uuid);
-        copy_bytes_novec(&mut out.gpu_name, &buf[0x56c..0x5ac]);
-        copy_bytes_novec(&mut out.gpu_short_name, &buf[0x5ac..0x5ec]);
+        idx::copy(&mut out.gpu_uuid, &uuid);
+        idx::copy(&mut out.gpu_name, &buf[0x56c..0x5ac]);
+        idx::copy(&mut out.gpu_short_name, &buf[0x5ac..0x5ec]);
         out.chip_sub_rev = 0;
-        out.internal_client = rd_u32_le(buf, 0x6c0);
-        out.internal_subdevice = rd_u32_le(buf, 0x6c8);
+        out.internal_client = idx::u32(buf, 0x6c0);
+        out.internal_subdevice = idx::u32(buf, 0x6c8);
         true
     }
 
@@ -155,8 +156,8 @@ pub enum GspEscapeRoute {
 pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
     match escape {
         0x29 if top.len() >= 0x10 => {
-            let client = rd_u32_le(top, 0);
-            let object = rd_u32_le(top, 8);
+            let client = idx::u32(top, 0);
+            let object = idx::u32(top, 8);
             if client != 0 && object == client {
                 GspEscapeRoute::FreeRootBoth
             } else {
@@ -164,7 +165,7 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             }
         }
         0x2a if top.len() >= 0x20 => {
-            let cmd = rd_u32_le(top, 8);
+            let cmd = idx::u32(top, 8);
             let cls = cmd >> 16;
             // In R620 (`g_subdevice_nvoc.c`), `0x20800110` (`GPU_GET_NAME_STRING`),
             // `0x20800111` (`GPU_GET_SHORT_NAME_STRING`), `0x20801701` (`MC_GET_ARCH_INFO`),
@@ -188,7 +189,7 @@ pub fn classify_gsp_escape(escape: u32, top: &[u8]) -> GspEscapeRoute {
             }
         }
         0x2b if top.len() >= 0x20 => {
-            let class = rd_u32_le(top, 12);
+            let class = idx::u32(top, 12);
             if matches!(
                 class,
                 0x0000
@@ -232,7 +233,7 @@ pub fn gsp_prepare_params_range(
             let addr = u64::from_le_bytes([
                 top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
             ]);
-            let len = rd_u32_le(top, 24) as usize;
+            let len = idx::u32(top, 24) as usize;
             if (len != 0) != (addr != 0) || len > max_params {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
@@ -242,7 +243,7 @@ pub fn gsp_prepare_params_range(
             let addr = u64::from_le_bytes([
                 top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
             ]);
-            let len = rd_u32_le(top, 32) as usize;
+            let len = idx::u32(top, 32) as usize;
             if addr == 0 {
                 if len != 0 {
                     return Err(NvStatus::INVALID_ARGUMENT);
@@ -258,96 +259,6 @@ pub fn gsp_prepare_params_range(
             Ok(Some((addr, len)))
         }
         _ => Ok(None),
-    }
-}
-
-#[inline]
-fn rd_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline]
-fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn wr_u16_le(buf: &mut [u8], off: usize, val: u16) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-}
-
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
-    let b = val.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline]
-fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let w = core::hint::black_box(u64::from_ne_bytes([
-            src[i],
-            src[i + 1],
-            src[i + 2],
-            src[i + 3],
-            src[i + 4],
-            src[i + 5],
-            src[i + 6],
-            src[i + 7],
-        ]));
-        let b = w.to_ne_bytes();
-        dst[i] = b[0];
-        dst[i + 1] = b[1];
-        dst[i + 2] = b[2];
-        dst[i + 3] = b[3];
-        dst[i + 4] = b[4];
-        dst[i + 5] = b[5];
-        dst[i + 6] = b[6];
-        dst[i + 7] = b[7];
-        i += 8;
-    }
-    while i < n {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
-}
-
-#[inline]
-fn zero_bytes_novec(dst: &mut [u8]) {
-    let n = dst.len();
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let b = core::hint::black_box(0u64).to_ne_bytes();
-        dst[i] = b[0];
-        dst[i + 1] = b[1];
-        dst[i + 2] = b[2];
-        dst[i + 3] = b[3];
-        dst[i + 4] = b[4];
-        dst[i + 5] = b[5];
-        dst[i + 6] = b[6];
-        dst[i + 7] = b[7];
-        i += 8;
-    }
-    while i < n {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
     }
 }
 
@@ -581,7 +492,7 @@ impl SysmemGspQueue {
             self.tx_broken = true;
             return Err(e);
         }
-        zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
+        idx::zero(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
         // `msgqTxHeader` v2.0 (`msgq_priv.h:82`):
         //   +0x00: u16 versionMajor = 2
         //   +0x02: u16 versionMinor = 0
@@ -590,12 +501,12 @@ impl SysmemGspQueue {
         //   +0x0c: u32 msgCount = 63
         //   +0x10: u32 entryOff = 0x1000
         //   +0x14..+0x20: reserved[3] = 0
-        wr_u16_le(shared_mem, self.cmdq_off, MSGQ_VERSION_MAJOR_620);
-        wr_u16_le(shared_mem, self.cmdq_off + 0x02, MSGQ_VERSION_MINOR_620);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x10, MSGQ_ENTRY_OFF as u32);
+        idx::put_u16(shared_mem, self.cmdq_off, MSGQ_VERSION_MAJOR_620);
+        idx::put_u16(shared_mem, self.cmdq_off + 0x02, MSGQ_VERSION_MINOR_620);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x10, MSGQ_ENTRY_OFF as u32);
         self.tx_write_ptr = 0;
         self.tx_read_ptr = 0;
         self.rx_write_ptr = 0;
@@ -636,11 +547,11 @@ impl SysmemGspQueue {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let base = self.statq_off;
-        let ver_maj = rd_u16_le(shared_mem, base);
-        let size = rd_u32_le(shared_mem, base + 0x04);
-        let msg_size = rd_u32_le(shared_mem, base + 0x08);
-        let msg_count = rd_u32_le(shared_mem, base + 0x0c);
-        let entry_off = rd_u32_le(shared_mem, base + 0x10) as usize;
+        let ver_maj = idx::u16(shared_mem, base);
+        let size = idx::u32(shared_mem, base + 0x04);
+        let msg_size = idx::u32(shared_mem, base + 0x08);
+        let msg_count = idx::u32(shared_mem, base + 0x0c);
+        let entry_off = idx::u32(shared_mem, base + 0x10) as usize;
         if size == 0 || msg_size == 0 || msg_count == 0 {
             return Ok(false);
         }
@@ -750,16 +661,16 @@ impl SysmemGspQueue {
             for i in 0..chunk {
                 let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
                 let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
-                zero_bytes_novec(&mut shared_mem[dst_off..dst_off + MSG_PAGE_BYTES]);
+                idx::zero(&mut shared_mem[dst_off..dst_off + MSG_PAGE_BYTES]);
                 if i == 0 {
-                    wr_u32_le(shared_mem, dst_off, MCTP_MAGIC_SEEN);
-                    wr_u32_le(shared_mem, dst_off + 0x04, pad_total as u32);
-                    wr_u32_le(
+                    idx::put_u32(shared_mem, dst_off, MCTP_MAGIC_SEEN);
+                    idx::put_u32(shared_mem, dst_off + 0x04, pad_total as u32);
+                    idx::put_u32(
                         shared_mem,
                         dst_off + 0x08,
                         mctp_create_transport_header(1, 1, 0, 0, 0),
                     );
-                    wr_u32_le(
+                    idx::put_u32(
                         shared_mem,
                         dst_off + 0x0c,
                         mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
@@ -849,14 +760,14 @@ impl SysmemGspQueue {
             }
         }
 
-        zero_bytes_novec(&mut scratch[..MSG_ELEM_HDR_620_NO_ENC]);
-        wr_u32_le(scratch, 0x00, MCTP_MAGIC);
-        wr_u32_le(scratch, 0x04, total as u32);
-        wr_u32_le(scratch, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
-        wr_u32_le(scratch, 0x0c, mctp_create_nvdm_header(nvdm_type));
-        wr_u32_le(scratch, 0x10, nvdm_payload.len() as u32);
-        wr_u32_le(scratch, 0x14, 0);
-        copy_bytes_novec(&mut scratch[MSG_ELEM_HDR_620_NO_ENC..total], nvdm_payload);
+        idx::zero(&mut scratch[..MSG_ELEM_HDR_620_NO_ENC]);
+        idx::put_u32(scratch, 0x00, MCTP_MAGIC);
+        idx::put_u32(scratch, 0x04, total as u32);
+        idx::put_u32(scratch, 0x08, mctp_create_transport_header(1, 1, 0, 0, 0));
+        idx::put_u32(scratch, 0x0c, mctp_create_nvdm_header(nvdm_type));
+        idx::put_u32(scratch, 0x10, nvdm_payload.len() as u32);
+        idx::put_u32(scratch, 0x14, 0);
+        idx::copy(&mut scratch[MSG_ELEM_HDR_620_NO_ENC..total], nvdm_payload);
 
         let base_off = self.cmdq_off + MSGQ_ENTRY_OFF;
         let mut rem = &scratch[..total];
@@ -864,9 +775,9 @@ impl SysmemGspQueue {
             let slot = self.tx_write_ptr.wrapping_add(i) % self.cmdq_count;
             let dst_off = base_off + (slot as usize) * MSG_PAGE_BYTES;
             let chunk = rem.len().min(MSG_PAGE_BYTES);
-            copy_bytes_novec(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
+            idx::copy(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
             if chunk < MSG_PAGE_BYTES {
-                zero_bytes_novec(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
+                idx::zero(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
             }
             rem = &rem[chunk..];
         }
@@ -971,7 +882,7 @@ impl SysmemGspQueue {
         let rpc = RpcHeader::request(function, payload.len() as u32, seq, gfid);
         rpc.encode(&mut nvdm_buf[..RPC_HEADER_BYTES])
             .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
-        copy_bytes_novec(&mut nvdm_buf[RPC_HEADER_BYTES..total], payload);
+        idx::copy(&mut nvdm_buf[RPC_HEADER_BYTES..total], payload);
         self.send_nvdm_620_ranged_inner(
             shared_mem,
             scratch,
@@ -1211,8 +1122,9 @@ impl SysmemGspQueue {
         }
         let seq = self.gmc_seq;
         let hdr = GmcApiHeader::request(command, payload.len() as u32, seq, max_response_size);
-        hdr.encode(&mut nvdm_buf[..GMCAPI_HEADER_BYTES])?;
-        copy_bytes_novec(&mut nvdm_buf[GMCAPI_HEADER_BYTES..total], payload);
+        hdr.encode(&mut nvdm_buf[..GMCAPI_HEADER_BYTES])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        idx::copy(&mut nvdm_buf[GMCAPI_HEADER_BYTES..total], payload);
         self.send_nvdm_620(
             shared_mem,
             scratch,
@@ -1262,11 +1174,11 @@ impl SysmemGspQueue {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             sync_read_range(first_off, MSG_PAGE_BYTES);
-            let mctp_magic = rd_u32_le(shared_mem, first_off);
-            let mctp_payload_size = rd_u32_le(shared_mem, first_off + 0x04) as usize;
-            let mctp_hdr = rd_u32_le(shared_mem, first_off + 0x08);
-            let nvdm_hdr = rd_u32_le(shared_mem, first_off + 0x0c);
-            let nvdm_size = rd_u32_le(shared_mem, first_off + 0x10) as usize;
+            let mctp_magic = idx::u32(shared_mem, first_off);
+            let mctp_payload_size = idx::u32(shared_mem, first_off + 0x04) as usize;
+            let mctp_hdr = idx::u32(shared_mem, first_off + 0x08);
+            let nvdm_hdr = idx::u32(shared_mem, first_off + 0x0c);
+            let nvdm_size = idx::u32(shared_mem, first_off + 0x10) as usize;
 
             if !(MSG_ELEM_HDR_620_NO_ENC..=GSP_QUEUE_ELEM_SIZE_MAX_620).contains(&mctp_payload_size)
             {
@@ -1305,7 +1217,7 @@ impl SysmemGspQueue {
                 return Err(NV_ERR_BUFFER_TOO_SMALL);
             }
             let first_copy = mctp_payload_size.min(MSG_PAGE_BYTES);
-            copy_bytes_novec(
+            idx::copy(
                 &mut scratch[..first_copy],
                 &shared_mem[first_off..first_off + first_copy],
             );
@@ -1325,7 +1237,7 @@ impl SysmemGspQueue {
                     .saturating_sub(dst_off)
                     .min(MSG_PAGE_BYTES);
                 sync_read_range(src_off, copy_len);
-                copy_bytes_novec(
+                idx::copy(
                     &mut scratch[dst_off..dst_off + copy_len],
                     &shared_mem[src_off..src_off + copy_len],
                 );
@@ -1334,7 +1246,7 @@ impl SysmemGspQueue {
             // Mark message seen (`MCTP_MAGIC_SEEN`) and advance RX tail (`message_queue_cpu.c:775,814`).
             // If the MMIO tail update fails, enter fail-closed `rx_broken` without advancing
             // `rx_read_ptr` so the caller never silently loses the record or skips it on retry.
-            wr_u32_le(shared_mem, first_off, MCTP_MAGIC_SEEN);
+            idx::put_u32(shared_mem, first_off, MCTP_MAGIC_SEEN);
             sync_write_page(first_off);
             let new_read = self.rx_read_ptr.wrapping_add(n_elements);
             if let Err(err) = io.write32(NV_PGSP_MSGQ_TAIL_0, new_read) {
@@ -1375,16 +1287,16 @@ impl SysmemGspQueue {
         if shared_mem.len() < GSP_SHARED_QUEUE_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_bytes_novec(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
-        wr_u32_le(shared_mem, self.cmdq_off, 0);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x10, 0);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x14, MSGQ_FLAGS_SWAP_RX);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x18, MSGQ_RX_HDR_OFF as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + 0x1c, MSGQ_ENTRY_OFF as u32);
-        wr_u32_le(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF, 0);
+        idx::zero(&mut shared_mem[self.cmdq_off..self.cmdq_off + MSG_PAGE_BYTES]);
+        idx::put_u32(shared_mem, self.cmdq_off, 0);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x04, GSP_CMDQ_BYTES as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x08, MSG_PAGE_BYTES as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x0c, self.cmdq_count);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x10, 0);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x14, MSGQ_FLAGS_SWAP_RX);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x18, MSGQ_RX_HDR_OFF as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x1c, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF, 0);
         self.tx_write_ptr = 0;
         self.rx_read_ptr = 0;
         self.tx_seq = 0;
@@ -1415,13 +1327,13 @@ impl SysmemGspQueue {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let base = self.statq_off;
-        let version = rd_u32_le(shared_mem, base);
-        let size = rd_u32_le(shared_mem, base + 0x04);
-        let msg_size = rd_u32_le(shared_mem, base + 0x08);
-        let msg_count = rd_u32_le(shared_mem, base + 0x0c);
-        let flags = rd_u32_le(shared_mem, base + 0x14);
-        let rx_hdr_off = rd_u32_le(shared_mem, base + 0x18) as usize;
-        let entry_off = rd_u32_le(shared_mem, base + 0x1c) as usize;
+        let version = idx::u32(shared_mem, base);
+        let size = idx::u32(shared_mem, base + 0x04);
+        let msg_size = idx::u32(shared_mem, base + 0x08);
+        let msg_count = idx::u32(shared_mem, base + 0x0c);
+        let flags = idx::u32(shared_mem, base + 0x14);
+        let rx_hdr_off = idx::u32(shared_mem, base + 0x18) as usize;
+        let entry_off = idx::u32(shared_mem, base + 0x1c) as usize;
         if size == 0 || msg_size == 0 || msg_count == 0 {
             return Ok(false);
         }
@@ -1450,9 +1362,9 @@ impl SysmemGspQueue {
         if !self.statq_linked {
             0
         } else if self.statq_swap_rx {
-            rd_u32_le(shared_mem, self.statq_off + self.statq_rx_hdr_off) % self.cmdq_count
+            idx::u32(shared_mem, self.statq_off + self.statq_rx_hdr_off) % self.cmdq_count
         } else {
-            rd_u32_le(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF) % self.cmdq_count
+            idx::u32(shared_mem, self.cmdq_off + MSGQ_RX_HDR_OFF) % self.cmdq_count
         }
     }
 
@@ -1496,15 +1408,15 @@ impl SysmemGspQueue {
         while !rem.is_empty() {
             let dst_off = self.cmdq_off + MSGQ_ENTRY_OFF + (slot as usize) * MSG_PAGE_BYTES;
             let chunk = rem.len().min(MSG_PAGE_BYTES);
-            copy_bytes_novec(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
+            idx::copy(&mut shared_mem[dst_off..dst_off + chunk], &rem[..chunk]);
             if chunk < MSG_PAGE_BYTES {
-                zero_bytes_novec(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
+                idx::zero(&mut shared_mem[dst_off + chunk..dst_off + MSG_PAGE_BYTES]);
             }
             rem = &rem[chunk..];
             slot = (slot + 1) % self.cmdq_count;
         }
         sync_write();
-        wr_u32_le(shared_mem, self.cmdq_off + 0x10, slot);
+        idx::put_u32(shared_mem, self.cmdq_off + 0x10, slot);
         sync_write();
         self.tx_write_ptr = slot;
         self.tx_seq = seq.wrapping_add(1);
@@ -1667,7 +1579,7 @@ impl SysmemGspQueue {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         sync_read();
-        let w = rd_u32_le(shared_mem, self.statq_off + 0x10) % self.statq_count;
+        let w = idx::u32(shared_mem, self.statq_off + 0x10) % self.statq_count;
         let pending = (w + self.statq_count - self.rx_read_ptr) % self.statq_count;
         if pending == 0 {
             return Ok(None);
@@ -1681,7 +1593,7 @@ impl SysmemGspQueue {
             self.rx_broken = true;
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let elem_count = rd_u32_le(shared_mem, first_off + 0x28);
+        let elem_count = idx::u32(shared_mem, first_off + 0x28);
         if elem_count == 0 || elem_count > pending {
             self.rx_broken = true;
             return Err(NvStatus(0x2f));
@@ -1712,7 +1624,7 @@ impl SysmemGspQueue {
         if frame_bytes > scratch.len() {
             return Err(NV_ERR_BUFFER_TOO_SMALL);
         }
-        copy_bytes_novec(
+        idx::copy(
             &mut scratch[..MSG_PAGE_BYTES],
             &shared_mem[first_off..first_off + MSG_PAGE_BYTES],
         );
@@ -1727,7 +1639,7 @@ impl SysmemGspQueue {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             let dst_off = i * MSG_PAGE_BYTES;
-            copy_bytes_novec(
+            idx::copy(
                 &mut scratch[dst_off..dst_off + MSG_PAGE_BYTES],
                 &shared_mem[src_off..src_off + MSG_PAGE_BYTES],
             );
@@ -1741,7 +1653,7 @@ impl SysmemGspQueue {
         };
         let payload_len = payload.len();
         let new_read = (self.rx_read_ptr + elem_count) % self.statq_count;
-        wr_u32_le(shared_mem, read_ptr_off, new_read);
+        idx::put_u32(shared_mem, read_ptr_off, new_read);
         sync_write_at(read_ptr_off);
         self.rx_read_ptr = new_read;
         self.rx_seq = seq.wrapping_add(1);
@@ -1772,27 +1684,27 @@ pub fn write_gsp_rm_init_args_620(
     if out_page.len() < GSP_ARGUMENTS_CACHED_BYTES_620 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes_novec(out_page);
-    wr_u32_le(out_page, 0x00, GSP_ARGUMENTS_MAGIC_VALUE);
-    wr_u16_le(out_page, 0x04, GSP_ARGUMENTS_CACHED_BYTES_620 as u16);
-    wr_u64_le(out_page, 0x08, GSP_ARGUMENTS_FLAG_STACK_IN_DMEM);
+    idx::zero(out_page);
+    idx::put_u32(out_page, 0x00, GSP_ARGUMENTS_MAGIC_VALUE);
+    idx::put_u16(out_page, 0x04, GSP_ARGUMENTS_CACHED_BYTES_620 as u16);
+    idx::put_u64(out_page, 0x08, GSP_ARGUMENTS_FLAG_STACK_IN_DMEM);
     // MESSAGE_QUEUE_INIT_ARGUMENTS at +0x10 (64 bytes):
-    wr_u64_le(out_page, 0x10, 0); // flags = 0 (unencrypted)
-    wr_u64_le(out_page, 0x18, shared_mem_phys_addr);
-    wr_u64_le(out_page, 0x20, cmd_queue_offset);
-    wr_u64_le(out_page, 0x28, stat_queue_offset);
-    wr_u32_le(out_page, 0x30, MSG_ELEM_HDR_620_NO_ENC as u32);
-    wr_u32_le(out_page, 0x34, MSG_PAGE_BYTES as u32);
-    wr_u32_le(out_page, 0x38, GSP_QUEUE_ELEM_SIZE_MAX_620 as u32);
-    wr_u32_le(out_page, 0x3c, 4); // queueHeaderAlign
-    wr_u32_le(out_page, 0x40, 12); // queueElementAlign = RM_PAGE_SHIFT
-    wr_u32_le(out_page, 0x44, page_table_entry_count);
+    idx::put_u64(out_page, 0x10, 0); // flags = 0 (unencrypted)
+    idx::put_u64(out_page, 0x18, shared_mem_phys_addr);
+    idx::put_u64(out_page, 0x20, cmd_queue_offset);
+    idx::put_u64(out_page, 0x28, stat_queue_offset);
+    idx::put_u32(out_page, 0x30, MSG_ELEM_HDR_620_NO_ENC as u32);
+    idx::put_u32(out_page, 0x34, MSG_PAGE_BYTES as u32);
+    idx::put_u32(out_page, 0x38, GSP_QUEUE_ELEM_SIZE_MAX_620 as u32);
+    idx::put_u32(out_page, 0x3c, 4); // queueHeaderAlign
+    idx::put_u32(out_page, 0x40, 12); // queueElementAlign = RM_PAGE_SHIFT
+    idx::put_u32(out_page, 0x44, page_table_entry_count);
     // rmStateMonitorBufferArgs at +0x88 (136)
-    wr_u64_le(out_page, 0x88, rm_state_monitor_pa);
-    wr_u64_le(out_page, 0x90, rm_state_monitor_size);
+    idx::put_u64(out_page, 0x88, rm_state_monitor_pa);
+    idx::put_u64(out_page, 0x90, rm_state_monitor_size);
     // bindataArgs at +0x98 (152)
-    wr_u64_le(out_page, 0x98, bindata_radix3_pa);
-    wr_u64_le(out_page, 0xa0, bindata_size);
+    idx::put_u64(out_page, 0x98, bindata_radix3_pa);
+    idx::put_u64(out_page, 0xa0, bindata_size);
     Ok(())
 }
 
@@ -1807,11 +1719,11 @@ pub fn write_gsp_rm_init_args(
     if out_page.len() < 0x60 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes_novec(out_page);
-    wr_u64_le(out_page, 0x00, shared_mem_phys_addr);
-    wr_u32_le(out_page, 0x08, page_table_entry_count);
-    wr_u64_le(out_page, 0x10, cmd_queue_offset);
-    wr_u64_le(out_page, 0x18, stat_queue_offset);
+    idx::zero(out_page);
+    idx::put_u64(out_page, 0x00, shared_mem_phys_addr);
+    idx::put_u32(out_page, 0x08, page_table_entry_count);
+    idx::put_u64(out_page, 0x10, cmd_queue_offset);
+    idx::put_u64(out_page, 0x18, stat_queue_offset);
     out_page[0x30] = 1;
     Ok(())
 }
@@ -1832,10 +1744,10 @@ pub fn init_libos_log_page_table(
     if page0.len() < MSG_PAGE_BYTES || table_end > MSG_PAGE_BYTES || num_pages == 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes_novec(&mut page0[..MSG_PAGE_BYTES]);
+    idx::zero(&mut page0[..MSG_PAGE_BYTES]);
     let mut i = 0usize;
     while i < num_pages {
-        wr_u64_le(
+        idx::put_u64(
             page0,
             8 + i * 8,
             base_dma.wrapping_add((i as u64) * (MSG_PAGE_BYTES as u64)),
@@ -1864,7 +1776,7 @@ pub fn write_libos_init_args_v3_620(
     if out_page.len() < 11 * 32 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes_novec(out_page);
+    idx::zero(out_page);
     let log_sz = LIBOS_LOG_BUFFER_BYTES as u64;
     let entries = [
         // LOGINIT MUST be first (`kernel_gsp.c:8342`)
@@ -1941,9 +1853,9 @@ pub fn write_libos_init_args_v3_620(
     ];
     for (idx, e) in entries.iter().enumerate() {
         let base = idx * 32;
-        wr_u64_le(out_page, base, e.id8);
-        wr_u64_le(out_page, base + 0x08, e.pa);
-        wr_u64_le(out_page, base + 0x10, e.size);
+        idx::put_u64(out_page, base, e.id8);
+        idx::put_u64(out_page, base + 0x08, e.pa);
+        idx::put_u64(out_page, base + 0x10, e.size);
         out_page[base + 0x18] = e.kind;
         out_page[base + 0x19] = e.loc;
     }
@@ -1966,7 +1878,7 @@ pub fn write_libos_init_args_v3(
     if out_page.len() < 9 * 32 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes_novec(out_page);
+    idx::zero(out_page);
     let log_sz = LIBOS_LOG_BUFFER_BYTES as u64;
     let entries = [
         LibosMemoryRegionInitArgument::new(
@@ -2028,9 +1940,9 @@ pub fn write_libos_init_args_v3(
     ];
     for (idx, e) in entries.iter().enumerate() {
         let base = idx * 32;
-        wr_u64_le(out_page, base, e.id8);
-        wr_u64_le(out_page, base + 0x08, e.pa);
-        wr_u64_le(out_page, base + 0x10, e.size);
+        idx::put_u64(out_page, base, e.id8);
+        idx::put_u64(out_page, base + 0x08, e.pa);
+        idx::put_u64(out_page, base + 0x10, e.size);
         out_page[base + 0x18] = e.kind;
         out_page[base + 0x19] = e.loc;
     }
@@ -2070,7 +1982,7 @@ impl GspSystemInfoParams {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_bytes_novec(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
+        idx::zero(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
         // Delegate to the authoritative 580 `GspSystemInfo` encoder (`ga10x_gsp::write_system_info`,
         // matching open-gpu-kernel-modules 580 `gsp_static_config.h:172-226`) and overlay
         // `notifyOpSharedSurfacePhysAddr` (`+0x30`) and `bIsPrimary` (`+0x380`, NOT `+0x68` which
@@ -2094,7 +2006,7 @@ impl GspSystemInfoParams {
         };
         crate::gpu::ga10x_gsp::write_system_info(&mut out[..GSP_SET_SYSTEM_INFO_BYTES], &sys)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        wr_u64_le(out, 0x30, self.notify_op_shared_surface_phys_addr);
+        idx::put_u64(out, 0x30, self.notify_op_shared_surface_phys_addr);
         out[0x380] = u8::from(self.is_primary);
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
@@ -2241,28 +2153,28 @@ mod tests {
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
 
         // Verify msgqTxHeader v2.0 at cmdq + 0
-        assert_eq!(rd_u16_le(&shared, GSP_CMDQ_OFFSET), 2);
-        assert_eq!(rd_u16_le(&shared, GSP_CMDQ_OFFSET + 2), 0);
-        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 4), 0x4_0000);
-        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 8), 0x1000);
-        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 12), 63);
-        assert_eq!(rd_u32_le(&shared, GSP_CMDQ_OFFSET + 16), 0x1000);
+        assert_eq!(idx::u16(&shared, GSP_CMDQ_OFFSET), 2);
+        assert_eq!(idx::u16(&shared, GSP_CMDQ_OFFSET + 2), 0);
+        assert_eq!(idx::u32(&shared, GSP_CMDQ_OFFSET + 4), 0x4_0000);
+        assert_eq!(idx::u32(&shared, GSP_CMDQ_OFFSET + 8), 0x1000);
+        assert_eq!(idx::u32(&shared, GSP_CMDQ_OFFSET + 12), 63);
+        assert_eq!(idx::u32(&shared, GSP_CMDQ_OFFSET + 16), 0x1000);
         assert_eq!(io.cmd_head, 0);
 
         // Before GSP writes statq header, try_link_statq_620 returns Ok(false).
         assert!(!q.try_link_statq_620(&shared, &mut io).unwrap());
 
         // Simulate GSP writing v2.0 statq header (512 KiB = 127 entries).
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET + 2, 0);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET + 2, 0);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
         assert_eq!(io.msg_tail, 0);
         assert_eq!(q.statq_count, 127);
@@ -2289,8 +2201,8 @@ mod tests {
                                      // Slot 62 holds page 0 (MCTP magic + GMCAPI_HEADER + first bytes), slot 0 holds wrapped page 1!
         let slot62 = GSP_CMDQ_OFFSET + MSGQ_ENTRY_OFF + 62 * MSG_PAGE_BYTES;
         let slot0 = GSP_CMDQ_OFFSET + MSGQ_ENTRY_OFF;
-        assert_eq!(rd_u32_le(&shared, slot62), MCTP_MAGIC);
-        assert_eq!(rd_u32_le(&shared, slot62 + 4), 24 + 40 + 5000);
+        assert_eq!(idx::u32(&shared, slot62), MCTP_MAGIC);
+        assert_eq!(idx::u32(&shared, slot62 + 4), 24 + 40 + 5000);
         assert_eq!(shared[slot0], 0xab);
 
         // Simulate GSP sending a multi-page GMCAPI response (> 1 page) wrapping across statq
@@ -2298,8 +2210,8 @@ mod tests {
         q.rx_read_ptr = 125;
         io.msg_tail = 125;
         let slot125 = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + 125 * MSG_PAGE_BYTES;
-        wr_u32_le(&mut shared, slot125, MCTP_MAGIC_SEEN);
-        wr_u32_le(&mut shared, slot125 + 4, 64);
+        idx::put_u32(&mut shared, slot125, MCTP_MAGIC_SEEN);
+        idx::put_u32(&mut shared, slot125 + 4, 64);
 
         let mut nvkv_out = vec![0u8; 4600];
         let mut nw = NvkvWriter::new(&mut nvkv_out);
@@ -2314,11 +2226,11 @@ mod tests {
         assert!(total_mctp > MSG_PAGE_BYTES);
 
         let mut frame = vec![0u8; 2 * MSG_PAGE_BYTES];
-        wr_u32_le(&mut frame, 0, MCTP_MAGIC);
-        wr_u32_le(&mut frame, 4, total_mctp as u32);
-        wr_u32_le(&mut frame, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
-        wr_u32_le(&mut frame, 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
-        wr_u32_le(&mut frame, 16, nvdm_len as u32);
+        idx::put_u32(&mut frame, 0, MCTP_MAGIC);
+        idx::put_u32(&mut frame, 4, total_mctp as u32);
+        idx::put_u32(&mut frame, 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+        idx::put_u32(&mut frame, 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+        idx::put_u32(&mut frame, 16, nvdm_len as u32);
         gmc_rep
             .encode(
                 &mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES],
@@ -2350,7 +2262,7 @@ mod tests {
         assert_eq!(rlen, nvdm_len);
         assert_eq!(synced_seen_off, Some(slot126));
         // Verify MCTP_MAGIC_SEEN was stamped back into slot 126 and tail advanced to 128 (slot 0 wrapped)
-        assert_eq!(rd_u32_le(&shared, slot126), MCTP_MAGIC_SEEN);
+        assert_eq!(idx::u32(&shared, slot126), MCTP_MAGIC_SEEN);
         assert_eq!(io.msg_tail, 128);
 
         let dec_hdr = GmcApiHeader::decode(
@@ -2387,11 +2299,11 @@ mod tests {
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
 
         // Undersized statq header (size=2048 < MSG_PAGE_BYTES=4096) must return Err(0x25), not panic.
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, 2048);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 1);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 32);
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 4, 2048);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, 1);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Err(NvStatus(0x25)));
 
         // u32 wrap collision guard: head=0, tail=0xffff_fffc with 63 slots -> slot 0 is unread.
@@ -2427,8 +2339,8 @@ mod tests {
             56_128_512,
         )
         .unwrap();
-        assert_eq!(rd_u32_le(&rmargs, 0x00), GSP_ARGUMENTS_MAGIC_VALUE);
-        assert_eq!(rd_u16_le(&rmargs, 0x04), 200);
+        assert_eq!(idx::u32(&rmargs, 0x00), GSP_ARGUMENTS_MAGIC_VALUE);
+        assert_eq!(idx::u16(&rmargs, 0x04), 200);
         assert_eq!(
             u64::from_le_bytes(rmargs[0x08..0x10].try_into().unwrap()),
             GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
@@ -2437,9 +2349,9 @@ mod tests {
             u64::from_le_bytes(rmargs[0x18..0x20].try_into().unwrap()),
             0x1_2345_0000
         );
-        assert_eq!(rd_u32_le(&rmargs, 0x30), 24);
-        assert_eq!(rd_u32_le(&rmargs, 0x38), 0x1_0000);
-        assert_eq!(rd_u32_le(&rmargs, 0x44), 193);
+        assert_eq!(idx::u32(&rmargs, 0x30), 24);
+        assert_eq!(idx::u32(&rmargs, 0x38), 0x1_0000);
+        assert_eq!(idx::u32(&rmargs, 0x44), 193);
         assert_eq!(
             u64::from_le_bytes(rmargs[0x88..0x90].try_into().unwrap()),
             0x2_0000_0000
@@ -2489,11 +2401,11 @@ mod tests {
     fn classify_gsp_escape_routes_cpu_rm_subdevice_controls_locally() {
         let make_ctrl_top = |cmd: u32, size: u32| -> [u8; 0x20] {
             let mut top = [0u8; 0x20];
-            wr_u32_le(&mut top, 0x00, 0xc1d0_0001);
-            wr_u32_le(&mut top, 0x04, 0x0002_0001);
-            wr_u32_le(&mut top, 0x08, cmd);
-            wr_u32_le(&mut top, 0x10, 0x7ffe_1000);
-            wr_u32_le(&mut top, 0x18, size);
+            idx::put_u32(&mut top, 0x00, 0xc1d0_0001);
+            idx::put_u32(&mut top, 0x04, 0x0002_0001);
+            idx::put_u32(&mut top, 0x08, cmd);
+            idx::put_u32(&mut top, 0x10, 0x7ffe_1000);
+            idx::put_u32(&mut top, 0x18, size);
             top
         };
 
@@ -2532,19 +2444,19 @@ mod tests {
             GspEscapeRoute::LocalOnly
         );
         let mut alloc_da = [0u8; 0x30];
-        wr_u32_le(&mut alloc_da, 0x0c, 0x00da);
+        idx::put_u32(&mut alloc_da, 0x0c, 0x00da);
         assert_eq!(
             classify_gsp_escape(0x2b, &alloc_da),
             GspEscapeRoute::LocalOnly
         );
         let mut alloc_fe = [0u8; 0x30];
-        wr_u32_le(&mut alloc_fe, 0x0c, 0x00fe);
+        idx::put_u32(&mut alloc_fe, 0x0c, 0x00fe);
         assert_eq!(
             classify_gsp_escape(0x2b, &alloc_fe),
             GspEscapeRoute::LocalOnly
         );
         let mut alloc_70 = [0u8; 0x30];
-        wr_u32_le(&mut alloc_70, 0x0c, 0x0070);
+        idx::put_u32(&mut alloc_70, 0x0c, 0x0070);
         assert_eq!(
             classify_gsp_escape(0x2b, &alloc_70),
             GspEscapeRoute::LocalOnly
@@ -2627,7 +2539,7 @@ mod tests {
         assert_eq!(q.tx_write_ptr, 0);
         assert_eq!(io.cmd_head, 0);
         let pad_off = q.cmdq_off + MSGQ_ENTRY_OFF + 3 * MSG_PAGE_BYTES;
-        assert_eq!(rd_u32_le(&shared, pad_off), MCTP_MAGIC_SEEN);
+        assert_eq!(idx::u32(&shared, pad_off), MCTP_MAGIC_SEEN);
 
         // Once GSP consumes the pad page (tail=0), the 5-page frame succeeds cleanly at slots 0..5.
         io.cmd_tail = 0;
@@ -2699,20 +2611,20 @@ mod tests {
         // Terminal R620 status-queue framing error marks rx_broken without advancing rx_read_ptr
         // and blocks subsequent sends/receives until reinitialized.
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
         io.msg_head = 1;
         let bad_off = q.statq_off + q.statq_entry_off;
-        wr_u32_le(&mut shared, bad_off, 0xdead_beef);
-        wr_u32_le(&mut shared, bad_off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+        idx::put_u32(&mut shared, bad_off, 0xdead_beef);
+        idx::put_u32(&mut shared, bad_off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -2777,29 +2689,29 @@ mod tests {
         };
         let mut q = SysmemGspQueue::new();
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
 
         // Write a 2-page valid R620 record (mctp_payload_size = MSG_PAGE_BYTES + 32).
         let rec_off = q.statq_off + q.statq_entry_off;
         let mctp_size = MSG_PAGE_BYTES + 32;
-        wr_u32_le(&mut shared, rec_off, MCTP_MAGIC);
-        wr_u32_le(&mut shared, rec_off + 4, mctp_size as u32);
-        wr_u32_le(&mut shared, rec_off + 8, MCTP_HEADER_VERSION_1);
-        wr_u32_le(
+        idx::put_u32(&mut shared, rec_off, MCTP_MAGIC);
+        idx::put_u32(&mut shared, rec_off + 4, mctp_size as u32);
+        idx::put_u32(&mut shared, rec_off + 8, MCTP_HEADER_VERSION_1);
+        idx::put_u32(
             &mut shared,
             rec_off + 12,
             mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
         );
-        wr_u32_le(&mut shared, rec_off + 16, 32);
+        idx::put_u32(&mut shared, rec_off + 16, 32);
 
         // First call sees avail=1 < 2 -> reports not ready (Ok(None)) without poisoning rx_broken;
         // next call sees avail=2 -> consumes the complete 2-page record cleanly.
@@ -2828,15 +2740,15 @@ mod tests {
             let off = q.statq_off
                 + q.statq_entry_off
                 + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
-            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
-            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
-            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
-            wr_u32_le(
+            idx::put_u32(&mut shared, off, MCTP_MAGIC_SEEN);
+            idx::put_u32(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            idx::put_u32(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            idx::put_u32(
                 &mut shared,
                 off + 12,
                 mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
             );
-            wr_u32_le(&mut shared, off + 16, 0);
+            idx::put_u32(&mut shared, off + 16, 0);
         }
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
@@ -2852,32 +2764,32 @@ mod tests {
             let off = q.statq_off
                 + q.statq_entry_off
                 + ((slot % q.statq_count) as usize) * MSG_PAGE_BYTES;
-            wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
-            wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
-            wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
-            wr_u32_le(
+            idx::put_u32(&mut shared, off, MCTP_MAGIC_SEEN);
+            idx::put_u32(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+            idx::put_u32(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+            idx::put_u32(
                 &mut shared,
                 off + 12,
                 mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
             );
-            wr_u32_le(&mut shared, off + 16, 0);
+            idx::put_u32(&mut shared, off + 16, 0);
         }
         let valid_off = q.statq_off
             + q.statq_entry_off
             + (((18 + 16u32) % q.statq_count) as usize) * MSG_PAGE_BYTES;
-        wr_u32_le(&mut shared, valid_off, MCTP_MAGIC);
-        wr_u32_le(
+        idx::put_u32(&mut shared, valid_off, MCTP_MAGIC);
+        idx::put_u32(
             &mut shared,
             valid_off + 4,
             (MSG_ELEM_HDR_620_NO_ENC + 16) as u32,
         );
-        wr_u32_le(&mut shared, valid_off + 8, MCTP_HEADER_VERSION_1);
-        wr_u32_le(
+        idx::put_u32(&mut shared, valid_off + 8, MCTP_HEADER_VERSION_1);
+        idx::put_u32(
             &mut shared,
             valid_off + 12,
             mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
         );
-        wr_u32_le(&mut shared, valid_off + 16, 16);
+        idx::put_u32(&mut shared, valid_off + 16, 16);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut dummy_io, || {}, |_| {}),
             Ok(None)
@@ -3225,26 +3137,26 @@ mod tests {
 
         // Link statq and stage a sparse response (missing required install keys) followed by a
         // complete response; validate_for_install() must reject the sparse one and accept the full one.
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert!(q.try_link_statq_620(&shared, &mut io).unwrap());
 
         let write_statq_gmc = |shared: &mut [u8], slot: usize, payload: &[u8]| {
             let off = GSP_STATQ_OFFSET + MSGQ_ENTRY_OFF + slot * MSG_PAGE_BYTES;
             let nvdm_len = GMCAPI_HEADER_BYTES + payload.len();
             let total_mctp = MSG_ELEM_HDR_620_NO_ENC + nvdm_len;
-            wr_u32_le(shared, off, MCTP_MAGIC);
-            wr_u32_le(shared, off + 4, total_mctp as u32);
-            wr_u32_le(shared, off + 8, mctp_create_transport_header(1, 1, 0, 0, 0));
-            wr_u32_le(shared, off + 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
-            wr_u32_le(shared, off + 16, nvdm_len as u32);
+            idx::put_u32(shared, off, MCTP_MAGIC);
+            idx::put_u32(shared, off + 4, total_mctp as u32);
+            idx::put_u32(shared, off + 8, mctp_create_transport_header(1, 1, 0, 0, 0));
+            idx::put_u32(shared, off + 12, mctp_create_nvdm_header(NVDM_TYPE_GMCAPI));
+            idx::put_u32(shared, off + 16, nvdm_len as u32);
             GmcApiHeader::response(gmc_cmd::GSP_INIT, payload.len() as u32, seq, 0)
                 .encode(
                     &mut shared[off + MSG_ELEM_HDR_620_NO_ENC
@@ -3376,15 +3288,15 @@ mod tests {
         let mut q = SysmemGspQueue::new();
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
 
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
 
         // Failed initial tail write must keep statq unlinked and preserve previous fields.
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Err(NvStatus(0x40)));
@@ -3552,7 +3464,7 @@ mod tests {
         let base = q.cmdq_off + MSGQ_ENTRY_OFF;
         assert_eq!(io.head_writes, vec![0, 5]);
         assert!(sync_calls >= 2);
-        assert_eq!(rd_u32_le(&shared, base), MCTP_MAGIC);
+        assert_eq!(idx::u32(&shared, base), MCTP_MAGIC);
         assert_eq!(q.tx_write_ptr, 5);
     }
 
@@ -3570,29 +3482,29 @@ mod tests {
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
 
         // Link a valid 1-slot R620 status ring (header page + 1 message page).
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             (2 * MSG_PAGE_BYTES) as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 1);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, 1);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
         assert_eq!(q.statq_count, 1);
 
         // Stage a 2-page header in a 1-slot ring: can never fit -> must fail immediately with 0x2f.
         let off = q.statq_off + q.statq_entry_off;
-        wr_u32_le(&mut shared, off, MCTP_MAGIC);
-        wr_u32_le(&mut shared, off + 4, (MSG_PAGE_BYTES + 32) as u32);
-        wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
-        wr_u32_le(
+        idx::put_u32(&mut shared, off, MCTP_MAGIC);
+        idx::put_u32(&mut shared, off + 4, (MSG_PAGE_BYTES + 32) as u32);
+        idx::put_u32(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+        idx::put_u32(
             &mut shared,
             off + 12,
             mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
         );
-        wr_u32_le(&mut shared, off + 16, 32);
+        idx::put_u32(&mut shared, off + 16, 32);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -3601,15 +3513,15 @@ mod tests {
 
         // A 2-page frame in a 2-slot ring with only 1 element visible still returns Ok(None).
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             (3 * MSG_PAGE_BYTES) as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, 2);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, 2);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
         io.msg_head = 1;
         assert_eq!(
@@ -3654,29 +3566,29 @@ mod tests {
         };
         let mut q = SysmemGspQueue::new();
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
 
         // 1. Normal record tail-write failure: fails closed with rx_broken=true, cursor unchanged,
         // and subsequent polls never report Ok(None) or skip the record.
         let off = q.statq_off + q.statq_entry_off;
-        wr_u32_le(&mut shared, off, MCTP_MAGIC);
-        wr_u32_le(&mut shared, off + 4, (MSG_ELEM_HDR_620_NO_ENC + 8) as u32);
-        wr_u32_le(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
-        wr_u32_le(
+        idx::put_u32(&mut shared, off, MCTP_MAGIC);
+        idx::put_u32(&mut shared, off + 4, (MSG_ELEM_HDR_620_NO_ENC + 8) as u32);
+        idx::put_u32(&mut shared, off + 8, MCTP_HEADER_VERSION_1);
+        idx::put_u32(
             &mut shared,
             off + 12,
             mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
         );
-        wr_u32_le(&mut shared, off + 16, 8);
+        idx::put_u32(&mut shared, off + 16, 8);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
             Err(NvStatus(0x40))
@@ -3702,8 +3614,8 @@ mod tests {
         // 2. SEEN-skip branch tail-write failure: same fail-closed behavior with cursor unchanged.
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
-        wr_u32_le(&mut shared, off, MCTP_MAGIC_SEEN);
-        wr_u32_le(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+        idx::put_u32(&mut shared, off, MCTP_MAGIC_SEEN);
+        idx::put_u32(&mut shared, off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
             Err(NvStatus(0x40))
@@ -3724,14 +3636,14 @@ mod tests {
         q.init_cmdq(&mut shared).unwrap();
 
         // Populate a valid R580 statq header (`version = 0`, `SWAP_RX = 1`).
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET, 0);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 0);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET, 0);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 0);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq(&shared), Ok(true));
 
         // Short slices ending at or inside the statq header must return INVALID_ARGUMENT, not panic.
@@ -3791,14 +3703,14 @@ mod tests {
             u64::from_le_bytes(buf[0x48..0x50].try_into().unwrap()),
             params.max_user_va
         );
-        assert_eq!(rd_u32_le(&buf, 0x50), 0x0008_8000);
-        assert_eq!(rd_u32_le(&buf, 0x54), 0x0000_1000);
-        assert_eq!(rd_u32_le(&buf, 0x58), 0x2504_10de);
-        assert_eq!(rd_u32_le(&buf, 0x5c), 0x1525_10de);
-        assert_eq!(rd_u32_le(&buf, 0x60), 0xa1);
+        assert_eq!(idx::u32(&buf, 0x50), 0x0008_8000);
+        assert_eq!(idx::u32(&buf, 0x54), 0x0000_1000);
+        assert_eq!(idx::u32(&buf, 0x58), 0x2504_10de);
+        assert_eq!(idx::u32(&buf, 0x5c), 0x1525_10de);
+        assert_eq!(idx::u32(&buf, 0x60), 0xa1);
         assert_eq!(buf[0x68], 0); // oorArch = X86_64 (NOT bIsPrimary!)
         assert_eq!(
-            rd_u32_le(&buf, 0x344),
+            idx::u32(&buf, 0x344),
             crate::gpu::ga10x_gsp::HYPERVISOR_UNKNOWN
         );
         assert_eq!(buf[0x380], 1); // bIsPrimary at +0x380
@@ -3840,14 +3752,14 @@ mod tests {
             let mut buf = vec![0u8; GSP_STATIC_INFO_BYTES];
             buf[0x56c..0x56c + 8].copy_from_slice(b"RTX 3060");
             buf[0x5ac..0x5ac + 5].copy_from_slice(b"GA106");
-            wr_u32_le(&mut buf, 0x6c0, 0xc1d0_0001);
-            wr_u32_le(&mut buf, 0x6c8, 0x2080_0001);
+            idx::put_u32(&mut buf, 0x6c0, 0xc1d0_0001);
+            idx::put_u32(&mut buf, 0x6c8, 0x2080_0001);
             buf
         };
 
         // 1. Valid 16-byte binary GID.
         let mut bin_buf = make_base();
-        wr_u32_le(&mut bin_buf, gid_off + 8, 16);
+        idx::put_u32(&mut bin_buf, gid_off + 8, 16);
         bin_buf[gid_off + 12..gid_off + 28].copy_from_slice(&expected_uuid);
         let parsed_bin = GspStaticInfo::parse(&bin_buf).expect("valid 16-byte binary GID");
         assert_eq!(parsed_bin.gpu_uuid, expected_uuid);
@@ -3859,7 +3771,7 @@ mod tests {
         let ascii = b"GPU-00112233-4455-6677-8899-aabbccddeeff";
         assert_eq!(ascii.len(), 40);
         let mut ascii_buf = make_base();
-        wr_u32_le(&mut ascii_buf, gid_off + 8, 40);
+        idx::put_u32(&mut ascii_buf, gid_off + 8, 40);
         ascii_buf[gid_off + 12..gid_off + 12 + 40].copy_from_slice(ascii);
         let parsed_ascii = GspStaticInfo::parse(&ascii_buf).expect("valid 40-byte ASCII GID");
         assert_eq!(parsed_ascii.gpu_uuid, expected_uuid);
@@ -3868,7 +3780,7 @@ mod tests {
         // NUL-terminated length = 41 and uppercase hex yield the exact same 16-byte UUID.
         let ascii_upper = b"GPU-00112233-4455-6677-8899-AABBCCDDEEFF\0";
         let mut ascii_nul = make_base();
-        wr_u32_le(&mut ascii_nul, gid_off + 8, ascii_upper.len() as u32);
+        idx::put_u32(&mut ascii_nul, gid_off + 8, ascii_upper.len() as u32);
         ascii_nul[gid_off + 12..gid_off + 12 + ascii_upper.len()].copy_from_slice(ascii_upper);
         let parsed_upper = GspStaticInfo::parse(&ascii_nul).expect("valid NUL-terminated ASCII");
         assert_eq!(parsed_upper.gpu_uuid, expected_uuid);
@@ -3895,7 +3807,7 @@ mod tests {
         assert_ne!(sentinel, parsed_bin);
         for &(bytes, len) in bad_cases {
             let mut bad = make_base();
-            wr_u32_le(&mut bad, gid_off + 8, len);
+            idx::put_u32(&mut bad, gid_off + 8, len);
             let copy_n = bytes.len().min(256);
             bad[gid_off + 12..gid_off + 12 + copy_n].copy_from_slice(&bytes[..copy_n]);
             let mut out = sentinel;
@@ -3979,16 +3891,13 @@ mod tests {
         let base = q.cmdq_off + MSGQ_ENTRY_OFF;
         let slot50 = base + (start % q.cmdq_count) as usize * MSG_PAGE_BYTES;
         let slot3 = base + (u32::MAX % q.cmdq_count) as usize * MSG_PAGE_BYTES;
-        assert_eq!(rd_u32_le(&shared, slot50), MCTP_MAGIC_SEEN);
+        assert_eq!(idx::u32(&shared, slot50), MCTP_MAGIC_SEEN);
         assert_eq!(
-            rd_u32_le(&shared, slot50 + 4),
+            idx::u32(&shared, slot50 + 4),
             (15 * MSG_PAGE_BYTES + MSG_ELEM_HDR_620_NO_ENC) as u32
         );
-        assert_eq!(rd_u32_le(&shared, slot3), MCTP_MAGIC_SEEN);
-        assert_eq!(
-            rd_u32_le(&shared, slot3 + 4),
-            MSG_ELEM_HDR_620_NO_ENC as u32
-        );
+        assert_eq!(idx::u32(&shared, slot3), MCTP_MAGIC_SEEN);
+        assert_eq!(idx::u32(&shared, slot3 + 4), MSG_ELEM_HDR_620_NO_ENC as u32);
 
         // Once firmware consumes the two pad frames (tail = 0), retry publishes both 10-page fragments cleanly.
         io.cmd_tail = 0;
@@ -4087,33 +3996,33 @@ mod tests {
         };
         let mut q = SysmemGspQueue::new();
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
 
         let nvdm_len = MSG_PAGE_BYTES + 64;
         let total_mctp = MSG_ELEM_HDR_620_NO_ENC + nvdm_len;
         let slot0 = q.statq_off + q.statq_entry_off;
-        wr_u32_le(&mut shared, slot0, MCTP_MAGIC);
-        wr_u32_le(&mut shared, slot0 + 4, total_mctp as u32);
-        wr_u32_le(
+        idx::put_u32(&mut shared, slot0, MCTP_MAGIC);
+        idx::put_u32(&mut shared, slot0 + 4, total_mctp as u32);
+        idx::put_u32(
             &mut shared,
             slot0 + 8,
             mctp_create_transport_header(1, 1, 0, 0, 0),
         );
-        wr_u32_le(
+        idx::put_u32(
             &mut shared,
             slot0 + 12,
             mctp_create_nvdm_header(NVDM_TYPE_RM_RPC),
         );
-        wr_u32_le(&mut shared, slot0 + 16, nvdm_len as u32);
+        idx::put_u32(&mut shared, slot0 + 16, nvdm_len as u32);
         shared[slot0 + MSG_ELEM_HDR_620_NO_ENC] = 0xaa;
         shared[slot0 + MSG_PAGE_BYTES + 10] = 0xbb;
 
@@ -4125,7 +4034,7 @@ mod tests {
         );
         assert!(!q.rx_broken);
         assert_eq!(q.rx_read_ptr, 0);
-        assert_eq!(rd_u32_le(&shared, slot0), MCTP_MAGIC);
+        assert_eq!(idx::u32(&shared, slot0), MCTP_MAGIC);
 
         let mut one_page = vec![0u8; MSG_PAGE_BYTES];
         assert_eq!(
@@ -4134,7 +4043,7 @@ mod tests {
         );
         assert!(!q.rx_broken);
         assert_eq!(q.rx_read_ptr, 0);
-        assert_eq!(rd_u32_le(&shared, slot0), MCTP_MAGIC);
+        assert_eq!(idx::u32(&shared, slot0), MCTP_MAGIC);
 
         // Retry with 2-page scratch succeeds and preserves subsequent sends.
         let mut two_pages = vec![0u8; 2 * MSG_PAGE_BYTES];
@@ -4160,8 +4069,8 @@ mod tests {
         // Malformed 2-page frame with 1-page scratch still fails closed with rx_broken=true.
         io.msg_head = 4;
         let slot2 = slot0 + 2 * MSG_PAGE_BYTES;
-        wr_u32_le(&mut shared, slot2, 0xdead_beef);
-        wr_u32_le(&mut shared, slot2 + 4, total_mctp as u32);
+        idx::put_u32(&mut shared, slot2, 0xdead_beef);
+        idx::put_u32(&mut shared, slot2 + 4, total_mctp as u32);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut one_page, &mut io, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -4172,18 +4081,18 @@ mod tests {
         let mut shared580 = vec![0u8; GSP_SHARED_QUEUE_BYTES];
         let mut q580 = SysmemGspQueue::new();
         q580.init_cmdq(&mut shared580).unwrap();
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET, 0);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 16, 2); // write_ptr = 2 pending slots
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
-        wr_u32_le(
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET, 0);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 16, 2); // write_ptr = 2 pending slots
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+        idx::put_u32(
             &mut shared580,
             GSP_STATQ_OFFSET + 24,
             MSGQ_RX_HDR_OFF as u32,
         );
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q580.try_link_statq(&shared580), Ok(true));
 
         let payload580 = vec![0x5cu8; MSG_PAGE_BYTES + 128];
@@ -4222,9 +4131,9 @@ mod tests {
         assert_eq!(q580.rx_read_ptr, 2);
 
         // Invalid elem_count (0) in R580 still fails closed with rx_broken=true.
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 16, 3);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 16, 3);
         let stat2 = stat0 + 2 * MSG_PAGE_BYTES;
-        wr_u32_le(&mut shared580, stat2 + 0x28, 0);
+        idx::put_u32(&mut shared580, stat2 + 0x28, 0);
         assert_eq!(
             q580.recv_one_580(&mut shared580, &mut one_page, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -4385,22 +4294,22 @@ mod tests {
         };
         let mut q = SysmemGspQueue::new();
         q.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, 2);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, 2);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_STATQ_MSG_COUNT_620);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q.try_link_statq_620(&shared, &mut io), Ok(true));
         assert_eq!(io.tail_writes, 1);
 
         // Poison RX via malformed frame.
         let bad_off = q.statq_off + q.statq_entry_off;
-        wr_u32_le(&mut shared, bad_off, 0xdead_beef);
-        wr_u32_le(&mut shared, bad_off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
+        idx::put_u32(&mut shared, bad_off, 0xdead_beef);
+        idx::put_u32(&mut shared, bad_off + 4, MSG_ELEM_HDR_620_NO_ENC as u32);
         assert_eq!(
             q.recv_one_620(&mut shared, &mut scratch, &mut io, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -4423,21 +4332,21 @@ mod tests {
         let mut shared580 = vec![0u8; GSP_SHARED_QUEUE_BYTES];
         let mut q580 = SysmemGspQueue::new();
         q580.init_cmdq(&mut shared580).unwrap();
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET, 0);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 16, 1);
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
-        wr_u32_le(
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET, 0);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 16, 1);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+        idx::put_u32(
             &mut shared580,
             GSP_STATQ_OFFSET + 24,
             MSGQ_RX_HDR_OFF as u32,
         );
-        wr_u32_le(&mut shared580, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared580, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
         assert_eq!(q580.try_link_statq(&shared580), Ok(true));
         let stat0 = q580.statq_off + q580.statq_entry_off;
-        wr_u32_le(&mut shared580, stat0 + 0x28, 0);
+        idx::put_u32(&mut shared580, stat0 + 0x28, 0);
         assert_eq!(
             q580.recv_one_580(&mut shared580, &mut scratch, || {}, |_| {}),
             Err(NvStatus(0x2f))
@@ -4617,19 +4526,19 @@ mod tests {
             Err(NvStatus(0x40))
         );
         fresh.init_cmdq_620(&mut shared, &mut io).unwrap();
-        wr_u16_le(&mut shared, GSP_STATQ_OFFSET, MSGQ_VERSION_MAJOR_620);
-        wr_u32_le(
+        idx::put_u16(&mut shared, GSP_STATQ_OFFSET, MSGQ_VERSION_MAJOR_620);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 4,
             GSP_STATQ_BYTES_620 as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-        wr_u32_le(
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+        idx::put_u32(
             &mut shared,
             GSP_STATQ_OFFSET + 12,
             ((GSP_STATQ_BYTES_620 - MSGQ_ENTRY_OFF) / MSG_PAGE_BYTES) as u32,
         );
-        wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
+        idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, MSGQ_ENTRY_OFF as u32);
         assert_eq!(fresh.try_link_statq_620(&shared, &mut io), Ok(true));
         fresh.rx_read_ptr = 7;
         fresh.rx_write_ptr = 9;
@@ -4644,14 +4553,14 @@ mod tests {
             let mut shared = vec![0u8; GSP_SHARED_QUEUE_BYTES];
             let mut q = SysmemGspQueue::new();
             q.init_cmdq(&mut shared).unwrap();
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET, 0);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 16, 2); // 2 pending pages
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
-            wr_u32_le(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET, 0);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 4, GSP_STATQ_BYTES as u32);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 8, MSG_PAGE_BYTES as u32);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 12, MSGQ_MSG_COUNT);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 16, 2); // 2 pending pages
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 20, MSGQ_FLAGS_SWAP_RX);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 24, MSGQ_RX_HDR_OFF as u32);
+            idx::put_u32(&mut shared, GSP_STATQ_OFFSET + 28, MSGQ_ENTRY_OFF as u32);
             assert_eq!(q.try_link_statq(&shared), Ok(true));
             (shared, q)
         };
@@ -4668,7 +4577,7 @@ mod tests {
         let stat0 = q_bad_sig.statq_off + q_bad_sig.statq_entry_off;
         shared_bad_sig[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
         // Corrupt RpcHeader.signature (+0x30 + 0x04 = +0x34).
-        wr_u32_le(
+        idx::put_u32(
             &mut shared_bad_sig,
             stat0 + MSG_ELEM_HEADER_BYTES + 4,
             0xdead_beef,
@@ -4704,9 +4613,9 @@ mod tests {
         let (small_len, small_elems) = pack_message(&mut packed_small, 7, &rpc_small, &[]).unwrap();
         assert_eq!(small_elems, 1);
         // Reserve 2 element pages for the 1-page message (+0x28 = elem_count, +0x20 = checksum).
-        wr_u32_le(&mut packed_small, 0x28, 2);
-        let old_csum = rd_u32_le(&packed_small, 0x20);
-        wr_u32_le(&mut packed_small, 0x20, old_csum ^ 1 ^ 2);
+        idx::put_u32(&mut packed_small, 0x28, 2);
+        let old_csum = idx::u32(&packed_small, 0x20);
+        idx::put_u32(&mut packed_small, 0x20, old_csum ^ 1 ^ 2);
         let _ = small_len;
         shared_extra_page[stat0..stat0 + 2 * MSG_PAGE_BYTES].copy_from_slice(&packed_small);
         assert_eq!(
@@ -4733,7 +4642,7 @@ mod tests {
         //     (total > frame_bytes) + 1-page scratch fails closed immediately.
         let (mut shared_bad_len, mut q_bad_len) = setup_queue();
         shared_bad_len[stat0..stat0 + total_len].copy_from_slice(&packed[..total_len]);
-        wr_u32_le(
+        idx::put_u32(
             &mut shared_bad_len,
             stat0 + MSG_ELEM_HEADER_BYTES + 8,
             (2 * MSG_PAGE_BYTES) as u32,

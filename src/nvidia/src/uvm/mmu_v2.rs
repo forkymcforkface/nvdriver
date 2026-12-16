@@ -91,6 +91,26 @@ pub fn set_dir_child(children: &mut [u32], slot: u16, child: usize) -> bool {
     }
 }
 
+/// Whether the next table of a UVM page tree goes to the GPU's kernel-side video memory. Stock 580.178.04 keeps UVM
+/// page tables in video memory with a system memory fallback (`uvm_page_table_location` unset, uvm_mmu.c:70-97 and
+/// :1080-1110), so the walk of a device-to-host copy never reads system memory behind the copy's own posted writes.
+/// `option_sys`: `uvm_page_table_location=sys`. `bar1_wc`: the area is reached through the BAR1 write-combined
+/// window. Half the area stays for channels and contexts; past it, or with no area, the table goes to system memory.
+pub const fn uvm_pt_in_vidmem(
+    option_sys: bool,
+    bar1_wc: bool,
+    area_used: u64,
+    area_bytes: u64,
+) -> bool {
+    !option_sys && bar1_wc && area_used.saturating_add(PAGE_4K) <= area_bytes / 2
+}
+
+/// Whether the `n`th (from 1) occurrence of a repeated UVM page-table kernel log line is printed: the first four,
+/// then every power of two.
+pub const fn rate_limited_note(n: u32) -> bool {
+    n <= 4 || n.is_power_of_two()
+}
+
 /// Exact `single_pde_pascal` for PDE3, PDE2, PDE1.
 #[inline]
 pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
@@ -145,6 +165,22 @@ pub const fn make_pte_4k_kind(
         ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8
     };
     PTE_VALID_TRUE | aperture | vol | ro | atomic_disable | addr_bits | ((kind & 0xff) << 56)
+}
+
+/// PTE for one 4K page of a UVM_REGISTER_CHANNEL context buffer (resource `id` is the
+/// PROMOTE_CTX buffer id). Stock RM allocates every GR context buffer with
+/// `MEMDESC_FLAGS_GPU_PRIVILEGED` and `nvGpuOpsGetChannelResourcePtes` copies that into the PTE
+/// privilege bit, so user shaders cannot reach the buffers; only FECS and the kernel can.
+/// PRIV_ACCESS_MAP (10) and UNRESTRICTED_PRIV_ACCESS_MAP (11) are the per-GPU priv-register
+/// whitelists shared by every channel; FECS only reads them, so they are also read-only.
+#[inline]
+pub const fn channel_resource_pte(id: u32, phys: u64, is_video: bool) -> u64 {
+    let prot = if matches!(id, 10 | 11) {
+        Protection::ReadOnly
+    } else {
+        Protection::ReadWriteAtomic
+    };
+    make_pte_4k_kind(phys, is_video, prot, true, PTE_KIND_PITCH) | PTE_PRIVILEGE_TRUE
 }
 
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244`) with `NV_MMU_PTE_KIND_PITCH`.
@@ -222,6 +258,19 @@ pub const fn make_sked_reflected_pte() -> u64 {
     PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 56)
 }
 
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same
+/// aperture, volatile, read-only, atomic, privilege, peer and kind bits, the address advanced by `page` pages.
+/// Stock builds 2 MiB and 4 KiB PTEs with the same `tree->hal->make_pte` (580.178.04 uvm_va_block.c:6576 in
+/// `block_gpu_pte_write_2m`, :6208 in `block_gpu_pte_write_4k`), `make_pte_pascal` (uvm_pascal_mmu.c:244-311),
+/// whose address field holds `phys >> 12` from bit 8 for every aperture (`ADDRESS_SYS` 53:8, `ADDRESS_VID` 32:8).
+/// A 2 MiB-aligned address leaves bits 16:8 zero, so OR-ing the page index in equals `make_pte` of
+/// `phys + page * 4 KiB`: the PTE a split writes for a page it leaves unchanged
+/// (`block_gpu_pte_big_split_write_4k`, uvm_va_block.c:6238).
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 8)
+}
+
 /// Exact `make_sparse_pte_pascal`: `VALID_FALSE | VOL_TRUE`.
 #[inline]
 pub const fn make_sparse_pte() -> u64 {
@@ -245,27 +294,29 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
     }
 }
 
-/// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
-/// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// Resolve external mapping `(Protection, cached)` from user attributes and backing
+/// permissions/cacheability (`F1`/`F28`): read-only backings refuse writable requests
+/// with `INVALID_ACCESS_TYPE` and default to `ReadOnly`; default caching follows the
+/// backing's `gpu_cacheable` property rather than assuming all video/sysmem defaults.
 #[inline]
-pub const fn decode_external_attrs(
+pub const fn external_mapping_attributes(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
-) -> (Protection, bool) {
-    let prot = match mapping_type {
-        3 => Protection::ReadOnly,
-        2 => Protection::ReadWrite,
-        // 0 = Default, 1 = ReadWriteAtomic
-        _ => Protection::ReadWriteAtomic,
+    device_read_only: bool,
+    gpu_cacheable: bool,
+) -> Result<(Protection, bool), nv_rs_abi::NvStatus> {
+    let prot = match (device_read_only, mapping_type) {
+        (_, 3) | (true, 0) => Protection::ReadOnly,
+        (true, _) => return Err(super::status::INVALID_ACCESS_TYPE),
+        (false, 0 | 1) => Protection::ReadWriteAtomic,
+        (false, _) => Protection::ReadWrite,
     };
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        _ => gpu_cacheable,
     };
-    (prot, cached)
+    Ok((prot, cached))
 }
 
 #[cfg(test)]
@@ -273,6 +324,92 @@ mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn live_external_readers_use_backing_mapping_permissions() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        for body in [
+            map,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+        ] {
+            assert!(body.contains("external_mapping_attributes("));
+            assert!(body.contains("backing.device_read_only"));
+        }
+    }
+
+    #[test]
+    fn live_external_pte_paths_pass_backing_cacheability() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        let ptes = bridge
+            .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+            .unwrap()
+            .1
+            .split_once("#[unsafe(no_mangle)]")
+            .unwrap()
+            .0;
+        assert!(map.contains("backing.gpu_cacheable"));
+        assert!(ptes.contains("backing.gpu_cacheable"));
+    }
+
+    #[test]
+    fn channel_resource_ptes_are_privileged_and_priv_maps_read_only() {
+        // every id UVM_REGISTER_CHANNEL can map: per-TSG 0/1/2, per-GPU 3..6, 9 (sysmem), 10, 11
+        for id in [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11] {
+            for video in [true, false] {
+                let pte = channel_resource_pte(id, 0x1234_5000, video);
+                assert_ne!(pte & PTE_VALID_TRUE, 0, "id {id}: not valid");
+                assert_ne!(
+                    pte & PTE_PRIVILEGE_TRUE,
+                    0,
+                    "id {id}: user shaders can reach it"
+                );
+                let ro = pte & PTE_READ_ONLY_TRUE != 0;
+                assert_eq!(ro, matches!(id, 10 | 11), "id {id}: read-only {ro}");
+                // address and aperture are unchanged from the plain 4K encoder
+                let plain = make_pte_4k_kind(
+                    0x1234_5000,
+                    video,
+                    Protection::ReadWriteAtomic,
+                    true,
+                    PTE_KIND_PITCH,
+                );
+                assert_eq!(
+                    pte & 0x00ff_ffff_ffff_ff06,
+                    plain & 0x00ff_ffff_ffff_ff06,
+                    "id {id}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {
@@ -505,5 +642,138 @@ mod tests {
 
         let pde = make_single_pde(high_phys, false);
         assert_eq!(pde >> 54, 0);
+    }
+
+    #[test]
+    fn uvm_page_tables_default_to_vidmem_until_half_the_area() {
+        let area = 512 << 20;
+        assert!(uvm_pt_in_vidmem(false, true, 0, area));
+        assert!(uvm_pt_in_vidmem(false, true, area / 2 - PAGE_4K, area));
+        assert!(!uvm_pt_in_vidmem(false, true, area / 2 - PAGE_4K + 1, area));
+        assert!(!uvm_pt_in_vidmem(false, true, u64::MAX, area));
+    }
+
+    #[test]
+    fn uvm_page_tables_fall_back_to_sysmem_without_video_memory() {
+        assert!(!uvm_pt_in_vidmem(false, true, 0, 0));
+        assert!(!uvm_pt_in_vidmem(false, true, 0, PAGE_4K));
+        assert!(!uvm_pt_in_vidmem(false, false, 0, 512 << 20));
+    }
+
+    #[test]
+    fn uvm_page_table_location_sys_forces_sysmem() {
+        assert!(!uvm_pt_in_vidmem(true, true, 0, 512 << 20));
+    }
+
+    /// Stock 580.178.04 UVM page tables are in video memory by default (uvm_mmu.c:70-97); the kernel tree follows it:
+    /// tables from the kernel-side area only where the RM API lock is held, PDEs and the directory with the table's
+    /// own aperture, and posted BAR1 writes drained before every TLB invalidate.
+    #[test]
+    fn uvm_page_tree_glue_follows_stock_vidmem_location() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let body = |src: &'static str, start: &str| {
+            let end = if start.starts_with("    ") {
+                "\n    }\n"
+            } else {
+                "\n}\n"
+            };
+            src.split_once(start).unwrap().1.split_once(end).unwrap().0
+        };
+        assert!(body(node, "    fn pde(&self, phys: u64, vid: bool)")
+            .contains("make_single_pde(Some((phys, vid)), false)"));
+        assert!(body(node, "    fn pde(&self, phys: u64, vid: bool)")
+            .contains("mmu_v2::make_single_pde(phys, vid)"));
+        assert!(
+            body(node, "    fn find_or_alloc_child(").contains("self.pde(child.phys, child.vid())")
+        );
+        let set: std::string::String = body(node, "    fn set_page_directory(&mut self")
+            .split_whitespace()
+            .collect();
+        assert!(set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid(),)")
+            || set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid())"));
+        assert!(body(node, "    fn write64(").contains("if page.vid"));
+        let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
+        let faults = body(
+            node,
+            "pub unsafe extern \"C\" fn nv_rs_uvm_service_replayable_faults(",
+        );
+        let mmap = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_mmap(");
+        for (name, entry) in [
+            ("ioctl", ioctl),
+            ("faults", faults),
+            (
+                "release",
+                body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_release("),
+            ),
+            (
+                "drain",
+                body(
+                    node,
+                    "pub unsafe extern \"C\" fn nv_rs_uvm_drain_deferred_frees(",
+                ),
+            ),
+            (
+                "cleanup",
+                body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_node_cleanup("),
+            ),
+        ] {
+            assert!(entry.contains("with_rmapi_lock("), "{name}");
+        }
+        assert!(!mmap.contains("RMAPI_LOCK_HELD") && !mmap.contains("with_rmapi_lock"));
+        // `.mmap` reaches the leaf writes without the RM API lock: no GA10x state read there
+        for f in ["    fn write_pte_2m(", "    fn write_pte_4k("] {
+            let write = body(node, f);
+            assert!(
+                write.contains("self.vid_lost") && write.contains("ga10x_kind(pte, self.v3)"),
+                "{f}"
+            );
+            assert!(!write.contains("self.gpu_id"), "{f}");
+        }
+        assert!(body(node, "    fn write64(").contains("area.generation == page.vid_gen"));
+
+        // the trees drop their video memory tables before GA10x tears the allocator down
+        let ga10x = include_str!("../../kernel/ga10x.rs");
+        for (f, teardown) in [
+            ("fn end_with_restore(", ".teardown()"),
+            (
+                "pub(crate) fn mark_suspend_teardown_skipped(",
+                ".quarantine_skipped_teardown()",
+            ),
+        ] {
+            let end = body(ga10x, f);
+            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+            assert!(
+                lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
+                "{f}"
+            );
+        }
+
+        let route = include_str!("../../kernel/gsp_route.rs");
+        for f in [
+            "pub(crate) fn ga10x_flush(",
+            "pub(crate) fn ga10x_flush_all(",
+        ] {
+            let flush = body(route, f);
+            let drain = flush.find("fb_flush()").unwrap();
+            assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
+        }
+        // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
+        let rmapi = include_str!("../../kernel/rmapi_node.rs");
+        assert!(body(rmapi, "pub(crate) unsafe fn flush_gpu_tlb(").contains("Some(ok) => ok,"));
+        assert!(body(rmapi, "pub(crate) unsafe fn flush_gpu_tlb_trylock(")
+            .ends_with("        flushed\n    }"));
+        assert!(body(route, "pub(crate) fn uvm_pt_alloc(").contains("uvm_pt_in_vidmem("));
+
+        let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
+        assert!(adapter.contains("module_param(uvm_page_table_location, charp, 0444);"));
+        let ending = body(adapter, "void nv_rs_uvm_vid_area_ending(u32 gpu_id)");
+        let locked = ending.find("mutex_lock(&nv_rs_uvm_lock);").unwrap();
+        assert!(locked < ending.find("nv_rs_uvm_vid_area_lost(gpu_id);").unwrap());
+    }
+
+    #[test]
+    fn rate_limited_note_prints_the_first_four_then_powers_of_two() {
+        let printed: std::vec::Vec<u32> = (1..=100).filter(|&n| rate_limited_note(n)).collect();
+        assert_eq!(printed, [1, 2, 3, 4, 8, 16, 32, 64]);
     }
 }

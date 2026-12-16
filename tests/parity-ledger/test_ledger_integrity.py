@@ -15,8 +15,13 @@ Fails if:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -41,6 +46,101 @@ REQUIRED_DOMAINS = (
 )
 
 FILE_PATH_RE = re.compile(r"(?:src|kernel-open|tools|tests|docs)/[A-Za-z0-9_./-]+\.(?:rs|c|h|py|sh|md)")
+
+
+class LedgerValidationOrderTest(unittest.TestCase):
+    def test_stale_ledger_stops_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tools = root / "tools"
+            tools.mkdir()
+            shutil.copy(ROOT / "tools" / "validate_all.sh", tools)
+            (tools / "build_parity_ledger.py").write_text("raise SystemExit(4)\n")
+            stock = root / "stock"
+            (stock / "nvidia").mkdir(parents=True)
+            (stock / "nvidia" / "nv-kernel.o_binary").touch()
+            result = subprocess.run(
+                ["bash", str(tools / "validate_all.sh"), "--offline"],
+                env=dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(stock)),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                "FAIL parity_ledger_strict (see target/validate-logs/parity_ledger_strict.log)",
+            ])
+
+
+class RelocatedNvKmsTableTest(unittest.TestCase):
+    def fixture(self, directory, prefix, count=66, section='.rodata'):
+        import subprocess
+        source = directory / 'fixture.S'
+        source.write_text(f'.section {section},"a"\n.space {prefix}\n'
+                          '.type _nv002458kms,@object\n_nv002458kms:\n' +
+                          ''.join(f'.zero 24\n.quad {8+i*4}\n.zero 40\n' for i in range(count)) +
+                          '.size _nv002458kms,.-_nv002458kms\n')
+        output = directory / 'fixture.o'
+        subprocess.run(['cc','-c',str(source),'-o',str(output)],check=True)
+        return output
+
+    def load_generator(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('ledger',ROOT/'tools/build_parity_ledger.py')
+        mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+        return mod
+
+    def test_table_follows_elf_symbol_not_link_layout(self):
+        import tempfile
+        mod=self.load_generator()
+        for prefix in (0,32,4096):
+            with tempfile.TemporaryDirectory() as t:
+                path=self.fixture(pathlib.Path(t),prefix)
+                self.assertEqual(mod.nvkms_param_sizes(path),[8+i*4 for i in range(66)])
+
+    def test_wrong_table_size_and_section_are_rejected(self):
+        import tempfile
+        mod=self.load_generator()
+        for count,section in ((65,'.rodata'),(66,'.other')):
+            with tempfile.TemporaryDirectory() as t:
+                with self.assertRaises(RuntimeError):
+                    mod.nvkms_param_sizes(self.fixture(pathlib.Path(t),32,count,section))
+
+
+class RmClassesAuditTest(unittest.TestCase):
+    def load_generator(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ledger", ROOT / "tools/build_parity_ledger.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_primary_classes_cover_every_architecture_row(self) -> None:
+        entries = {e["id"]: e for e in self.load_generator().audit_rm_classes()}
+        arch_rows = [e for key, e in entries.items() if key.startswith("arch:")]
+        self.assertEqual(len(arch_rows), 8)
+        self.assertEqual([e["id"] for e in arch_rows if e["status"] != "PORTED"], [])
+        # Maxwell 1 compute, graphics, channel and copy classes from primary_classes.
+        for cls in ("0xb0c0", "0xb097", "0xb06f", "0xb0b5"):
+            self.assertEqual(entries[cls]["status"], "PORTED", cls)
+
+    def test_missing_primary_classes_fails_closed(self) -> None:
+        import shutil
+        import tempfile
+
+        mod = self.load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            for rel in (
+                "src/nvidia/src/rmapi/providers/class_db_gv100.rs",
+                "src/nvidia/src/rmapi/providers/class_db.rs",
+                "src/nvidia/src/gpu/chip_arch.rs",
+            ):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ROOT / rel, root / rel)
+            chip_arch = root / "src/nvidia/src/gpu/chip_arch.rs"
+            chip_arch.write_text(chip_arch.read_text().replace("fn primary_classes", "fn renamed_classes"))
+            mod.ROOT = root
+            with self.assertRaisesRegex(RuntimeError, "primary_classes"):
+                mod.audit_rm_classes()
 
 
 class ParityLedgerIntegrityTest(unittest.TestCase):
@@ -177,6 +277,140 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
         self.assertTrue(TRIAGE_MD.exists(), "docs/OPERATION_INVENTORY_TRIAGE.md missing")
         text = TRIAGE_MD.read_text()
         self.assertIn("## Open PR Mapping Table", text)
+
+
+class SemanticDiffTest(unittest.TestCase):
+    """`--semantic-diff` separates source-line drift from changes in what the ledger claims."""
+
+    def setUp(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ledger", ROOT / "tools/build_parity_ledger.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def guard(self, line: int, status: str = "PORTED") -> dict:
+        # The row shape audit_mmio_bus_loss_guards() emits, normalised as main() does.
+        return self.mod.normalize_entry({
+            "id": f"rmapi_engine.rs:L{line}", "domain": "mmio_bus_loss_guards", "status": status,
+            "stock_evidence": "nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
+            "rust_location": f"src/nvidia/kernel/rmapi_engine.rs:L{line}",
+            "verification": "audit" if status == "PORTED" else None, "note": "loop",
+        })
+
+    def control(self, cmd: int, status: str = "PORTED") -> dict:
+        return self.mod.normalize_entry({
+            "id": f"0x{cmd:08x}", "domain": "rm_control_table_580", "status": status,
+            "rust_location": "rmapi/control_table.rs", "verification": "cargo test rmapi::",
+        })
+
+    def report(self, entries: list[dict]) -> dict:
+        totals = {k: sum(e["status"] == k for e in entries)
+                  for k in ("PORTED", "PARTIAL", "MISSING", "INTENTIONALLY_EXCLUDED")}
+        return {"reference_driver": "580.178.04", "summary": {"all": totals}, "totals": totals,
+                "entries": entries}
+
+    def test_inputs_that_are_not_ledger_reports_exit_2(self) -> None:
+        valid = self.report([self.guard(10)])
+        cases = {"empty object": {}, "top-level array": [], "null entry": dict(valid, entries=[None]),
+                 "entry without id": dict(valid, entries=[{"domain": "mmio_bus_loss_guards"}]),
+                 "list domain": dict(valid, entries=[{"domain": [], "id": "x"}]),
+                 "object domain": dict(valid, entries=[{"domain": {}, "id": "x"}])}
+        with tempfile.TemporaryDirectory() as tmp:
+            good = pathlib.Path(tmp) / "good.json"
+            good.write_text(json.dumps(valid))
+            for name, bad in cases.items():
+                with self.subTest(name):
+                    path = pathlib.Path(tmp) / "bad.json"
+                    path.write_text(json.dumps(bad))
+                    for old, new in ((path, good), (good, path)):
+                        self.assertEqual(self.mod.run_semantic_diff(old, new), 2)
+            self.assertEqual(self.mod.run_semantic_diff(good, good), 0)
+
+    def test_subsystem_owner_change_is_semantic(self) -> None:
+        old = dict(self.report([self.guard(10)]), subsystem_owners={"mmio_bus_loss_guards": "a"})
+        new = dict(old, subsystem_owners={"mmio_bus_loss_guards": "b"})
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual(list(result["summary_changed"]), ["subsystem_owners"])
+
+    def test_rows_of_a_resized_same_file_group_are_marked_ambiguous(self) -> None:
+        two = self.report([self.guard(10), self.guard(20)])
+        three = self.report([self.guard(10), self.guard(15), self.guard(20)])
+        added = self.mod.semantic_diff(two, three)["inventory_added"]
+        self.assertEqual(len(added), 1)
+        self.assertTrue(added[0]["ambiguous"])
+        removed = self.mod.semantic_diff(three, two)["inventory_removed"]
+        self.assertTrue(removed[0]["ambiguous"])
+        # A single row that is added or removed is not ambiguous.
+        single = self.mod.semantic_diff(self.report([]), self.report([self.guard(10)]))
+        self.assertNotIn("ambiguous", single["inventory_added"][0])
+
+    def test_semantic_diff_refuses_check_and_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ledger.json"
+            path.write_text(json.dumps(self.report([self.guard(10)])))
+            for flag in ("--check", "--strict"):
+                with self.subTest(flag):
+                    run = subprocess.run(
+                        [sys.executable, str(ROOT / "tools/build_parity_ledger.py"),
+                         "--semantic-diff", str(path), str(path), flag],
+                        capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("cannot be combined", run.stderr)
+
+    def test_moved_source_lines_are_location_drift_only(self) -> None:
+        old = self.report([self.control(0x20800101), self.guard(100), self.guard(250)])
+        new = self.report([self.control(0x20800101), self.guard(112), self.guard(262)])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "location_drift")
+        self.assertEqual(len(result["location_drift"]), 2)
+        for key in ("inventory_added", "inventory_removed", "verification_changed", "summary_changed"):
+            self.assertFalse(result[key], key)
+        self.assertEqual(self.mod.semantic_diff(old, old)["verdict"], "identical")
+
+    def test_added_and_removed_rows_are_inventory_changes(self) -> None:
+        old = self.report([self.control(0x20800101), self.guard(100)])
+        new = self.report([self.control(0x20800202), self.guard(140), self.guard(300)])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual([r["id"] for r in result["inventory_removed"]], ["0x20800101"])
+        self.assertEqual(sorted(r["id"] for r in result["inventory_added"]),
+                         ["0x20800202", "rmapi_engine.rs:L300"])
+        self.assertEqual(len(result["location_drift"]), 1)
+
+    def test_status_change_is_semantic_even_when_lines_moved(self) -> None:
+        old = self.report([self.guard(100), self.guard(250)])
+        new = self.report([self.guard(108), self.guard(258, status="MISSING")])
+        result = self.mod.semantic_diff(old, new)
+        self.assertEqual(result["verdict"], "semantic")
+        self.assertEqual(len(result["location_drift"]), 1)
+        (changed,) = result["verification_changed"]
+        self.assertEqual(changed["new_id"], "rmapi_engine.rs:L258")
+        for field in ("status", "verification", "port_status", "oracle_test"):
+            self.assertIn(field, changed["fields"])
+        self.assertIn("totals", result["summary_changed"])
+
+    def test_cli_needs_no_stock_inputs_and_exits_by_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            paths = {}
+            reports = {
+                "old": self.report([self.guard(100)]),
+                "moved": self.report([self.guard(130)]),
+                "missing": self.report([self.guard(130, status="MISSING")]),
+            }
+            for name, report in reports.items():
+                paths[name] = root / f"{name}.json"
+                paths[name].write_text(json.dumps(report))
+            env = dict(os.environ, NV_RS_STOCK_KMODS_DIR=str(root / "absent"))
+            for new, code, verdict in (("moved", 0, "location_drift"), ("missing", 5, "semantic")):
+                result = subprocess.run(
+                    ["python3", str(ROOT / "tools/build_parity_ledger.py"), "--semantic-diff",
+                     str(paths["old"]), str(paths[new])],
+                    env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["verdict"], verdict)
 
 
 if __name__ == "__main__":

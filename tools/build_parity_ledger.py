@@ -13,6 +13,7 @@ fail closed (non-zero exit) when missing so no domain can silently report 0.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -21,6 +22,11 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# Extracted from NVIDIA-Linux-x86_64-580.178.04.run.
+USERSPACE_SHA256 = {
+    "libcuda.so.580.178.04": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+    "libnvidia-ml.so.580.178.04": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+}
 
 # (code, name, escape_rs_ident_or_none, exclusion_reason_or_none)
 NV_ESCAPES = [
@@ -65,38 +71,31 @@ NV_ESCAPES = [
 ]
 
 
-def strip_rust_comments(text: str) -> str:
-    """Remove // line comments and /* ... */ block comments from Rust source."""
+# Match literals before scanning for comments or balancing Rust blocks. Lifetimes are
+# intentionally excluded from the character literal alternative.
+_RUST_LITERAL = re.compile(
+    r'r(?P<hash>#{0,255})".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'",
+    re.DOTALL,
+)
+_TEST_MODULE = re.compile(
+    r"#\[\s*cfg\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{"
+)
+
+
+def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
+    """Remove Rust comments; optionally hide string and character literal contents."""
     out: list[str] = []
     i = 0
     n = len(text)
-    in_str = False
     while i < n:
         ch = text[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
+        if ch in ('r', '"', "'"):
+            literal = _RUST_LITERAL.match(text, i)
+            if literal:
+                out.append(re.sub(r"[^\n]", " ", literal[0]) if mask_literals else literal[0])
+                i = literal.end()
                 continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == "'" and i + 2 < n:
-            if text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
-                out.append(text[i : i + 4])
-                i += 4
-                continue
-            if text[i + 2] == "'":
-                out.append(text[i : i + 3])
-                i += 3
-                continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             nl = text.find("\n", i + 2)
             if nl < 0:
@@ -124,6 +123,22 @@ def strip_rust_comments(text: str) -> str:
     return "".join(out)
 
 
+def _rm_production_code(text: str) -> str:
+    code = strip_rust_comments(text, mask_literals=True)
+    parts = []
+    end = 0
+    for module in _TEST_MODULE.finditer(code):
+        if module.start() < end:
+            continue
+        body = _extract_balanced_brace_body(code, module.end() - 1)
+        if body is None:
+            raise ValueError("unclosed cfg(test) module")
+        parts.append(code[end:module.start()])
+        end = module.end() + len(body) + 1
+    parts.append(code[end:])
+    return "\n".join(parts)
+
+
 def collect_dispatched_rm_controls() -> set[int]:
     """Collect RM control command IDs actually dispatched in src/nvidia/src/rmapi/*.rs.
 
@@ -138,7 +153,7 @@ def collect_dispatched_rm_controls() -> set[int]:
     for path in sorted(rmapi_dir.glob("*.rs")):
         if path.name.endswith("_tests.rs") or path.name == "control_table.rs":
             continue
-        code = strip_rust_comments(path.read_text())
+        code = _rm_production_code(path.read_text())
         cleaned_files.append(code)
         for m in re.finditer(
             r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*u32\s*=\s*0x([0-9a-fA-F_]+)\s*;",
@@ -278,8 +293,8 @@ def audit_rm_controls_userspace(
     dispatched_cmds: set[int],
     stock_dir: pathlib.Path,
     open_gpu_ctrl: pathlib.Path,
-    libcuda_path: pathlib.Path,
-    libnvml_path: pathlib.Path,
+    libcuda: bytes,
+    libnvml: bytes,
 ) -> list[dict]:
     server_rs = strip_rust_comments(
         (ROOT / "src" / "nvidia" / "src" / "rmapi" / "server.rs").read_text()
@@ -305,8 +320,8 @@ def audit_rm_controls_userspace(
 
     nv_kernel = (stock_dir / "nvidia" / "nv-kernel.o_binary").read_bytes()
     lib_bytes = [
-        ("cuda", libcuda_path.read_bytes()),
-        ("nvml", libnvml_path.read_bytes()),
+        ("cuda", libcuda),
+        ("nvml", libnvml),
     ]
 
     # Controls verified absent from stock 580 kernel RM exported tables (userspace-RMAPI-lib-only
@@ -484,28 +499,54 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
     return entries
 
 
+def nvkms_param_sizes(artifact: pathlib.Path) -> list[int]:
+    """Read the 580 NVKMS table by its exact ELF object identity, not link offsets.
+
+    nvKmsIoctl bounds the command at 0x41 and indexes 72-byte records;
+    its paramsSize comparison reads the qword at +0x18. The stock object
+    symbol _nv002458kms spans precisely 66 records. ET_REL symbol values
+    are section-relative even when the input section has a nonzero VMA.
+    """
+    env = {**os.environ, 'LC_ALL': 'C'}
+    def elf(*args):
+        return subprocess.check_output(['readelf', *args, str(artifact)], text=True, env=env)
+    header = elf('-h')
+    if not all(re.search(pattern, header) for pattern in (
+            r'Class:\s+ELF64', r'Data:.*little endian',
+            r'Type:\s+REL\b', r'Machine:.*X86-64')):
+        raise RuntimeError(f'Unsupported NVKMS ELF format: {artifact}')
+    symbols = [line.split() for line in elf('-sW').splitlines()
+               if line.split() and line.split()[-1] == '_nv002458kms']
+    if len(symbols) != 1:
+        raise RuntimeError(f'Expected one NVKMS table symbol in {artifact}')
+    fields = symbols[0]
+    if len(fields) != 8 or fields[3] != 'OBJECT' or not fields[6].isdigit() or int(fields[2]) != 66*72:
+        raise RuntimeError(f'Unexpected NVKMS table symbol layout: {fields}')
+    base, index = int(fields[1],16), int(fields[6])
+    sections = []
+    for line in elf('-SW').splitlines():
+        match = re.match(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+',line)
+        if match and int(match[1]) == index:
+            sections.append(match.groups())
+    if len(sections) != 1 or sections[0][1:3] != ('.rodata','PROGBITS'):
+        raise RuntimeError(f'NVKMS table not in expected read-only section: {artifact}')
+    off, size = int(sections[0][4],16), int(sections[0][5],16)
+    if base + 66*72 > size or off+size > artifact.stat().st_size:
+        raise RuntimeError(f'NVKMS table exceeds ELF section/file bounds: {artifact}')
+    with artifact.open('rb') as stream:
+        stream.seek(off+base)
+        data=stream.read(66*72)
+    if len(data)!=66*72:
+        raise RuntimeError(f'Truncated NVKMS table: {artifact}')
+    return [int.from_bytes(data[i*72+24:i*72+32], 'little') for i in range(66)]
+
+
 def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
     """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
-    nvkms_ko = stock_dir / "nvidia-modeset.ko"
-    if not nvkms_ko.exists():
-        raise RuntimeError(f"Missing stock nvidia-modeset.ko: {nvkms_ko}")
-    # Extract exact 66-entry paramsSize table from stock 580.178.04 nvidia-modeset.ko
-    secs = subprocess.check_output(["readelf", "-SW", str(nvkms_ko)], text=True)
-    rodata_off = None
-    for line in secs.splitlines():
-        if " .rodata " in line:
-            parts = line.split()
-            rodata_off = int(parts[parts.index(".rodata") + 3], 16)
-            break
-    if rodata_off is None:
-        raise RuntimeError(f"Could not locate .rodata in {nvkms_ko}")
-    ko_bytes = nvkms_ko.read_bytes()
-    # Verified from nvKmsIoctl disassembly: cmp $0x41, %r12d (66 entries), .rodata+0x25ee0, stride 72, size at +0x18
-    table_base = 0x25EE0
-    stock_sizes = [
-        int.from_bytes(ko_bytes[rodata_off + table_base + i * 72 + 0x18 : rodata_off + table_base + i * 72 + 0x20], "little")
-        for i in range(66)
-    ]
+    nvkms_ko = stock_dir / 'nvidia-modeset.ko'
+    if not nvkms_ko.is_file():
+        raise RuntimeError(f'Missing stock nvidia-modeset.ko: {nvkms_ko}')
+    stock_sizes = nvkms_param_sizes(nvkms_ko)
 
     # Exact 580.178.04 command names (retains CHECK_LUT_NOTIFIER at 13, FRAMEBUFFER_CONSOLE_DISABLED at 65)
     names_580 = {
@@ -722,7 +763,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "id": f"{idx}:{cmd}",
                 "domain": "nvkms_ioctls",
                 "status": status,
-                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
+                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:_nv002458kms+0x{idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
                     "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
                     if status == "PORTED"
@@ -791,16 +832,16 @@ def _extract_balanced_brace_body(text: str, start_idx: int) -> str | None:
     return None
 
 
-def _pascal_helper_guards_bus_loss(clean_file: str) -> bool:
-    """Verify fn read_pascal_register in the same file filters out u32::MAX / 0xffff_ffff."""
-    m = re.search(r"\bfn\s+read_pascal_register\b[^{]*\{", clean_file)
+def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
+    """Verify fn read_pri_register in the same file filters out u32::MAX / 0xffff_ffff."""
+    m = re.search(r"\bfn\s+read_pri_register\b[^{]*\{", clean_file)
     if not m:
         return False
     body = _extract_balanced_brace_body(clean_file, m.end() - 1)
     return bool(body and re.search(r"!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", body))
 
 
-def _has_verified_bus_loss_exit(loop_body: str, pascal_helper_ok: bool) -> bool:
+def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
     #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
@@ -811,16 +852,16 @@ def _has_verified_bus_loss_exit(loop_body: str, pascal_helper_ok: bool) -> bool:
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. Checked helper read_pascal_register() that filters u32::MAX -> None, with
+    # 2. Checked helper read_pri_register() that filters u32::MAX -> None, with
     #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
-    if pascal_helper_ok and "read_pascal_register(" in loop_body:
+    if pri_helper_ok and "read_pri_register(" in loop_body:
         if re.search(
-            r"read_pascal_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
+            r"read_pri_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
             loop_body,
         ):
             return True
         if re.search(
-            r"\blet\s+Some\([^)]*\)\s*=\s*[^;]*read_pascal_register\([^)]*\)\s*else\s*\{[^}]*\b(?:return|break)\b",
+            r"\blet\s+Some\([^)]*\)\s*=\s*[^;]*read_pri_register\([^)]*\)\s*else\s*\{[^}]*\b(?:return|break)\b",
             loop_body,
         ):
             return True
@@ -837,11 +878,11 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
         "nv_rs_os_busy_us",
         "udelay",
     )
-    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pascal_register(")
+    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
         raw = p.read_text()
         clean = strip_rust_comments(raw)
-        pascal_helper_ok = _pascal_helper_guards_bus_loss(clean)
+        pri_helper_ok = _pri_helper_guards_bus_loss(clean)
         for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
             line_no = clean.count("\n", 0, m.start()) + 1
             loop_header = m.group(0)
@@ -853,7 +894,7 @@ def audit_mmio_bus_loss_guards() -> list[dict]:
                 continue
             if not any(h in full_loop for h in poll_hints):
                 continue
-            guarded = _has_verified_bus_loss_exit(body, pascal_helper_ok)
+            guarded = _has_verified_bus_loss_exit(body, pri_helper_ok)
             entries.append(
                 {
                     "id": f"{p.name}:L{line_no}",
@@ -925,15 +966,20 @@ def audit_rm_classes() -> list[dict]:
             }
         )
     # Enumerate every additional per-architecture mapped class ID emitted by records_for_arch
-    # (from chip_arch::arch_classes + class_db.rs direct mappings such as 0xb069 / 0xc0b5).
+    # (from chip_arch::primary_classes + class_db.rs direct mappings such as 0xb069 / 0xc0b5).
     chip_arch_rs = (ROOT / "src" / "nvidia" / "src" / "gpu" / "chip_arch.rs").read_text()
-    m_ac = re.search(r"pub const fn arch_classes\b[^{]*\{", chip_arch_rs)
-    ac_body = _extract_balanced_brace_body(chip_arch_rs, m_ac.end() - 1) if m_ac else ""
+    m_ac = re.search(r"pub const fn primary_classes\b[^{]*\{", chip_arch_rs)
+    ac_body = _extract_balanced_brace_body(chip_arch_rs, m_ac.end() - 1) if m_ac else None
+    if not ac_body or "ArchFamily::" not in ac_body:
+        raise RuntimeError(
+            "chip_arch.rs::primary_classes not found; the rm_classes audit cannot enumerate "
+            "per-architecture classes"
+        )
     clean_cdb = strip_rust_comments(cdb_rs)
     test_pos = clean_cdb.find("#[cfg(test)]")
     impl_cdb = clean_cdb[:test_pos] if test_pos != -1 else clean_cdb
     for src_label, src_text in [
-        ("src/nvidia/src/gpu/chip_arch.rs::arch_classes", ac_body or ""),
+        ("src/nvidia/src/gpu/chip_arch.rs::primary_classes", ac_body),
         ("src/nvidia/src/rmapi/providers/class_db.rs", impl_cdb),
     ]:
         for m in re.finditer(r"\b0x([0-9a-fA-F]{4})\b", src_text):
@@ -964,7 +1010,7 @@ def audit_rm_classes() -> list[dict]:
         ("arch:blackwell_gb10x_gb20x", "ArchFamily::Blackwell2", "Blackwell GB10x/GB20x class translation"),
     ]
     for arch_id, needle, desc in arch_checks:
-        present = needle in (ac_body or "")
+        present = needle in ac_body
         entries.append(
             {
                 "id": arch_id,
@@ -1323,11 +1369,125 @@ def normalize_entry(e: dict) -> dict:
     return out
 
 
+# Source-location parts of a ledger row. Today only `mmio_bus_loss_guards` rows carry them:
+# `<file>.rs:L<line>` in `id`, `op_id`, `rust_location` and `rust_impl`, and the bare `L<line>`
+# that `normalize_entry` derives into `name`. Moving code changes those rows without changing
+# what the ledger says about the port.
+_SOURCE_LINE = re.compile(r"(\.rs:|^)L\d+\b")
+_LOCATION_FIELDS = ("id", "op_id", "name", "rust_location", "rust_impl")
+
+
+def _without_source_lines(value):
+    return _SOURCE_LINE.sub(r"\1L*", value) if isinstance(value, str) else value
+
+
+def semantic_diff(old: dict, new: dict) -> dict:
+    """Compare two ledger reports and separate source-location drift from semantic changes.
+
+    Rows are matched on (domain, id with source line numbers masked). Rows that share a
+    masked key inside one domain are paired in file order; when such a group changes size, the
+    added or removed rows are marked "ambiguous", because which row of the group was added or
+    removed cannot be told from the ledger alone. A row whose only differences are
+    line numbers in its location fields is location drift. Added or removed rows are inventory
+    changes; any other field difference (status, verification, evidence, note, ...) is a
+    verification change, whether or not the lines also moved.
+    """
+
+    def keyed(report):
+        rows = {}
+        for entry in report.get("entries", []):
+            key = (entry.get("domain"), _without_source_lines(str(entry.get("id"))))
+            rows.setdefault(key, []).append(entry)
+        return rows
+
+    old_rows, new_rows = keyed(old), keyed(new)
+    location_drift, added, removed, changed = [], [], [], []
+    for key in sorted(set(old_rows) | set(new_rows), key=lambda k: (str(k[0]), k[1])):
+        before, after = old_rows.get(key, []), new_rows.get(key, [])
+        for a, b in zip(before, after):
+            if a == b:
+                continue
+            fields = sorted(
+                field for field in set(a) | set(b)
+                if field not in _LOCATION_FIELDS and a.get(field) != b.get(field)
+            )
+            masked = [
+                field for field in _LOCATION_FIELDS
+                if _without_source_lines(a.get(field)) != _without_source_lines(b.get(field))
+            ]
+            if fields or masked:
+                changed.append({"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id"),
+                                "fields": sorted(fields + masked)})
+            else:
+                location_drift.append({"domain": key[0], "old_id": a.get("id"),
+                                       "new_id": b.get("id")})
+        # A group of rows that differ only by source line cannot be matched row by row when
+        # its size changes: say so instead of naming one row as the added or removed one.
+        ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
+        removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                     **({"ambiguous": True} if ambiguous else {})}
+                    for e in before[len(after):]]
+        added += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                   **({"ambiguous": True} if ambiguous else {})}
+                  for e in after[len(before):]]
+    summary_changed = {
+        field: {"old": old.get(field), "new": new.get(field)}
+        for field in ("reference_driver", "subsystem_owners", "summary", "totals")
+        if old.get(field) != new.get(field)
+    }
+    semantic = bool(added or removed or changed or summary_changed)
+    return {
+        "verdict": "semantic" if semantic else ("location_drift" if location_drift else "identical"),
+        "location_drift": location_drift,
+        "inventory_added": added,
+        "inventory_removed": removed,
+        "verification_changed": changed,
+        "summary_changed": summary_changed,
+    }
+
+
+def _ledger_shape_error(report) -> str | None:
+    """Why a decoded JSON value is not a ledger report, or None when it has the report shape."""
+    if not isinstance(report, dict):
+        return "the top level is not an object"
+    missing = [field for field in ("summary", "totals", "entries") if field not in report]
+    if missing:
+        return "missing " + ", ".join(missing)
+    if not isinstance(report["entries"], list):
+        return "entries is not a list"
+    for index, entry in enumerate(report["entries"]):
+        if not isinstance(entry, dict) or "domain" not in entry or "id" not in entry:
+            return f"entry {index} is not an object with domain and id"
+        if not isinstance(entry["domain"], str):
+            return f"entry {index} has a domain that is not a string"
+    return None
+
+
+def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
+    """`--semantic-diff OLD NEW`: print the comparison; exit 0 unless the meaning changed (5).
+
+    Exit 2 when a file cannot be read or is not a ledger report.
+    """
+    try:
+        old, new = (json.loads(path.read_text()) for path in (old_path, new_path))
+    except (OSError, ValueError) as error:
+        print(f"ERROR: cannot read ledger: {error}", file=sys.stderr)
+        return 2
+    for path, report in ((old_path, old), (new_path, new)):
+        problem = _ledger_shape_error(report)
+        if problem:
+            print(f"ERROR: {path} is not a parity ledger report: {problem}", file=sys.stderr)
+            return 2
+    result = semantic_diff(old, new)
+    print(json.dumps(result, indent=2))
+    return 5 if result["verdict"] == "semantic" else 0
+
+
 def render_markdown(report: dict) -> str:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
         "",
-        "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules, OpenRM 580.178.04 headers, and host `libcuda.so.1` / `libnvidia-ml.so.1`.",
+        "Generated by `python3 tools/build_parity_ledger.py` against stock 580.178.04 kernel modules, OpenRM headers, and the SHA-256-pinned CUDA and NVML libraries from NVIDIA's Linux x86-64 580.178.04 installer.",
         "",
         "| Domain | PORTED | PARTIAL | MISSING | INTENTIONALLY_EXCLUDED |",
         "|---|---:|---:|---:|---:|",
@@ -1388,20 +1548,14 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--libcuda",
         type=pathlib.Path,
-        default=pathlib.Path(
-            os.environ.get("NV_RS_LIBCUDA", "/usr/lib/x86_64-linux-gnu/libcuda.so.1")
-        ),
-        help="Path to host libcuda.so.1",
+        default=os.environ.get("NV_RS_LIBCUDA"),
+        help="Path to pinned libcuda.so.580.178.04 (default: under --stock-dir)",
     )
     ap.add_argument(
         "--libnvml",
         type=pathlib.Path,
-        default=pathlib.Path(
-            os.environ.get(
-                "NV_RS_LIBNVML", "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"
-            )
-        ),
-        help="Path to host libnvidia-ml.so.1",
+        default=os.environ.get("NV_RS_LIBNVML"),
+        help="Path to pinned libnvidia-ml.so.580.178.04 (default: under --stock-dir)",
     )
     ap.add_argument(
         "--strict",
@@ -1413,12 +1567,29 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Verify reports/parity_ledger_580.json and docs/PARITY_LEDGER.md are up-to-date without modifying them",
     )
-    return ap.parse_args()
+    ap.add_argument(
+        "--semantic-diff",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("OLD", "NEW"),
+        help="Compare two ledger JSON files without the stock inputs: report source-line drift "
+        "separately from inventory and verification changes (exit 5 if the meaning changed)",
+    )
+    args = ap.parse_args()
+    if args.semantic_diff and (args.check or args.strict):
+        ap.error("--semantic-diff compares two files and cannot be combined with --check or --strict")
+    return args
 
 
 def main() -> int:
     args = parse_args()
+    if args.semantic_diff:
+        return run_semantic_diff(*args.semantic_diff)
     open_gpu_ctrl = args.open_gpu_root / "src" / "common" / "sdk" / "nvidia" / "inc" / "ctrl"
+    userspace_paths = {
+        "libcuda.so.580.178.04": args.libcuda or args.stock_dir / "libcuda.so.580.178.04",
+        "libnvidia-ml.so.580.178.04": args.libnvml or args.stock_dir / "libnvidia-ml.so.580.178.04",
+    }
 
     required_paths = [
         ("stock nv-kernel.o_binary", args.stock_dir / "nvidia" / "nv-kernel.o_binary"),
@@ -1438,8 +1609,7 @@ def main() -> int:
             "open-gpu GSP sources",
             args.open_gpu_root / "src" / "nvidia" / "src" / "kernel" / "gpu" / "gsp",
         ),
-        ("libcuda.so.1", args.libcuda),
-        ("libnvidia-ml.so.1", args.libnvml),
+        *userspace_paths.items(),
     ]
     missing_inputs = [f"{label}: {p}" for label, p in required_paths if not p.exists()]
     if missing_inputs:
@@ -1447,6 +1617,18 @@ def main() -> int:
         for item in missing_inputs:
             print(f"  - {item}", file=sys.stderr)
         return 2
+
+    # Hash and audit the same bytes, so a file changed after the check is never used.
+    userspace = {name: path.read_bytes() for name, path in userspace_paths.items()}
+    for name, path in userspace_paths.items():
+        digest = hashlib.sha256(userspace[name]).hexdigest()
+        if digest != USERSPACE_SHA256[name]:
+            print(
+                f"ERROR: {path} has SHA-256 {digest}; expected {USERSPACE_SHA256[name]} "
+                f"for {name} from NVIDIA's Linux x86-64 580.178.04 installer.",
+                file=sys.stderr,
+            )
+            return 2
 
     dispatched_cmds = collect_dispatched_rm_controls()
     raw_entries = (
@@ -1456,8 +1638,8 @@ def main() -> int:
             dispatched_cmds,
             args.stock_dir,
             open_gpu_ctrl,
-            args.libcuda,
-            args.libnvml,
+            userspace["libcuda.so.580.178.04"],
+            userspace["libnvidia-ml.so.580.178.04"],
         )
         + audit_rm_classes()
         + audit_gsp_rm_rpcs(args.open_gpu_root)

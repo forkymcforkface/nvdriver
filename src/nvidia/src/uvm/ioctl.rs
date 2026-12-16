@@ -127,9 +127,32 @@ pub const MAX_GPUS: usize = 0x100;
 /// `sizeof(UvmGpuMappingAttributes)`: UUID (16 bytes), mapping type, caching type, format
 /// type, element bits, compression type.
 pub const ATTRIBUTES_SIZE: usize = 0x24;
-/// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE).
+/// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
+/// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
+pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
+/// `UVM_INIT_FLAGS_MASK` from R610 on (610.43.02, 615.71.09 and 620.73.04 `uvm_types.h:63-69`):
+/// DISABLE_PAGEABLE_MIGRATIONS (bit 0, the old DISABLE_HMM) | MULTI_PROCESS_SHARING_MODE |
+/// DISABLE_PAGEABLE_ACCESS.
+pub const INIT_FLAGS_MASK_R610: u64 = 7;
+/// The first RM major whose `UVM_INIT_FLAGS_MASK` is [`INIT_FLAGS_MASK_R610`]. The public
+/// releases before it (590.44.01, 590.48.01, 595.44.02 through 595.112.13, `uvm_types.h:62-64`)
+/// still have 0x3; there is no public release between 595.112.13 and 610.43.02.
+pub const INIT_FLAGS_MASK_R610_MIN_MAJOR: u32 = 610;
+
+/// The `UVM_INIT_FLAGS_MASK` that `uvm_va_space_create` checks (580.178.04 `uvm_va_space.c:188`,
+/// 595.112.07 `uvm_va_space.c:191`, 620.73.04 `uvm_va_space.c:253`) in the stock release of the
+/// RM major the opening process negotiated: R610's mask from 610 on, 0x3 before it and when no
+/// major is known. This is a different cutover from the R595+ `UVM_FREE` and
+/// `UVM_UNREGISTER_CHANNEL` layout latch of [`route_for_file`].
+pub const fn init_flags_mask_for_rm_major(negotiated_major: Option<u32>) -> u64 {
+    match negotiated_major {
+        Some(major) if major >= INIT_FLAGS_MASK_R610_MIN_MAJOR => INIT_FLAGS_MASK_R610,
+        _ => INIT_FLAGS_MASK,
+    }
+}
 
 /// The routing table of `uvm_ioctl`, in source order.
 pub const ROUTES: [Route; 45] = [
@@ -365,9 +388,29 @@ pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Ro
     }
 }
 
+/// R615+/R620+ `UVM_UNREGISTER_CHANNEL_PARAMS` (`{ hClient: u32, hChannel: u32, rmStatus: u32 }`, 12 bytes, `gpuUuid` removed).
+pub const UVM_UNREGISTER_CHANNEL_ROUTE_615: Route =
+    route(0x1c, "UVM_UNREGISTER_CHANNEL", 0x0c, 0x08, true, false);
+
+/// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
+pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
+
 /// [`route_in`] for the interface the driver presents.
 pub fn route_active(command: u32) -> Option<&'static Route> {
     route_in(crate::rmapi::abi::current(), command)
+}
+
+/// [`route_active`] with per-file R615+/R620+ layout selection latched at open (#849).
+pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Route> {
+    let abi = crate::rmapi::abi::current();
+    if abi == crate::rmapi::abi::Abi::R580 && r615_uvm_free {
+        match command {
+            UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
+            UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+            _ => {}
+        }
+    }
+    route_in(abi, command)
 }
 
 /// Linux error numbers the module returns from the system call itself.

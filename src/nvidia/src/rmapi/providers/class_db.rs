@@ -54,9 +54,10 @@ pub struct DisplayFuse {
 }
 
 impl DisplayFuse {
-    /// `_nv028946rm`: the display engines are present when the fuse field is 0.
+    /// `_nv028946rm`: the display engines are present when the fuse field is 0
+    /// and is not a PCIe bus-loss / PRI fault word (`0xffff_ffff` / `0xbad0_0000..=0xbadf_ffff`).
     pub const fn display_present(&self) -> bool {
-        self.fuse & 1 == 0
+        !crate::gpu::bar0_poll::is_pri_fault_word(self.fuse) && (self.fuse & 1 == 0)
     }
 }
 
@@ -88,7 +89,7 @@ impl Stage {
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
 /// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
-/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::arch_classes`
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`
 /// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
 /// Volta doorbell / `0xc369` fault buffer on Maxwell).
 ///
@@ -97,19 +98,19 @@ impl Stage {
 /// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    use crate::gpu::chip_arch::{arch_classes, ArchFamily};
+    use crate::gpu::chip_arch::{primary_classes_for_chip, ArchFamily};
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
     let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
         return Some(class);
     };
-    let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
+    let classes = primary_classes_for_chip(family, arch[0] >> 4, arch[1]);
     match class {
-        0xc36f => Some(gpfifo as u32),
-        0xc3c0 => Some(compute as u32),
-        0xc397 => Some(three_d as u32),
-        0xc3b5 => Some(copy as u32),
+        0xc36f => Some(classes.channel as u32),
+        0xc3c0 => Some(classes.compute as u32),
+        0xc397 => Some(classes.graphics as u32),
+        0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
             _ => Some(class),
@@ -122,28 +123,47 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
         // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
         0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
+        // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
+        0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
+        0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
         other => Some(other),
     }
 }
 
-/// The database records in order: `_nv030181rm`, then the deletions of the stage.
-pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    DESCRIPTORS.iter().copied().filter(move |(class, engine)| {
-        *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
+/// Raw engine ownership in attach order, after the stage's engine deletions.
+pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    let descriptors = if matches!(arch, [0x130, 4, _]) {
+        super::class_db_gp104::DESCRIPTORS
+    } else {
+        &DESCRIPTORS
+    };
+    // GM107 has a single NVENC; the GV100 list has three.
+    let gm107 = matches!(arch, [0x110, 7, _]);
+    descriptors.iter().copied().filter(move |(class, engine)| {
+        *class != u32::MAX
+            && *engine != ENGINE_INVALID
+            && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !stage.removed(*engine)
     })
 }
 
-/// Architecture-aware class database records (Maxwell, Pascal, Volta).
-///
-/// Pascal GP102..GP108 (`arch[0] == 0x130 && arch[1] != 0`) expose both `PASCAL_DMA_COPY_B`
-/// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
-/// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
-/// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
+/// The database records in order: `_nv030181rm`, then the deletions of the stage.
+pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    stage_records([0x140, 0, 0], stage)
+}
+
+/// The original GP104 table already includes both copy classes with their own engine sets.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let base = records(stage).filter_map(move |(class, engine)| {
-        map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
+    let gp104 = matches!(arch, [0x130, 4, _]);
+    let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
+        let mapped = if gp104 {
+            class
+        } else {
+            map_class_for_arch(arch, class)?
+        };
+        Some((mapped, engine))
     });
-    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0)
+    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0 && !gp104)
         .then(move || {
             records(stage)
                 .filter(|(class, _)| *class == 0xc3b5)
@@ -221,6 +241,26 @@ mod tests {
     }
 
     #[test]
+    fn gp104_copy_classes_and_engine_instances_match_stock_attach() {
+        let arch = [0x130, 4, 0xa1];
+        let records: Vec<_> = records_for_arch(arch, Stage::Constructed).collect();
+        let copy_engines = |class| {
+            records
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            copy_engines(0xc0b5),
+            (ENGINE_COPY..ENGINE_COPY + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            copy_engines(0xc1b5),
+            (ENGINE_COPY..ENGINE_COPY + 4).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn a_short_buffer_is_reported_after_filling_it() {
         let mut list = [0xa5u8; 16];
         assert_eq!(
@@ -270,6 +310,11 @@ mod tests {
     fn map_class_for_arch_matches_chip_profile_across_all_splits() {
         use crate::gpu::chip_arch::profile_for;
         let cases = [
+            (0x0e, 4), // GK104 (Kepler A)
+            (0x0e, 6), // GK106 (Kepler A)
+            (0x0f, 0), // GK110 (Kepler B)
+            (0x10, 6), // GK208B (Kepler B graphics/compute, A channel)
+            (0x10, 8), // GK208 (Kepler B graphics/compute, A channel)
             (0x11, 7), // GM107 (Maxwell1)
             (0x12, 4), // GM204 (Maxwell2)
             (0x13, 0), // GP100
@@ -310,6 +355,11 @@ mod tests {
         assert_eq!(map_class_for_arch([0x1a0, 0, 0], 0xc3c0), Some(0xcdc0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3c0), Some(0xcec0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3b5), Some(0xcab5));
+        assert_eq!(map_class_for_arch([0x0f0, 0, 0], 0xc397), Some(0xa197));
+        assert_eq!(map_class_for_arch([0x100, 6, 0], 0xc3c0), Some(0xa1c0));
+        assert_eq!(map_class_for_arch([0x100, 6, 0], 0xc397), Some(0xa197));
+        assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc3c0), Some(0xa1c0));
+        assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc36f), Some(0xa06f));
     }
 
     #[test]
@@ -383,6 +433,21 @@ mod tests {
             .collect();
         assert!(gv100_classes.contains(&0xc3b0));
         assert!(gv100_classes.contains(&0xc3b7));
+    }
+
+    #[test]
+    fn gm107_media_classes_match_stock_gtx_850m() {
+        let records: Vec<_> = records_for_arch([0x110, 7, 0xa2], Stage::Swept(ABSENT)).collect();
+        let engines = |class| {
+            records
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(engines(0xa0b0), [0x8f99_e100]);
+        assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
+        assert!(engines(0xc3b0).is_empty());
+        assert!(engines(0xc3b7).is_empty());
     }
 
     #[test]

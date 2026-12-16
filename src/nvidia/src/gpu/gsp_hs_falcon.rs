@@ -12,6 +12,7 @@
 //! - `ksec2GetGenericBlUcode_TU102` (`kernel_sec2_tu102.c`)
 
 use crate::gpu::registers::RegisterIo;
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 /// Magic bytes for the clean-room `NVRSGB01` GSP boot firmware pack (`tools/extract_gsp_boot_firmware.py`).
@@ -150,49 +151,6 @@ pub mod flcn_off {
     pub const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0x5555_5555;
 }
 
-#[inline]
-fn rd_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline]
-fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn rd_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < n {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
-}
-
 /// Zero-allocation parser for an `NVRSGB01` GSP boot firmware pack.
 #[derive(Clone, Copy, Debug)]
 pub struct GspBootPack<'a> {
@@ -217,9 +175,9 @@ impl<'a> GspBootPack<'a> {
             }
             i += 1;
         }
-        let version = rd_u32_le(bytes, 0x08);
-        let chip_id = rd_u32_le(bytes, 0x0c);
-        let count = rd_u32_le(bytes, 0x10) as usize;
+        let version = idx::u32(bytes, 0x08);
+        let chip_id = idx::u32(bytes, 0x0c);
+        let count = idx::u32(bytes, 0x10) as usize;
         if version != 1 || count == 0 || count > 64 {
             return Err(NvStatus(0x25));
         }
@@ -231,8 +189,8 @@ impl<'a> GspBootPack<'a> {
         }
         for idx in 0..count {
             let e = BOOT_PACK_HEADER_BYTES + idx * BOOT_PACK_ENTRY_BYTES;
-            let off = rd_u32_le(bytes, e + 4) as usize;
-            let sz = rd_u32_le(bytes, e + 8) as usize;
+            let off = idx::u32(bytes, e + 4) as usize;
+            let sz = idx::u32(bytes, e + 8) as usize;
             let end = off.checked_add(sz).ok_or(NvStatus(0x25))?;
             if end > bytes.len() {
                 return Err(NvStatus(0x25));
@@ -248,9 +206,9 @@ impl<'a> GspBootPack<'a> {
     pub fn section(&self, kind: u32) -> Option<&'a [u8]> {
         for idx in 0..self.count {
             let e = BOOT_PACK_HEADER_BYTES + idx * BOOT_PACK_ENTRY_BYTES;
-            if rd_u32_le(self.bytes, e) == kind {
-                let off = rd_u32_le(self.bytes, e + 4) as usize;
-                let sz = rd_u32_le(self.bytes, e + 8) as usize;
+            if idx::u32(self.bytes, e) == kind {
+                let off = idx::u32(self.bytes, e + 4) as usize;
+                let sz = idx::u32(self.bytes, e + 8) as usize;
                 return Some(&self.bytes[off..off + sz]);
             }
         }
@@ -275,12 +233,12 @@ impl RiscvBootDesc {
             return Err(NvStatus(0x25));
         }
         Ok(Self {
-            version: rd_u32_le(bytes, 0x00),
-            app_version: rd_u32_le(bytes, 0x1c),
-            manifest_offset: rd_u32_le(bytes, 0x20),
-            data_offset: rd_u32_le(bytes, 0x28),
-            code_offset: rd_u32_le(bytes, 0x30),
-            total_size: rd_u32_le(bytes, 0x4c),
+            version: idx::u32(bytes, 0x00),
+            app_version: idx::u32(bytes, 0x1c),
+            manifest_offset: idx::u32(bytes, 0x20),
+            data_offset: idx::u32(bytes, 0x28),
+            code_offset: idx::u32(bytes, 0x30),
+            total_size: idx::u32(bytes, 0x4c),
         })
     }
 }
@@ -305,15 +263,15 @@ impl BooterHeader {
             return Err(NvStatus(0x25));
         }
         let h = Self {
-            os_code_offset: rd_u32_le(bytes, 0x00),
-            os_code_size: rd_u32_le(bytes, 0x04),
-            os_data_offset: rd_u32_le(bytes, 0x08),
-            os_data_size: rd_u32_le(bytes, 0x0c),
-            num_apps: rd_u32_le(bytes, 0x10),
-            app_code_offset: rd_u32_le(bytes, 0x14),
-            app_code_size: rd_u32_le(bytes, 0x18),
-            app_data_offset: rd_u32_le(bytes, 0x1c),
-            app_data_size: rd_u32_le(bytes, 0x20),
+            os_code_offset: idx::u32(bytes, 0x00),
+            os_code_size: idx::u32(bytes, 0x04),
+            os_data_offset: idx::u32(bytes, 0x08),
+            os_data_size: idx::u32(bytes, 0x0c),
+            num_apps: idx::u32(bytes, 0x10),
+            app_code_offset: idx::u32(bytes, 0x14),
+            app_code_size: idx::u32(bytes, 0x18),
+            app_data_offset: idx::u32(bytes, 0x1c),
+            app_data_size: idx::u32(bytes, 0x20),
         };
         if h.num_apps != 1 {
             return Err(NvStatus(0x25));
@@ -336,9 +294,9 @@ impl BooterPatchMeta {
             return Err(NvStatus(0x25));
         }
         Ok(Self {
-            fuse_ver: rd_u32_le(bytes, 0x00),
-            engine_id: rd_u32_le(bytes, 0x04),
-            ucode_id: rd_u32_le(bytes, 0x08),
+            fuse_ver: idx::u32(bytes, 0x00),
+            engine_id: idx::u32(bytes, 0x04),
+            ucode_id: idx::u32(bytes, 0x08),
         })
     }
 }
@@ -360,12 +318,12 @@ impl GenericBlDesc {
             return Err(NvStatus(0x25));
         }
         Ok(Self {
-            bl_start_tag: rd_u32_le(bytes, 0x00),
-            bl_dmem_desc_load_off: rd_u32_le(bytes, 0x04),
-            bl_code_offset: rd_u32_le(bytes, 0x08),
-            bl_code_size: rd_u32_le(bytes, 0x0c),
-            bl_data_offset: rd_u32_le(bytes, 0x10),
-            bl_data_size: rd_u32_le(bytes, 0x14),
+            bl_start_tag: idx::u32(bytes, 0x00),
+            bl_dmem_desc_load_off: idx::u32(bytes, 0x04),
+            bl_code_offset: idx::u32(bytes, 0x08),
+            bl_code_size: idx::u32(bytes, 0x0c),
+            bl_data_offset: idx::u32(bytes, 0x10),
+            bl_data_size: idx::u32(bytes, 0x14),
         })
     }
 }
@@ -448,7 +406,7 @@ pub fn patch_booter_signature(
         (max_idx - fuse_ver) as usize
     };
     let src_off = sig_idx * sig_size;
-    copy_bytes_novec(
+    idx::copy(
         &mut image[loc..loc + sig_size],
         &sigs[src_off..src_off + sig_size],
     );
@@ -527,17 +485,17 @@ impl GspLoadExecHsBinaryParams {
             return Err(NvStatus(0x25));
         }
         Ok(Self {
-            imem_phys_addr: rd_u64_le(bytes, 0),
-            dmem_phys_addr: rd_u64_le(bytes, 8),
-            ucode_imem_va: rd_u32_le(bytes, 32),
-            ucode_imem_pa: rd_u32_le(bytes, 36),
-            ucode_imem_size: rd_u32_le(bytes, 40),
-            ucode_dmem_va: rd_u32_le(bytes, 44),
-            ucode_dmem_pa: rd_u32_le(bytes, 48),
-            ucode_dmem_size: rd_u32_le(bytes, 52),
-            hs_sig_dmem_addr: rd_u32_le(bytes, 56),
-            engine_id_mask: rd_u32_le(bytes, 60),
-            ucode_id: rd_u32_le(bytes, 64),
+            imem_phys_addr: idx::u64(bytes, 0),
+            dmem_phys_addr: idx::u64(bytes, 8),
+            ucode_imem_va: idx::u32(bytes, 32),
+            ucode_imem_pa: idx::u32(bytes, 36),
+            ucode_imem_size: idx::u32(bytes, 40),
+            ucode_dmem_va: idx::u32(bytes, 44),
+            ucode_dmem_pa: idx::u32(bytes, 48),
+            ucode_dmem_size: idx::u32(bytes, 52),
+            hs_sig_dmem_addr: idx::u32(bytes, 56),
+            engine_id_mask: idx::u32(bytes, 60),
+            ucode_id: idx::u32(bytes, 64),
         })
     }
 }
@@ -557,22 +515,22 @@ impl GspLoadExecGenericBootloaderParams {
         if bytes.len() < 96 {
             return Err(NvStatus(0x25));
         }
-        let dmem_desc_size = rd_u32_le(bytes, 84);
+        let dmem_desc_size = idx::u32(bytes, 84);
         if dmem_desc_size != 84 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let ctx_dma = rd_u32_le(bytes, 32);
+        let ctx_dma = idx::u32(bytes, 32);
         if ctx_dma >= 8 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         let mut dmem_desc = [0u8; 84];
-        copy_bytes_novec(&mut dmem_desc, &bytes[..84]);
+        idx::copy(&mut dmem_desc, &bytes[..84]);
         Ok(Self {
             dmem_desc,
             ctx_dma,
             dmem_desc_size,
-            addr_space: rd_u32_le(bytes, 88),
-            cpu_cache_attrib: rd_u32_le(bytes, 92),
+            addr_space: idx::u32(bytes, 88),
+            cpu_cache_attrib: idx::u32(bytes, 92),
         })
     }
 }
@@ -1594,7 +1552,7 @@ pub fn handle_exec_generic_bootloader_ga102(
         for w in 0..21usize {
             io.write32(
                 gsp.reg_base + flcn_off::DMEMD_0,
-                rd_u32_le(&params.dmem_desc, w * 4),
+                idx::u32(&params.dmem_desc, w * 4),
             )?;
         }
 
@@ -1620,7 +1578,7 @@ pub fn handle_exec_generic_bootloader_ga102(
             }
             io.write32(
                 gsp.reg_base + flcn_off::IMEMD_0,
-                rd_u32_le(bl_img, word_idx * 4),
+                idx::u32(bl_img, word_idx * 4),
             )?;
         }
         io.write32(gsp.reg_base + flcn_off::BOOTVEC, virt_addr)?;
@@ -1731,7 +1689,7 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
     if vbios.len() < 0x100 {
         return Err(NvStatus(0x25));
     }
-    let sig0 = rd_u16_le(vbios, 0);
+    let sig0 = idx::u16(vbios, 0);
     if sig0 != 0xaa55 && sig0 != 0x4e56 && sig0 != 0xbb77 {
         return Err(NvStatus(0x25));
     }
@@ -1744,25 +1702,25 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
         if off + 0x1c > vbios.len() {
             break;
         }
-        let pcir_rel = usize::from(rd_u16_le(vbios, off + 0x18));
+        let pcir_rel = usize::from(idx::u16(vbios, off + 0x18));
         let pcir = off.saturating_add(pcir_rel);
         if pcir + 0x18 > vbios.len() {
             break;
         }
-        let sig = rd_u32_le(vbios, pcir);
+        let sig = idx::u32(vbios, pcir);
         if sig != 0x5249_4350 && sig != 0x5344_504e && sig != 0x5349_4752 {
             break;
         }
         let mut last_img = (vbios[pcir + 0x15] >> 7) & 1;
-        let mut img_blocks = rd_u16_le(vbios, pcir + 0x10);
-        let pcir_len = usize::from(rd_u16_le(vbios, pcir + 0x0a));
+        let mut img_blocks = idx::u16(vbios, pcir + 0x10);
+        let pcir_len = usize::from(idx::u16(vbios, pcir + 0x0a));
 
         let npde = (pcir + pcir_len + 0xf) & !0xf;
-        if npde + 0x0a <= vbios.len() && rd_u32_le(vbios, npde) == 0x4544_504e {
-            let npde_rev = rd_u16_le(vbios, npde + 4);
+        if npde + 0x0a <= vbios.len() && idx::u32(vbios, npde) == 0x4544_504e {
+            let npde_rev = idx::u16(vbios, npde + 4);
             if npde_rev == 0x0100 || npde_rev == 0x0101 {
-                let npde_len = rd_u16_le(vbios, npde + 6);
-                let npde_sub = rd_u16_le(vbios, npde + 8);
+                let npde_len = idx::u16(vbios, npde + 6);
+                let npde_sub = idx::u16(vbios, npde + 8);
                 if npde_len > 0x0a && npde + 0x0b <= vbios.len() {
                     last_img = (vbios[npde + 0x0a] >> 7) & 1;
                     img_blocks = npde_sub;
@@ -1824,10 +1782,10 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
     for i in 0..tok_entries {
         let t = bit + hdr_size + i * tok_size;
         let id = vbios[t];
-        let data_size = usize::from(rd_u16_le(vbios, t + 2));
-        let data_ptr = usize::from(rd_u16_le(vbios, t + 4));
+        let data_size = usize::from(idx::u16(vbios, t + 2));
+        let data_ptr = usize::from(idx::u16(vbios, t + 4));
         if id == 0x70 && data_size >= 4 && data_ptr + 4 <= vbios.len() {
-            falcon_data_ptr = Some(rd_u32_le(vbios, data_ptr) as usize);
+            falcon_data_ptr = Some(idx::u32(vbios, data_ptr) as usize);
             break;
         }
     }
@@ -1851,14 +1809,14 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
         let e = ucode_table + tbl_hdr_sz + i * entry_sz;
         let app_id = vbios[e];
         if app_id == 0x85 || app_id == 0x05 {
-            let rel = rd_u32_le(vbios, e + 2) as usize;
+            let rel = idx::u32(vbios, e + 2) as usize;
             let Some(d) = expansion_rom_off.checked_add(rel) else {
                 continue;
             };
             if d.checked_add(44).is_none_or(|end| end > vbios.len()) {
                 continue;
             }
-            let hdr = rd_u32_le(vbios, d);
+            let hdr = idx::u32(vbios, d);
             if (hdr & 1) == 0 || ((hdr >> 8) & 0xff) != 3 || (hdr >> 16) < 44 {
                 continue;
             }
@@ -1875,25 +1833,25 @@ pub fn parse_fwsec_from_vbios(vbios: &[u8]) -> Result<FwsecVbiosDesc, NvStatus> 
         return Err(NvStatus(0x25));
     }
 
-    let v_desc = rd_u32_le(vbios, desc_off);
+    let v_desc = idx::u32(vbios, desc_off);
     let flags_ver = (v_desc & 0xff) as u8;
     let desc_ver = ((v_desc >> 8) & 0xff) as u8;
     let desc_sz = ((v_desc >> 16) & 0xffff) as usize;
     if (flags_ver & 1) == 0 || desc_ver != 3 || desc_sz < 44 {
         return Err(NvStatus(0x25));
     }
-    let stored_size = rd_u32_le(vbios, desc_off + 0x04) as usize;
-    let pkc_data_offset = rd_u32_le(vbios, desc_off + 0x08);
-    let interface_offset = rd_u32_le(vbios, desc_off + 0x0c);
-    let imem_phys_base = rd_u32_le(vbios, desc_off + 0x10);
-    let imem_load_size = rd_u32_le(vbios, desc_off + 0x14);
-    let imem_virt_base = rd_u32_le(vbios, desc_off + 0x18);
-    let dmem_phys_base = rd_u32_le(vbios, desc_off + 0x1c);
-    let dmem_load_size = rd_u32_le(vbios, desc_off + 0x20);
-    let engine_id_mask = rd_u16_le(vbios, desc_off + 0x24);
+    let stored_size = idx::u32(vbios, desc_off + 0x04) as usize;
+    let pkc_data_offset = idx::u32(vbios, desc_off + 0x08);
+    let interface_offset = idx::u32(vbios, desc_off + 0x0c);
+    let imem_phys_base = idx::u32(vbios, desc_off + 0x10);
+    let imem_load_size = idx::u32(vbios, desc_off + 0x14);
+    let imem_virt_base = idx::u32(vbios, desc_off + 0x18);
+    let dmem_phys_base = idx::u32(vbios, desc_off + 0x1c);
+    let dmem_load_size = idx::u32(vbios, desc_off + 0x20);
+    let engine_id_mask = idx::u16(vbios, desc_off + 0x24);
     let ucode_id = vbios[desc_off + 0x26];
     let sig_count = vbios[desc_off + 0x27];
-    let sig_versions = rd_u16_le(vbios, desc_off + 0x28);
+    let sig_versions = idx::u16(vbios, desc_off + 0x28);
 
     let sig_entry_size = 384usize;
     let sigs_offset = desc_off + 44;
@@ -1976,7 +1934,7 @@ pub fn patch_fwsec_image(
     if pkc_end > dmem.len() || src_end > vbios.len() {
         return Err(NvStatus(0x25));
     }
-    copy_bytes_novec(&mut dmem[pkc_off..pkc_end], &vbios[src_sig_off..src_end]);
+    idx::copy(&mut dmem[pkc_off..pkc_end], &vbios[src_sig_off..src_end]);
 
     let if_off = desc.interface_offset as usize;
     if if_off.checked_add(4).is_none_or(|end| end > dmem.len()) {
@@ -1993,8 +1951,8 @@ pub fn patch_fwsec_image(
     let mut dmap_off: Option<usize> = None;
     for i in 0..count {
         let e = if_off + 4 + i * 8;
-        if rd_u32_le(dmem, e) == 4 {
-            dmap_off = Some(rd_u32_le(dmem, e + 4) as usize);
+        if idx::u32(dmem, e) == 4 {
+            dmap_off = Some(idx::u32(dmem, e + 4) as usize);
         }
     }
     let dmap = dmap_off.ok_or(NvStatus(0x37))?;
@@ -2009,7 +1967,7 @@ pub fn patch_fwsec_image(
     };
     let init_cmd_off = dmap + 0x2c;
     let init_cmd_end = init_cmd_off + 4;
-    let cmd_off = rd_u32_le(dmem, dmap + 0x08) as usize;
+    let cmd_off = idx::u32(dmem, dmap + 0x08) as usize;
     let cmd_end = cmd_off.checked_add(payload_bytes).ok_or(NvStatus(0x37))?;
     let overlaps = |a_start: usize, a_end: usize, b_start: usize, b_end: usize| {
         a_start < b_end && b_start < a_end
@@ -2020,20 +1978,20 @@ pub fn patch_fwsec_image(
     {
         return Err(NvStatus(0x37));
     }
-    wr_u32_le(dmem, init_cmd_off, init_cmd);
-    wr_u32_le(dmem, cmd_off, 1); // read_vbios.version = 1
-    wr_u32_le(dmem, cmd_off + 0x04, 0x18); // read_vbios.size = 24
-    wr_u32_le(dmem, cmd_off + 0x08, 0); // gfw_image_offset = 0
-    wr_u32_le(dmem, cmd_off + 0x0c, 0); // gfw_image_size = 0
-    wr_u32_le(dmem, cmd_off + 0x10, 0); // reserved
-    wr_u32_le(dmem, cmd_off + 0x14, 2); // flags = 2
+    idx::put_u32(dmem, init_cmd_off, init_cmd);
+    idx::put_u32(dmem, cmd_off, 1); // read_vbios.version = 1
+    idx::put_u32(dmem, cmd_off + 0x04, 0x18); // read_vbios.size = 24
+    idx::put_u32(dmem, cmd_off + 0x08, 0); // gfw_image_offset = 0
+    idx::put_u32(dmem, cmd_off + 0x0c, 0); // gfw_image_size = 0
+    idx::put_u32(dmem, cmd_off + 0x10, 0); // reserved
+    idx::put_u32(dmem, cmd_off + 0x14, 2); // flags = 2
     if let Some((frts_offset, frts_size)) = frts {
-        wr_u32_le(dmem, cmd_off + 0x18, 1); // frts_region.version = 1
-        wr_u32_le(dmem, cmd_off + 0x1c, 0x14); // frts_region.size = 20
-        wr_u32_le(dmem, cmd_off + 0x20, (frts_offset >> 12) as u32);
-        wr_u32_le(dmem, cmd_off + 0x24, (frts_size >> 12) as u32);
-        wr_u32_le(dmem, cmd_off + 0x28, 2); // media_type = FB (2)
-        wr_u32_le(dmem, cmd_off + 0x2c, 0);
+        idx::put_u32(dmem, cmd_off + 0x18, 1); // frts_region.version = 1
+        idx::put_u32(dmem, cmd_off + 0x1c, 0x14); // frts_region.size = 20
+        idx::put_u32(dmem, cmd_off + 0x20, (frts_offset >> 12) as u32);
+        idx::put_u32(dmem, cmd_off + 0x24, (frts_size >> 12) as u32);
+        idx::put_u32(dmem, cmd_off + 0x28, 2); // media_type = FB (2)
+        idx::put_u32(dmem, cmd_off + 0x2c, 0);
     }
     Ok(())
 }
@@ -2122,31 +2080,31 @@ mod tests {
     fn boot_pack_parser_validates_nvrsgb01_and_sec2_bl() {
         let mut pack = vec![0u8; BOOT_PACK_HEADER_BYTES + 2 * BOOT_PACK_ENTRY_BYTES + 32];
         pack[0..8].copy_from_slice(&BOOT_PACK_MAGIC);
-        wr_u32_le(&mut pack, 0x08, 1);
-        wr_u32_le(&mut pack, 0x0c, pack_chip::GA102);
-        wr_u32_le(&mut pack, 0x10, 2);
+        idx::put_u32(&mut pack, 0x08, 1);
+        idx::put_u32(&mut pack, 0x0c, pack_chip::GA102);
+        idx::put_u32(&mut pack, 0x10, 2);
         let data0_off = BOOT_PACK_HEADER_BYTES + 2 * BOOT_PACK_ENTRY_BYTES;
-        wr_u32_le(&mut pack, BOOT_PACK_HEADER_BYTES, pack_kind::SEC2_BL_DESC);
-        wr_u32_le(&mut pack, BOOT_PACK_HEADER_BYTES + 4, data0_off as u32);
-        wr_u32_le(&mut pack, BOOT_PACK_HEADER_BYTES + 8, 24);
-        wr_u32_le(&mut pack, data0_off, 0xfd);
-        wr_u32_le(&mut pack, data0_off + 8, 0);
-        wr_u32_le(&mut pack, data0_off + 12, 0x200);
-        wr_u32_le(&mut pack, data0_off + 16, 0x200);
-        wr_u32_le(&mut pack, data0_off + 20, 0x100);
+        idx::put_u32(&mut pack, BOOT_PACK_HEADER_BYTES, pack_kind::SEC2_BL_DESC);
+        idx::put_u32(&mut pack, BOOT_PACK_HEADER_BYTES + 4, data0_off as u32);
+        idx::put_u32(&mut pack, BOOT_PACK_HEADER_BYTES + 8, 24);
+        idx::put_u32(&mut pack, data0_off, 0xfd);
+        idx::put_u32(&mut pack, data0_off + 8, 0);
+        idx::put_u32(&mut pack, data0_off + 12, 0x200);
+        idx::put_u32(&mut pack, data0_off + 16, 0x200);
+        idx::put_u32(&mut pack, data0_off + 20, 0x100);
 
-        wr_u32_le(
+        idx::put_u32(
             &mut pack,
             BOOT_PACK_HEADER_BYTES + 16,
             pack_kind::LOAD_PATCH_LOC,
         );
-        wr_u32_le(
+        idx::put_u32(
             &mut pack,
             BOOT_PACK_HEADER_BYTES + 20,
             (data0_off + 24) as u32,
         );
-        wr_u32_le(&mut pack, BOOT_PACK_HEADER_BYTES + 24, 4);
-        wr_u32_le(&mut pack, data0_off + 24, 0x8c10);
+        idx::put_u32(&mut pack, BOOT_PACK_HEADER_BYTES + 24, 4);
+        idx::put_u32(&mut pack, data0_off + 24, 0x8c10);
 
         let parsed = GspBootPack::parse(&pack).unwrap();
         assert_eq!(parsed.chip_id, pack_chip::GA102);
@@ -2155,7 +2113,7 @@ mod tests {
         assert_eq!(bl.bl_start_tag, 0xfd);
         assert_eq!(bl.bl_code_size, 0x200);
         assert_eq!(
-            rd_u32_le(parsed.section(pack_kind::LOAD_PATCH_LOC).unwrap(), 0),
+            idx::u32(parsed.section(pack_kind::LOAD_PATCH_LOC).unwrap(), 0),
             0x8c10
         );
 
@@ -2267,13 +2225,13 @@ mod tests {
         let mut hs_buf = [0u8; 80];
         hs_buf[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
         hs_buf[8..16].copy_from_slice(&0x1_0001_0000u64.to_le_bytes());
-        wr_u32_le(&mut hs_buf, 32, 0x100);
-        wr_u32_le(&mut hs_buf, 40, 0x200);
-        wr_u32_le(&mut hs_buf, 44, u32::MAX);
-        wr_u32_le(&mut hs_buf, 52, 0x200);
-        wr_u32_le(&mut hs_buf, 56, 0x40);
-        wr_u32_le(&mut hs_buf, 60, 1);
-        wr_u32_le(&mut hs_buf, 64, 5);
+        idx::put_u32(&mut hs_buf, 32, 0x100);
+        idx::put_u32(&mut hs_buf, 40, 0x200);
+        idx::put_u32(&mut hs_buf, 44, u32::MAX);
+        idx::put_u32(&mut hs_buf, 52, 0x200);
+        idx::put_u32(&mut hs_buf, 56, 0x40);
+        idx::put_u32(&mut hs_buf, 60, 1);
+        idx::put_u32(&mut hs_buf, 64, 5);
         let hs = GspLoadExecHsBinaryParams::parse(&hs_buf).unwrap();
         handle_exec_hs_binary_ga102(&mut io, &hs, 0x2_0000_0000, 0x42, |_| {}).unwrap();
         assert_eq!(io.regs[&(0x0011_1000 + flcn_off::BROM_CURR_UCODE_ID)], 5);
@@ -2285,10 +2243,10 @@ mod tests {
             0x8000_0000,
         );
         let mut bl_buf = [0u8; 112];
-        wr_u32_le(&mut bl_buf, 32, 4); // ctxDma = 4
-        wr_u32_le(&mut bl_buf, 84, 84); // dmemDescSize
-        wr_u32_le(&mut bl_buf, 88, 2); // ADDR_FBMEM
-        wr_u32_le(&mut bl_buf, 92, 1); // UNCACHED
+        idx::put_u32(&mut bl_buf, 32, 4); // ctxDma = 4
+        idx::put_u32(&mut bl_buf, 84, 84); // dmemDescSize
+        idx::put_u32(&mut bl_buf, 88, 2); // ADDR_FBMEM
+        idx::put_u32(&mut bl_buf, 92, 1); // UNCACHED
         let bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
         let bl_desc = GenericBlDesc {
             bl_start_tag: 0xfd,
@@ -2492,7 +2450,7 @@ mod tests {
         vbios[0x10c] = 0x70;
         vbios[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
         vbios[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
-        wr_u32_le(&mut vbios, 0x200, 0x500);
+        idx::put_u32(&mut vbios, 0x200, 0x500);
 
         vbios[0x400] = 0x55;
         vbios[0x401] = 0xaa;
@@ -2516,17 +2474,17 @@ mod tests {
         vbios[0x902] = 6;
         vbios[0x903] = 1;
         vbios[0x906] = 0x85;
-        wr_u32_le(&mut vbios, 0x908, 0x600);
+        idx::put_u32(&mut vbios, 0x908, 0x600);
 
-        wr_u32_le(&mut vbios, 0xa00, 1 | (3 << 8) | ((44 + 384) << 16));
-        wr_u32_le(&mut vbios, 0xa04, 0x600);
-        wr_u32_le(&mut vbios, 0xa08, 0x40);
-        wr_u32_le(&mut vbios, 0xa0c, 0x200);
-        wr_u32_le(&mut vbios, 0xa10, 0);
-        wr_u32_le(&mut vbios, 0xa14, 0x200);
-        wr_u32_le(&mut vbios, 0xa18, 0);
-        wr_u32_le(&mut vbios, 0xa1c, 0);
-        wr_u32_le(&mut vbios, 0xa20, 0x400);
+        idx::put_u32(&mut vbios, 0xa00, 1 | (3 << 8) | ((44 + 384) << 16));
+        idx::put_u32(&mut vbios, 0xa04, 0x600);
+        idx::put_u32(&mut vbios, 0xa08, 0x40);
+        idx::put_u32(&mut vbios, 0xa0c, 0x200);
+        idx::put_u32(&mut vbios, 0xa10, 0);
+        idx::put_u32(&mut vbios, 0xa14, 0x200);
+        idx::put_u32(&mut vbios, 0xa18, 0);
+        idx::put_u32(&mut vbios, 0xa1c, 0);
+        idx::put_u32(&mut vbios, 0xa20, 0x400);
         vbios[0xa24..0xa26].copy_from_slice(&1u16.to_le_bytes());
         vbios[0xa26] = 2;
         vbios[0xa27] = 1;
@@ -2539,23 +2497,23 @@ mod tests {
         let img_off = sig_off + 384;
         let dmem_off = img_off + 0x200;
         vbios[dmem_off + 0x203] = 2;
-        wr_u32_le(&mut vbios, dmem_off + 0x204, 4);
-        wr_u32_le(&mut vbios, dmem_off + 0x208, 0x240);
-        wr_u32_le(&mut vbios, dmem_off + 0x248, 0x300);
-        wr_u32_le(&mut vbios, dmem_off + 0x24c, 0x40);
+        idx::put_u32(&mut vbios, dmem_off + 0x204, 4);
+        idx::put_u32(&mut vbios, dmem_off + 0x208, 0x240);
+        idx::put_u32(&mut vbios, dmem_off + 0x248, 0x300);
+        idx::put_u32(&mut vbios, dmem_off + 0x24c, 0x40);
 
         let desc = parse_fwsec_from_vbios(&vbios).unwrap();
         let mut img = vbios[desc.image_offset..desc.image_offset + desc.image_size].to_vec();
         patch_fwsec_frts_image(&mut img, &vbios, &desc, 1, 0x2_ffe0_0000, 0x10_0000).unwrap();
         let dmem = &img[0x200..0x600];
         assert_eq!(dmem[0x40], 0x5a);
-        assert_eq!(rd_u32_le(dmem, 0x240 + 0x2c), 0x15);
-        assert_eq!(rd_u32_le(dmem, 0x300 + 0x20), 0x002f_fe00);
-        assert_eq!(rd_u32_le(dmem, 0x300 + 0x24), 0x100);
-        assert_eq!(rd_u32_le(dmem, 0x300 + 0x28), 2);
+        assert_eq!(idx::u32(dmem, 0x240 + 0x2c), 0x15);
+        assert_eq!(idx::u32(dmem, 0x300 + 0x20), 0x002f_fe00);
+        assert_eq!(idx::u32(dmem, 0x300 + 0x24), 0x100);
+        assert_eq!(idx::u32(dmem, 0x300 + 0x28), 2);
 
         // Unaligned imem_load_size must be rejected before returning a descriptor.
-        wr_u32_le(&mut vbios, 0xa14, 0x101);
+        idx::put_u32(&mut vbios, 0xa14, 0x101);
         assert_eq!(parse_fwsec_from_vbios(&vbios), Err(NvStatus(0x25)));
     }
 
@@ -2690,10 +2648,10 @@ mod tests {
 
         // 2. handle_exec_generic_bootloader_ga102 validates ctx_dma, offsets, IMEM fit, and restore error.
         let mut bl_buf = [0u8; 112];
-        wr_u32_le(&mut bl_buf, 32, 4);
-        wr_u32_le(&mut bl_buf, 84, 84);
-        wr_u32_le(&mut bl_buf, 88, 2);
-        wr_u32_le(&mut bl_buf, 92, 1);
+        idx::put_u32(&mut bl_buf, 32, 4);
+        idx::put_u32(&mut bl_buf, 84, 84);
+        idx::put_u32(&mut bl_buf, 88, 2);
+        idx::put_u32(&mut bl_buf, 92, 1);
         let mut bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
         let bl_desc = GenericBlDesc {
             bl_start_tag: 0xfd,
@@ -2825,7 +2783,7 @@ mod tests {
         vbios[0x10c] = 0x70;
         vbios[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
         vbios[0x110..0x112].copy_from_slice(&0x200u16.to_le_bytes());
-        wr_u32_le(&mut vbios, 0x200, 0x500);
+        idx::put_u32(&mut vbios, 0x200, 0x500);
 
         vbios[0x400] = 0x55;
         vbios[0x401] = 0xaa;
@@ -2849,17 +2807,17 @@ mod tests {
         vbios[0x902] = 6;
         vbios[0x903] = 2;
         vbios[0x906] = 0x85;
-        wr_u32_le(&mut vbios, 0x908, 0x580);
+        idx::put_u32(&mut vbios, 0x908, 0x580);
         vbios[0x90c] = 0x85;
-        wr_u32_le(&mut vbios, 0x90e, 0x600);
-        wr_u32_le(&mut vbios, 0x980, 1 | (2 << 8) | (44 << 16));
+        idx::put_u32(&mut vbios, 0x90e, 0x600);
+        idx::put_u32(&mut vbios, 0x980, 1 | (2 << 8) | (44 << 16));
 
-        wr_u32_le(&mut vbios, 0xa00, 1 | (3 << 8) | ((44 + 384) << 16));
-        wr_u32_le(&mut vbios, 0xa04, 0x600);
-        wr_u32_le(&mut vbios, 0xa08, 0x40);
-        wr_u32_le(&mut vbios, 0xa0c, 0x200);
-        wr_u32_le(&mut vbios, 0xa14, 0x200);
-        wr_u32_le(&mut vbios, 0xa20, 0x400);
+        idx::put_u32(&mut vbios, 0xa00, 1 | (3 << 8) | ((44 + 384) << 16));
+        idx::put_u32(&mut vbios, 0xa04, 0x600);
+        idx::put_u32(&mut vbios, 0xa08, 0x40);
+        idx::put_u32(&mut vbios, 0xa0c, 0x200);
+        idx::put_u32(&mut vbios, 0xa14, 0x200);
+        idx::put_u32(&mut vbios, 0xa20, 0x400);
         vbios[0xa24..0xa26].copy_from_slice(&1u16.to_le_bytes());
         vbios[0xa26] = 2;
         vbios[0xa27] = 1;
@@ -2868,10 +2826,10 @@ mod tests {
         let img_off = 0xa00 + 44 + 384;
         let dmem_off = img_off + 0x200;
         vbios[dmem_off + 0x203] = 2;
-        wr_u32_le(&mut vbios, dmem_off + 0x204, 4);
-        wr_u32_le(&mut vbios, dmem_off + 0x208, 0x240);
+        idx::put_u32(&mut vbios, dmem_off + 0x204, 4);
+        idx::put_u32(&mut vbios, dmem_off + 0x208, 0x240);
         // Set cmd_off = 0x26c so payload overlaps init_cmd at dmap + 0x2c = 0x26c.
-        wr_u32_le(&mut vbios, dmem_off + 0x248, 0x26c);
+        idx::put_u32(&mut vbios, dmem_off + 0x248, 0x26c);
 
         let desc = parse_fwsec_from_vbios(&vbios).unwrap();
         assert_eq!(desc.desc_offset, 0xa00);
@@ -3176,10 +3134,10 @@ mod tests {
         let mut hs_buf = [0u8; 80];
         hs_buf[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
         hs_buf[8..16].copy_from_slice(&0x1_0001_0000u64.to_le_bytes());
-        wr_u32_le(&mut hs_buf, 32, 0x100);
-        wr_u32_le(&mut hs_buf, 40, 0x200);
-        wr_u32_le(&mut hs_buf, 44, u32::MAX);
-        wr_u32_le(&mut hs_buf, 52, 0x200);
+        idx::put_u32(&mut hs_buf, 32, 0x100);
+        idx::put_u32(&mut hs_buf, 40, 0x200);
+        idx::put_u32(&mut hs_buf, 44, u32::MAX);
+        idx::put_u32(&mut hs_buf, 52, 0x200);
         let hs = GspLoadExecHsBinaryParams::parse(&hs_buf).unwrap();
         let hs_err =
             handle_exec_hs_binary_ga102(&mut nosuspend_io, &hs, 0x2_0000_0000, 0x42, |_| {})
@@ -3195,10 +3153,10 @@ mod tests {
         );
 
         let mut bl_buf = [0u8; 112];
-        wr_u32_le(&mut bl_buf, 32, 4);
-        wr_u32_le(&mut bl_buf, 84, 84);
-        wr_u32_le(&mut bl_buf, 88, 2);
-        wr_u32_le(&mut bl_buf, 92, 1);
+        idx::put_u32(&mut bl_buf, 32, 4);
+        idx::put_u32(&mut bl_buf, 84, 84);
+        idx::put_u32(&mut bl_buf, 88, 2);
+        idx::put_u32(&mut bl_buf, 92, 1);
         let bl_params = GspLoadExecGenericBootloaderParams::parse(&bl_buf).unwrap();
         let bl_desc = GenericBlDesc {
             bl_start_tag: 0xfd,

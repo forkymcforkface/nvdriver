@@ -8,6 +8,8 @@
 //! `target_id = 1`, PMU), packs the signed Devinit HS IMEM + DMEM/tables/scripts
 //! into two <64 KiB DMA buffers, and runs them on the PMU Falcon via
 //! `_nv052043rm` (`acr_unload::launch_hs`, `image_type = 0xb`).
+pub mod gm107_gpio;
+
 use super::{acr_load::PMU_BASE, bus_stage, nvdec_hs_run as flcn, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
@@ -71,15 +73,24 @@ pub struct PackedDevinit {
     pub sec_code_size: u32,
 }
 
+/// Decodes `REG_DEVINIT_COMPLETED` (`0x2240c`), rejecting PRI/bus-error words
+/// (`0xffff_ffff` or `0xbadxxxxx`) that would otherwise look like a completed POST.
+pub const fn decode_devinit_posted_word(word: u32) -> Option<bool> {
+    if word == u32::MAX || word >> 20 == 0xbad {
+        None
+    } else {
+        Some(word & DEVINIT_COMPLETED_BIT != 0)
+    }
+}
+
 /// `_nv031121rm(gpu, 2)`: returns `true` if Devinit POST has already completed.
 pub fn is_gpu_posted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
-    Ok(io.read32(REG_DEVINIT_COMPLETED)? & DEVINIT_COMPLETED_BIT != 0)
+    Ok(decode_devinit_posted_word(io.read32(REG_DEVINIT_COMPLETED)?).unwrap_or(false))
 }
 
 /// A failed BAR0 read can look like a completed POST if only bit 1 is checked.
 pub fn gp104_posted<I: RegisterIo>(io: &mut I) -> Option<bool> {
-    let word = io.read32(REG_DEVINIT_COMPLETED).ok()?;
-    (word != u32::MAX && word >> 20 != 0xbad).then_some(word & DEVINIT_COMPLETED_BIT != 0)
+    decode_devinit_posted_word(io.read32(REG_DEVINIT_COMPLETED).ok()?)
 }
 
 /// GP104 first-open admission. Read the framebuffer geometry only after Devinit
@@ -148,15 +159,11 @@ pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
 }
 
 fn rd16(b: &[u8], off: usize) -> Result<u16, Error> {
-    let end = off.checked_add(2).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(b, off).ok_or(Error::Truncated)
 }
 
 fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
-    let end = off.checked_add(4).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
 /// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
@@ -1519,5 +1526,17 @@ mod tests {
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn decode_devinit_posted_word_rejects_pri_and_bus_errors() {
+        assert_eq!(decode_devinit_posted_word(0x0000_0000), Some(false));
+        assert_eq!(
+            decode_devinit_posted_word(DEVINIT_COMPLETED_BIT),
+            Some(true)
+        );
+        assert_eq!(decode_devinit_posted_word(u32::MAX), None);
+        assert_eq!(decode_devinit_posted_word(0xbadf_3002), None);
+        assert_eq!(decode_devinit_posted_word(0xbad0_0002), None);
     }
 }

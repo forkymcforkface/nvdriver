@@ -128,6 +128,9 @@ const EIO: i32 = -5;
 pub struct LinuxDma {
     context: Option<NonNull<c_void>>,
 }
+
+// The unique owner can move between threads; the C context synchronizes access.
+unsafe impl Send for LinuxDma {}
 impl Drop for LinuxDma {
     fn drop(&mut self) {
         if let Some(context) = self.context.take() {
@@ -293,6 +296,19 @@ impl LinuxDma {
     pub fn flush_backing(&self, b: &Backing) -> Result<(), BackendError> {
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(b)) })
     }
+    /// Outer `dma_rmb` after a device store. An Acquire fence is an inner barrier
+    /// and does not order this read on aarch64.
+    pub fn sync_cpu_shared(
+        &self,
+        b: &Backing,
+        m: &DeviceMapping,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), BackendError> {
+        status(unsafe {
+            nv_rs_dma_sync_cpu(self.context()?, &backing(b), &mapping(m), offset, bytes)
+        })
+    }
     fn context(&self) -> Result<*mut c_void, BackendError> {
         self.context
             .map(NonNull::as_ptr)
@@ -307,7 +323,9 @@ impl LinuxDma {
     /// Quarantines a PCI-owned DMA context: keeps all live allocations mapped in
     /// physical memory while dropping the `nv_rs_pci` lease after verifying
     /// PCIe DMA quiescence so unbind/rmmod can release BAR0 cleanly (#739).
-    /// Returns `Err` and retains the context handle if quiescence fails.
+    /// Returns `Err` and retains the context handle if quiescence fails. The
+    /// retention budget never fails this call; it is enforced when contexts are
+    /// created and this abandonment keeps its token (#1038).
     pub fn abandon_pci(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_abandon_pci(context) })?;

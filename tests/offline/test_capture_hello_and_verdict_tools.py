@@ -23,6 +23,17 @@ def load_module(name: str, rel_path: str):
 
 
 class TestBringupVerdict(unittest.TestCase):
+    def test_pri_error_words_cannot_confirm_register_state(self):
+        mod = load_module("bringup_verdict", "tools/bringup_verdict.py")
+        # The low bits of these error words happen to match the success masks.
+        bar1 = {"result": "00000000", "block_1704_after_bind": "badf0000",
+                "bind_status_1710": "badf1000"}
+        reasons = mod.bar1_failures(True, bar1)
+        self.assertTrue(any("0x1704 AFTER THE BIND" in reason for reason in reasons))
+        self.assertTrue(any("BIND STATUS 0x1710" in reason for reason in reasons))
+        reasons = mod.failures(8, {"sec2_stop": "bad00005"}, {}, None)
+        self.assertTrue(any("SEC2 NOT CONFIRMED STOPPED" in reason for reason in reasons))
+
     def test_builtin_check_passes(self) -> None:
         res = subprocess.run(
             [sys.executable, str(ROOT / "tools/bringup_verdict.py"), "--check"],
@@ -90,6 +101,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
+            # Existing permissive capture artifacts must be tightened before use.
+            (tmp_root / "captures/sub").mkdir(parents=True)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
+                artifact.write_text("old private data\n")
+                artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
                 capture_output=True,
@@ -98,6 +115,29 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+            self.assertEqual(
+                (tmp_root / "captures/sub/ok_case.verdict").read_text(),
+                "exit=0 records=0\n")
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
+
+            # A refused rerun must preserve the previous capture diagnostics.
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                artifact.write_text("previous diagnostics\n")
+                artifact.chmod(0o644)
+            refused = subprocess.run(
+                ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
+                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                self.assertEqual(artifact.read_text(), "previous diagnostics\n")
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
@@ -106,6 +146,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
+            self.assertEqual(
+                (tmp_root / "captures/sub/fail_case.verdict").read_text(),
+                "exit=7 records=0\n")
 
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
@@ -127,6 +170,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/allowed_fail.verdict").read_text(),
+                "exit=7 records=1\n")
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
@@ -159,8 +205,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
+            self.assertEqual(
+                (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
+                "exit=124 records=0\n")
 
-            for bad_timeout in ("--help", "0", "-5", "abc"):
+            for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
                     env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},
@@ -169,26 +218,32 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
-    def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/replay_live.sh")
-        res = subprocess.run(["sh", script, "--bogus"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-        res2 = subprocess.run(["sh", script, "--update", "extra"], capture_output=True, text=True)
-        self.assertEqual(res2.returncode, 2, res2.stdout + res2.stderr)
-
+    def test_replay_live_arguments_without_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp_root = Path(td)
-            (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            (tmp_root / "tools/ioctl_capture/replay_live.sh").write_text(
-                (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
-            )
-            res3 = subprocess.run(
-                ["sh", str(tmp_root / "tools/ioctl_capture/replay_live.sh")],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
-            self.assertIn("missing golden capture", res3.stderr)
+            root = Path(td)
+            script = root / "tools/ioctl_capture/replay_live.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text((ROOT / "tools/ioctl_capture/replay_live.sh").read_text())
+
+            def run(*args):
+                return subprocess.run(["sh", script, *args], capture_output=True, text=True, timeout=5)
+
+            for flag in ("-h", "--help"):
+                result = run(flag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--update", result.stdout)
+                self.assertIn("baseline", result.stdout)
+                self.assertEqual(result.stderr, "")
+            self.assertFalse((root / "captures").exists())
+
+            for args in (("--bogus",), ("--update", "extra"), ("--help", "--update"), ("--update", "-h")):
+                result = run(*args)
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("usage:", result.stderr)
+            for args in ((), ("--update",)):
+                result = run(*args)
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("missing golden capture", result.stderr)
 
 
 if __name__ == "__main__":

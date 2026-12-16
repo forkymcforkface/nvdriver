@@ -36,8 +36,13 @@ struct nv_rs_hwmon_sample {
     u32 pstate;
 };
 
+/* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */
+typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
+
 /* Register/unregister a standard Linux /sys/class/hwmon sensor node per GPU. */
 int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id);
+int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
+                                  nv_rs_hwmon_poll_fn poll_fn, void *cookie);
 void nv_rs_hwmon_unregister_dev(struct device *dev);
 int nv_rs_hwmon_register(struct pci_dev *pdev);
 void nv_rs_hwmon_unregister(struct pci_dev *pdev);
@@ -51,6 +56,9 @@ void nv_rs_hwmon_update(u32 gpu_id,
                         u32 mem_mhz,
                         u32 gpu_util_pct,
                         u32 mem_util_pct);
+
+/* Explicitly invalidate the cached memory-clock channel when GV100 loses HBM verification. */
+void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);

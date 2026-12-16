@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reject unsupported Rust module code generation before starting a guest."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
@@ -16,22 +17,12 @@ def run(*args):
 
 
 def resolve_rustc():
-    rustc_env = os.environ.get("RUSTC")
-    if rustc_env:
-        candidate = Path(rustc_env)
-    else:
-        rustup_bin = shutil.which("rustup") or (
-            str(Path.home() / ".cargo/bin/rustup")
-            if (Path.home() / ".cargo/bin/rustup").exists()
-            else None
-        )
-        if rustup_bin:
-            candidate = Path(run(rustup_bin, "which", "rustc").strip())
-        else:
-            candidate = Path(shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc"))
-    if not candidate.is_file():
-        raise SystemExit(f"cannot find rustc binary at {candidate}")
-    return candidate
+    requested = os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+    compiler = shutil.which(requested)
+    if compiler is None:
+        raise SystemExit(f"cannot find an executable rustc at {requested}")
+    # Keep the executable name: rustup selects its proxy tool via argv[0].
+    return Path(compiler).absolute()
 
 
 def has_defined_symbol(nm_output, symbol):
@@ -42,7 +33,10 @@ def has_defined_symbol(nm_output, symbol):
     )
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-flags", help="resolved common Rust flags used to build the guest")
+    args = parser.parse_args(argv)
     O = R / "target/vm-module"
     obj = O / "rust_backing.o_binary"
     module = O / "nv_rs_edu_test.ko"
@@ -81,17 +75,6 @@ def main():
         "entrypoint_present": has_defined_symbol(nm_output, "vm_rust_backing"),
     }
     compiler = resolve_rustc()
-    build_script = R / "tools/vm/build_guest_test.sh"
-    flags = next(
-        (
-            l.split("=", 1)[1].strip('"')
-            for l in build_script.read_text().splitlines()
-            if l.startswith("RUSTFLAGS=")
-        ),
-        None,
-    )
-    if flags is None:
-        raise SystemExit(f"missing RUSTFLAGS= definition in {build_script}")
     d = {
         "passed": all(checks.values()),
         "checks": checks,
@@ -103,7 +86,7 @@ def main():
             "sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
             "version": run(str(compiler), "-vV"),
         },
-        "flags": flags,
+        "flags": args.build_flags,
         "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
         "rust_object_sha256": hashlib.sha256(obj.read_bytes()).hexdigest(),
         "scope": "Guest-only image structure/codegen checks. Runtime success is recorded separately. Per-function bound is not a full call-chain proof.",

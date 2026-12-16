@@ -53,6 +53,26 @@ pub struct DriverProfile {
     pub open_items: u32,
 }
 
+impl DriverProfile {
+    /// Numeric major release (e.g., `615`, `620`, `621`) parsed from [`Self::version`].
+    pub const fn major(&self) -> u32 {
+        let bytes = self.version.as_bytes();
+        let mut i = 0usize;
+        let mut acc = 0u32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'.' {
+                break;
+            }
+            if b.is_ascii_digit() {
+                acc = acc * 10 + (b - b'0') as u32;
+            }
+            i += 1;
+        }
+        acc
+    }
+}
+
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
 pub struct Firmware {
     pub gsp_ga10x: &'static [u8],
@@ -359,20 +379,8 @@ pub fn request(value: &[u8]) -> Request {
     Request::Unknown
 }
 
-/// Byte-wise equality without `memcmp` (the kernel object may not call it).
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+// Byte-wise equality without `memcmp` (the kernel object may not call it).
+use crate::le::idx::eq as bytes_eq;
 
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\n' | b'\t' | 0, rest @ ..] = s {

@@ -24,9 +24,11 @@ fn v100() -> Inputs {
 struct Model {
     window: u32,
     block: u32,
+    block_reads: VecDeque<u32>,
     fb: BTreeMap<u64, u32>,
     trace: Vec<String>,
     bind: VecDeque<u32>,
+    bind_register_error: Option<NvStatus>,
     flush: VecDeque<u32>,
     mmu: VecDeque<u32>,
     checks: VecDeque<u32>,
@@ -39,9 +41,11 @@ impl Model {
         Self {
             window,
             block: 0,
+            block_reads: VecDeque::new(),
             fb: BTreeMap::new(),
             trace: Vec::new(),
             bind: VecDeque::new(),
+            bind_register_error: None,
             flush: VecDeque::new(),
             mmu: VecDeque::new(),
             checks: VecDeque::new(),
@@ -95,8 +99,13 @@ impl Io for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = match offset {
             WINDOW => self.window,
-            BAR2_BLOCK => self.block,
-            BIND_STATUS => self.bind.pop_front().unwrap_or(0),
+            BAR2_BLOCK => self.block_reads.pop_front().unwrap_or(self.block),
+            BIND_STATUS => {
+                if let Some(error) = self.bind_register_error {
+                    return Err(error);
+                }
+                self.bind.pop_front().unwrap_or(0)
+            }
             FLUSH => self.flush.pop_front().unwrap_or(0),
             MMU_CONTROL => self.mmu.pop_front().unwrap_or(0x20_8001),
             0x70_0000..=0x7f_ffff => self.word(self.pramin(offset)),
@@ -327,6 +336,79 @@ fn failed_comparison_removes_the_test_mapping_and_reports_the_stage() {
     assert_eq!(model.window, 0x7fdf7);
     teardown(&mut model, &mut window, &plan).unwrap();
     assert_eq!(model.window, 0x7fff0);
+}
+
+#[test]
+fn checked_unbind_waits_for_bar2_pending_and_outstanding() {
+    for busy in [4, 8] {
+        let mut model = Model::new(0x7fff0);
+        model.block = 0x8000_0100;
+        model.bind = [busy, busy].into();
+        model.checks = [TIMEOUT.0].into();
+        assert_eq!(unbind_checked(&mut model), Err(Error::Timeout(Wait::Bind)));
+        assert_eq!(model.block, 0x100);
+
+        model.bind = [busy, 3].into();
+        assert_eq!(unbind_checked(&mut model), Ok(()));
+    }
+
+    let mut model = Model::new(0x7fff0);
+    model.bind_register_error = Some(NvStatus::INVALID_ARGUMENT);
+    assert_eq!(
+        unbind_checked(&mut model),
+        Err(Error::Register(NvStatus::INVALID_ARGUMENT))
+    );
+}
+
+#[test]
+fn checked_unbind_validates_both_bar2_block_reads() {
+    let bound = 0x8000_0100;
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut model = Model::new(0x7fff0);
+        model.block = invalid;
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(INVALID_STATE))
+        );
+        assert_eq!(model.trace, [format!("r:1714:{invalid:x}")]);
+
+        let mut model = Model::new(0x7fff0);
+        model.block_reads = [bound, invalid].into();
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(INVALID_STATE))
+        );
+        assert_eq!(
+            model.trace,
+            [
+                "r:1714:80000100".into(),
+                "w:1714:100".into(),
+                format!("r:1714:{invalid:x}")
+            ]
+        );
+    }
+
+    let mut model = Model::new(0x7fff0);
+    model.block_reads = [bound, bound].into();
+    assert_eq!(
+        unbind_checked(&mut model),
+        Err(Error::Register(NvStatus::STATE_IN_USE))
+    );
+}
+
+#[test]
+fn checked_unbind_rejects_pri_status_before_using_the_busy_mask() {
+    for invalid in [0xbad0_0000, 0xbadf_1230, u32::MAX] {
+        let mut model = Model::new(0x7fff0);
+        model.block = 0x8000_0100;
+        model.bind = [4, invalid, 3].into();
+        assert_eq!(
+            unbind_checked(&mut model),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
+        assert_eq!(model.bind.front(), Some(&3));
+        assert_eq!(unbind_checked(&mut model), Ok(()));
+    }
 }
 
 #[test]
@@ -1093,4 +1175,37 @@ fn compare_original_gp106_bar2_setup() {
     std::println!(
         "{count} GP106 cases, {complete} complete, {stopped} stopped early, {accesses} accesses"
     );
+}
+
+#[test]
+fn gv100_hidden_bar2_method_buffer_ptes_fit_inside_rm_aperture() {
+    let plan = Plan::new(v100()).expect("V100 BAR2 plan");
+    let mb_bytes = u64::from(super::super::placement::ce_fault_method_buffer_bytes(0x1ff));
+    assert_eq!(mb_bytes, 0x4000);
+    let hidden_base = plan.inputs().hidden_base;
+    let hidden_limit = plan.inputs().hidden_limit;
+    assert_eq!((hidden_base, hidden_limit), (0x0200_0000, 0x0a09_0fff));
+
+    let rm_end = plan.bar2_mapping_bytes();
+    let levels_start = plan.page_levels_va();
+    // Sample first, middle, and final 16 KiB fault method buffer slots across hidden BAR2.
+    let slots = [
+        hidden_base,
+        hidden_base + mb_bytes,
+        hidden_base + 128 * mb_bytes,
+        (hidden_limit + 1 - mb_bytes) & !0xfff,
+    ];
+    for base_va in slots {
+        for page in 0..(mb_bytes / 0x1000) {
+            let va = base_va + page * 0x1000;
+            let bar2_off = u64::from(plan.entry_offset(va).expect("hidden BAR2 PTE offset"));
+            assert!(
+                bar2_off >= levels_start && bar2_off + 8 <= rm_end,
+                "VA {va:#x} PTE BAR2 offset {bar2_off:#x} outside [{levels_start:#x}..{rm_end:#x})"
+            );
+            assert_eq!(bar2_off & 7, 0);
+        }
+    }
+    // Past the final 2 MiB hidden page table must be rejected rather than aliasing another table.
+    assert!(plan.entry_offset((hidden_limit | 0x1f_ffff) + 1).is_err());
 }

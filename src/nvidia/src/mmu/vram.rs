@@ -193,6 +193,38 @@ pub fn maxwell_local_memory_range_bytes(raw: u32) -> u64 {
 /// Sizes outside 64 MiB..=4 TiB are treated as unreadable.
 const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64 << 42);
 
+/// Reviewed VRAM sizing procedure. This is a component selection, not a
+/// claim that an unknown device implements these registers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VramSizing {
+    MaxwellFbpa {
+        gm20x: bool,
+    },
+    LocalMemoryRange,
+    FbSizeMbWithGa100Fallback,
+    /// Kepler GK10x/GK11x.
+    ///
+    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
+    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
+    /// `0x10ce0` path is the one the original uses.  No size is claimed.
+    Kepler,
+}
+
+impl VramSizing {
+    pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
+        use crate::gpu::chip_arch::ArchFamily as A;
+        match family {
+            A::Kepler => Self::Kepler,
+            A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
+            A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
+            A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,
+            A::Ampere | A::Ada | A::Hopper | A::Blackwell1 | A::Blackwell2 | A::Rubin => {
+                Self::FbSizeMbWithGa100Fallback
+            }
+        }
+    }
+}
+
 /// 3-tier VRAM sizing across Maxwell–Blackwell:
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
 ///   size is the per-FBPA `NV_PFBPA_CSTATUS` sum of `_nv043986rm`/`_nv043987rm`
@@ -205,15 +237,30 @@ const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64
 /// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
 pub fn read_vram_bytes_for_family(
     family: crate::gpu::chip_arch::ArchFamily,
+    read32: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    read_vram_bytes(VramSizing::for_family(family), read32)
+}
+
+/// Reuse a reviewed sizing implementation independently of the GPU family.
+/// Callers must establish hardware compatibility before supplying a reader.
+pub fn read_vram_bytes(
+    sizing: VramSizing,
     mut read32: impl FnMut(u32) -> Option<u32>,
 ) -> Option<u64> {
-    use crate::gpu::chip_arch::ArchFamily;
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
-    let bytes = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
+    let bytes = match sizing {
+        VramSizing::Kepler => {
+            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
+            // `0x10ce0` paths are not the ones the original uses.  The 470
+            // driver's Kepler VRAM sizing is not modelled yet, so no size is
+            // claimed here.
+            return None;
+        }
+        VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
-            match read_maxwell_fb_bytes(family == ArchFamily::Maxwell2, &mut read32)
+            match read_maxwell_fb_bytes(gm20x, &mut read32)
                 .filter(|b| VRAM_BYTES_PLAUSIBLE.contains(b))
             {
                 Some(bytes) => bytes,
@@ -222,17 +269,17 @@ pub fn read_vram_bytes_for_family(
                 }
             }
         }
-        ArchFamily::Pascal | ArchFamily::Volta | ArchFamily::Turing => {
-            usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
-        }
-        ArchFamily::Ampere
-        | ArchFamily::Ada
-        | ArchFamily::Hopper
-        | ArchFamily::Blackwell1
-        | ArchFamily::Blackwell2
-        | ArchFamily::Rubin => {
-            let raw = read32(0x0011_83a4).filter(|&v| valid(v))?;
-            u64::from(raw & 0x000f_ffff) << 20
+        VramSizing::LocalMemoryRange => usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?),
+        VramSizing::FbSizeMbWithGa100Fallback => {
+            // GA100 (PMC_BOOT_42 chip 0x170) keeps `kmemsysReadUsableFbSize_GP102`: its 0x1183a4 is a
+            // priv error. GA102 and later use `_GA102`, which has no fallback.
+            match read32(0x0011_83a4).filter(|&v| valid(v)) {
+                Some(raw) => u64::from(raw & 0x000f_ffff) << 20,
+                None if read32(0x0000_0a00).is_some_and(|b| (b >> 20) & 0x3ff == 0x170) => {
+                    usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+                }
+                None => return None,
+            }
         }
     };
     if VRAM_BYTES_PLAUSIBLE.contains(&bytes) {
@@ -415,22 +462,42 @@ fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     );
 }
 
+/// PCI device ID of the Tesla M60 (GM204GL, 8192 MiB per GPU; [O] stock `memory.total` 8192 MiB, ECC off).
+pub const TESLA_M60_PCI_DEVICE: u16 = 0x13f2;
+/// PCI device ID of the Tesla P40 (GP102GL, 24576 MiB raw; [O] stock `memory.total` 23040 MiB with ECC on).
+pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
+
+/// Boards whose physical framebuffer differs from the synthetic 16 GiB fallback and therefore must
+/// never be admitted on that fallback: GP100 (cold CSTATUS), Tesla M60 (8 GiB: the fallback would
+/// publish 2x the physical DRAM, so the allocator would hand out addresses with nothing behind them)
+/// and Tesla P40 (24 GiB: the fallback would silently drop a third of the board).
+pub const fn legacy_requires_physical_probe(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
+) -> bool {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    matches!(chip, ChipId::Gp100)
+        || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
+        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
+}
+
 /// Admit a measured legacy capacity before applying an administrative limit.
 ///
 /// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
 /// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
-/// admitted only with a physical probe of at least 256 MiB. The configured
+/// admitted only with a physical probe of at least 256 MiB. The same gate applies
+/// to the Tesla M60 and Tesla P40 ([`legacy_requires_physical_probe`]). The configured
 /// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
 /// probed 16 GiB board with a small administrative limit stays admitted and
-/// is clamped, never rejected. Non-GP100 chips keep the historical fallback.
+/// is clamped, never rejected. Other chips keep the historical fallback.
 pub fn legacy_runtime_capacity(
     chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
     probed: bool,
     bytes: u64,
     limit_mb: u32,
 ) -> Option<u64> {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if chip == ChipId::Gp100 && (!probed || bytes < 256 << 20) {
+    if legacy_requires_physical_probe(chip, pci_device) && (!probed || bytes < 256 << 20) {
         return None;
     }
     let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
@@ -440,20 +507,84 @@ pub fn legacy_runtime_capacity(
 #[test]
 fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(legacy_runtime_capacity(Gp100, false, 16 << 30, 0), None);
-    assert_eq!(legacy_runtime_capacity(Gp100, true, 0, 0), None);
-    assert_eq!(legacy_runtime_capacity(Gp100, true, 128 << 20, 0), None);
     assert_eq!(
-        legacy_runtime_capacity(Gp100, true, 16 << 30, 128),
+        legacy_runtime_capacity(Gp100, 0x15f8, false, 16 << 30, 0),
+        None
+    );
+    assert_eq!(legacy_runtime_capacity(Gp100, 0x15f8, true, 0, 0), None);
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, 0x15f8, true, 128 << 20, 0),
+        None
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
         Some(128 << 20)
     );
     for chip in [Gm200, Gp102, Gp106] {
-        assert_eq!(legacy_runtime_capacity(chip, false, 0, 0), Some(16 << 30));
         assert_eq!(
-            legacy_runtime_capacity(chip, true, 8 << 30, 0),
+            legacy_runtime_capacity(chip, 0, false, 0, 0),
+            Some(16 << 30)
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, 0, true, 8 << 30, 0),
             Some(8 << 30)
         );
     }
+}
+
+#[test]
+fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
+    // Unprobed or implausibly small probe: refused (the 16 GiB fallback is 2x an M60, 2/3 of a P40).
+    for (chip, dev) in [(Gm204, m60), (Gp102, p40)] {
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, false, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, false, 16 << 30, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, true, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(chip, dev, true, 128 << 20, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert!(legacy_requires_physical_probe(chip, dev));
+    }
+    // Probed: admitted at the measured size ([O] stock memory.total), limit clamps after admission.
+    assert_eq!(
+        legacy_runtime_capacity(Gm204, m60, true, 8192 << 20, 0),
+        Some(8192 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 0),
+        Some(23040 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
+        Some(4096 << 20)
+    );
+    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
+    assert_eq!(
+        legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
+        Some(16 << 30)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
+        Some(16 << 30)
+    );
+    // The device match is tied to the chip: a mismatched pair is not gated.
+    assert!(!legacy_requires_physical_probe(Gp104, m60));
+    assert!(!legacy_requires_physical_probe(Gm200, p40));
 }
 
 /// Select the raw framebuffer size published to the RM node and UVM.
@@ -497,6 +628,41 @@ fn legacy_userd_eligibility_keeps_base_semantics() {
     assert!(!legacy_userd_eligible(true, 128 << 20));
     assert!(!legacy_userd_eligible(false, 16 << 30));
     assert!(!legacy_userd_eligible(false, 0));
+}
+
+/// Splits the VRAM below `vram_floor` (from `gv100_vram_window` or `legacy_vram_window`) between
+/// the RM user video heap and the PMA frames the UVM bridge gives to stock nvidia-uvm. Returns
+/// `(rm_video_last, pma_base, pma_limit)`: RM gets `[0, rm_video_last]`, PMA gets
+/// `[pma_base, pma_limit)`. Neither allocator knows the other's frames, so the two ranges must
+/// be disjoint, and PMA must stay below `vram_floor` (the internal instance-block / page-table
+/// pool and the top reserve are above it).
+#[inline]
+pub const fn uvm_pma_split(vram_floor: u64, video_last: u64) -> (u64, u64, u64) {
+    let pma_base = (vram_floor / 2) & !0x1f_ffff;
+    let pma_limit = vram_floor & !0x1f_ffff;
+    let below_pma = pma_base.saturating_sub(1);
+    let rm_video_last = if video_last < below_pma {
+        video_last
+    } else {
+        below_pma
+    };
+    (rm_video_last, pma_base, pma_limit)
+}
+
+/// RM heap and PMA window for one GPU at activate time. The UVM bridge window is opt-in
+/// (`nvidia_rs.uvm_pma_window=1`): when it is off, the RM heap keeps all of `[0, video_last]`
+/// and the PMA window is `(0, 0)`, so `pma_alloc_pages` refuses every frame (fail closed).
+#[inline]
+pub const fn uvm_pma_layout(
+    window_enabled: bool,
+    vram_floor: u64,
+    video_last: u64,
+) -> (u64, u64, u64) {
+    if window_enabled {
+        uvm_pma_split(vram_floor, video_last)
+    } else {
+        (video_last, 0, 0)
+    }
 }
 
 #[derive(Default)]
@@ -738,6 +904,72 @@ impl<'a, const N: usize> Heap<'a, N> {
 mod tests {
     extern crate std;
     use super::*;
+    #[test]
+    fn uvm_pma_window_is_disjoint_from_rm_heap_and_internal_pool() {
+        const M: u64 = 1 << 20;
+        for vram in [
+            0u64,
+            256 * M,
+            1 << 30,
+            16 << 30,
+            32 << 30,
+            (32 << 30) - 300 * M,
+        ] {
+            for (name, (_, floor, video_last)) in [
+                ("gv100", gv100_vram_window(vram)),
+                ("legacy", legacy_vram_window(vram)),
+            ] {
+                let (rm_last, base, limit) = uvm_pma_split(floor, video_last);
+                assert!(rm_last <= video_last, "{name} {vram:#x}: RM heap grew");
+                assert!(
+                    rm_last < base,
+                    "{name} {vram:#x}: RM heap [0, {rm_last:#x}] overlaps PMA at {base:#x}"
+                );
+                assert!(
+                    base <= limit,
+                    "{name} {vram:#x}: PMA base {base:#x} above limit {limit:#x}"
+                );
+                assert!(limit != 0 && limit <= floor, "{name} {vram:#x}: PMA limit {limit:#x} past the internal pool floor {floor:#x}");
+                assert_eq!(
+                    base & 0x1f_ffff,
+                    0,
+                    "{name} {vram:#x}: base not 2 MiB aligned"
+                );
+                assert_eq!(
+                    limit & 0x1f_ffff,
+                    0,
+                    "{name} {vram:#x}: limit not 2 MiB aligned"
+                );
+            }
+        }
+        // 32 GiB V100: RM [0, 15.75 GiB), PMA [15.75 GiB, 31.5 GiB), pool [31.5 GiB, 32 GiB)
+        let (_, floor, last) = gv100_vram_window(32 << 30);
+        assert_eq!(
+            uvm_pma_split(floor, last),
+            (0x3_efff_ffff, 0x3_f000_0000, 0x7_e000_0000)
+        );
+    }
+    #[test]
+    fn uvm_pma_window_off_keeps_the_full_rm_heap_and_no_pma_frames() {
+        const M: u64 = 1 << 20;
+        for vram in [0u64, 256 * M, 1 << 30, 16 << 30, 32 << 30] {
+            for (name, (_, floor, last)) in [
+                ("gv100", gv100_vram_window(vram)),
+                ("legacy", legacy_vram_window(vram)),
+            ] {
+                assert_eq!(
+                    uvm_pma_layout(false, floor, last),
+                    (last, 0, 0),
+                    "{name} {vram:#x}: window off must not shrink the RM heap"
+                );
+                assert_eq!(
+                    uvm_pma_layout(true, floor, last),
+                    uvm_pma_split(floor, last),
+                    "{name} {vram:#x}: window on must use the disjoint split"
+                );
+            }
+        }
+    }
     struct Io {
         wpr: u32,
         vpr: u32,
@@ -914,11 +1146,36 @@ mod tests {
                 .then_some(raw_22g_100ce0)),
             Some(g22)
         );
-        // GA100 0x1183a4 reports exact MiB in [19:0]: 40960 / 65536 / 81920 MiB.
+        // Ampere 0x1183a4 reports exact MiB in [19:0]: 40960 / 65536 / 81920 MiB.
         for (mb, expected) in [(40960u32, g40), (65536u32, g64), (81920u32, g80)] {
             assert_eq!(
                 read_vram_bytes_for_family(ArchFamily::Ampere, |r| (r == 0x11_83a4).then_some(mb)),
                 Some(expected)
+            );
+        }
+        // A100 PCIe 40 GB (seen in a VFIO guest): 0x1183a4 is a priv error, 0x100ce0 is 0x28a (40 x 1 GiB).
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Ampere, |r| match r {
+                0x11_83a4 => Some(0xbadf_5040),
+                0x10_0ce0 => Some(0x28a),
+                0xa00 => Some(0x1700_00a1),
+                _ => None,
+            }),
+            Some(g40)
+        );
+        // GA102 and later (kmemsysReadUsableFbSize_GA102) have no 0x100ce0 fallback, as on master.
+        for (family, boot42) in [
+            (ArchFamily::Ampere, 0x1720_00a1),
+            (ArchFamily::Ada, 0x1940_00a1),
+        ] {
+            assert_eq!(
+                read_vram_bytes_for_family(family, |r| match r {
+                    0x11_83a4 => Some(0xbadf_5040),
+                    0x10_0ce0 => Some(0x28a),
+                    0xa00 => Some(boot42),
+                    _ => None,
+                }),
+                None
             );
         }
 
@@ -1097,6 +1354,74 @@ mod tests {
         );
     }
 
+    /// Tesla P40 (GP102GL, 10de:1b38): 24 GiB GDDR5X.
+    /// - `[O]` Observed BAR0 `0x100ce0` in stock `580.178.04` mmiotrace (`#631` / `#970`):
+    ///   `0x4000_0309` (magnitude `48` in `[9:4]`, scale `9` = 512 MiB units, bit 30 ECC set
+    ///   -> 23,040 MiB; `0x0000_0309` ECC off -> 24,576 MiB).
+    /// - `[D]` Algebraically equivalent 1 GiB-scale encoding (`24 x 1 GiB` = `0x4000_018a` /
+    ///   `0x0000_018a`) decoding to the same stock `memory.total` (23,040 MiB / 24,576 MiB).
+    #[test]
+    fn tesla_p40_golden_vram_vectors_match_stock() {
+        use crate::gpu::chip_arch::ArchFamily;
+        let p40 = |raw: u32| {
+            read_vram_bytes_for_family(ArchFamily::Pascal, move |reg| {
+                (reg == LOCAL_MEMORY_RANGE).then_some(raw)
+            })
+        };
+        // [O] Observed stock 0x100ce0 register encoding (48 x 512 MiB)
+        assert_eq!(p40(0x4000_0309), Some(23_040u64 << 20), "[O] ECC enabled");
+        assert_eq!(p40(0x0000_0309), Some(24_576u64 << 20), "[O] ECC disabled");
+        assert_eq!(usable_bytes(0x4000_0309), (24u64 << 30) / 16 * 15);
+        assert_eq!(
+            read_usable_bytes(|_| Ok::<_, NvStatus>(0x4000_0309)),
+            Ok(23_040u64 << 20)
+        );
+        // [D] Equivalent 1 GiB-scale encoding (24 x 1 GiB)
+        assert_eq!(p40(0x4000_018a), Some(23_040u64 << 20), "[D] ECC enabled");
+        assert_eq!(p40(0x0000_018a), Some(24_576u64 << 20), "[D] ECC disabled");
+        assert_eq!(usable_bytes(0x4000_018a), (24u64 << 30) / 16 * 15);
+        assert_eq!(
+            read_usable_bytes(|_| Ok::<_, NvStatus>(0x4000_018a)),
+            Ok(23_040u64 << 20)
+        );
+    }
+
+    /// Tesla M60 (GM204GL, 10de:13f2): the GM204 topology of the GTX 970 vector above (4 FBP x 1 FBPA,
+    /// 2 LTC per FBP), with each FBPA `CSTATUS` at 2048 MiB ([D] derived; the per-FBPA registers of the
+    /// M60 itself were not captured). The sum must equal the stock `memory.total` of the physical
+    /// board ([O] 8192 MiB, ECC disabled). Maxwell ECC carve-out is out of scope until its register is
+    /// disassembled.
+    const TESLA_M60: &[(u32, u32)] = &[
+        (0x0002_2438, 0x4),
+        (0x0002_243c, 0x4),
+        (0x0002_2458, 0x1),
+        (0x0002_2450, 0x2),
+        (0x0002_1d70, 0x0),
+        (0x0002_1d74, 0x0),
+        (0x0002_1d78, 0x0),
+        (0x0002_1d7c, 0x0),
+        (0x0002_1c14, 0x0),
+        (0x0002_1d38, 0x0),
+        (0x0010_f20c, 0x800),
+        (0x0011_020c, 0x800),
+        (0x0011_120c, 0x800),
+        (0x0011_220c, 0x800),
+        (0x0011_320c, 0x800),
+    ];
+
+    #[test]
+    fn tesla_m60_golden_vram_vector_sums_four_fbpas_to_8192_mib() {
+        use crate::gpu::chip_arch::ArchFamily;
+        assert_eq!(
+            read_maxwell_fb_bytes(true, maxwell_regs(TESLA_M60)),
+            Some(8_192u64 << 20)
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Maxwell2, maxwell_regs(TESLA_M60)),
+            Some(8_192u64 << 20)
+        );
+    }
+
     #[test]
     fn gm20x_reads_only_enabled_fbp_and_fbpa_partitions() {
         // GM200-like: 6 FBPs x 1 FBPA, FBP 5 fused off (0x21d38 bit 5) and FBPA 5 fused off in
@@ -1205,6 +1530,25 @@ mod tests {
             &[(0x0002_243c, 0x2), (0x0002_1c14, 0x1), (0x0011_120c, 0x800)];
         assert_eq!(
             read_maxwell_fb_bytes(false, maxwell_regs(GM107_FUSED)),
+            Some(2048u64 << 20)
+        );
+    }
+
+    #[test]
+    fn gtx_850m_reference_fb_size() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // [O] GTX 850M (GM107, 10de:1391), read-only under stock 580.178.04: nvidia-smi
+        // reports 2048 MiB, and 0x100ce0 is a PRI error on this board.
+        const GTX_850M: &[(u32, u32)] = &[
+            (0x0002_243c, 0x2),
+            (0x0002_1c14, 0x0),
+            (0x0010_f20c, 0x400),
+            (0x0011_020c, 0x400),
+            (0x0011_120c, 0x400),
+            (0x0010_0ce0, 0xbadf_5040),
+        ];
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Maxwell1, maxwell_regs(GTX_850M)),
             Some(2048u64 << 20)
         );
     }

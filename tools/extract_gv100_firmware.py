@@ -222,6 +222,11 @@ def main(argv=None) -> int:
         outputs.update(gv100=arguments.out, manifest=arguments.manifest)
     destinations = {}
     for name, path in outputs.items():
+        # os.replace replaces the final symlink itself. A directory link
+        # may be needed to reach the RM object even if its final component
+        # resolves outside that directory.
+        if not arguments.check and path.is_dir():
+            raise SystemExit(f"output path conflict: {name} ({path}) is a directory")
         destination = path.resolve()
         for previous, other in destinations.items():
             if destination == other or destination in other.parents or other in destination.parents:

@@ -21,6 +21,14 @@ fi
 trap 'exit 1' HUP INT TERM
 exec 9>>"$OUT/.build.lock"
 lock_wait=${NV_RS_INITRAMFS_LOCK_WAIT:-600}
+# Some test builtins saturate an overflowing operand. printf reports overflow,
+# but reads leading zeros as octal, so pass it the decimal digits without padding.
+digits=${lock_wait#+}
+digits=${digits#"${digits%%[!0]*}"}
+if ! [ "$lock_wait" -ge 0 ] 2>/dev/null || ! printf '%d' "${digits:-0}" >/dev/null 2>&1; then
+    echo "error: NV_RS_INITRAMFS_LOCK_WAIT must be a nonnegative integer: $lock_wait" >&2
+    exit 1
+fi
 lock_waited=0
 while :; do
     if flock -n 9; then
@@ -38,6 +46,9 @@ while :; do
     sleep 1
     lock_waited=$((lock_waited + 1))
 done
+# The staging tree is shared between builds, so it is cleared only under the lock:
+# leftovers of an earlier build would otherwise be archived with this one.
+rm -rf "$FS"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 # A static busybox needs nothing else in the initramfs: prefer it when installed (Void: busybox-static installs
@@ -152,20 +163,45 @@ cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 
-# Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
-# world-readable), else /boot/vmlinuz-<release> directly if readable, else via sudo.
-if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
-elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
-elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
-else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
-if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
+stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
+trap 'rm -f "$stage/vmlinuz" "$stage/legacy-vmlinuz" "$stage/files" "$stage/archive" "$stage/archive.gz" "$stage/edu-archive.gz"; rmdir "$stage"' 0
+
+readable_kernel_image() {
+    for image in "${NV_RS_INITRAMFS_HOST_ROOT:-}/usr/lib/modules/$1/vmlinuz" "${NV_RS_INITRAMFS_HOST_ROOT:-}/boot/vmlinuz-$1"; do
+        if [ -f "$image" ] && [ -r "$image" ] && [ -s "$image" ]; then
+            printf '%s\n' "$image"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# NV_RS_VMLINUZ supplies a custom image for build_guest_test.sh's selected module release.
+running_release=$(uname -r)
+release=${KERNEL_UNAME:-$running_release}
+if [ -n "${NV_RS_VMLINUZ:-}" ]; then
+    cat "$NV_RS_VMLINUZ"
+elif image=$(readable_kernel_image "$release"); then
+    cat "$image"
+else
+    sudo -n cat "/boot/vmlinuz-$release"
+fi > "$stage/vmlinuz"
+if [ ! -s "$stage/vmlinuz" ]; then
+    echo "error: empty kernel image" >&2
+    exit 1
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-echo NV_RS_VM_START
+# devtmpfs provides the real console even when the host stages an unprivileged archive.
+exec </dev/console >/dev/console 2>&1
+# Markers go to the kernel log as one write each (/dev/kmsg), never through the shared tty: a console line
+# written by userspace can be split by a kernel message, a kmsg record cannot (guest boots printk.devkmsg=on).
+mark() { echo "$*" > /dev/kmsg; }
+mark NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
         set -- NVreg_EnableMSI=0 NVreg_RegistryDwords=EnableMSI=1
@@ -173,36 +209,48 @@ for irq_mode in 2 4; do
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
     if insmod /test.ko irq_allowed=$irq_mode "$@"; then
-        echo NV_RS_VM_MODULE_LOADED_$irq_mode
+        mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
-        /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
-        if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
+        /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?
+        if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
-        echo NV_RS_VM_MODULE_FAIL_$irq_mode
+        mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
-sync
-# Some busybox builds (Void Linux's, static and dynamic) have no poweroff applet: power off through the kernel
-# instead, and keep init alive while it happens (an exiting init panics the guest, which fails the run). A request
-# that cannot be made, or a guest still running 10 s after it, is reported (NV_RS_VM_FAIL fails the run) and init
-# exits: the panic ends the guest at once (panic=-1, QEMU -no-reboot) instead of at the launcher's timeout.
-if poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger; then
-    i=0
-    while [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
-    echo "NV_RS_VM_FAIL_POWEROFF: guest still running 10 s after the power-off request"
-else
-    echo "NV_RS_VM_FAIL_POWEROFF: no poweroff applet and /proc/sysrq-trigger not writable"
-fi
 INIT
+cat "$ROOT/tools/vm/guest_poweroff.sh" >> "$FS/init"
+echo guest_poweroff >> "$FS/init"
 chmod +x "$FS/init"
-# Check each writer before publishing the archive. A POSIX pipeline only
+# Check each writer before publishing either boot file. A POSIX pipeline only
 # returns the last command's status, so gzip can hide a failed archive build.
-stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
-trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
 (
     cd "$FS"
     find . -print0 > "$stage/files"
     cpio --null -o -H newc < "$stage/files" > "$stage/archive"
 )
 gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
-mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"
+# A legacy builder replaces initramfs.cpio.gz. Its inode then differs from this build's archive.
+ln "$stage/archive.gz" "$stage/edu-archive.gz"
+# VFIO also reads vmlinuz and stages modules for the running kernel.
+if [ "$release" = "$running_release" ]; then
+    ln "$stage/vmlinuz" "$stage/legacy-vmlinuz"
+fi
+# An interrupted rebuild may replace a kernel before committing its archive.
+# A retry keeps the old archive marked until this or a legacy builder replaces it.
+archive="$OUT/initramfs.cpio.gz"
+publishing="$OUT/.edu-publishing"
+if [ -f "$archive" ] && ! [ "$archive" -ef "$publishing" ]; then
+    ln -f "$archive" "$publishing"
+fi
+if [ -f "$stage/legacy-vmlinuz" ]; then
+    mv "$stage/legacy-vmlinuz" "$OUT/vmlinuz"
+elif [ ! -e "$OUT/vmlinuz" ] && [ ! -L "$OUT/vmlinuz" ] &&
+     image=$(readable_kernel_image "$running_release") &&
+     cat "$image" > "$stage/legacy-vmlinuz" && [ -s "$stage/legacy-vmlinuz" ]; then
+    # Seed a clean directory without replacing a cache created by another consumer.
+    ln "$stage/legacy-vmlinuz" "$OUT/vmlinuz" || [ -e "$OUT/vmlinuz" ] || [ -L "$OUT/vmlinuz" ]
+fi
+mv "$stage/vmlinuz" "$OUT/edu-vmlinuz"
+mv "$stage/edu-archive.gz" "$OUT/edu-initramfs.cpio.gz"
+mv "$stage/archive.gz" "$archive"
+rm -f "$publishing"

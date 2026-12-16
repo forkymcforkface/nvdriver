@@ -11,6 +11,7 @@
 //!   `rpcRmApiAlloc_GSP`, `rpcRmApiControl_GSP`, `rpcRmApiDupObject_GSP`, `rpcRmApiFree_GSP`)
 
 use crate::gpu::gsp_rpc::{self, RpcHeader, RPC_HEADER_BYTES};
+use crate::le::idx::{put_u32 as wr_u32, put_u64 as wr_u64, u32 as rd_u32, u64 as rd_u64};
 
 /// Default guest `NV_PMC_BOOT_1` for a vGPU VF (`NV_PMC_BOOT_1_VGPU = _VF`, `0x2 << 16`).
 pub const NV_PMC_BOOT_1_VGPU_VF: u32 = 0x0002_0000;
@@ -1742,22 +1743,33 @@ impl VgpuSession {
         off: u64,
         dst: &mut [u8],
     ) -> Result<(), i32> {
-        Self::check_buf_range(buf_bytes, off, dst.len())?;
-        let len_u64 = u64::try_from(dst.len()).map_err(|_| -22)?;
-        match ap {
-            VgpuBufAperture::Sysmem => {
-                let base = gpa.ok_or(-19)?;
-                let addr = base.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.read_guest_mem(addr, dst)
-            }
-            VgpuBufAperture::Fbmem => {
-                let addr = bar2_off.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.read_guest_fbmem(addr, dst)
-            }
-            VgpuBufAperture::Invalid => Err(-19),
+        match Self::buf_addr(ap, gpa, bar2_off, buf_bytes, off, dst.len())? {
+            (VgpuBufAperture::Sysmem, addr) => backend.read_guest_mem(addr, dst),
+            (_, addr) => backend.read_guest_fbmem(addr, dst),
         }
+    }
+
+    /// Where [`Self::read_buf_at`] / [`Self::write_buf_at`] access `len` bytes at `off`: the range is checked
+    /// against `buf_bytes`, then resolved in guest system memory (`gpa`, -19 without one) or the guest's BAR2
+    /// framebuffer window (`bar2_off`); -22 when the address or its end overflows, -19 for an invalid aperture.
+    fn buf_addr(
+        ap: VgpuBufAperture,
+        gpa: Option<u64>,
+        bar2_off: u64,
+        buf_bytes: usize,
+        off: u64,
+        len: usize,
+    ) -> Result<(VgpuBufAperture, u64), i32> {
+        Self::check_buf_range(buf_bytes, off, len)?;
+        let len_u64 = u64::try_from(len).map_err(|_| -22)?;
+        let base = match ap {
+            VgpuBufAperture::Sysmem => gpa.ok_or(-19)?,
+            VgpuBufAperture::Fbmem => bar2_off,
+            VgpuBufAperture::Invalid => return Err(-19),
+        };
+        let addr = base.checked_add(off).ok_or(-22)?;
+        let _ = addr.checked_add(len_u64).ok_or(-22)?;
+        Ok((ap, addr))
     }
 
     fn write_buf_at<B: VgpuHostBackend>(
@@ -1769,21 +1781,9 @@ impl VgpuSession {
         off: u64,
         src: &[u8],
     ) -> Result<(), i32> {
-        Self::check_buf_range(buf_bytes, off, src.len())?;
-        let len_u64 = u64::try_from(src.len()).map_err(|_| -22)?;
-        match ap {
-            VgpuBufAperture::Sysmem => {
-                let base = gpa.ok_or(-19)?;
-                let addr = base.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.write_guest_mem(addr, src)
-            }
-            VgpuBufAperture::Fbmem => {
-                let addr = bar2_off.checked_add(off).ok_or(-22)?;
-                let _ = addr.checked_add(len_u64).ok_or(-22)?;
-                backend.write_guest_fbmem(addr, src)
-            }
-            VgpuBufAperture::Invalid => Err(-19),
+        match Self::buf_addr(ap, gpa, bar2_off, buf_bytes, off, src.len())? {
+            (VgpuBufAperture::Sysmem, addr) => backend.write_guest_mem(addr, src),
+            (_, addr) => backend.write_guest_fbmem(addr, src),
         }
     }
 
@@ -2139,56 +2139,19 @@ impl VgpuSession {
 
         // Extend frame read/write length beyond fixed `rpc.length` for `RM_API_CONTROL` (204)
         // (`0x20 + paramsSize`) and `GSP_RM_ALLOC` (103) (`0x20 + paramsSize`) (`rpc.c:6019, 11773`).
+        // The two messages only differ in where the params size lives.
+        let control_offset = if frame_len >= RPC_HEADER_BYTES + 0x20 {
+            match rpc.function {
+                vgpu_func::RM_API_CONTROL => Some(0x18),
+                vgpu_func::GSP_RM_ALLOC => Some(0x14),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut effective_len = frame_len;
-        if rpc.function == vgpu_func::RM_API_CONTROL && frame_len >= RPC_HEADER_BYTES + 0x20 {
-            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x18) as usize;
-            let Some(full_len) = (RPC_HEADER_BYTES + 0x20)
-                .checked_add(params_size)
-                .map(|n| n.max(frame_len))
-            else {
-                return self.write_rpc_error_and_ack(
-                    backend,
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    resp_gpa,
-                    request_id,
-                    rpc,
-                    rpc.function,
-                    rpc.sequence,
-                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
-                );
-            };
-            if full_len > msg_buf_bytes || full_len > VGPU_MAX_RPC_FRAME_BYTES {
-                return self.write_rpc_error_and_ack(
-                    backend,
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    resp_gpa,
-                    request_id,
-                    rpc,
-                    rpc.function,
-                    rpc.sequence,
-                    rpc_result::RPC_INVALID_MESSAGE_FORMAT,
-                );
-            }
-            if full_len > frame_len {
-                Self::read_buf_at(
-                    msg_ap,
-                    msg_gpa,
-                    msg_bar2_off,
-                    msg_buf_bytes,
-                    backend,
-                    frame_len as u64,
-                    &mut self.frame_buf[frame_len..full_len],
-                )?;
-                effective_len = full_len;
-            }
-        } else if rpc.function == vgpu_func::GSP_RM_ALLOC && frame_len >= RPC_HEADER_BYTES + 0x20 {
-            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], 0x14) as usize;
+        if let Some(params_offset) = control_offset {
+            let params_size = rd_u32(&self.frame_buf[RPC_HEADER_BYTES..], params_offset) as usize;
             let Some(full_len) = (RPC_HEADER_BYTES + 0x20)
                 .checked_add(params_size)
                 .map(|n| n.max(frame_len))
@@ -3265,43 +3228,6 @@ fn zero_bytes(buf: &mut [u8]) {
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = core::hint::black_box(s);
-    }
-}
-
-#[inline]
-fn rd_u32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-#[inline]
-fn rd_u64(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32(out: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    out[off] = b[0];
-    out[off + 1] = b[1];
-    out[off + 2] = b[2];
-    out[off + 3] = b[3];
-}
-
-#[inline]
-#[allow(clippy::manual_memcpy)]
-fn wr_u64(out: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    for i in 0..8 {
-        out[off + i] = b[i];
     }
 }
 

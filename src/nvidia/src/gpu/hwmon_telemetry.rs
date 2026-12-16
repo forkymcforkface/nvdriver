@@ -20,6 +20,15 @@ pub const LEN_THERMAL_EVENT_TEMP: usize = 24;
 pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
 pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
 
+/// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO` (1784 B). Ada GSP-RM answers `0x2080_8546`
+/// with `NV_ERR_NOT_SUPPORTED`; libnvidia-ml then derives the limits from this policy pair.
+pub const CMD_THERMAL_POLICY_GET_INFO: u32 = 0x2080_852a;
+pub const LEN_THERMAL_POLICY_GET_INFO: usize = 1784;
+
+/// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_CONTROL` (1440 B).
+pub const CMD_THERMAL_POLICY_GET_CONTROL: u32 = 0x2080_852c;
+pub const LEN_THERMAL_POLICY_GET_CONTROL: usize = 1440;
+
 /// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO` (11680 B).
 pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const LEN_PMGR_PWR_MONITOR_GET_INFO: usize = 11680;
@@ -51,6 +60,15 @@ pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
 /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (4 B).
 pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
+
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO` (2188 B).
+pub const CMD_VOLT_RAILS_GET_INFO: u32 = 0x2080_b201;
+pub const LEN_VOLT_RAILS_GET_INFO: usize = 2188;
+
+/// `NV2080_CTRL_CMD_VOLT_RAILS_GET_STATUS` (3232 B).
+pub const CMD_VOLT_RAILS_GET_STATUS: u32 = 0x2080_b202;
+pub const LEN_VOLT_RAILS_GET_STATUS: usize = 3232;
+pub const VOLT_RAIL_DOMAIN_LOGIC: u8 = 1;
 
 /// `HwmonSample::valid_mask` bits.
 pub const VALID_TEMP: u32 = 1 << 0;
@@ -136,18 +154,7 @@ impl HwmonSample {
     }
 }
 
-#[inline(always)]
-fn rd32(buf: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-#[inline(always)]
-fn wr32(buf: &mut [u8], off: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(off..off + 4) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
+use crate::le::{get::u32 as rd32, set::u32 as wr32};
 
 /// Converts NVIDIA S24.8 fixed-point Celsius to millidegrees Celsius in `i64`
 /// so callers can validate range before narrowing to `i32`.
@@ -243,6 +250,43 @@ pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
     }
 }
 
+/// Extracts `(objMask, gpuMaxIdx)` from a `0x2080_852a` reply (libnvidia-ml `0xb6240`):
+/// `objMask` at `+0x08`, `policyIdxs[3]` (GPU max operating temp policy) at `+0x13`.
+pub fn parse_thermal_policy_info(buf: &[u8]) -> Option<(u32, u8)> {
+    let mask = rd32(buf, 0x08)?;
+    let idx = *buf.get(0x13)?;
+    (mask != 0 && idx < 16 && mask & (1 << idx) != 0).then_some((mask, idx))
+}
+
+/// Encodes a `0x2080_852c` request: `objMask` at `+0x08` (libnvidia-ml `0xb70a4`).
+pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
+    if buf.len() < LEN_THERMAL_POLICY_GET_CONTROL || mask == 0 {
+        return false;
+    }
+    wr32(buf, 0x08, mask);
+    true
+}
+
+/// Decodes `(slowdown_mc, shutdown_mc)` from a `0x2080_852c` reply (`0x2080_852a` supplied
+/// `gpu_max_idx`). The GPU max operating temp is the S24.8 value at `0x24 + 88 * idx`; the
+/// header holds two T.Limit offsets (`+0x18`, `+0x1c`, S24.8 C, `0xff00` = unset) relative to
+/// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
+/// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
+pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
+    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
+    if !(30_000..=150_000).contains(&max_mc) {
+        return None;
+    }
+    let abs = |off: usize| -> Option<i64> {
+        let raw = rd32(buf, off)? as i32;
+        (raw != 0xff00).then_some(max_mc - fxp24_8_to_millic_i64(raw))
+    };
+    let (a, b) = (abs(0x18)?, abs(0x1c)?);
+    let (lo, hi) = (a.min(b), a.max(b));
+    ((30_000..=150_000).contains(&lo) && hi <= 150_000 && lo != hi)
+        .then_some((lo as i32, hi as i32))
+}
+
 /// Extracts the power monitor channel mask from a `0x2080_a612` reply.
 /// `NV2080_CTRL_PMGR_PWR_MONITOR_GET_INFO_PARAMS`: `channelMask` is at `+0x08`
 /// (`super.objMask` after the 8-byte header).
@@ -275,24 +319,18 @@ pub fn decode_pwr_monitor_status(buf: &[u8]) -> Option<u64> {
     }
 }
 
-/// Extracts the primary TGP/RTP power policy index from a `0x2080_a618` reply.
-/// `policyIdxs[]` begins at `+0x28` (byte `0x28` = `IDX_TGP`, `0x29` = `IDX_RTP`, ...);
-/// falls back to the lowest set bit of `policyMask` (`+0x04`).
+/// Selects the `0x2080_a61f` request index the way libnvidia-ml 580.178.04 does
+/// (`nvmlDeviceGetPowerManagementLimit`, `0xfee25`): `1` when `policyIdxs[0]` (`+0x28`) is
+/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present (`0xff` = absent). Both are the
+/// literal request bytes the stock library sends, not table indices.
 pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
     if buf.len() < 0x30 {
         return None;
     }
-    // Check semantic policy indices in policyIdxs[]: IDX_RTP (1), IDX_TGP (0), IDX_MXP (2).
-    // Each entry holds the policy table index (0..31, or 0xff if absent) passed to 0x2080_a61f.
-    for &slot in &[1usize, 0, 2] {
-        let idx = buf[0x28 + slot];
-        if idx < 32 {
-            return Some(idx);
-        }
-    }
-    let mask = rd32(buf, 0x04)?;
-    if mask != 0 {
-        Some(mask.trailing_zeros() as u8)
+    if buf[0x28] != 0xff {
+        Some(0x01)
+    } else if buf[0x2a] != 0xff {
+        Some(0x08)
     } else {
         None
     }
@@ -369,8 +407,13 @@ pub fn encode_perf_util_v2_req(buf: &mut [u8]) -> bool {
 }
 
 /// Decodes `(gpu_util_pct, mem_util_pct)` from a `0x2080_a097` reply.
+///
+/// Both `GP100` stock 580.178.04 and `AD106M` GSP-RM 580.178.04 return a populated
+/// `samplingPeriodUs` (`+0x488`, e.g. `167_000` / `200_000`) with `bValid` (`+0x48c`) set
+/// to `0`, while `nvdriver`'s native handler sets `+0x48c = 1`. Reject only when both
+/// trailing words are zero (untouched request buffer).
 pub fn decode_perf_util_v2(buf: &[u8]) -> (Option<u32>, Option<u32>) {
-    if rd32(buf, 0x48c).unwrap_or(0) == 0 {
+    if rd32(buf, 0x488).unwrap_or(0) == 0 && rd32(buf, 0x48c).unwrap_or(0) == 0 {
         return (None, None);
     }
     let Some(n) = rd32(buf, 0x00) else {
@@ -405,6 +448,61 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
     (idx <= 15).then_some(idx)
 }
 
+/// Extracts `(rail_mask, primary_rail_idx)` from a `0x2080_b201` (`VOLT_RAILS_GET_INFO`) reply.
+///
+/// Prefers the first rail whose `voltDomain` (`+0x3f + idx * 0x44`) equals
+/// [`VOLT_RAIL_DOMAIN_LOGIC`], falling back to the lowest set bit in `railMask` (`+0x04`).
+pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
+    if buf.len() < LEN_VOLT_RAILS_GET_INFO {
+        return None;
+    }
+    let mask = rd32(buf, 0x04)?;
+    if mask == 0 {
+        return None;
+    }
+    for idx in 0..32usize {
+        if (mask & (1u32 << idx)) != 0 && buf[0x3f + idx * 0x44] == VOLT_RAIL_DOMAIN_LOGIC {
+            return Some((mask, idx as u8));
+        }
+    }
+    Some((mask, mask.trailing_zeros() as u8))
+}
+
+/// Encodes a `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) request for `rail_mask`.
+pub fn encode_volt_rails_status_req(buf: &mut [u8], rail_mask: u32) -> bool {
+    if buf.len() < LEN_VOLT_RAILS_GET_STATUS || rail_mask == 0 {
+        return false;
+    }
+    wr32(buf, 0x00, 0xff);
+    wr32(buf, 0x04, rail_mask);
+    true
+}
+
+/// Decodes GPU core voltage in millivolts from a `0x2080_b202` reply.
+pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: Option<u8>) -> Option<u32> {
+    if buf.len() < LEN_VOLT_RAILS_GET_STATUS {
+        return None;
+    }
+    let mask = rd32(buf, 0x04).unwrap_or(0);
+    let idx = match rail_idx {
+        Some(c) => {
+            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
+                c as usize
+            } else {
+                return None;
+            }
+        }
+        None if mask != 0 => mask.trailing_zeros() as usize,
+        None => return None,
+    };
+    let uv = rd32(buf, 0x24 + idx * 0x64)?;
+    if (100_000..=2_500_000).contains(&uv) {
+        Some(uv / 1000)
+    } else {
+        None
+    }
+}
+
 /// Zero-extra-RPC reply sniffer: extracts any hwmon telemetry from a successful GSP-RM
 /// `RM_CONTROL` reply already issued by an NVML/CUDA client.
 ///
@@ -416,6 +514,19 @@ pub fn mirror_control_reply(
     cmd: u32,
     params: &[u8],
     primary_therm_ch: Option<u8>,
+    out: &mut HwmonSample,
+) -> bool {
+    mirror_control_reply_with_volt(cmd, params, primary_therm_ch, None, out)
+}
+
+/// Variant of [`mirror_control_reply`] that also mirrors `0x2080_b202` (`VOLT_RAILS_GET_STATUS`)
+/// using the discovered primary logic voltage rail index.
+#[inline(never)]
+pub fn mirror_control_reply_with_volt(
+    cmd: u32,
+    params: &[u8],
+    primary_therm_ch: Option<u8>,
+    primary_volt_rail: Option<u8>,
     out: &mut HwmonSample,
 ) -> bool {
     match cmd {
@@ -479,6 +590,13 @@ pub fn mirror_control_reply(
                 return true;
             }
         }
+        CMD_VOLT_RAILS_GET_STATUS => {
+            if let Some(mv) = decode_volt_rails_status_mv(params, primary_volt_rail) {
+                out.volt_mv = mv;
+                out.valid_mask |= VALID_VOLT;
+                return true;
+            }
+        }
         _ => {}
     }
     false
@@ -516,9 +634,12 @@ pub struct HwmonDiscovery {
     pub therm_ch_state: u8,
     pub temp_max_state: u8,
     pub temp_crit_state: u8,
+    /// `0x2080_852a`/`0x2080_852c` fallback for chips whose `0x2080_8546` is unsupported.
+    pub therm_pol_state: u8,
     pub pwr_mon_state: u8,
     pub pwr_pol_info_state: u8,
     pub pwr_pol_limit_state: u8,
+    pub volt_rail_state: u8,
     pub backoff: u8,
     pub skip_remaining: u8,
 }
@@ -528,9 +649,11 @@ impl HwmonDiscovery {
         self.therm_ch_state == PROBE_PENDING
             || self.temp_max_state == PROBE_PENDING
             || self.temp_crit_state == PROBE_PENDING
+            || self.therm_pol_state == PROBE_PENDING
             || self.pwr_mon_state == PROBE_PENDING
             || self.pwr_pol_info_state == PROBE_PENDING
             || self.pwr_pol_limit_state == PROBE_PENDING
+            || self.volt_rail_state == PROBE_PENDING
     }
 
     /// Returns `true` if a poll cycle should attempt still-pending static discovery queries now.
@@ -602,17 +725,64 @@ mod tests {
     }
 
     #[test]
+    fn thermal_policy_limits_ad106m() {
+        let mut info = vec![0u8; LEN_THERMAL_POLICY_GET_INFO];
+        wr32(&mut info, 0x08, 0x3);
+        info[0x13] = 1;
+        assert_eq!(parse_thermal_policy_info(&info), Some((3, 1)));
+        info[0x13] = 5; // not in objMask
+        assert_eq!(parse_thermal_policy_info(&info), None);
+
+        let mut req = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
+        assert!(encode_thermal_policy_control_req(&mut req, 3));
+        assert_eq!(rd32(&req, 8), Some(3));
+
+        // AD106M: max op 87 C, T.Limit offsets -2 (slowdown) and -12 (shutdown).
+        let mut rsp = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
+        wr32(&mut rsp, 0x24 + 88, 87 << 8);
+        wr32(&mut rsp, 0x18, (-12i32 * 256) as u32);
+        wr32(&mut rsp, 0x1c, (-2i32 * 256) as u32);
+        assert_eq!(
+            decode_thermal_policy_limits(&rsp, 1),
+            Some((89_000, 99_000))
+        );
+        wr32(&mut rsp, 0x1c, 0xff00); // unset offset
+        assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
+        assert_eq!(decode_thermal_policy_limits(&rsp, 0), None); // max op 0
+    }
+
+    /// `power1_cap` stays read-only: hwmon only sees the a61f arbitrated output,
+    /// so the decoder's plausibility window is the whole contract for the value.
+    #[test]
+    fn pwr_policy_limit_decode_bounds() {
+        let mut cap = [0u8; LEN_PMGR_PWR_POLICY_LIMIT_GET];
+        assert!(!encode_pwr_policy_limit_req(&mut cap, 32));
+        assert!(!encode_pwr_policy_limit_req(&mut cap[..7], 1));
+        for (mw, uw) in [
+            (999, None),
+            (1_000, Some(1_000_000)),
+            (60_000, Some(60_000_000)),
+            (2_000_000, Some(2_000_000_000)),
+            (2_000_001, None),
+        ] {
+            wr32(&mut cap, 0x04, mw);
+            assert_eq!(decode_pwr_policy_limit(&cap), uw, "{mw} mW");
+        }
+        assert_eq!(decode_pwr_policy_limit(&cap[..7]), None);
+    }
+
+    #[test]
     fn power_clocks_util_pstate_and_mirror_reply() {
         let mut mon_info = vec![0u8; 0x20];
         wr32(&mut mon_info, 0x08, 0x83);
         assert_eq!(parse_pwr_monitor_info(&mon_info), Some(0x83));
 
         let mut pol_info = vec![0xffu8; 0x40];
-        pol_info[0x28] = 4; // IDX_TGP -> table index 4
-        pol_info[0x29] = 0xff; // IDX_RTP absent
-        assert_eq!(parse_pwr_policy_info(&pol_info), Some(4));
-        pol_info[0x29] = 7; // IDX_RTP -> table index 7 preferred over TGP
-        assert_eq!(parse_pwr_policy_info(&pol_info), Some(7));
+        assert_eq!(parse_pwr_policy_info(&pol_info), None);
+        pol_info[0x2a] = 4; // policyIdxs[2] present -> stock sends literal 8
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(8));
+        pol_info[0x28] = 7; // policyIdxs[0] present -> stock sends literal 1
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(1));
 
         let mut pwr = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS];
         assert!(encode_pwr_monitor_status_req(&mut pwr, 0x83));
@@ -706,9 +876,14 @@ mod tests {
         ));
         assert_eq!(s_invalid.valid_mask, 0);
 
-        // Non-zero validity word with 0% utilization must report Some(0).
+        // Non-zero validity word or samplingPeriodUs with 0% utilization must report Some(0).
         wr32(&mut util_invalid, 0x48c, 1);
         assert_eq!(decode_perf_util_v2(&util_invalid), (Some(0), Some(0)));
+        wr32(&mut util_invalid, 0x48c, 0);
+        wr32(&mut util_invalid, 0x488, 200_000);
+        wr32(&mut util_invalid, 8, 27);
+        wr32(&mut util_invalid, 24, 11);
+        assert_eq!(decode_perf_util_v2(&util_invalid), (Some(27), Some(11)));
 
         let mut ps = [0u8; LEN_PERF_GET_CURRENT_PSTATE];
         wr32(&mut ps, 0, 1 << 8); // P8
@@ -792,6 +967,7 @@ mod tests {
         d.therm_ch_state = PROBE_READY;
         d.temp_max_state = PROBE_UNSUPPORTED;
         d.temp_crit_state = PROBE_UNSUPPORTED;
+        d.therm_pol_state = PROBE_UNSUPPORTED;
         d.finish_probe(true);
         assert_eq!((d.backoff, d.skip_remaining), (1, 0));
         assert!(d.has_pending());
@@ -800,6 +976,7 @@ mod tests {
         d.pwr_mon_state = PROBE_READY;
         d.pwr_pol_info_state = PROBE_UNSUPPORTED;
         d.pwr_pol_limit_state = PROBE_UNSUPPORTED;
+        d.volt_rail_state = PROBE_READY;
         d.finish_probe(true);
         assert!(!d.has_pending());
         assert!(!d.should_probe());
@@ -852,5 +1029,36 @@ mod tests {
         assert_eq!(full.gpu_util_pct, 0);
         assert_eq!(full.mem_util_pct, 100);
         assert_eq!(full.valid_mask & VALID_VOLT, 0);
+    }
+
+    #[test]
+    fn volt_rails_info_status_and_mirror_roundtrip() {
+        let mut info = vec![0u8; LEN_VOLT_RAILS_GET_INFO];
+        wr32(&mut info, 0x00, 0xff);
+        wr32(&mut info, 0x04, 0b11);
+        info[0x3f + 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
+        assert_eq!(parse_volt_rails_info(&info), Some((0b11, 1)));
+
+        let mut st = vec![0u8; LEN_VOLT_RAILS_GET_STATUS];
+        assert!(encode_volt_rails_status_req(&mut st, 0b11));
+        wr32(&mut st, 0x24 + 0x64, 670_000);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), Some(670));
+
+        let mut sample = HwmonSample::default();
+        assert!(mirror_control_reply_with_volt(
+            CMD_VOLT_RAILS_GET_STATUS,
+            &st,
+            Some(0),
+            Some(1),
+            &mut sample,
+        ));
+        assert_eq!(sample.volt_mv, 670);
+        assert_ne!(sample.valid_mask & VALID_VOLT, 0);
+
+        // Out-of-range / zero voltage is rejected safely.
+        wr32(&mut st, 0x24 + 0x64, 0);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
+        wr32(&mut st, 0x24 + 0x64, 5_000_000);
+        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
     }
 }

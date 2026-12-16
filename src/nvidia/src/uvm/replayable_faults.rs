@@ -759,9 +759,9 @@ impl ReplayableFaultRing {
             let mut merged = false;
             if !candidate.is_fatal {
                 for existing in out_batch[..coalesced_count].iter_mut() {
-                    if !existing.is_fatal
-                        && existing.inst_ptr == candidate.inst_ptr
-                        && existing.page_va == candidate.page_va
+                    if (existing.page_va == candidate.page_va)
+                        & (existing.inst_ptr == candidate.inst_ptr)
+                        & !existing.is_fatal
                     {
                         existing.access_type_mask |= candidate.access_type_mask;
                         existing.num_instances = existing.num_instances.saturating_add(1);
@@ -1045,6 +1045,29 @@ pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     Ok(summary)
 }
 
+/// Which managed range a replayable fault maps. `candidates` are `(range, owner)`
+/// of the ranges that cover the fault's VA and have a page tree on the faulting GPU, in table
+/// order. `faulting` is the owner of the page tree of the faulting channel, found from the
+/// fault's instance pointer, or `None` when it names no known tree. A known owner takes only a
+/// range of its own (or of owner 0, as the tree test does). An unknown owner takes a range only
+/// when all candidates have one owner: two processes may use the same VA.
+pub fn pick_fault_range<T>(
+    candidates: impl IntoIterator<Item = (T, usize)>,
+    faulting: Option<usize>,
+) -> Option<T> {
+    let mut first: Option<(T, usize)> = None;
+    for (range, owner) in candidates {
+        match (faulting, &first) {
+            (Some(own), _) if owner == own || owner == 0 => return Some(range),
+            (Some(_), _) => {}
+            (None, None) => first = Some((range, owner)),
+            (None, Some((_, seen))) if *seen != owner => return None,
+            (None, Some(_)) => {}
+        }
+    }
+    first.map(|(range, _)| range)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1265,6 +1288,48 @@ mod tests {
             ]
         );
         assert_eq!(gpu.put & PUT_OVERFLOW, 0);
+    }
+
+    #[test]
+    fn fault_coalescing_requires_both_keys_and_excludes_fatal_entries() {
+        let mut gpu = MockGpu::new();
+        let mut state = ReplayableFaultRing::new();
+        state.enabled = true;
+        state.max_entries = 16;
+        state.cached_put = 8;
+        let mut ring = [[0; 8]; 16];
+        let inst = 0x100000;
+        let va = 0x200000;
+        ring[0] = make_pkt(inst, va, 1, 0, true);
+        ring[1] = make_pkt(inst, va, 2, 0, true);
+        ring[2] = make_pkt(inst + 4096, va, 2, 1, true);
+        ring[3] = make_pkt(inst, va + 4096, 2, 1, true);
+        ring[4] = make_pkt(inst, va, 2, 2, true);
+        ring[5] = make_pkt(inst, va, 1, 0, true);
+        ring[6] = make_pkt(inst + 4096, va, 2, 0, true);
+        ring[7] = make_pkt(inst, va + 4096, 2, 0, true);
+        let mut batch = [CoalescedFault::empty(); 8];
+        let summary = state
+            .fetch_and_coalesce(&mut gpu, &mut ring, &mut batch, 16)
+            .unwrap();
+        assert_eq!(summary.raw_fetched, 8);
+        assert_eq!(summary.coalesced_count, 5);
+        assert_eq!(state.cached_get, 8);
+        assert_eq!(
+            batch[..5]
+                .iter()
+                .map(|f| (f.inst_ptr, f.page_va, f.is_fatal, f.num_instances))
+                .collect::<Vec<_>>(),
+            std::vec![
+                (inst, va, true, 1),
+                (inst, va, false, 2),
+                (inst + 4096, va, false, 2),
+                (inst, va + 4096, false, 2),
+                (inst, va, true, 1)
+            ]
+        );
+        assert_eq!(batch[1].access_type, AccessType::AtomicStrong);
+        assert!(ring[..8].iter().all(|p| !FaultPacket::is_valid_raw(p)));
     }
 
     #[test]
@@ -1617,5 +1682,28 @@ mod tests {
         assert_eq!(ring_state2.pending_cancel_count, 0);
         assert!(ring_state2.pending_first_cancelled.is_none());
         assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(false));
+    }
+
+    /// Two processes map managed memory at the same VA on one GPU. A fault of A's
+    /// channel must take A's range, not the first one in the table.
+    #[test]
+    fn a_fault_takes_the_range_of_its_own_channel() {
+        const A: usize = 0xa000;
+        const B: usize = 0xb000;
+        let both = [(1u32, B), (2, A)];
+        assert_eq!(pick_fault_range(both, Some(A)), Some(2));
+        assert_eq!(pick_fault_range(both, Some(B)), Some(1));
+        // A has no range at this VA: the fault is not B's to service.
+        assert_eq!(pick_fault_range([(1u32, B)], Some(A)), None);
+        // owner 0 matches any owner
+        assert_eq!(pick_fault_range([(1u32, B), (3, 0)], Some(A)), Some(3));
+        // unknown channel: one owner is safe, two is not
+        assert_eq!(pick_fault_range([(1u32, B)], None), Some(1));
+        assert_eq!(pick_fault_range([(1u32, B), (4, B)], None), Some(1));
+        assert_eq!(pick_fault_range(both, None), None);
+        assert_eq!(
+            pick_fault_range(core::iter::empty::<(u32, usize)>(), None),
+            None
+        );
     }
 }

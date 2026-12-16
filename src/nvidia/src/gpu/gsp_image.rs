@@ -6,6 +6,7 @@
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::GspFirmwareChipFamily;
 use super::gsp_rpc::GspAbiVersion;
+use crate::le::idx;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
@@ -135,6 +136,70 @@ pub fn releases_for_abi_with_hint(
     }
 }
 
+/// Loader outcomes shared by both kernel firmware loading paths.
+/// NoData is distinct from a loader returning -EIO: it is never retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRequestError {
+    Loader(i32),
+    NoData,
+}
+
+impl FirmwareRequestError {
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::Loader(error) => error,
+            Self::NoData => -5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareProbeError {
+    NoImage,
+    Request(FirmwareRequestError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRetryPolicy {
+    /// Diagnostic loader: preserve last errno, retry any loader error.
+    AnyLoaderError,
+    /// Runtime split RM: only a missing file permits the caller's fallback.
+    MissingOnly,
+}
+
+/// Execute a caller-reviewed release sequence through the existing filename
+/// authority. No allocation, cross-ABI inference, or additional fallback.
+/// Return the actual release with the successful ownership token. A loader
+/// callback owns failure cleanup; the caller owns a successful token.
+pub fn probe_firmware<T>(
+    family: GspFirmwareChipFamily,
+    releases: impl IntoIterator<Item = GspFwRelease>,
+    policy: FirmwareRetryPolicy,
+    mut request: impl FnMut(&'static [u8]) -> Result<T, FirmwareRequestError>,
+) -> Result<(GspFwRelease, T), FirmwareProbeError> {
+    let mut last = FirmwareProbeError::NoImage;
+    for release in releases {
+        let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+            if policy == FirmwareRetryPolicy::MissingOnly {
+                return Err(FirmwareProbeError::NoImage);
+            }
+            continue;
+        };
+        match request(name) {
+            Ok(value) => return Ok((release, value)),
+            Err(error) => {
+                last = FirmwareProbeError::Request(error);
+                match error {
+                    FirmwareRequestError::Loader(errno)
+                        if policy == FirmwareRetryPolicy::AnyLoaderError || errno == -2 => {}
+                    _ => return Err(last),
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 /// The `.fwversion` strings a container of `abi` may carry.
 pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
     match abi {
@@ -155,88 +220,98 @@ pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     }
 }
 
+/// Firmware container format is independent of the chip's boot mechanism.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareContainer {
+    Tu10x,
+    Ga10x,
+}
+
+impl FirmwareContainer {
+    /// Existing evidence-backed chip-to-container association, not admission.
+    pub const fn for_family(family: GspFirmwareChipFamily) -> Option<Self> {
+        use GspFirmwareChipFamily as F;
+        match family {
+            F::Null => None,
+            F::Tu10x | F::Tu11x | F::Ga100 => Some(Self::Tu10x),
+            F::Ga10x | F::Ad10x | F::Gh100 | F::Gb10x | F::Gb20x | F::Gb10y | F::Gb20y => {
+                Some(Self::Ga10x)
+            }
+        }
+    }
+}
+
+/// Static file set shared by the string and FFI paths. No allocation,
+/// filename guessing, ABI fallback, or signature policy changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareFiles {
+    pub image: &'static str,
+    pub image_cstr: &'static [u8],
+    pub ucodes_cstr: Option<&'static [u8]>,
+}
+
+macro_rules! files {
+    ($release:literal, $kind:literal, $ucodes:expr) => {
+        FirmwareFiles {
+            image: concat!("nvidia/", $release, "/gsp_", $kind, ".bin"),
+            image_cstr: concat!("nvidia/", $release, "/gsp_", $kind, ".bin\0").as_bytes(),
+            ucodes_cstr: if $ucodes {
+                Some(concat!("nvidia/", $release, "/ucodes_", $kind, ".bin\0").as_bytes())
+            } else {
+                None
+            },
+        }
+    };
+}
+
+impl FirmwareFiles {
+    /// Reuse a reviewed container independently of the whole GPU family.
+    pub const fn for_container(container: FirmwareContainer, release: GspFwRelease) -> Self {
+        use FirmwareContainer as C;
+        use GspFwRelease as R;
+        match (container, release) {
+            (C::Tu10x, R::V580_178_04) => files!("580.178.04", "tu10x", false),
+            (C::Tu10x, R::V580_196_07) => files!("580.196.07", "tu10x", false),
+            (C::Tu10x, R::V620_70_06) => files!("620.70.06", "tu10x", true),
+            (C::Tu10x, R::V620_73_04) => files!("620.73.04", "tu10x", true),
+            (C::Tu10x, R::V620_85_02) => files!("620.85.02", "tu10x", true),
+            (C::Ga10x, R::V580_178_04) => files!("580.178.04", "ga10x", false),
+            (C::Ga10x, R::V580_196_07) => files!("580.196.07", "ga10x", false),
+            (C::Ga10x, R::V620_70_06) => files!("620.70.06", "ga10x", true),
+            (C::Ga10x, R::V620_73_04) => files!("620.73.04", "ga10x", true),
+            (C::Ga10x, R::V620_85_02) => files!("620.85.02", "ga10x", true),
+        }
+    }
+
+    pub const fn for_family(family: GspFirmwareChipFamily, release: GspFwRelease) -> Option<Self> {
+        match FirmwareContainer::for_family(family) {
+            Some(container) => Some(Self::for_container(container, release)),
+            None => None,
+        }
+    }
+}
+
+const fn default_release(abi: GspAbiVersion) -> GspFwRelease {
+    match abi {
+        GspAbiVersion::R580 => GspFwRelease::V580_178_04,
+        GspAbiVersion::R620 => GspFwRelease::V620_70_06,
+    }
+}
+
 /// Returns the Linux `request_firmware` relative path for `(family, abi)`.
 pub const fn firmware_filename_for_abi(
     family: GspFirmwareChipFamily,
     abi: GspAbiVersion,
 ) -> Option<&'static str> {
-    match (family, abi) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R580,
-        ) => Some("nvidia/580.178.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R580,
-        ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R620,
-        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
-        (GspFirmwareChipFamily::Null, _) => None,
-    }
+    firmware_filename_for_release(family, default_release(abi))
 }
 
-/// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
+/// Returns the NUL-terminated path for `(family, abi)`.
 pub const fn firmware_filename_cstr_for_abi(
     family: GspFirmwareChipFamily,
     abi: GspAbiVersion,
 ) -> Option<&'static [u8]> {
-    match (family, abi) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R580,
-        ) => Some(b"nvidia/580.178.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R580,
-        ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspAbiVersion::R620,
-        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
-        (GspFirmwareChipFamily::Null, _) => None,
-    }
+    firmware_filename_cstr_for_release(family, default_release(abi))
 }
 
 /// Returns the Linux `request_firmware` relative path for `(family, release)`.
@@ -244,236 +319,31 @@ pub const fn firmware_filename_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static str> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_178_04,
-        ) => Some("nvidia/580.178.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_196_07,
-        ) => Some("nvidia/580.196.07/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some("nvidia/620.73.04/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some("nvidia/620.85.02/gsp_tu10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_178_04,
-        ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_196_07,
-        ) => Some("nvidia/580.196.07/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some("nvidia/620.73.04/gsp_ga10x.bin"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some("nvidia/620.85.02/gsp_ga10x.bin"),
-        (GspFirmwareChipFamily::Null, _) => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => Some(files.image),
+        None => None,
     }
 }
 
-/// Returns the NUL-terminated `ucodes_*.bin` firmware path for `(family, release)` (R620 only).
+/// Returns the NUL-terminated `ucodes_*.bin` firmware path (R620 only).
 pub const fn ucodes_filename_cstr_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static [u8]> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/ucodes_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/ucodes_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/ucodes_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/ucodes_ga10x.bin\0"),
-        _ => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => files.ucodes_cstr,
+        None => None,
     }
 }
 
-/// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
+/// Returns the NUL-terminated firmware path for direct C FFI.
 pub const fn firmware_filename_cstr_for_release(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<&'static [u8]> {
-    match (family, release) {
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_178_04,
-        ) => Some(b"nvidia/580.178.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V580_196_07,
-        ) => Some(b"nvidia/580.196.07/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Tu10x
-            | GspFirmwareChipFamily::Tu11x
-            | GspFirmwareChipFamily::Ga100,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/gsp_tu10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_178_04,
-        ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V580_196_07,
-        ) => Some(b"nvidia/580.196.07/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_70_06,
-        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_73_04,
-        ) => Some(b"nvidia/620.73.04/gsp_ga10x.bin\0"),
-        (
-            GspFirmwareChipFamily::Ga10x
-            | GspFirmwareChipFamily::Ad10x
-            | GspFirmwareChipFamily::Gh100
-            | GspFirmwareChipFamily::Gb10x
-            | GspFirmwareChipFamily::Gb20x
-            | GspFirmwareChipFamily::Gb10y
-            | GspFirmwareChipFamily::Gb20y,
-            GspFwRelease::V620_85_02,
-        ) => Some(b"nvidia/620.85.02/gsp_ga10x.bin\0"),
-        (GspFirmwareChipFamily::Null, _) => None,
+    match FirmwareFiles::for_family(family, release) {
+        Some(files) => Some(files.image_cstr),
+        None => None,
     }
 }
 
@@ -504,40 +374,7 @@ pub enum Error {
     MissingShstrtab,
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if core::hint::black_box(a[i]) != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn u16_le(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
-fn u32_le(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn u64_le(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
+use crate::le::idx::eq as bytes_eq;
 
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]
@@ -561,10 +398,10 @@ impl<'a> GspFirmware<'a> {
         if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
             return Err(Error::UnsupportedElf);
         }
-        let shoff = usize::try_from(u64_le(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
-        let shentsize = usize::from(u16_le(bytes, 58));
-        let shnum = usize::from(u16_le(bytes, 60));
-        let shstrndx = usize::from(u16_le(bytes, 62));
+        let shoff = usize::try_from(idx::u64(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
+        let shentsize = usize::from(idx::u16(bytes, 58));
+        let shnum = usize::from(idx::u16(bytes, 60));
+        let shstrndx = usize::from(idx::u16(bytes, 62));
         if shentsize != ELF64_SHDR_BYTES || shnum == 0 || shnum > MAX_SECTIONS || shstrndx >= shnum
         {
             return Err(Error::BadSectionTable);
@@ -580,30 +417,30 @@ impl<'a> GspFirmware<'a> {
         }
         for i in 0..shnum {
             let hdr = shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(bytes, hdr + 4);
+            let sh_type = idx::u32(bytes, hdr + 4);
             // SHT_NULL (0) and SHT_NOBITS (8) have no file payload.
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
             let off =
-                usize::try_from(u64_le(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
             let sz =
-                usize::try_from(u64_le(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
             let end = off.checked_add(sz).ok_or(Error::BadSectionBounds)?;
             if end > bytes.len() {
                 return Err(Error::BadSectionBounds);
             }
         }
         let str_hdr = shoff + shstrndx * ELF64_SHDR_BYTES;
-        let shstr_type = u32_le(bytes, str_hdr + 4);
+        let shstr_type = idx::u32(bytes, str_hdr + 4);
         if shstr_type != 3 {
             // Must be SHT_STRTAB (3); reject SHT_NULL / SHT_NOBITS / other sections.
             return Err(Error::MissingShstrtab);
         }
         let shstr_off =
-            usize::try_from(u64_le(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
         let shstr_size =
-            usize::try_from(u64_le(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
         if shstr_size == 0
             || shstr_off
                 .checked_add(shstr_size)
@@ -625,14 +462,26 @@ impl<'a> GspFirmware<'a> {
         self.shnum
     }
 
-    fn section_name(&self, sh_name: u32) -> Option<&'a [u8]> {
+    fn section_name_matches(&self, sh_name: u32, target: &[u8]) -> bool {
         let start = sh_name as usize;
         if start >= self.shstr_size {
-            return None;
+            return false;
         }
         let tail = &self.bytes[self.shstr_off + start..self.shstr_off + self.shstr_size];
-        let len = tail.iter().position(|&b| b == 0)?;
-        Some(&tail[..len])
+        // An exact name must have a NUL immediately after the target, with no
+        // earlier NUL. Never scan an arbitrarily long unrelated name.
+        if tail.get(target.len()) != Some(&0) {
+            return false;
+        }
+        let mut i = 0;
+        while i < target.len() {
+            let byte = core::hint::black_box(tail[i]);
+            if byte == 0 || byte != target[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Looks up a section by exact ASCII name (e.g. `".fwimage"`, `".fwsignature_tu10x"`).
@@ -640,17 +489,15 @@ impl<'a> GspFirmware<'a> {
         let target = name.as_bytes();
         for i in 0..self.shnum {
             let hdr = self.shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(self.bytes, hdr + 4);
+            let sh_type = idx::u32(self.bytes, hdr + 4);
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
-            let sh_name = u32_le(self.bytes, hdr);
-            if let Some(sec_name) = self.section_name(sh_name) {
-                if bytes_eq(sec_name, target) {
-                    let off = u64_le(self.bytes, hdr + 24) as usize;
-                    let sz = u64_le(self.bytes, hdr + 32) as usize;
-                    return Some(&self.bytes[off..off + sz]);
-                }
+            let sh_name = idx::u32(self.bytes, hdr);
+            if self.section_name_matches(sh_name, target) {
+                let off = idx::u64(self.bytes, hdr + 24) as usize;
+                let sz = idx::u64(self.bytes, hdr + 32) as usize;
+                return Some(&self.bytes[off..off + sz]);
             }
         }
         None
@@ -767,6 +614,38 @@ mod tests {
         push_shdr(&mut buf, 21, 1, off_sig, sig.len());
         push_shdr(&mut buf, 40, 3, off_str, shstrtab.len());
         buf
+    }
+
+    #[test]
+    fn section_names_match_only_exact_terminated_bytes() {
+        let raw = build_fake_gsp_elf();
+        let fw = GspFirmware::parse(&raw).unwrap();
+        assert_eq!(fw.section(".fwimage"), Some(&b"GSP_IMAGE_PAYLOAD"[..]));
+        for name in [
+            ".fw",
+            ".fwimage\0",
+            ".fwimage\0.fwversion",
+            ".fwimagex",
+            "\0",
+        ] {
+            assert_eq!(fw.section(name), None);
+        }
+        assert!(fw.section_name_matches(0, b""));
+        assert!(!fw.section_name_matches(u32::MAX, b""));
+        assert!(!fw.section_name_matches(fw.shstr_size as u32, b""));
+        // The last name cannot match if the terminating byte lies beyond the
+        // string table, even when the ELF contains a zero just after it.
+        let mut bad = raw.clone();
+        bad[fw.shstr_off + fw.shstr_size - 1] = b'x';
+        let bad = GspFirmware::parse(&bad).unwrap();
+        assert_eq!(bad.section(".shstrtab"), None);
+        assert_eq!(bad.fwimage(), fw.fwimage());
+        let mut names = raw.clone();
+        let off = fw.shstr_off;
+        names[off + 2] = 0;
+        let names = GspFirmware::parse(&names).unwrap();
+        assert!(!names.section_name_matches(1, b".\0wimage"));
+        assert!(names.section_name_matches(1, b"."));
     }
 
     #[test]
@@ -962,5 +841,133 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn shared_firmware_probe_matches_existing_retry_policies() {
+        use FirmwareProbeError as P;
+        use FirmwareRequestError as E;
+        use FirmwareRetryPolicy as R;
+        use GspFirmwareChipFamily as F;
+        use GspFwRelease as V;
+        let outcomes = [
+            Ok(7u32),
+            Err(E::Loader(-2)),
+            Err(E::Loader(-5)),
+            Err(E::Loader(-12)),
+            Err(E::NoData),
+        ];
+        let releases = [V::V620_70_06, V::V620_73_04, V::V620_85_02];
+        // Independent former-loop reference for each policy, recording exact
+        // path order and final result including errno distinctions.
+        fn reference(
+            family: F,
+            releases: &[V],
+            mode: R,
+            outcomes: &[Result<u32, E>],
+        ) -> (Result<(V, u32), P>, Vec<&'static [u8]>) {
+            let mut names = Vec::new();
+            let mut last = P::NoImage;
+            for &release in releases {
+                let Some(name) = firmware_filename_cstr_for_release(family, release) else {
+                    if mode == R::MissingOnly {
+                        return (Err(P::NoImage), names);
+                    }
+                    continue;
+                };
+                let outcome = outcomes[names.len()];
+                names.push(name);
+                match outcome {
+                    Ok(v) => return (Ok((release, v)), names),
+                    Err(E::NoData) => return (Err(P::Request(E::NoData)), names),
+                    Err(E::Loader(errno)) => {
+                        last = P::Request(E::Loader(errno));
+                        if mode == R::MissingOnly && errno != -2 {
+                            return (Err(last), names);
+                        }
+                    }
+                }
+            }
+            (Err(last), names)
+        }
+        let mut cases = 0;
+        for family in [
+            F::Null,
+            F::Tu10x,
+            F::Tu11x,
+            F::Ga100,
+            F::Ga10x,
+            F::Ad10x,
+            F::Gh100,
+            F::Gb10x,
+            F::Gb20x,
+            F::Gb10y,
+            F::Gb20y,
+        ] {
+            for policy in [R::MissingOnly, R::AnyLoaderError] {
+                for order in [
+                    &releases[..0],
+                    &releases[..1],
+                    &releases[..2],
+                    &releases[..],
+                    &[V::V580_196_07, V::V580_178_04][..],
+                ] {
+                    for a in outcomes {
+                        for b in outcomes {
+                            for c in outcomes {
+                                let sequence = [a, b, c];
+                                let expected = reference(family, order, policy, &sequence);
+                                let mut names = Vec::new();
+                                let actual =
+                                    probe_firmware(family, order.iter().copied(), policy, |name| {
+                                        let answer = sequence[names.len()];
+                                        names.push(name);
+                                        answer
+                                    });
+                                assert_eq!((actual, names), expected);
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 13750);
+    }
+
+    /// Every chip marked GSP-capable in the chip table resolves to a firmware
+    /// family with a boot mode and a base-release path; this ties the generated
+    /// chip list to the path matrix when a new chip is added.
+    #[test]
+    fn every_gsp_capable_chip_has_a_firmware_family_and_path() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        let mut gsp_chips = 0usize;
+        for chip in &hardware::CHIPS {
+            if chip.architecture == 0 || chip.soc != 0 {
+                continue;
+            }
+            let Some(profile) = profile_for(chip.architecture, chip.implementation) else {
+                continue;
+            };
+            if !profile.gsp_supported {
+                continue;
+            }
+            gsp_chips += 1;
+            let boot = BootId::decode(0, ((chip.architecture << 4) | chip.implementation) << 20);
+            let family = GspFirmwareChipFamily::from_boot_id(&boot);
+            assert!(
+                !matches!(family, GspFirmwareChipFamily::Null),
+                "arch {:#x} impl {:#x}",
+                chip.architecture,
+                chip.implementation
+            );
+            assert!(family.boot_mode().is_some(), "{family:?}");
+            assert!(
+                firmware_filename_for_release(family, GspFwRelease::V580_178_04).is_some(),
+                "{family:?}"
+            );
+        }
+        assert!(gsp_chips > 0, "the chip table must contain GSP chips");
     }
 }

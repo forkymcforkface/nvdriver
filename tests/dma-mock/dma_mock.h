@@ -14,6 +14,11 @@
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;
+typedef struct { atomic_int value; } atomic_t;
+#define ATOMIC_INIT(i) { (i) }
+static inline int atomic_read(const atomic_t *a){return atomic_load(&((atomic_t *)a)->value);}
+static inline int atomic_inc_return(atomic_t *a){return atomic_fetch_add(&a->value,1)+1;}
+static inline void atomic_dec(atomic_t *a){(void)atomic_fetch_sub(&a->value,1);}
 #define ATOMIC64_INIT(v) {ATOMIC_VAR_INIT(v)}
 static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
 static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,new_value);return (s64)expected;}
@@ -31,7 +36,7 @@ static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;};
+struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed,bus_master;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}
@@ -39,7 +44,9 @@ static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
 static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
 static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}
 static int mock_quiesce_error;
+#define dev_warn_ratelimited dev_warn
 static inline int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){if(!p)return -EINVAL;if(p->removed)return -ENODEV;return mock_quiesce_error;}
+static inline int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p){return p ? mock_quiesce_error : -EINVAL;}
 static unsigned mock_live_allocations,mock_alloc_calls,mock_free_calls,mock_device_barriers,mock_cpu_barriers;
 static bool mock_alloc_failure,mock_remove_during_allocate;
 static unsigned mock_alloc_fail_at;

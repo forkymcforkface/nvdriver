@@ -388,7 +388,7 @@ pub mod gv100 {
     pub const NETLIST_SLOT: u32 = 3;
 }
 
-/// Device register values and framebuffer placement for the five-client WPR image.
+/// Device register values and framebuffer placement for the registered WPR clients.
 ///
 /// The SEC2 record getter `_nv055780rm` also asks the GPU+0x20c8 object's
 /// function at +0x270, but acts on the answer only when OBJSEC2+0x518 is
@@ -400,8 +400,8 @@ pub struct Inputs {
     pub region_base: u64,
     /// Register 0x10ac08; bit 20 is the debug mode.
     pub pmu_debug_word: u32,
-    /// Register 0x21644; bit 0 clear selects other NVDEC records.
-    pub nvdec_select_word: u32,
+    /// Register 0x21644 for a registered NVDEC engine; bit 0 selects its records.
+    pub nvdec_select_word: Option<u32>,
     /// Registers 0x10a108 and 0x87108, the PMU and SEC2 configuration words.
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
@@ -425,7 +425,7 @@ struct Records {
     netlist: u32,
     fecs: FalconRecords,
     gpccs: FalconRecords,
-    nvdec: FalconRecords,
+    nvdec: Option<FalconRecords>,
     pmu: FalconRecords,
     sec2: FalconRecords,
 }
@@ -442,11 +442,11 @@ const GV100_RECORDS: Records = Records {
         layout: gv100::GPCCS_METADATA,
         signature: gv100::GPCCS_SIGNATURE,
     },
-    nvdec: FalconRecords {
+    nvdec: Some(FalconRecords {
         image: gv100::NVDEC_IMAGE,
         layout: gv100::NVDEC_SEGMENTS,
         signature: gv100::NVDEC_SIGNATURE,
-    },
+    }),
     pmu: FalconRecords {
         image: gv100::PMU_IMAGE,
         layout: gv100::PMU_LOADER,
@@ -459,8 +459,11 @@ const GV100_RECORDS: Records = Records {
     },
 };
 
-// Descriptor addresses selected by the original GP104 graphics and Falcon
-// owners on the normal first-open path.
+// GP104 (HAL 0x1f), verified by check_gpu_wpr_blob_binary.py --gp104.
+// _nv052061rm sets the PMU engine and _nv028412rm calls _nv030167rm to
+// register it. After SEC2, _nv043236rm passes GPU+0x2120 -> +0x200 -> +0x18
+// to _nv043182rm directly. The signature comes from _nv052142rm via PMU+0x378
+// (_nv052124rm, descriptor 0x114b120), separately from the _nv052098rm bundle.
 const GP104_RECORDS: Records = Records {
     netlist: 0x11484f8,
     fecs: FalconRecords {
@@ -473,11 +476,11 @@ const GP104_RECORDS: Records = Records {
         layout: 0x114a568,
         signature: 0x1149e60,
     },
-    nvdec: FalconRecords {
+    nvdec: Some(FalconRecords {
         image: 0x1147160,
         layout: 0x1147130,
         signature: 0x11475e0,
-    },
+    }),
     pmu: FalconRecords {
         image: super::gp106_wpr::PMU_IMAGE,
         layout: super::gp106_wpr::PMU_LOADER,
@@ -491,25 +494,39 @@ const GP104_RECORDS: Records = Records {
 };
 
 const GP104_ALTERNATE: Records = Records {
-    nvdec: FalconRecords {
+    nvdec: Some(FalconRecords {
         image: 0x1147148,
         layout: 0x1147118,
-        ..GP104_RECORDS.nvdec
-    },
+        ..GP104_RECORDS.nvdec.unwrap()
+    }),
     ..GP104_RECORDS
 };
 
 impl Firmware {
-    fn records(self, nvdec_select_word: u32) -> Result<&'static Records, Error> {
-        match (self, nvdec_select_word & 1 != 0) {
-            (Self::Gp104, true) => Ok(&GP104_RECORDS),
-            (Self::Gp104, false) => Ok(&GP104_ALTERNATE),
-            (Self::Gv100, true) => Ok(&GV100_RECORDS),
-            (Self::Gv100, false) => Err(Error::Unsupported(Unsupported::NvdecAlternateRecords)),
+    fn records(self, nvdec_select_word: Option<u32>) -> Result<&'static Records, Error> {
+        match (self, nvdec_select_word.map(|word| word & 1 != 0)) {
+            (Self::Gp104, None) => Ok(&Records {
+                nvdec: None,
+                ..GP104_RECORDS
+            }),
+            (Self::Gv100, None) => Ok(&Records {
+                nvdec: None,
+                ..GV100_RECORDS
+            }),
+            (Self::Gp104, Some(true)) => Ok(&GP104_RECORDS),
+            (Self::Gp104, Some(false)) => Ok(&GP104_ALTERNATE),
+            (Self::Gv100, Some(true)) => Ok(&GV100_RECORDS),
+            (Self::Gv100, Some(false)) => {
+                Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+            }
         }
     }
 
-    pub fn scratch_bytes(self, pack: &Pack<'_>, nvdec_select_word: u32) -> Result<usize, Error> {
+    pub fn scratch_bytes(
+        self,
+        pack: &Pack<'_>,
+        nvdec_select_word: Option<u32>,
+    ) -> Result<usize, Error> {
         scratch_bytes(pack, self.records(nvdec_select_word)?)
     }
 }
@@ -566,11 +583,12 @@ fn scratch_bytes(pack: &Pack<'_>, records: &Records) -> Result<usize, Error> {
         total += record(pack, descriptor)?.header.decoded_size as usize;
     }
     let mut small = 0;
-    for descriptor in [
-        records.nvdec.layout,
-        records.pmu.layout,
-        records.sec2.layout,
-    ] {
+    for descriptor in records
+        .nvdec
+        .iter()
+        .map(|video| video.layout)
+        .chain([records.pmu.layout, records.sec2.layout])
+    {
         small = small.max(record(pack, descriptor)?.header.decoded_size as usize);
     }
     Ok(total + small)
@@ -637,7 +655,7 @@ fn decode_and_plan<'a>(
     Ok(())
 }
 
-/// The GV100 image with its five clients NVDEC, GPCCS, FECS, PMU and SEC2.
+/// The GV100 image for GPCCS, FECS, PMU and SEC2, with NVDEC when registered.
 ///
 /// Order: `_nv043236rm` adds SEC2, then the PMU, then every other registered
 /// Falcon, each at the head of its list; the Falcons are registered in the
@@ -737,6 +755,13 @@ impl<'heap, const N: usize> Gp104Regions<'heap, N> {
         self.shadow.address
     }
 
+    /// Reborrow the allocating heap for PMU or FIFO allocations during staging.
+    /// Keep its existing grants intact until retirement. Replacing or resetting
+    /// this heap would invalidate all outstanding allocations.
+    pub fn heap_mut(&mut self) -> &mut placement::InternalHeap<N> {
+        self.heap
+    }
+
     /// After cancellation or hardware retirement, return the grants to their
     /// originating heap. On Capacity the owner must retain this object and
     /// retry when free-list space becomes available. A successful release is
@@ -816,7 +841,12 @@ fn compose_selected(
         return Err(Error::Scratch);
     }
     // Small descriptors first: their fields are copied out of the scratch.
-    let nvdec_segments = Segments::parse(small(pack, records.nvdec.layout, scratch, workspace)?)?;
+    let nvdec = if let Some(video) = &records.nvdec {
+        let segments = Segments::parse(small(pack, video.layout, scratch, workspace)?)?;
+        Some((video, segments))
+    } else {
+        None
+    };
     let pmu_loader = Loader::parse(small(pack, records.pmu.layout, scratch, workspace)?)?;
     let sec2_loader = Loader::parse(small(pack, records.sec2.layout, scratch, workspace)?)?;
 
@@ -831,7 +861,7 @@ fn compose_selected(
         pack,
         build,
         ClientParts {
-            nvdec_segments,
+            nvdec,
             pmu_loader,
             sec2_loader,
             fecs,
@@ -846,7 +876,7 @@ fn compose_selected(
 /// What the client stage of `compose_selected` takes from the stage
 /// before it.
 struct ClientParts<'a> {
-    nvdec_segments: Segments,
+    nvdec: Option<(&'static FalconRecords, Segments)>,
     pmu_loader: Loader,
     sec2_loader: Loader,
     fecs: &'a Plan<'a>,
@@ -864,19 +894,22 @@ fn compose_clients(
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    let records = build.records;
-    let nvdec_image = record(pack, records.nvdec.image)?;
-    let mut nvdec = Client {
-        entry: Entry::from_segments(
-            signature(pack, records.nvdec.signature, FALCON_NVDEC)?,
-            parts.nvdec_segments,
-            nvdec_image.header.decoded_size,
-            LAZY_BOOTSTRAP,
-        ),
-        image: Image::Packed(nvdec_image),
-        dma_context: 0,
-        arguments: None,
-        required: false,
+    let mut nvdec = if let Some((video, segments)) = parts.nvdec {
+        let image = record(pack, video.image)?;
+        Some(Client {
+            entry: Entry::from_segments(
+                signature(pack, video.signature, FALCON_NVDEC)?,
+                segments,
+                image.header.decoded_size,
+                LAZY_BOOTSTRAP,
+            ),
+            image: Image::Packed(image),
+            dma_context: 0,
+            arguments: None,
+            required: false,
+        })
+    } else {
+        None
     };
     let mut gpccs = Client {
         entry: Entry::from_plan(parts.gpccs, LAZY_BOOTSTRAP),
@@ -896,7 +929,7 @@ fn compose_clients(
         pack,
         build,
         (parts.pmu_loader, parts.sec2_loader),
-        [&mut nvdec, &mut gpccs, &mut fecs],
+        (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
         output,
         composed,
@@ -910,13 +943,13 @@ const LAZY_BOOTSTRAP: Policy = Policy {
     owner_513: false,
 };
 
-/// The PMU and SEC2 clients and the composition of all five.
+/// Add PMU and SEC2 and write the registered clients in order.
 #[inline(never)]
 fn compose_last<'a>(
     pack: &Pack<'a>,
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     loaders: (Loader, Loader),
-    first: [&mut Client<'a>; 3],
+    first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
@@ -955,9 +988,18 @@ fn compose_last<'a>(
         arguments: Some(dmem_bytes(inputs.sec2_hwcfg).wrapping_sub(gv100::SEC2_ARGUMENT_BYTES)),
         required: true,
     };
-    let [nvdec, gpccs, fecs] = first;
+    let (nvdec, [gpccs, fecs]) = first;
+    let mut video_clients;
+    let mut compute_clients;
+    let clients: &mut [&mut Client<'_>] = if let Some(nvdec) = nvdec {
+        video_clients = [nvdec, gpccs, fecs, &mut pmu, &mut sec2];
+        &mut video_clients
+    } else {
+        compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
+        &mut compute_clients
+    };
     compose_with_region(
-        &mut [nvdec, gpccs, fecs, &mut pmu, &mut sec2],
+        clients,
         region,
         inputs.pmu_debug_word & 0x10_0000 != 0,
         workspace,

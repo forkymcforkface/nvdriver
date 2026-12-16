@@ -8,6 +8,8 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 
 struct sg_table;
 struct module;
@@ -16,6 +18,8 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -29,6 +33,9 @@ struct nv_rs_nvkms_ioctl_params {
 #define NV_RS_NVKMS_IOCTL_IOWR \
 	_IOWR(NV_RS_NVKMS_IOCTL_MAGIC, NV_RS_NVKMS_IOCTL_CMD, \
 	      struct nv_rs_nvkms_ioctl_params)
+
+/* Bitmask for nv_rs_kms_gpu_caps::rm_abi_flags. */
+#define NV_RS_KMS_ABI_FLAG_GMC  (1U << 0)
 
 /* Must match Rust #[repr(C)] NvRsKmsGpuCaps in src/nvidia/kernel/modeset_ffi.rs. */
 struct nv_rs_kms_gpu_caps {
@@ -49,7 +56,7 @@ struct nv_rs_kms_gpu_caps {
 	u32 window_channel_class;
 	u32 window_imm_channel_class;
 	u32 cursor_channel_class;
-	u32 reserved;
+	u32 rm_abi_flags;
 	u64 bar0_phys;
 	u64 bar0_size;
 	u64 bar1_phys;
@@ -90,14 +97,14 @@ enum nv_rs_kms_connector_type {
 
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
-	u32 physical_index;
+	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
 	u32 type;             /* enum nv_rs_kms_connector_type */
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
-	u8  pad;
+	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -130,6 +137,29 @@ struct nv_rs_modeset_dma_buf {
 	u64   dma_addr;
 	u64   size;
 	void *os_handle;
+	/* Set while the buffer holds one of the core module's retention slots.  The slot is taken when
+	 * the buffer is created and travels with the descriptor into the parked list, so it goes back
+	 * to the pool only once the buffer is really freed: on a clean teardown, or on a later reclaim
+	 * after the firmware confirmed the client is gone. */
+	bool  retained;
+};
+
+/* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
+ * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
+ * buffer it holds, without the modeset module being loaded. */
+#define NV_RS_RM_OP_FREE 0x00U
+struct nv_rs_rm_free_cmd {
+	u32 op;
+	u32 pad;
+	u32 h_root;
+	u32 h_parent;
+	u32 h_old;
+	u32 status;
+};
+
+struct nv_rs_kms_bar1_revoker {
+	struct list_head link;
+	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
 };
 
 struct nv_rs_kms_memory {
@@ -143,8 +173,15 @@ struct nv_rs_kms_memory {
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
+	u64 bar1_cookie;
+	struct mutex bar1_lock;
+	bool bar1_revoked;
+	bool bar1_zap_done;
+	struct mutex bar1_revoke_lock;
+	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
+	u64 sysmem_pin_token;
 	struct page **pages;
 	void *kmap_addr;
 	u32 refcount;
@@ -172,6 +209,10 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 struct nv_rs_kms_device;
@@ -230,6 +271,11 @@ struct nv_rs_kms_ops {
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
+	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
+	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			     u32 connector_type, u32 sor_index,
+			     const struct nv_rs_kms_mode_timings *mode,
+			     u32 fb_format);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,
@@ -256,8 +302,13 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+#define NV_RS_KMS_ABI_VERSION      2U
+
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

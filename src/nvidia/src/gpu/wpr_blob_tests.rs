@@ -17,7 +17,7 @@ use std::vec::Vec;
 const TRACED: Gv100Inputs = Gv100Inputs {
     region_base: 0x7_fde8_0000,
     pmu_debug_word: 0,
-    nvdec_select_word: 1,
+    nvdec_select_word: Some(1),
     pmu_hwcfg: 0x400e_0100,
     sec2_hwcfg: 0x2042_0100,
 };
@@ -560,20 +560,20 @@ fn gp104_release_retries_only_pending_grants() {
 
     // The only free range is below both images, separated by a live page.
     assert_eq!(regions.release(), Err(placement::Error::Capacity));
-    regions.heap.release(lower).unwrap();
+    regions.heap_mut().release(lower).unwrap();
     // Shadow now joins the free range; primary still needs a second slot.
     assert_eq!(regions.release(), Err(placement::Error::Capacity));
-    let reused_shadow = regions.heap.allocate(page).unwrap();
+    let reused_shadow = regions.heap_mut().allocate(page).unwrap();
     assert_eq!(reused_shadow, shadow);
     let below = regions
-        .heap
+        .heap_mut()
         .allocate(placement::Request {
             size: 0x2000,
             ..page
         })
         .unwrap();
     regions.release().unwrap();
-    assert_eq!(regions.heap.allocate(page).unwrap(), primary);
+    assert_eq!(regions.heap_mut().allocate(page).unwrap(), primary);
     regions.release().unwrap();
     assert!(heap.free_ranges().is_empty());
     heap.release(reused_shadow).unwrap();
@@ -582,20 +582,51 @@ fn gp104_release_retries_only_pending_grants() {
 }
 
 #[test]
-#[ignore = "requires the GP104 runtime firmware container"]
-fn gp104_images_match_the_original_for_both_nvdec_selections() {
+fn nvdec_absence_and_alternate_selection_are_distinct() {
+    use super::Firmware::{Gp104, Gv100};
+    for chip in [Gp104, Gv100] {
+        assert!(chip.records(None).unwrap().nvdec.is_none());
+        assert!(chip.records(Some(1)).unwrap().nvdec.is_some());
+    }
+    assert!(matches!(
+        Gv100.records(Some(0xffff_fffe)),
+        Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+    ));
+    let video = |word| {
+        Gp104
+            .records(Some(word))
+            .unwrap()
+            .nvdec
+            .as_ref()
+            .unwrap()
+            .image
+    };
+    assert_eq!(video(0xffff_fffe), 0x1147148);
+    assert_eq!(video(0xffff_ffff), 0x1147160);
+}
+
+#[test]
+#[ignore = "set NV_RS_GP104_WPR_FIRMWARE to gp104-runtime.fw from extract_gv100_firmware.py --family gp104-runtime"]
+fn gp104_images_match_the_original_with_and_without_nvdec() {
     let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
     let pack = Pack::parse(&bytes).unwrap();
     let firmware = super::Firmware::Gp104;
     let mut workspace = Box::new(Workspace::new());
-    // Digests of the original five-client writer at the modeled primary address.
-    for (select, digest) in [
+    // tools/check_gpu_wpr_blob_binary.py --gp104 at the modeled primary address.
+    for (select, region_bytes, digest) in [
         (
-            0,
+            None,
+            0xa0000,
+            "43ef0c285dcf0a7111906240c2ec75d29eadf8c4891ebdd734fa52529dde1c36",
+        ),
+        (
+            Some(0),
+            0xe0000,
             "d8ca8a15087a1d4f578e07fb50fcd43553cf9d9152df2cf09a707b28aa6bedac",
         ),
         (
-            1,
+            Some(1),
+            0xe0000,
             "1b45fc93d3a68d5dccd9729af0a2cef7b13d626e9a2e2bf3b880c6e72532b327",
         ),
     ] {
@@ -610,7 +641,6 @@ fn gp104_images_match_the_original_for_both_nvdec_selections() {
         let mut image = vec![0xa5; 0xe0000];
         let mut composed = Composed::EMPTY;
         let primary = 0x1_defe_0000;
-        let region_bytes = 0xe0000;
         let end = primary + region_bytes;
         let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
         let before = heap;
@@ -642,10 +672,19 @@ fn gp104_images_match_the_original_for_both_nvdec_selections() {
         assert_eq!(regions.shadow_address(), primary - region_bytes);
         assert_eq!(regions.primary.bytes, region_bytes);
         assert_eq!(regions.shadow.bytes, region_bytes);
-        assert!(regions.heap.free_ranges().is_empty());
+        assert!(regions.heap_mut().free_ranges().is_empty());
         regions.release().unwrap();
         assert_eq!(heap.free_ranges(), &[(primary - region_bytes, end)]);
-        assert_eq!(composed.count, 5);
+        let expected = if select.is_some() {
+            &TRACED_CLIENTS[..]
+        } else {
+            &TRACED_CLIENTS[1..]
+        };
+        assert_eq!(composed.count, expected.len());
+        for (index, client) in expected.iter().enumerate() {
+            assert_eq!(word(&image, index * WPR_HEADER_BYTES), client.0);
+        }
+        assert_eq!(word(&image, composed.count * WPR_HEADER_BYTES), u32::MAX);
         let (used, tail) = image.split_at(composed.total_bytes as usize);
         assert_eq!(sha256(used), digest);
         assert!(tail.iter().all(|&byte| byte == 0xa5));
@@ -722,7 +761,7 @@ fn gv100_blob_equals_the_original_and_the_trace() {
 
     // Refused selections and resource errors.
     let mut inputs = TRACED;
-    inputs.nvdec_select_word = 0xffff_fffe;
+    inputs.nvdec_select_word = Some(0xffff_fffe);
     assert_eq!(
         compose_gv100(&pack, &inputs, &mut workspace, &mut scratch, &mut output),
         Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
@@ -748,6 +787,44 @@ fn gv100_blob_equals_the_original_and_the_trace() {
         ),
         Err(Error::Output)
     );
+}
+
+#[test]
+#[ignore = "requires the GV100 firmware container"]
+fn gv100_without_nvdec_writes_four_signed_clients() {
+    let bytes = read_firmware();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; gv100_scratch_bytes(&pack).unwrap()];
+    let mut output = vec![0xa5u8; 0xe0000];
+    let inputs = Gv100Inputs {
+        nvdec_select_word: None,
+        ..TRACED
+    };
+    let composed =
+        compose_gv100(&pack, &inputs, &mut workspace, &mut scratch, &mut output).unwrap();
+    assert_eq!(composed.count, 4);
+    assert_eq!(composed.total_bytes, 0x8_8000);
+    // Original _nv043215rm with NVDEC absent from the registration list.
+    assert_eq!(
+        sha256(&output[..composed.total_bytes as usize]),
+        "35c99c7f53d04097b7c78b52657b74770362f39a04ad3412a1b7d4a10808837c"
+    );
+    assert_eq!(
+        u64::from(composed.request.allocation_bytes),
+        crate::mmu::placement::WPR_REQUEST_GV100_WITHOUT_NVDEC.size
+    );
+    for (index, traced) in TRACED_CLIENTS[1..].iter().enumerate() {
+        let placed = composed.clients[index].unwrap();
+        let start = placed.placement.image_offset as usize;
+        assert_eq!(placed.falcon_id, traced.0);
+        assert_eq!(word(&output, index * 24), traced.0);
+        assert_eq!(
+            sha256(&output[start..start + placed.image_bytes as usize]),
+            traced.6
+        );
+    }
+    assert_eq!(word(&output, 4 * 24), u32::MAX);
 }
 
 fn parse_inputs(text: &str) -> BTreeMap<String, String> {
@@ -837,11 +914,14 @@ fn compare_original_wpr_blob() {
         let gv100_inputs = Gv100Inputs {
             region_base: number(&inputs, "base"),
             pmu_debug_word: number(&inputs, "r10ac08") as u32,
-            nvdec_select_word: number(&inputs, "r21644") as u32,
+            nvdec_select_word: Some(number(&inputs, "r21644") as u32),
             pmu_hwcfg: number(&inputs, "r10a108") as u32,
             sec2_hwcfg: number(&inputs, "r87108") as u32,
         };
-        if gv100_inputs.nvdec_select_word & 1 == 0 {
+        if gv100_inputs
+            .nvdec_select_word
+            .is_some_and(|word| word & 1 == 0)
+        {
             // Other NVDEC records, which the container does not carry.
             assert_eq!(
                 compose_gv100(
