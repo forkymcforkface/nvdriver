@@ -217,12 +217,13 @@ pub mod chip {
 
         /// Boards that take the Pascal Devinit-on-PMU cold POST (kernel
         /// `devinit_bringup::gp104_runtime_vram`): the Tesla P4, the GTX 1070 and the
-        /// GTX 1080 on GP104, and the GTX 1080 Ti on GP102.
+        /// GTX 1080 on GP104, the GTX 1080 Ti on GP102, and the Quadro P400 on GP107.
         ///
-        /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E]; see reports/qwen/gp102-post.md
+        /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E]; see reports/qwen/gp102-post.md.
+        /// GP107 (`#1588`, Quadro P400) enables `NV_PMC_ENABLE = 0xffffffff` and takes the GP107 ClockManager+378 sequence (`_nv020722rm`).
         ///
         /// Deliberately narrow: every other Pascal device (the Tesla P40 on GP102,
-        /// GP106/GP107 boards) keeps its existing path, and the
+        /// GP106 boards, and other GP107 boards) keeps its existing path, and the
         /// GTX-1070-only "firmware-initialized" VRAM shortcut inside
         /// `gp104_runtime_vram` is not part of this rule (no GP102 evidence for it).
         pub const fn takes_pascal_devinit_cold_post(self, pci_device: u16) -> bool {
@@ -232,6 +233,7 @@ pub mod chip {
                     TESLA_P4_PCI_DEVICE | GTX_1070_PCI_DEVICE | GTX_1080_PCI_DEVICE
                 ))
                 || (matches!(self, Self::Gp102) && pci_device == GTX_1080_TI_PCI_DEVICE)
+                || (matches!(self, Self::Gp107) && pci_device == QUADRO_P400_PCI_DEVICE)
         }
 
         /// Cold POST boards that run the Devinit-on-PMU cold POST inside the
@@ -244,7 +246,7 @@ pub mod chip {
         /// path and completed, with every computation digest matching the stock
         /// 580.178.04 driver, only with the signed-gate POST. On a cold Tesla P4,
         /// deferring POST also skips signed graphics setup and runtime interrupts.
-        /// The GTX 1070 keeps its existing legacy path.
+        /// The GTX 1070 and Quadro P400 keep their existing legacy cold-POST path.
         /// See reports/qwen/gp102-post.md.
         pub const fn posts_in_signed_runtime_gate(self, pci_device: u16) -> bool {
             self.takes_pascal_devinit_cold_post(pci_device)
@@ -266,6 +268,9 @@ pub mod chip {
     /// PCI device ID of the GTX 1080 Ti (GP102), one of the
     /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
     pub const GTX_1080_TI_PCI_DEVICE: u16 = 0x1b06;
+    /// PCI device ID of the Quadro P400 (GP107), one of the
+    /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
+    pub const QUADRO_P400_PCI_DEVICE: u16 = 0x1cb3;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum MmuVersion {
@@ -3024,18 +3029,24 @@ mod tests {
     fn pascal_devinit_cold_post_admits_only_the_verified_boards() {
         // Tesla P4 / GTX 1070 / GTX 1080 on GP104 and GTX 1080 Ti on GP102: 580.178.04 installs the
         // same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f); see
-        // reports/qwen/gp102-post.md.
+        // reports/qwen/gp102-post.md. Quadro P400 on GP107 uses gp107_prepare_devinit (#1588).
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1070_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_PCI_DEVICE));
         assert!(chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(chip::ChipId::Gp107.takes_pascal_devinit_cold_post(chip::QUADRO_P400_PCI_DEVICE));
         // Every other Pascal device keeps its existing path: the Tesla P40 on GP102,
-        // GP106 devices, and the cross-pair refusals.
+        // GP106 devices, other GP107 devices, and the cross-pair refusals.
         assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(0x1b38));
         assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::GTX_1080_PCI_DEVICE));
         assert!(!chip::ChipId::Gp106.takes_pascal_devinit_cold_post(0x1c02));
         assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::QUADRO_P400_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::QUADRO_P400_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp107.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp107.takes_pascal_devinit_cold_post(0x1cb6));
+        assert!(!chip::ChipId::Gp107.takes_pascal_devinit_cold_post(0x1c81));
     }
 
     #[test]
@@ -3044,6 +3055,7 @@ mod tests {
         assert!(chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1080_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1070_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp107.posts_in_signed_runtime_gate(chip::QUADRO_P400_PCI_DEVICE));
         // Devices outside the cold POST list never run inside the gate.
         assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(0x1b38));
         assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::GTX_1080_PCI_DEVICE));
@@ -3108,9 +3120,13 @@ mod tests {
             .find("if !chip.takes_pascal_devinit_cold_post(device) {\n        return Ok(None);")
             .expect("gp104_runtime_vram asks the predicate");
         let progress = vram.find("devinit_progress()").expect("progress read");
+        let identity = vram
+            .find("pascal_devinit_chip(chip, device,")
+            .expect("gp104_runtime_vram validates chip identity against PMC_BOOT_0");
+        let cold_post = vram.find("gp104_cold_post(").expect("gp104_cold_post call");
         assert!(
-            refuse < progress,
-            "the board list is checked before any register state"
+            refuse < progress && progress < identity && identity < cold_post,
+            "board list and PMC_BOOT_0 identity check must precede gp104_cold_post"
         );
     }
 }
