@@ -2,11 +2,43 @@
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo"
+
+pin_generation=0
+unpin_generation=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --pin)
+            pin_generation=1
+            shift
+            ;;
+        --unpin)
+            unpin_generation=${2:?expected generation SHA-256 after --unpin}
+            shift 2
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
 guest="$accept/guest"
 base="$legacy/matched-vmfs"
 kernel="$legacy/guest-sys/lib/modules/5.15.0-204-generic/kernel"
+
+if [[ -n "$unpin_generation" ]]; then
+    if [[ ! $unpin_generation =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Invalid P4 generation identifier: $unpin_generation" >&2
+        exit 1
+    fi
+    mkdir -p "$guest" "$guest/pins"
+    exec 9<>"$guest/.build.lock"
+    flock 9
+    rm -f -- "$guest/pins/$unpin_generation"
+    exit 0
+fi
 
 for module in "$legacy"/guest-share/modules/{nvidia,nvidia-uvm}.ko; do
     if [[ $(modinfo -F version "$module") != 580.178.04 ]]; then
@@ -24,7 +56,7 @@ if ! command -v mksquashfs >/dev/null 2>&1; then
     exit 1
 fi
 
-mkdir -p "$guest" "$guest/generations" "$accept/bin"
+mkdir -p "$guest" "$guest/generations" "$guest/pins" "$guest/preflights" "$guest/runs" "$accept/bin"
 exec 8<>"$accept/bin/.staging.lock"
 flock -s 8
 exec 9<>"$guest/.build.lock"
@@ -104,7 +136,7 @@ while read -r _ file; do
     install -D -m 0644 "$source" "$init_stage/lib/firmware/$file"
 done < tests/p4/firmware.sha256
 install -D -m 0644 tests/p4/firmware.sha256 "$init_stage/etc/p4-firmware.sha256"
-(cd "$init_stage/lib/firmware" && sha256sum -c --strict "$repo/tests/p4/firmware.sha256")
+(cd "$init_stage/lib/firmware" && sha256sum -c --strict --quiet "$repo/tests/p4/firmware.sha256")
 
 install -D -m 0644 "$gen_stage/guest-inputs.sha256" "$init_stage/etc/p4-inputs.sha256"
 printf '%s\n' "$sqfs_sha256" > "$init_stage/etc/p4-sqfs.sha256"
@@ -163,20 +195,30 @@ fi
 flock -u 7
 exec 7>&-
 
+if [[ "$pin_generation" -eq 1 ]]; then
+    pin_tmp=$(mktemp "$guest/pins/.$gen_id.XXXXXX")
+    printf 'P4_GENERATION=%s\n' "$gen_id" > "$pin_tmp"
+    mv "$pin_tmp" "$guest/pins/$gen_id"
+fi
+
 printf '%s\n' "$gen_id" > "$guest/current-generation.new"
 mv "$guest/current-generation.new" "$guest/current-generation"
 
 for old_dir in "$guest"/generations/*; do
     [[ -d "$old_dir" ]] || continue
     [[ "$old_dir" != "$gen_dir" ]] || continue
+    old_id=${old_dir##*/}
+    if [[ -e "$guest/pins/$old_id" ]]; then
+        continue
+    fi
     old_lock="$old_dir.lock"
     exec 6<>"$old_lock"
     if flock -n -x 6; then
         chmod -R u+w -- "$old_dir" 2>/dev/null || true
         rm -rf -- "$old_dir"
+        rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".{stock,rust}
         flock -u 6
         exec 6>&-
-        rm -f -- "$old_lock"
     else
         exec 6>&-
     fi
