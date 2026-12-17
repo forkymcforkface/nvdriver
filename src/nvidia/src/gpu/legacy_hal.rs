@@ -242,8 +242,14 @@ pub mod chip {
         /// verified on posted GP102 boards (Runs 008-014). A VFIO run on a cold GTX
         /// 1080 (denisps, #545) timed out when the POST was deferred to the legacy
         /// path and completed, with every computation digest matching the stock
-        /// 580.178.04 driver, only with the signed-gate POST. On a cold Tesla P4,
-        /// deferring POST also skips signed graphics setup and runtime interrupts.
+        /// 580.178.04 driver, only with the signed-gate POST. On a cold Tesla P4
+        /// (`0x1bb3`), deferring POST also skips signed graphics setup and runtime
+        /// interrupts; in matched physical P4 VFIO runs
+        /// (`randomchaos7800-hub/nvdriver#9`), `native-hello` and the CUDA parity
+        /// and LLM suites matched stock `580.178.04` computation digests only with
+        /// the signed-gate POST, and `[E]` Unicorn emulation of `_nv006035rm` on
+        /// `580.178.04` `nv-kernel.o_binary` installs all 62 GP104 (`0x1f`) and
+        /// GP102 (`0x1e`) PMU HAL slots identically.
         /// The GTX 1070 keeps its existing legacy path.
         /// See reports/qwen/gp102-post.md.
         pub const fn posts_in_signed_runtime_gate(self, pci_device: u16) -> bool {
