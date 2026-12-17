@@ -16,9 +16,14 @@ sh tests/p4/check_matched_guest_teardown.sh
 
 ## Stage the guest
 
-Supply these local inputs under `target/p4-validation/`. The builder checks
-the exact filenames and records hashes in `target/p4-acceptance/guest/inputs.sha256`.
-Keep the two guest shares dedicated to this test. Both are read-only in QEMU.
+Supply these local inputs under `target/p4-validation/`. The builder snapshots
+every input into a read-only, content-addressed generation under
+`target/p4-acceptance/guest/generations/<sha256>/` (`inputs.sqfs`,
+`initramfs.cpio.gz`, kernel, QEMU, BIOS, and `inputs.sha256`) and coordinates
+staging via lock files so concurrent builds cannot alter a running guest's
+inputs. The guest mounts `inputs.sqfs` read-only over `virtio-blk` and verifies
+both the SquashFS image and every mounted `/lab` and `/accept` file against the
+manifest embedded inside `initramfs.cpio.gz`.
 
 | Path | Contents |
 | --- | --- |
@@ -66,8 +71,9 @@ tests/p4/run_matched_guest.sh cuda-preflight-rust
 ```
 
 The preflights attach no GPU. They check POSIX shared memory across exec,
-payload and library loading, and module initialization. The stock module
-must report no GPU. The Rust module uses an empty PCI target.
+generation image and mounted-input checksums, payload and library loading, and
+module initialization. The stock module must report no GPU. The Rust module uses
+an empty PCI target.
 
 ## Physical P4
 
@@ -75,7 +81,8 @@ Follow the repository's hardware rules, including specific approval, a clean
 `tools/validate_all.sh` run and host health checks. Set `P4_BDF` to the full
 PCI address of an isolated Tesla P4 already on `vfio-pci`. The launcher
 never changes the host binding. Run each command separately and save the
-serial log path it prints. Stop on a timeout, bad baseline or failed teardown.
+serial log path it prints (optionally pass `--generation <sha256>` to pin both
+arms explicitly). Stop on a timeout, bad baseline or failed teardown.
 
 ```bash
 tests/p4/run_matched_guest.sh cuda-stock "$P4_BDF"
@@ -90,8 +97,8 @@ tests/p4/run_matched_guest.sh cuda-rust "$P4_BDF"
 
 Compare the two original log files with
 `python3 tests/p4/compare_cuda_guest.py "$STOCK_LOG" "$RUST_LOG"`.
-The comparator rejects incomplete runs and mismatched PCI addresses or
-input manifests. Workload differences give a nonzero exit. Timing is
-ignored. A capacity-only difference leaves `compute_match` true and sets
-`capacity_match` and `full_match` false. The report gives separate deltas
+The comparator rejects incomplete runs and mismatched PCI addresses,
+generation IDs or input manifests. Workload differences give a nonzero exit.
+Timing is ignored. A capacity-only difference leaves `compute_match` true and
+sets `capacity_match` and `full_match` false. The report gives separate deltas
 for NVML, CUDA runtime and driver memory queries.

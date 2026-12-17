@@ -5,8 +5,10 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -16,11 +18,13 @@ from compare_cuda_guest import CUDA_CHECKS, LLM_DIGESTS, SEEDS, main
 
 
 def serial(arm, memory):
-    lines = ["P4_HOST_BDF=0000:01:00.0", f"P4_INPUTS_SHA256={'0' * 64}"]
+    lines = ["P4_HOST_BDF=0000:01:00.0", f"P4_GENERATION={'0' * 64}", f"P4_INPUTS_SHA256={'0' * 64}"]
 
     def step(name, *output):
         lines.extend((f"P4_STEP_BEGIN {name}", *output, f"P4_STEP_END {name} rc=0"))
 
+    step("verify-inputs")
+    step("verify-mounted-inputs")
     step("shm-reexec")
     step("drm-insmod")
     lines.extend((f"P4_MODE={arm} KERNEL=5.15.0-204-generic BDF=0000:01:00.0", "P4_WORKLOAD_SET=cuda"))
@@ -100,7 +104,12 @@ class ComparisonTest(unittest.TestCase):
         original = serial("rust", 7599)
         for before, after in (
             ("P4_HOST_BDF=0000:01", "P4_HOST_BDF=0000:02"),
+            ("P4_GENERATION=0", "P4_GENERATION=1"),
             ("P4_INPUTS_SHA256=0", "P4_INPUTS_SHA256=1"),
+            ("P4_STEP_BEGIN verify-inputs", ""),
+            ("verify-inputs rc=0", "verify-inputs rc=1"),
+            ("P4_STEP_BEGIN verify-mounted-inputs", ""),
+            ("verify-mounted-inputs rc=0", "verify-mounted-inputs rc=1"),
             ("P4_MODE=rust", "P4_MODE=preflight-rust"),
             ("P4_TEARDOWN_EXIT=0", "P4_TEARDOWN_EXIT=1"),
             ("P4_GUEST_EXIT=0", ""),
@@ -165,6 +174,14 @@ class ComparisonTest(unittest.TestCase):
             self.assertIn("target/p4-validation/guest-share/lib/libcuda.so.580.178.04", listed)
             self.assertEqual(len(listed), len(required_lib) + len(required_cuda11) + 1)
 
+            share_listed = subprocess.check_output(
+                ["bash", str(script), "--share", "target/p4-validation/guest-share"],
+                cwd=root,
+                text=True,
+            ).splitlines()
+            self.assertIn("lib/libcuda.so.580.178.04", share_listed)
+            self.assertEqual(len(share_listed), len(listed))
+
             shadow = legacy / "guest-share" / "cuda11" / "libcuda.so.1"
             shadow.write_text("unlisted")
             updated = subprocess.check_output(
@@ -175,62 +192,16 @@ class ComparisonTest(unittest.TestCase):
             self.assertIn("target/p4-validation/guest-share/cuda11/libcuda.so.1", updated)
             self.assertNotEqual(listed, updated)
 
-            # Adding an unexpected directory fails enumeration with empty stdout, and
-            # verify_inputs rejects failed enumerations, unlisted additions, and empty manifests.
-            runner = Path(__file__).resolve().with_name("run_matched_guest.sh").read_text()
-            start = runner.index("verify_inputs() {")
-            end = runner.index("\nhost_health() {", start)
-            verify_fn = runner[start:end]
-
-            p4_dir = root / "tests" / "p4"
-            p4_dir.mkdir(parents=True)
-            shutil.copy2(script, p4_dir / "list_loader_inputs.sh")
-
-            manifest = root / "target" / "p4-acceptance" / "guest" / "inputs.sha256"
-            manifest.parent.mkdir(parents=True)
-            other = root / "target" / "p4-acceptance" / "guest" / "initramfs.cpio.gz"
-            other.write_text("initramfs")
-            hashed = [*updated, "target/p4-acceptance/guest/initramfs.cpio.gz"]
-            manifest.write_text("".join(
-                f"{hashlib.sha256((root / rel).read_bytes()).hexdigest()}  {rel}\n"
-                for rel in hashed
-            ))
-            inputs_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-
-            def run_verify(manifest_path=manifest, expected_digest=inputs_digest):
-                return subprocess.run(
-                    [
-                        "bash",
-                        "-euo",
-                        "pipefail",
-                        "-c",
-                        f"repo=$1; guest=$2; inputs_digest=$3\n{verify_fn}\nverify_inputs --quiet",
-                        "_",
-                        str(root),
-                        str(manifest_path.parent),
-                        expected_digest,
-                    ],
-                    capture_output=True,
-                    text=True,
-                )
-
-            self.assertEqual(run_verify().returncode, 0)
-
-            empty_manifest = root / "empty.sha256"
-            empty_manifest.write_text(
-                f"{hashlib.sha256(other.read_bytes()).hexdigest()}  target/p4-acceptance/guest/initramfs.cpio.gz\n"
+            escape_link = legacy / "guest-share" / "lib" / "escape.so"
+            escape_link.symlink_to("/etc/passwd")
+            escaping = subprocess.run(
+                ["bash", str(script), "target/p4-validation"],
+                cwd=root,
+                capture_output=True,
+                text=True,
             )
-            empty_digest = hashlib.sha256(empty_manifest.read_bytes()).hexdigest()
-            manifest_backup = manifest.read_text()
-            manifest.write_text(empty_manifest.read_text())
-            self.assertNotEqual(run_verify(manifest, empty_digest).returncode, 0)
-            manifest.write_text(manifest_backup)
-
-            unlisted = legacy / "guest-share" / "cuda11" / "extra.so"
-            unlisted.write_text("extra")
-            self.assertNotEqual(run_verify().returncode, 0)
-            unlisted.unlink()
-            self.assertEqual(run_verify().returncode, 0)
+            self.assertNotEqual(escaping.returncode, 0)
+            escape_link.unlink()
 
             extra_dir = legacy / "guest-share" / "cuda11" / "extra"
             extra_dir.mkdir()
@@ -242,7 +213,128 @@ class ComparisonTest(unittest.TestCase):
             )
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual(failed.stdout, "")
-            self.assertNotEqual(run_verify().returncode, 0)
+
+    def test_verify_inputs_enforces_immutable_generation(self):
+        p4_src = Path(__file__).resolve().parent
+        runner = (p4_src / "run_matched_guest.sh").read_text()
+        start = runner.index("verify_inputs() {")
+        end = runner.index("\nhost_health() {", start)
+        verify_fn = runner[start:end]
+
+        guest_rel_paths = [
+            "lab/lib/libc.so.6",
+            "lab/lib/libm.so.6",
+            "lab/lib/libgcc_s.so.1",
+            "lab/lib/libstdc++.so.6",
+            "lab/lib/libcuda.so.1",
+            "lab/lib/libnvidia-ml.so.1",
+            "lab/lib/libnvidia-gpucomp.so.1",
+            "lab/lib/libnvidia-ptxjitcompiler.so.1",
+            "lab/cuda11/libcublas.so.11",
+            "lab/cuda11/libcublasLt.so.11",
+            "lab/cuda11/libcufft.so.10",
+            "lab/cuda11/libcurand.so.10",
+            "lab/cuda11/libnvrtc.so.11.2",
+            "lab/cuda11/libnvrtc-builtins.so.11.8",
+            "lab/cuda11/libcusparse.so.11",
+            "lab/cuda11/libcusolver.so.11",
+            "accept/guest/modules/nvidia_rs.ko",
+            "accept/bin/p4_smoke",
+            "accept/bin/native_hello.sm61.cubin",
+            "accept/bin/cuda_parity_suite",
+            "accept/bin/cuda_llm_engine_parity",
+        ]
+        scripts = (
+            "run_matched_guest.sh",
+            "matched_guest_init.sh",
+            "matched_guest_shm_probe.c",
+            "firmware.sha256",
+            "list_loader_inputs.sh",
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo_p4 = root / "tests" / "p4"
+            repo_p4.mkdir(parents=True)
+            gen_dir = root / "gen"
+            (gen_dir / "scripts").mkdir(parents=True)
+
+            try:
+                for name in scripts:
+                    shutil.copy2(p4_src / name, repo_p4 / name)
+                    shutil.copy2(p4_src / name, gen_dir / "scripts" / name)
+                for name in ("initramfs.cpio.gz", "inputs.sqfs", "nvidia_rs.parmtype", "vmlinuz", "qemu-system-x86_64", "bios-256k.bin"):
+                    (gen_dir / name).write_text(name)
+
+                guest_manifest = gen_dir / "guest-inputs.sha256"
+                guest_manifest.write_text("".join(
+                    f"{hashlib.sha256(rel.encode()).hexdigest()}  {rel}\n"
+                    for rel in guest_rel_paths
+                ))
+                manifest_entries = [*(f"scripts/{s}" for s in scripts), "initramfs.cpio.gz", "inputs.sqfs",
+                                    "guest-inputs.sha256", "nvidia_rs.parmtype", "vmlinuz", "qemu-system-x86_64", "bios-256k.bin"]
+                inputs_manifest = gen_dir / "inputs.sha256"
+                inputs_manifest.write_text("".join(
+                    f"{hashlib.sha256((gen_dir / rel).read_bytes()).hexdigest()}  {rel}\n"
+                    for rel in manifest_entries
+                ))
+                gen_id = hashlib.sha256(inputs_manifest.read_bytes()).hexdigest()
+
+                def set_readonly(readonly):
+                    for path in sorted(gen_dir.rglob("*"), reverse=True):
+                        mode = path.stat().st_mode
+                        path.chmod((mode & ~0o222) if readonly else (mode | 0o200))
+                    mode = gen_dir.stat().st_mode
+                    gen_dir.chmod((mode & ~0o222) if readonly else (mode | 0o200))
+
+                def run_verify(expected_id=gen_id):
+                    return subprocess.run(
+                        [
+                            "bash",
+                            "-euo",
+                            "pipefail",
+                            "-c",
+                            f"repo=$1; gen_dir=$2; gen_id=$3; inputs_digest=$3\n{verify_fn}\nverify_inputs --quiet",
+                            "_",
+                            str(root),
+                            str(gen_dir),
+                            expected_id,
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+
+                set_readonly(True)
+                self.assertEqual(run_verify().returncode, 0)
+
+                # Live staging files outside gen_dir have no effect on the immutable generation.
+                live_dir = root / "target" / "p4-validation" / "guest-share" / "lib"
+                live_dir.mkdir(parents=True)
+                (live_dir / "libcuda.so.1").write_text("mutated-live-staging")
+                self.assertEqual(run_verify().returncode, 0)
+
+                # Writable permission bit inside the generation must fail even with matching hashes.
+                set_readonly(False)
+                self.assertNotEqual(run_verify().returncode, 0)
+                set_readonly(True)
+                self.assertEqual(run_verify().returncode, 0)
+
+                # Changing a repo script relative to the built generation must fail.
+                (repo_p4 / "matched_guest_init.sh").write_text("# drifted\n")
+                self.assertNotEqual(run_verify().returncode, 0)
+                shutil.copy2(p4_src / "matched_guest_init.sh", repo_p4 / "matched_guest_init.sh")
+                self.assertEqual(run_verify().returncode, 0)
+
+                # Tampering with the SquashFS image must fail.
+                set_readonly(False)
+                (gen_dir / "inputs.sqfs").write_text("tampered")
+                set_readonly(True)
+                self.assertNotEqual(run_verify().returncode, 0)
+            finally:
+                for path in sorted(gen_dir.rglob("*"), reverse=True):
+                    os.chmod(path, stat.S_IRWXU)
+                if gen_dir.exists():
+                    os.chmod(gen_dir, stat.S_IRWXU)
 
 
 if __name__ == "__main__":

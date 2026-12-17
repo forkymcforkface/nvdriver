@@ -17,17 +17,26 @@ curand_include=${CURAND_INCLUDE_DIR:-$cuda/include}
 math_lib=${CUDA_MATH_LIB_DIR:-$cuda/lib64}
 mkdir -p "$out"
 
+exec 9>"$out/.staging.lock"
+flock 9
+
+stage=$(mktemp -d "$out/.stage.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
 "$nvcc" "$@" -O2 -arch=sm_61 --cudart=static -I"$cudart_include" -L"$cudart_lib" \
-    "$repo/tests/p4/p4_smoke.cu" -o "$out/p4_smoke"
+    "$repo/tests/p4/p4_smoke.cu" -o "$stage/p4_smoke"
 "$nvcc" "$@" -O2 -arch=sm_61 --cubin -I"$cudart_include" \
-    "$repo/tests/hardware/native_hello.cu" -o "$out/native_hello.sm61.cubin"
+    "$repo/tests/hardware/native_hello.cu" -o "$stage/native_hello.sm61.cubin"
 "$nvcc" "$@" -O3 -arch=sm_61 --cudart=static \
     -I"$cudart_include" -I"$cublas_include" -I"$curand_include" \
     -L"$cudart_lib" -L"$math_lib" "$repo/tools/cuda_llm_engine_parity.cu" \
-    -lcublas -lcurand -o "$out/cuda_llm_engine_parity"
+    -lcublas -lcurand -o "$stage/cuda_llm_engine_parity"
 "$cc" -O2 -Wall -Wextra "$repo/tools/cuda_parity_suite.c" -ldl \
-    -o "$out/cuda_parity_suite"
+    -o "$stage/cuda_parity_suite"
 (
-    cd "$out"
+    cd "$stage"
     sha256sum p4_smoke native_hello.sm61.cubin cuda_llm_engine_parity cuda_parity_suite > SHA256SUMS
 )
+for item in p4_smoke native_hello.sm61.cubin cuda_llm_engine_parity cuda_parity_suite SHA256SUMS; do
+    mv -f "$stage/$item" "$out/$item"
+done

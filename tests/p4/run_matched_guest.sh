@@ -4,13 +4,41 @@ repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
 guest="$accept/guest"
+
+gen_id=${P4_GENERATION:-}
+if [[ ${1:-} == --generation ]]; then
+    gen_id=${2:?expected generation SHA-256 after --generation}
+    shift 2
+fi
+
 mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
 case "$mode" in
     cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
     *) exit 2 ;;
 esac
-if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256" || ! grep -q '  tests/p4/list_loader_inputs.sh$' "$guest/inputs.sha256"; then
-    echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
+
+if [[ -z "$gen_id" ]]; then
+    if [[ ! -r "$guest/current-generation" ]]; then
+        echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
+        exit 1
+    fi
+    gen_id=$(tr -d '[:space:]' < "$guest/current-generation")
+fi
+if [[ ! $gen_id =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Invalid P4 generation identifier: $gen_id" >&2
+    exit 1
+fi
+gen_dir="$guest/generations/$gen_id"
+gen_lock="$guest/generations/$gen_id.lock"
+if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
+    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
+    exit 1
+fi
+
+exec 8<>"$gen_lock"
+flock -s 8
+if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
+    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
     exit 1
 fi
 
@@ -26,29 +54,46 @@ manifest_digest() {
 
 verify_inputs() {
     local quiet=${1:-}
-    local current_inputs manifest_libs live_libs
-    current_inputs=$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)
-    if [[ "$current_inputs" != "$inputs_digest" ]]; then
-        echo "ABORT: inputs manifest changed during run" >&2
+    local current_inputs writable manifest_libs script
+    current_inputs=$(sha256sum < "$gen_dir/inputs.sha256" | cut -d ' ' -f1)
+    if [[ "$current_inputs" != "$inputs_digest" ]] || [[ "$current_inputs" != "$gen_id" ]]; then
+        echo "ABORT: generation inputs manifest changed or does not match $gen_id" >&2
         return 1
     fi
-    manifest_libs=$(awk 'NF == 2 && $2 ~ /^target\/p4-validation\/guest-share\/(lib|cuda11)\// { print $2 }' "$guest/inputs.sha256" | LC_ALL=C sort)
-    live_libs=$(cd "$repo" && bash tests/p4/list_loader_inputs.sh target/p4-validation)
-    if [[ -z "$manifest_libs" || -z "$live_libs" ]]; then
-        echo "ABORT: empty loader-visible library inventory" >&2
+    writable=$(find "$gen_dir" -perm /0222)
+    if [[ -n "$writable" ]]; then
+        echo "ABORT: generation directory must remain read-only:" >&2
+        printf '%s\n' "$writable" >&2
         return 1
     fi
-    if [[ "$manifest_libs" != "$live_libs" ]]; then
-        diff -u <(printf '%s\n' "$manifest_libs") <(printf '%s\n' "$live_libs") >&2 || true
-        echo "ABORT: loader-visible library inventory mismatch" >&2
+    manifest_libs=$(awk 'NF == 2 && $2 ~ /^lab\/(lib|cuda11)\// { print $2 }' "$gen_dir/guest-inputs.sha256" | LC_ALL=C sort)
+    if [[ -z "$manifest_libs" ]]; then
+        echo "ABORT: empty loader-visible library inventory in guest-inputs.sha256" >&2
         return 1
     fi
+    for required in \
+        lab/lib/{libc.so.6,libm.so.6,libgcc_s.so.1,libstdc++.so.6} \
+        lab/lib/{libcuda.so.1,libnvidia-ml.so.1,libnvidia-gpucomp.so.1,libnvidia-ptxjitcompiler.so.1} \
+        lab/cuda11/{libcublas.so.11,libcublasLt.so.11,libcufft.so.10,libcurand.so.10,libnvrtc.so.11.2,libnvrtc-builtins.so.11.8,libcusparse.so.11,libcusolver.so.11} \
+        accept/guest/modules/nvidia_rs.ko \
+        accept/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity}; do
+        if ! grep -Fxq "$required" <<<"$(awk 'NF == 2 { print $2 }' "$gen_dir/guest-inputs.sha256")"; then
+            echo "ABORT: missing required guest input $required in guest-inputs.sha256" >&2
+            return 1
+        fi
+    done
+    for script in run_matched_guest.sh matched_guest_init.sh matched_guest_shm_probe.c firmware.sha256 list_loader_inputs.sh; do
+        if ! cmp -s "$repo/tests/p4/$script" "$gen_dir/scripts/$script"; then
+            echo "ABORT: host script $script differs from built generation $gen_id" >&2
+            return 1
+        fi
+    done
     (
-        cd "$repo"
+        cd "$gen_dir"
         if [[ "$quiet" = --quiet ]]; then
-            sha256sum -c --strict --quiet "$guest/inputs.sha256"
+            sha256sum -c --strict --quiet inputs.sha256
         else
-            sha256sum -c --strict "$guest/inputs.sha256"
+            sha256sum -c --strict inputs.sha256
         fi
     )
 }
@@ -63,7 +108,10 @@ host_health() {
     fi
 }
 
-rust_digest=$(manifest_digest "$guest/inputs.sha256" target/p4-acceptance/guest/modules/nvidia_rs.ko)
+inputs_digest=$(sha256sum < "$gen_dir/inputs.sha256" | cut -d ' ' -f1)
+sqfs_digest=$(manifest_digest "$gen_dir/inputs.sha256" inputs.sqfs)
+guest_inputs_digest=$(manifest_digest "$gen_dir/inputs.sha256" guest-inputs.sha256)
+rust_digest=$(manifest_digest "$gen_dir/guest-inputs.sha256" accept/guest/modules/nvidia_rs.ko)
 case "$guest_mode" in
     preflight-stock|preflight-rust)
         test "$#" -eq 1
@@ -110,9 +158,8 @@ esac
 rust_args=
 case "$guest_mode" in
     preflight-rust|rust)
-        param_types=$(modinfo -F parmtype "$accept/guest/modules/nvidia_rs.ko")
         trace=0
-        if grep -Fxq 'open_trace:bool' <<<"$param_types"; then
+        if grep -Fxq 'open_trace:bool' "$gen_dir/nvidia_rs.parmtype"; then
             trace=1
         fi
         rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest"
@@ -124,19 +171,18 @@ printf 'Serial log %s\n' "$log"
 if (( ${#vfio[@]} )); then
     printf 'P4_HOST_BDF=%s\n' "$bdf" >> "$log"
 fi
-inputs_digest=$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)
+printf 'P4_GENERATION=%s\n' "$gen_id" >> "$log"
 printf 'P4_INPUTS_SHA256=%s\n' "$inputs_digest" >> "$log"
 verify_inputs | tee -a "$log"
 set +e
-timeout -k 5 330 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" \
+timeout -k 5 330 "$gen_dir/qemu-system-x86_64" \
     -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 \
     -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none \
-    -bios "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
-    -kernel "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
-    -initrd "$guest/initramfs.cpio.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args" \
-    -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" \
-    -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" \
+    -bios "$gen_dir/bios-256k.bin" \
+    -kernel "$gen_dir/vmlinuz" \
+    -initrd "$gen_dir/initramfs.cpio.gz" \
+    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode p4_gen_sha256=$gen_id p4_sqfs_sha256=$sqfs_digest p4_guest_inputs_sha256=$guest_inputs_digest$rust_args" \
+    -drive "file=$gen_dir/inputs.sqfs,if=virtio,format=raw,readonly=on" \
     "${vfio[@]}" 2>&1 | tee -a "$log"
 results=("${PIPESTATUS[@]}")
 set -e

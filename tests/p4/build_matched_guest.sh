@@ -2,11 +2,12 @@
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo"
-accept=target/p4-acceptance
-legacy=target/p4-validation
+accept="$repo/target/p4-acceptance"
+legacy="$repo/target/p4-validation"
 guest="$accept/guest"
 base="$legacy/matched-vmfs"
 kernel="$legacy/guest-sys/lib/modules/5.15.0-204-generic/kernel"
+
 for module in "$legacy"/guest-share/modules/{nvidia,nvidia-uvm}.ko; do
     if [[ $(modinfo -F version "$module") != 580.178.04 ]]; then
         echo "Expected NVIDIA 580.178.04 in $module" >&2
@@ -18,55 +19,167 @@ if [[ $("$timeout_program" --version) != "timeout (GNU coreutils)"* ]]; then
     echo "GNU coreutils timeout is required to bound guest process groups" >&2
     exit 1
 fi
+if ! command -v mksquashfs >/dev/null 2>&1; then
+    echo "mksquashfs is required to build an immutable guest generation" >&2
+    exit 1
+fi
 
-# Stage in a fresh directory so BusyBox links or probes from a previous build
-# cannot survive into the image. Publish only after the complete cpio is ready.
-mkdir -p "$guest"
+mkdir -p "$guest" "$guest/generations" "$accept/bin"
+exec 8<>"$accept/bin/.staging.lock"
+flock -s 8
+exec 9<>"$guest/.build.lock"
+flock 9
+
 stage=$(mktemp -d "$guest/.stage.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-mkdir -p "$stage"/{dev,proc,sys,tmp,lab,accept,bin,lib64}
-install -m 0755 "$base/bin/busybox" "$stage/bin/"
-install -m 0755 "$base/lib64/ld-linux-x86-64.so.2" "$stage/lib64/"
-install -m 0644 "$kernel"/{fs/{netfs/netfs,fscache/fscache,9p/9p},net/9p/{9pnet,9pnet_virtio}}.ko "$stage/"
-install -m 0755 tests/p4/matched_guest_init.sh "$stage/init"
-install -m 0755 "$timeout_program" "$stage/bin/p4-timeout"
-"${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$stage/bin/p4-shm-probe"
-# Follow linux-firmware symlinks so the guest needs only the listed blobs.
-while read -r _ file; do
-    case "$file" in
-        nvidia/gp104/*) source="${P4_GP104_FIRMWARE_DIR:-/lib/firmware/nvidia/gp104}/${file#nvidia/gp104/}" ;;
-        nvidia-rs/*) source="target/firmware/$file" ;;
-        *) exit 1 ;;
-    esac
-    install -D -m 0644 "$source" "$stage/lib/firmware/$file"
-done < tests/p4/firmware.sha256
-install -D -m 0644 tests/p4/firmware.sha256 "$stage/etc/p4-firmware.sha256"
-(cd "$stage/lib/firmware" && sha256sum -c --strict "$repo/tests/p4/firmware.sha256")
-find "$stage" -exec touch -h -d '@0' {} +
-(
-    cd "$stage"
-    LC_ALL=C find . -print0 | LC_ALL=C sort -z |
-        cpio --null --reproducible -o -H newc --owner=0:0 2>/dev/null |
-        gzip -n -1
-) > "$guest/initramfs.cpio.gz.new"
-mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
+cleanup_stage() {
+    chmod -R u+w -- "$stage" 2>/dev/null || true
+    rm -rf -- "$stage"
+}
+trap cleanup_stage EXIT
 
-loader_output=$(tests/p4/list_loader_inputs.sh "$legacy")
+gen_stage="$stage/gen"
+rootfs="$gen_stage/rootfs"
+init_stage="$stage/initramfs"
+mkdir -p "$gen_stage/scripts" "$rootfs" "$init_stage"/{dev,proc,sys,tmp,lab,accept,mnt/gen,bin,lib64}
+
+# Snapshot all host-supplied guest inputs into a private tree before hashing so
+# concurrent staging writes cannot race with manifest computation or execution.
+for module in drm.ko nvidia.ko nvidia-uvm.ko; do
+    install -D -m 0644 "$legacy/guest-share/modules/$module" "$rootfs/lab/modules/$module"
+done
+for binary in nvidia-smi native-hello; do
+    install -D -m 0755 "$legacy/guest-share/bin/$binary" "$rootfs/lab/bin/$binary"
+done
+mkdir -p "$rootfs/lab/lib" "$rootfs/lab/cuda11"
+cp -a "$legacy/guest-share/lib/." "$rootfs/lab/lib/"
+cp -a "$legacy/guest-share/cuda11/." "$rootfs/lab/cuda11/"
+
+for payload in p4_smoke cuda_parity_suite cuda_llm_engine_parity; do
+    install -D -m 0755 "$accept/bin/$payload" "$rootfs/accept/bin/$payload"
+done
+install -D -m 0644 "$accept/bin/native_hello.sm61.cubin" "$rootfs/accept/bin/native_hello.sm61.cubin"
+install -D -m 0644 "$guest/modules/nvidia_rs.ko" "$rootfs/accept/guest/modules/nvidia_rs.ko"
+
+loader_output=$(tests/p4/list_loader_inputs.sh --share "$rootfs/lab")
 if [[ -z "$loader_output" ]]; then
     echo "Expected non-empty loader-visible library inventory" >&2
     exit 1
 fi
 mapfile -t loader_libs <<<"$loader_output"
+loader_libs=("${loader_libs[@]/#/lab/}")
 
-sha256sum \
-    tests/p4/{run_matched_guest.sh,matched_guest_init.sh,matched_guest_shm_probe.c,firmware.sha256,list_loader_inputs.sh} \
-    "$guest/initramfs.cpio.gz" \
-    "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
-    "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
-    "$legacy"/guest-share/modules/{drm,nvidia,nvidia-uvm}.ko \
-    "$guest/modules/nvidia_rs.ko" \
-    "$legacy"/guest-share/bin/{nvidia-smi,native-hello} \
-    "${loader_libs[@]}" \
-    "$accept"/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity} \
-    > "$guest/inputs.sha256.new"
-mv "$guest/inputs.sha256.new" "$guest/inputs.sha256"
+(
+    cd "$rootfs"
+    sha256sum \
+        lab/modules/{drm,nvidia,nvidia-uvm}.ko \
+        accept/guest/modules/nvidia_rs.ko \
+        lab/bin/{nvidia-smi,native-hello} \
+        "${loader_libs[@]}" \
+        accept/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity}
+) > "$gen_stage/guest-inputs.sha256"
+(cd "$rootfs" && sha256sum -c --strict --quiet "$gen_stage/guest-inputs.sha256")
+
+modinfo -F parmtype "$rootfs/accept/guest/modules/nvidia_rs.ko" > "$gen_stage/nvidia_rs.parmtype"
+
+mksquashfs "$rootfs" "$gen_stage/inputs.sqfs" \
+    -noI -noD -noF -noX -reproducible -mkfs-time 0 -all-time 0 -all-root -no-exports -no-progress -quiet
+rm -rf -- "$rootfs"
+
+sqfs_sha256=$(sha256sum "$gen_stage/inputs.sqfs" | cut -d ' ' -f1)
+guest_inputs_sha256=$(sha256sum "$gen_stage/guest-inputs.sha256" | cut -d ' ' -f1)
+
+install -m 0755 "$base/bin/busybox" "$init_stage/bin/"
+install -m 0755 "$base/lib64/ld-linux-x86-64.so.2" "$init_stage/lib64/"
+install -m 0644 "$kernel/drivers/block/virtio_blk.ko" "$init_stage/"
+install -m 0755 tests/p4/matched_guest_init.sh "$init_stage/init"
+install -m 0755 "$timeout_program" "$init_stage/bin/p4-timeout"
+"${CC:-cc}" -O2 -Wall -Wextra -Werror tests/p4/matched_guest_shm_probe.c -o "$init_stage/bin/p4-shm-probe"
+# Follow linux-firmware symlinks so the guest needs only the listed blobs.
+while read -r _ file; do
+    case "$file" in
+        nvidia/gp104/*) source="${P4_GP104_FIRMWARE_DIR:-/lib/firmware/nvidia/gp104}/${file#nvidia/gp104/}" ;;
+        nvidia-rs/*) source="$repo/target/firmware/$file" ;;
+        *) exit 1 ;;
+    esac
+    install -D -m 0644 "$source" "$init_stage/lib/firmware/$file"
+done < tests/p4/firmware.sha256
+install -D -m 0644 tests/p4/firmware.sha256 "$init_stage/etc/p4-firmware.sha256"
+(cd "$init_stage/lib/firmware" && sha256sum -c --strict "$repo/tests/p4/firmware.sha256")
+
+install -D -m 0644 "$gen_stage/guest-inputs.sha256" "$init_stage/etc/p4-inputs.sha256"
+printf '%s\n' "$sqfs_sha256" > "$init_stage/etc/p4-sqfs.sha256"
+printf '%s\n' "$guest_inputs_sha256" > "$init_stage/etc/p4-guest-inputs.sha256"
+chmod 0644 "$init_stage/etc/p4-sqfs.sha256" "$init_stage/etc/p4-guest-inputs.sha256"
+
+find "$init_stage" -exec touch -h -d '@0' {} +
+(
+    cd "$init_stage"
+    LC_ALL=C find . -print0 | LC_ALL=C sort -z |
+        cpio --null --reproducible -o -H newc --owner=0:0 2>/dev/null |
+        gzip -n -1
+) > "$gen_stage/initramfs.cpio.gz"
+
+install -m 0644 "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" "$gen_stage/vmlinuz"
+install -m 0755 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$gen_stage/qemu-system-x86_64"
+install -m 0644 "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" "$gen_stage/bios-256k.bin"
+for script in run_matched_guest.sh matched_guest_init.sh matched_guest_shm_probe.c firmware.sha256 list_loader_inputs.sh; do
+    install -m 0644 "tests/p4/$script" "$gen_stage/scripts/$script"
+done
+
+(
+    cd "$gen_stage"
+    sha256sum \
+        scripts/run_matched_guest.sh \
+        scripts/matched_guest_init.sh \
+        scripts/matched_guest_shm_probe.c \
+        scripts/firmware.sha256 \
+        scripts/list_loader_inputs.sh \
+        initramfs.cpio.gz \
+        inputs.sqfs \
+        guest-inputs.sha256 \
+        nvidia_rs.parmtype \
+        vmlinuz \
+        qemu-system-x86_64 \
+        bios-256k.bin
+) > "$gen_stage/inputs.sha256"
+
+gen_id=$(sha256sum "$gen_stage/inputs.sha256" | cut -d ' ' -f1)
+gen_dir="$guest/generations/$gen_id"
+gen_lock="$guest/generations/$gen_id.lock"
+
+exec 7<>"$gen_lock"
+flock -x 7
+if [[ -d "$gen_dir" ]]; then
+    if [[ -n $(find "$gen_dir" -perm /0222) ]] || ! (cd "$gen_dir" && sha256sum -c --strict --quiet inputs.sha256); then
+        chmod -R u+w -- "$gen_dir"
+        rm -rf -- "$gen_dir"
+    fi
+fi
+if [[ ! -d "$gen_dir" ]]; then
+    chmod -R a-w -- "$gen_stage"/*
+    mv "$gen_stage" "$gen_dir"
+    chmod a-w -- "$gen_dir"
+fi
+flock -u 7
+exec 7>&-
+
+printf '%s\n' "$gen_id" > "$guest/current-generation.new"
+mv "$guest/current-generation.new" "$guest/current-generation"
+
+for old_dir in "$guest"/generations/*; do
+    [[ -d "$old_dir" ]] || continue
+    [[ "$old_dir" != "$gen_dir" ]] || continue
+    old_lock="$old_dir.lock"
+    exec 6<>"$old_lock"
+    if flock -n -x 6; then
+        chmod -R u+w -- "$old_dir" 2>/dev/null || true
+        rm -rf -- "$old_dir"
+        flock -u 6
+        exec 6>&-
+        rm -f -- "$old_lock"
+    else
+        exec 6>&-
+    fi
+done
+
+printf 'P4_GENERATION=%s\n' "$gen_id"
