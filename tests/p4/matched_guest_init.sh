@@ -1,10 +1,12 @@
 #!/bin/busybox sh
 # This init installs BusyBox links and powers off its disposable guest.
-[ "$$" -eq 1 ] || { echo 'Run only as the matched guest init' >&2; exit 1; }
-/bin/busybox --install -s /bin
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
+if [ "${1:-}" != --verify-squashfs ] && [ "${1:-}" != --verify-mounted ]; then
+    [ "$$" -eq 1 ] || { echo 'Run only as the matched guest init' >&2; exit 1; }
+    /bin/busybox --install -s /bin
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev
+fi
 export LD_LIBRARY_PATH=/lab/cuda11:/lab/lib
 bdf=
 healthy() {
@@ -17,19 +19,71 @@ healthy() {
     fi
 }
 
-step() {
+step_with() {
     healthy || { echo P4_UNHEALTHY >&2; return 125; }
-    label=$1; limit=$2; shift 2
+    runner=$1; label=$2; limit=$3; shift 3
     printf 'P4_STEP_BEGIN %s\n' "$label"
     read -r step_start _ < /proc/uptime
     rc=0
-    # Kill the whole process group, including CUDA IPC and worker children.
-    /bin/p4-timeout --signal=KILL "$limit" "$@" || rc=$?
+    "$runner" -s KILL "$limit" "$@" || rc=$?
     read -r step_end _ < /proc/uptime
     printf 'P4_STEP_ELAPSED %s seconds=%s\n' "$label" "$((${step_end%.*} - ${step_start%.*}))"
     printf 'P4_STEP_END %s rc=%s\n' "$label" "$rc"
     return "$rc"
 }
+
+step() {
+    # Kill the whole process group, including CUDA IPC and worker children.
+    step_with /bin/p4-timeout "$@"
+}
+
+cmdline_digest() {
+    digest=$(tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p")
+    if [ "${#digest}" -ne 64 ] || [ -n "$(printf '%s' "$digest" | tr -d '0-9a-f')" ]; then
+        printf 'Missing or invalid digest for %s\n' "$1" >&2
+        return 1
+    fi
+    printf '%s' "$digest"
+}
+
+verify_squashfs_image() {
+    gen_cmd=$(cmdline_digest p4_gen_sha256)
+    sqfs_cmd=$(cmdline_digest p4_sqfs_sha256)
+    guest_cmd=$(cmdline_digest p4_guest_inputs_sha256)
+    sqfs_etc=$(cat /etc/p4-sqfs.sha256)
+    guest_etc=$(cat /etc/p4-guest-inputs.sha256)
+    guest_actual=$(sha256sum /etc/p4-inputs.sha256 | awk '{print $1}')
+    [ "$sqfs_cmd" = "$sqfs_etc" ] || { echo 'SquashFS manifest digest mismatch' >&2; return 1; }
+    [ "$guest_cmd" = "$guest_etc" ] && [ "$guest_cmd" = "$guest_actual" ] || {
+        echo 'Guest inputs manifest digest mismatch' >&2
+        return 1
+    }
+    sqfs_actual=$(sha256sum /dev/vda | awk '{print $1}')
+    [ "$sqfs_actual" = "$sqfs_cmd" ] || {
+        printf 'Generation %s block image mismatch: got %s expected %s\n' "$gen_cmd" "$sqfs_actual" "$sqfs_cmd" >&2
+        return 1
+    }
+}
+
+verify_mounted_inputs() {
+    (cd / && sha256sum -c -s /etc/p4-inputs.sha256) || return 1
+    manifest_libs=$(awk 'NF == 2 && $2 ~ /^lab\/(lib|cuda11)\// { print $2 }' /etc/p4-inputs.sha256 | LC_ALL=C sort)
+    unexpected=$(find -H /lab/lib /lab/cuda11 -mindepth 1 ! -type f ! -type l)
+    [ -z "$unexpected" ] || {
+        echo 'Unexpected non-file entry in mounted loader tree' >&2
+        return 1
+    }
+    live_libs=$(find /lab/lib /lab/cuda11 -mindepth 1 \( -type f -o -type l \) | sed 's|^/||' | LC_ALL=C sort)
+    [ -n "$manifest_libs" ] && [ "$manifest_libs" = "$live_libs" ] || {
+        echo 'Mounted loader inventory mismatch' >&2
+        return 1
+    }
+}
+
+case "${1:-}" in
+    --verify-squashfs) set -e; verify_squashfs_image; exit 0 ;;
+    --verify-mounted) set -e; verify_mounted_inputs; exit 0 ;;
+esac
 
 load_stock() {
     step stock-insmod 20 insmod /lab/modules/nvidia.ko "$@"
@@ -37,11 +91,7 @@ load_stock() {
 }
 
 verify_rust_input() {
-    digest=$(tr ' ' '\n' < /proc/cmdline | sed -n "s/^$1=//p")
-    if [ "${#digest}" -ne 64 ] || [ -n "$(printf '%s' "$digest" | tr -d '0-9a-f')" ]; then
-        printf 'Missing or invalid digest for %s\n' "$2" >&2
-        return 1
-    fi
+    digest=$(cmdline_digest "$1")
     printf '%s  %s\n' "$digest" "$2" | sha256sum -c -
 }
 
@@ -123,12 +173,22 @@ baseline() {
 
 main() {
     set -e
-    for m in netfs fscache 9pnet 9pnet_virtio 9p; do insmod "/$m.ko"; done
-    mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 lab /lab
-    mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 accept /accept
+    insmod /virtio_blk.ko
+    i=0
+    while [ ! -b /dev/vda ] && [ "$i" -lt 20 ]; do
+        usleep 100000
+        i=$((i + 1))
+    done
+    test -b /dev/vda
     mkdir -p /dev/shm
     mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
     grep -q ' /dev/shm tmpfs rw,' /proc/mounts
+    step_with /bin/timeout verify-inputs 90 /init --verify-squashfs
+    mkdir -p /mnt/gen /lab /accept
+    mount -t squashfs -o ro /dev/vda /mnt/gen
+    mount --bind /mnt/gen/lab /lab
+    mount --bind /mnt/gen/accept /accept
+    step verify-mounted-inputs 90 /init --verify-mounted
     step shm-reexec 10 /bin/p4-shm-probe
     test "$(uname -r)" = 5.15.0-204-generic
     step drm-insmod 10 insmod /lab/modules/drm.ko
@@ -224,11 +284,31 @@ result=$?
 for p in /sys/bus/pci/devices/*; do
     if [ "$(cat "$p/vendor")" = 0x10de ] && [ "$(cat "$p/device")" = 0x1bb3 ]; then bdf=${p##*/}; fi
 done
-# No further driver calls after a timeout, forced kill or unhealthy kernel.
+# No further driver calls after a timeout, forced kill, unhealthy kernel, or
+# failed driver teardown.
+skip_device_shutdown=0
 case "$result" in
-    124|125|137) echo P4_TEARDOWN_EXIT=1 ;;
-    *) cleanup || { [ "$result" -ne 0 ] || result=1; } ;;
+    124|125|137)
+        echo P4_TEARDOWN_EXIT=1
+        skip_device_shutdown=1
+        ;;
+    *)
+        if ! cleanup; then
+            [ "$result" -ne 0 ] || result=1
+            skip_device_shutdown=1
+        fi
+        ;;
 esac
 dmesg | grep -Ei 'nvidia_rs|NVRM|BUG:|Oops:|Xid|DMAR' | tail -80
 echo "P4_GUEST_EXIT=$result"
+if [ "$skip_device_shutdown" -ne 0 ] && [ -w /proc/sysrq-trigger ] && {
+    grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' /proc/modules ||
+        { [ -n "$bdf" ] && [ -e "/sys/bus/pci/devices/$bdf/driver" ]; }
+}; then
+    # Emergency restart exits QEMU (-no-reboot) without calling device_shutdown()
+    # or PCI .shutdown callbacks on a failed/unsafe driver state.
+    sync
+    usleep 200000
+    echo b > /proc/sysrq-trigger
+fi
 poweroff -f

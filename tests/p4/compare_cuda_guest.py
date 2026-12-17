@@ -57,9 +57,12 @@ def parse_arm(path, arm):
     host_bdf = field("P4_HOST_BDF")
     if not mode or not re.fullmatch(BDF, host_bdf):
         raise ValueError(f"Unexpected {arm} guest identity, kernel or PCI address")
+    generation = field("P4_GENERATION")
     manifest = field("P4_INPUTS_SHA256")
-    if not re.fullmatch(r"[0-9a-f]{64}", manifest):
-        raise ValueError("Invalid input manifest digest")
+    if not re.fullmatch(r"[0-9a-f]{64}", generation) or not re.fullmatch(r"[0-9a-f]{64}", manifest):
+        raise ValueError("Invalid generation or input manifest digest")
+    if generation != manifest:
+        raise ValueError("Generation identifier does not match input manifest digest")
 
     # Accept exactly one complete transaction. Ignoring extra or failed steps
     # could let a successful retry hide an earlier failure in the same log.
@@ -78,6 +81,8 @@ def parse_arm(path, arm):
         end = expect(f"P4_STEP_END {label} rc=0")
         return lines[begin + 1:end]
 
+    step("verify-inputs")
+    step("verify-mounted-inputs")
     step("shm-reexec")
     step("drm-insmod")
     expect("P4_WORKLOAD_SET=cuda")
@@ -129,8 +134,8 @@ def parse_arm(path, arm):
             or not llm.get("generated_tokens")
             or any(not re.fullmatch(r"0x[0-9a-f]{16}", str(llm.get(key))) for key in LLM_DIGESTS)):
         raise ValueError("Missing single-GPU LLM output or synchronization")
-    return {"host_bdf": host_bdf, "guest_bdf": mode[1], "input_manifest_sha256": manifest,
-            "nvml_identity": nvml[:2],
+    return {"host_bdf": host_bdf, "guest_bdf": mode[1], "generation": generation,
+            "input_manifest_sha256": manifest, "nvml_identity": nvml[:2],
             "native_hello": hello, "smoke": smoke, "cuda_parity": parity, "llm": llm}, {
                 "nvml_mib": int(nvml[2]), "cuda_smoke_mib": smoke_mib, "cuda_driver_bytes": total,
             }
@@ -150,7 +155,7 @@ def main():
             return False
         stock, stock_memory = parse_arm(args.stock_log, "stock")
         rust, rust_memory = parse_arm(args.rust_log, "rust")
-        for field in ("host_bdf", "guest_bdf", "input_manifest_sha256"):
+        for field in ("host_bdf", "guest_bdf", "generation", "input_manifest_sha256"):
             if stock[field] != rust[field]:
                 raise ValueError(f"Mismatched {field}")
     except (OSError, ValueError) as error:
