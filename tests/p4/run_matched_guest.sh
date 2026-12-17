@@ -26,17 +26,25 @@ manifest_digest() {
 
 verify_inputs() {
     local quiet=${1:-}
-    local current_inputs
+    local current_inputs manifest_libs live_libs
     current_inputs=$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)
     if [[ "$current_inputs" != "$inputs_digest" ]]; then
         echo "ABORT: inputs manifest changed during run" >&2
         return 1
     fi
+    manifest_libs=$(awk 'NF == 2 && $2 ~ /^target\/p4-validation\/guest-share\/(lib|cuda11)\// { print $2 }' "$guest/inputs.sha256" | LC_ALL=C sort)
+    live_libs=$(cd "$repo" && bash tests/p4/list_loader_inputs.sh target/p4-validation)
+    if [[ -z "$manifest_libs" || -z "$live_libs" ]]; then
+        echo "ABORT: empty loader-visible library inventory" >&2
+        return 1
+    fi
+    if [[ "$manifest_libs" != "$live_libs" ]]; then
+        diff -u <(printf '%s\n' "$manifest_libs") <(printf '%s\n' "$live_libs") >&2 || true
+        echo "ABORT: loader-visible library inventory mismatch" >&2
+        return 1
+    fi
     (
         cd "$repo"
-        diff -u \
-            <(awk 'NF == 2 && $2 ~ /^target\/p4-validation\/guest-share\/(lib|cuda11)\// { print $2 }' "$guest/inputs.sha256" | LC_ALL=C sort) \
-            <(bash tests/p4/list_loader_inputs.sh target/p4-validation)
         if [[ "$quiet" = --quiet ]]; then
             sha256sum -c --strict --quiet "$guest/inputs.sha256"
         else

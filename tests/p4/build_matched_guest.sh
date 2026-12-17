@@ -51,7 +51,12 @@ find "$stage" -exec touch -h -d '@0' {} +
 ) > "$guest/initramfs.cpio.gz.new"
 mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
-mapfile -t loader_libs < <(tests/p4/list_loader_inputs.sh "$legacy")
+loader_output=$(tests/p4/list_loader_inputs.sh "$legacy")
+if [[ -z "$loader_output" ]]; then
+    echo "Expected non-empty loader-visible library inventory" >&2
+    exit 1
+fi
+mapfile -t loader_libs <<<"$loader_output"
 
 sha256sum \
     tests/p4/{run_matched_guest.sh,matched_guest_init.sh,matched_guest_shm_probe.c,firmware.sha256,list_loader_inputs.sh} \
