@@ -51,17 +51,17 @@ find "$stage" -exec touch -h -d '@0' {} +
 ) > "$guest/initramfs.cpio.gz.new"
 mv "$guest/initramfs.cpio.gz.new" "$guest/initramfs.cpio.gz"
 
+mapfile -t loader_libs < <(tests/p4/list_loader_inputs.sh "$legacy")
+
 sha256sum \
-    tests/p4/{run_matched_guest.sh,matched_guest_init.sh,matched_guest_shm_probe.c,firmware.sha256} \
+    tests/p4/{run_matched_guest.sh,matched_guest_init.sh,matched_guest_shm_probe.c,firmware.sha256,list_loader_inputs.sh} \
     "$guest/initramfs.cpio.gz" \
     "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
     "$legacy/qemu-root/usr/bin/qemu-system-x86_64" "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
     "$legacy"/guest-share/modules/{drm,nvidia,nvidia-uvm}.ko \
     "$guest/modules/nvidia_rs.ko" \
     "$legacy"/guest-share/bin/{nvidia-smi,native-hello} \
-    "$legacy"/guest-share/lib/{libc.so.6,libm.so.6,libgcc_s.so.1,libstdc++.so.6} \
-    "$legacy"/guest-share/lib/{libcuda.so.1,libnvidia-ml.so.1,libnvidia-gpucomp.so.1,libnvidia-ptxjitcompiler.so.1} \
-    "$legacy"/guest-share/cuda11/{libcublas.so.11,libcublasLt.so.11,libcufft.so.10,libcurand.so.10,libnvrtc.so.11.2,libnvrtc-builtins.so.11.8,libcusparse.so.11,libcusolver.so.11} \
+    "${loader_libs[@]}" \
     "$accept"/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity} \
     > "$guest/inputs.sha256.new"
 mv "$guest/inputs.sha256.new" "$guest/inputs.sha256"
