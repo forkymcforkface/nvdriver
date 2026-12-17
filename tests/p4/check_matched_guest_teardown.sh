@@ -3,13 +3,38 @@
 set -eu
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-eval "$(sed -n '/^remove_rust() {$/,/^}$/p; /^cleanup() {$/,/^}$/p' "$script_dir/matched_guest_init.sh")"
+eval "$(sed -n '/^remove_rust() {$/,/^}$/p; /^cleanup() {$/,/^}$/p; /^finish_guest() {$/,/^}$/p' "$script_dir/matched_guest_init.sh")"
+
+# Stub every privileged command and isolate kernel/sysfs paths before invoking extracted functions.
+poweroff() { echo 'POWEROFF_CALLED'; exit 0; }
+reboot() { echo 'REBOOT_CALLED'; return 1; }
+halt() { echo 'HALT_CMD_CALLED'; return 1; }
+sync() { :; }
+usleep() { :; }
+insmod() { return 1; }
+rmmod() { return 1; }
+mount() { return 1; }
+umount() { return 1; }
+mknod() { return 1; }
+sleep() { echo 'HALT_CALLED'; exit 0; }
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf -- "${tmp_dir:-}"' EXIT
+: > "$tmp_dir/modules"
+: > "$tmp_dir/mounts"
+mkdir -p "$tmp_dir/pci_devices" "$tmp_dir/pci_driver"
+export P4_PROC_MODULES="$tmp_dir/modules"
+export P4_PROC_MOUNTS="$tmp_dir/mounts"
+export P4_PCI_DEVICES_DIR="$tmp_dir/pci_devices"
+export P4_PCI_DRIVER_DIR="$tmp_dir/pci_driver"
 
 bdf=
 grep() {
     # Simulate a guest whose modules have already been removed.
     for arg do
-        [ "$arg" != /proc/modules ] || return 1
+        if [ "$arg" = "$P4_PROC_MODULES" ] || [ "$arg" = /proc/modules ]; then
+            return 1
+        fi
     done
     command grep "$@"
 }
@@ -59,3 +84,67 @@ rust-unbind'
 expect_removal none 0 'rust-prepare-remove
 rust-unbind
 rust-rmmod'
+
+# Verify emergency exit path never falls back to poweroff -f when driver remains loaded.
+modules_loaded=0
+grep() {
+    for arg do
+        if [ "$arg" = "$P4_PROC_MODULES" ] || [ "$arg" = /proc/modules ]; then
+            [ "$modules_loaded" -eq 1 ] && return 0 || return 1
+        fi
+    done
+    command grep "$@"
+}
+
+bdf=
+out=$(modules_loaded=0; finish_guest 0)
+[ "$out" = 'POWEROFF_CALLED' ] || {
+    printf 'Expected poweroff on clean exit, got [%s]\n' "$out" >&2
+    exit 1
+}
+
+tmp_sysrq="$tmp_dir/sysrq-trigger"
+: > "$tmp_sysrq"
+
+out=$(modules_loaded=1; P4_SYSRQ_TRIGGER="$tmp_sysrq"; finish_guest 1)
+[ "$(cat "$tmp_sysrq")" = b ] || {
+    printf 'Expected SysRq b written to stub trigger, got [%s]\n' "$(cat "$tmp_sysrq")" >&2
+    exit 1
+}
+case "$out" in
+    *POWEROFF_CALLED*)
+        printf 'Unsafe poweroff reached with loaded driver: [%s]\n' "$out" >&2
+        exit 1
+        ;;
+    *P4_EMERGENCY_EXIT_HALT=1*HALT_CALLED*) ;;
+    *)
+        printf 'Expected emergency halt after stub sysrq returns, got [%s]\n' "$out" >&2
+        exit 1
+        ;;
+esac
+
+out=$(modules_loaded=1; P4_SYSRQ_TRIGGER=/nonexistent/sysrq-trigger; finish_guest 1)
+case "$out" in
+    *POWEROFF_CALLED*)
+        printf 'Unsafe poweroff reached with loaded driver: [%s]\n' "$out" >&2
+        exit 1
+        ;;
+    *P4_EMERGENCY_EXIT_HALT=1*HALT_CALLED*) ;;
+    *)
+        printf 'Expected emergency halt when sysrq unavailable, got [%s]\n' "$out" >&2
+        exit 1
+        ;;
+esac
+
+out=$(modules_loaded=1; unset P4_SYSRQ_TRIGGER; finish_guest 1)
+case "$out" in
+    *POWEROFF_CALLED*)
+        printf 'Unsafe poweroff reached with loaded driver: [%s]\n' "$out" >&2
+        exit 1
+        ;;
+    *P4_EMERGENCY_EXIT_HALT=1*HALT_CALLED*) ;;
+    *)
+        printf 'Expected emergency halt when non-PID-1 guards /proc/sysrq-trigger, got [%s]\n' "$out" >&2
+        exit 1
+        ;;
+esac

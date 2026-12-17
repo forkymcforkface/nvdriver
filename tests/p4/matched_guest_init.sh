@@ -124,35 +124,54 @@ load_rust() {
 
 remove_rust() {
     # Never unbind or unload after a failed prepare_remove, including timeout.
+    pci_devices_dir=${P4_PCI_DEVICES_DIR:-/sys/bus/pci/devices}
+    pci_driver_dir=${P4_PCI_DRIVER_DIR:-/sys/bus/pci/drivers/nvidia_rs}
     if [ -n "$bdf" ]; then
-        step rust-prepare-remove 12 sh -c 'printf "1\n" > "/sys/bus/pci/devices/$1/prepare_remove"' sh "$bdf" || return 1
-        step rust-unbind 12 sh -c 'printf "%s\n" "$1" > /sys/bus/pci/drivers/nvidia_rs/unbind' sh "$bdf" || return 1
+        if [ "$pci_devices_dir" != /sys/bus/pci/devices ] || [ "$$" -eq 1 ]; then
+            step rust-prepare-remove 12 sh -c 'printf "1\n" > "$1/$2/prepare_remove"' sh "$pci_devices_dir" "$bdf" || return 1
+        else
+            return 1
+        fi
+        if [ "$pci_driver_dir" != /sys/bus/pci/drivers/nvidia_rs ] || [ "$$" -eq 1 ]; then
+            step rust-unbind 12 sh -c 'printf "%s\n" "$2" > "$1/unbind"' sh "$pci_driver_dir" "$bdf" || return 1
+        else
+            return 1
+        fi
     fi
     step rust-rmmod 12 rmmod nvidia_rs
 }
 
 cleanup() {
     status=0
-    if grep -q '^nvidia_rs ' /proc/modules; then
+    proc_modules=${P4_PROC_MODULES:-/proc/modules}
+    proc_mounts=${P4_PROC_MOUNTS:-/proc/mounts}
+    pci_devices_dir=${P4_PCI_DEVICES_DIR:-/sys/bus/pci/devices}
+    if grep -q '^nvidia_rs ' "$proc_modules"; then
         for node in /sys/module /proc/driver /dev/nvidia-uvm /dev/nvidia0 /dev/nvidiactl; do
-            if grep -q " $node " /proc/mounts; then umount "$node" || status=1; fi
+            if grep -q " $node " "$proc_mounts"; then
+                if [ "$proc_mounts" != /proc/mounts ] || [ "$$" -eq 1 ]; then
+                    umount "$node" || status=1
+                else
+                    status=1
+                fi
+            fi
         done
         if [ "$status" -ne 0 ] || ! remove_rust; then
             echo P4_TEARDOWN_EXIT=1
             return 1
         fi
     fi
-    if grep -q '^nvidia_uvm ' /proc/modules; then
+    if grep -q '^nvidia_uvm ' "$proc_modules"; then
         step stock-uvm-rmmod 10 rmmod nvidia_uvm || status=1
     fi
-    if [ "$status" -eq 0 ] && grep -q '^nvidia ' /proc/modules; then
+    if [ "$status" -eq 0 ] && grep -q '^nvidia ' "$proc_modules"; then
         step stock-rmmod 12 rmmod nvidia || status=1
     fi
-    if [ "$status" -eq 0 ] && grep -q '^drm ' /proc/modules; then
+    if [ "$status" -eq 0 ] && grep -q '^drm ' "$proc_modules"; then
         step drm-rmmod 10 rmmod drm || status=1
     fi
-    if grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' /proc/modules ||
-        { [ -n "$bdf" ] && [ -e "/sys/bus/pci/devices/$bdf/driver" ]; }; then
+    if grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" ||
+        { [ -n "$bdf" ] && [ -e "$pci_devices_dir/$bdf/driver" ]; }; then
         status=1
     fi
     # PCI unbind can succeed even when the driver's void remove callback reports an error.
@@ -191,6 +210,9 @@ main() {
     step verify-mounted-inputs 90 /init --verify-mounted
     step shm-reexec 10 /bin/p4-shm-probe
     test "$(uname -r)" = 5.15.0-204-generic
+    test -w /proc/sysrq-trigger
+    sysrq_state=$(cat /proc/sys/kernel/sysrq)
+    test "$sysrq_state" -eq 1 || test "$((sysrq_state & 128))" -ne 0
     step drm-insmod 10 insmod /lab/modules/drm.ko
     for p in /sys/bus/pci/devices/*; do
         if [ "$(cat "$p/vendor")" = 0x10de ] && [ "$(cat "$p/device")" = 0x1bb3 ]; then
@@ -277,6 +299,33 @@ main() {
     baseline nvidia-smi-after
     echo P4_CUDA_PASS
 }
+finish_guest() {
+    skip_device_shutdown=$1
+    proc_modules=${P4_PROC_MODULES:-/proc/modules}
+    pci_devices_dir=${P4_PCI_DEVICES_DIR:-/sys/bus/pci/devices}
+    if [ "$skip_device_shutdown" -ne 0 ] && {
+        grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" ||
+            { [ -n "$bdf" ] && [ -e "$pci_devices_dir/$bdf/driver" ]; }
+    }; then
+        # Emergency restart exits QEMU (-no-reboot) without calling device_shutdown()
+        # or PCI .shutdown callbacks on a failed/unsafe driver state. If SysRq is
+        # unavailable or returns, halt here until QEMU times out instead of poweroff.
+        sync
+        usleep 200000
+        sysrq_trigger=${P4_SYSRQ_TRIGGER:-/proc/sysrq-trigger}
+        # Never write real /proc/sysrq-trigger unless running as guest PID 1
+        # (guards host-side unit tests that eval finish_guest as root).
+        if [ "$sysrq_trigger" != /proc/sysrq-trigger ] || [ "$$" -eq 1 ]; then
+            if [ -w "$sysrq_trigger" ]; then
+                echo b > "$sysrq_trigger" || true
+                usleep 500000
+            fi
+        fi
+        echo 'P4_EMERGENCY_EXIT_HALT=1'
+        while :; do sleep 60; done
+    fi
+    poweroff -f
+}
 # Run set -e in a subshell, and always perform bounded teardown in PID 1.
 (main)
 result=$?
@@ -301,14 +350,4 @@ case "$result" in
 esac
 dmesg | grep -Ei 'nvidia_rs|NVRM|BUG:|Oops:|Xid|DMAR' | tail -80
 echo "P4_GUEST_EXIT=$result"
-if [ "$skip_device_shutdown" -ne 0 ] && [ -w /proc/sysrq-trigger ] && {
-    grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' /proc/modules ||
-        { [ -n "$bdf" ] && [ -e "/sys/bus/pci/devices/$bdf/driver" ]; }
-}; then
-    # Emergency restart exits QEMU (-no-reboot) without calling device_shutdown()
-    # or PCI .shutdown callbacks on a failed/unsafe driver state.
-    sync
-    usleep 200000
-    echo b > /proc/sysrq-trigger
-fi
-poweroff -f
+finish_guest "$skip_device_shutdown"

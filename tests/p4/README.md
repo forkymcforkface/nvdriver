@@ -65,34 +65,37 @@ NV_RS_KERNEL_IBT=1 make -C "$GUEST_SRC" modules CONFIG_DRM= \
     KCFLAGS="-fcf-protection=branch -include linux/pagemap.h"
 install -D -m 0644 "$GUEST_SRC/kernel-open/nvidia_rs.ko" \
     target/p4-acceptance/guest/modules/nvidia_rs.ko
-tests/p4/build_matched_guest.sh
-tests/p4/run_matched_guest.sh cuda-preflight-stock
-tests/p4/run_matched_guest.sh cuda-preflight-rust
+eval "$(tests/p4/build_matched_guest.sh --pin)"
+tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-stock
+tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-rust
 ```
 
 The preflights attach no GPU. They check POSIX shared memory across exec,
-generation image and mounted-input checksums, payload and library loading, and
-module initialization. The stock module must report no GPU. The Rust module uses
-an empty PCI target.
+generation image and mounted-input checksums, SysRq emergency-exit readiness,
+payload and library loading, and module initialization. The stock module must
+report no GPU. The Rust module uses an empty PCI target. Passing both preflights
+pins `$P4_GENERATION` across the paired sequence and records generation-bound
+preflight receipts required before attaching a physical GPU.
 
 ## Physical P4
 
 Follow the repository's hardware rules, including specific approval, a clean
 `tools/validate_all.sh` run and host health checks. Set `P4_BDF` to the full
 PCI address of an isolated Tesla P4 already on `vfio-pci`. The launcher
-never changes the host binding. Run each command separately and save the
-serial log path it prints (optionally pass `--generation <sha256>` to pin both
-arms explicitly). Stop on a timeout, bad baseline or failed teardown.
+never changes the host binding. Run each command separately with the same
+`$P4_GENERATION` that passed both preflights and save the serial log path it
+prints. Stop on a timeout, bad baseline or failed teardown (to release a pin on
+an abandoned generation, run `tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION"`).
 
 ```bash
-tests/p4/run_matched_guest.sh cuda-stock "$P4_BDF"
+tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-stock "$P4_BDF"
 ```
 
 After the stock run succeeds and the host is healthy, run the Rust guest.
 Its teardown must successfully write `prepare_remove` before unbinding.
 
 ```bash
-tests/p4/run_matched_guest.sh cuda-rust "$P4_BDF"
+tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-rust "$P4_BDF"
 ```
 
 Compare the two original log files with

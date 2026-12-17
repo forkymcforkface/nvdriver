@@ -336,6 +336,121 @@ class ComparisonTest(unittest.TestCase):
                 if gen_dir.exists():
                     os.chmod(gen_dir, stat.S_IRWXU)
 
+    def test_generation_gc_preserves_lock_inodes_and_pins(self):
+        p4_src = Path(__file__).resolve().parent
+        builder = (p4_src / "build_matched_guest.sh").read_text()
+        start = builder.index('for old_dir in "$guest"/generations/*; do')
+        end = builder.index("\nprintf 'P4_GENERATION=%s\\n'", start)
+        gc_loop = builder[start:end]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = Path(temporary)
+            (guest / "generations").mkdir()
+            (guest / "pins").mkdir()
+            (guest / "preflights").mkdir()
+            (guest / "runs").mkdir()
+
+            gen_current = "a" * 64
+            gen_pinned = "b" * 64
+            gen_unpinned = "c" * 64
+            for gid in (gen_current, gen_pinned, gen_unpinned):
+                gdir = guest / "generations" / gid
+                gdir.mkdir()
+                (gdir / "inputs.sha256").write_text(gid)
+                (guest / "generations" / f"{gid}.lock").touch()
+                (guest / "preflights" / f"{gid}.stock").write_text(gid)
+            (guest / "pins" / gen_pinned).write_text(f"P4_GENERATION={gen_pinned}\n")
+            unpinned_lock = guest / "generations" / f"{gen_unpinned}.lock"
+            lock_inode = unpinned_lock.stat().st_ino
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; gen_dir=$2\n{gc_loop}",
+                    "_",
+                    str(guest),
+                    str(guest / "generations" / gen_current),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((guest / "generations" / gen_current).is_dir())
+            self.assertTrue((guest / "generations" / gen_pinned).is_dir())
+            self.assertFalse((guest / "generations" / gen_unpinned).exists())
+            self.assertFalse((guest / "preflights" / f"{gen_unpinned}.stock").exists())
+            self.assertTrue(unpinned_lock.exists())
+            self.assertEqual(unpinned_lock.stat().st_ino, lock_inode)
+
+    def test_preflight_gate_requires_matching_generation_receipts(self):
+        p4_src = Path(__file__).resolve().parent
+        runner = (p4_src / "run_matched_guest.sh").read_text()
+        start = runner.index("pin_generation() {")
+        end = runner.index("\ninputs_digest=", start)
+        helpers = runner[start:end]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = Path(temporary)
+            (guest / "log").mkdir()
+            gen_id = "d" * 64
+            inputs_digest = gen_id
+
+            def run_gate(extra_cmd="verify_preflights_passed"):
+                return subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        f"guest=$1; gen_id=$2; inputs_digest=$2\n{helpers}\n{extra_cmd}",
+                        "_",
+                        str(guest),
+                        gen_id,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # Missing preflight receipts must fail.
+            self.assertNotEqual(run_gate().returncode, 0)
+
+            for arm in ("stock", "rust"):
+                log_path = guest / "log" / f"cuda-preflight-{arm}.123.log"
+                log_path.write_text(
+                    "\r\n".join(
+                        (
+                            f"P4_GENERATION={gen_id}",
+                            f"P4_INPUTS_SHA256={inputs_digest}",
+                            "P4_PREFLIGHT_PASS",
+                            "P4_TEARDOWN_EXIT=0",
+                            "P4_GUEST_EXIT=0",
+                            "P4_QEMU_EXIT=0",
+                            "",
+                        )
+                    )
+                )
+                rc = run_gate(f"guest_mode=preflight-{arm}; log={log_path}; record_preflight")
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+
+            self.assertEqual(run_gate().returncode, 0)
+
+            # Tampering with one preflight log's exit marker must reject physical launch.
+            (guest / "log" / "cuda-preflight-rust.123.log").write_text(
+                f"P4_GENERATION={gen_id}\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=1\nP4_GUEST_EXIT=0\nP4_QEMU_EXIT=0\n"
+            )
+            self.assertNotEqual(run_gate().returncode, 0)
+
+            # Completing both physical runs releases the generation pin.
+            run_gate("pin_generation").check_returncode()
+            self.assertTrue((guest / "pins" / gen_id).exists())
+            run_gate(f"guest_mode=stock; log={guest / 'log' / 'stock.log'}; record_physical_run").check_returncode()
+            self.assertTrue((guest / "pins" / gen_id).exists())
+            run_gate(f"guest_mode=rust; log={guest / 'log' / 'rust.log'}; record_physical_run").check_returncode()
+            self.assertFalse((guest / "pins" / gen_id).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,10 +108,73 @@ host_health() {
     fi
 }
 
+pin_generation() {
+    local tmp
+    mkdir -p "$guest/pins"
+    tmp=$(mktemp "$guest/pins/.$gen_id.XXXXXX")
+    printf 'P4_GENERATION=%s\n' "$gen_id" > "$tmp"
+    mv "$tmp" "$guest/pins/$gen_id"
+}
+
+record_preflight() {
+    local arm=${guest_mode#preflight-} tmp
+    mkdir -p "$guest/preflights"
+    tmp=$(mktemp "$guest/preflights/.$gen_id.$arm.XXXXXX")
+    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_PREFLIGHT_LOG=%s\n' \
+        "$gen_id" "$inputs_digest" "$(basename "$log")" > "$tmp"
+    mv "$tmp" "$guest/preflights/$gen_id.$arm"
+}
+
+record_physical_run() {
+    local tmp
+    mkdir -p "$guest/runs"
+    tmp=$(mktemp "$guest/runs/.$gen_id.$guest_mode.XXXXXX")
+    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_LOG=%s\n' \
+        "$gen_id" "$inputs_digest" "$(basename "$log")" > "$tmp"
+    mv "$tmp" "$guest/runs/$gen_id.$guest_mode"
+    if [[ "${P4_KEEP_PIN:-0}" != 1 ]] &&
+        [[ -r "$guest/runs/$gen_id.stock" ]] &&
+        [[ -r "$guest/runs/$gen_id.rust" ]]; then
+        rm -f -- "$guest/pins/$gen_id"
+    fi
+}
+
+verify_preflights_passed() {
+    local arm receipt preflight_log
+    for arm in stock rust; do
+        receipt="$guest/preflights/$gen_id.$arm"
+        if [[ ! -r "$receipt" ]]; then
+            echo "ABORT: missing $arm preflight receipt for generation $gen_id; run tests/p4/run_matched_guest.sh --generation $gen_id cuda-preflight-$arm" >&2
+            return 1
+        fi
+        if ! grep -Fxq "P4_GENERATION=$gen_id" "$receipt" ||
+            ! grep -Fxq "P4_INPUTS_SHA256=$inputs_digest" "$receipt"; then
+            echo "ABORT: preflight receipt $receipt does not match generation $gen_id" >&2
+            return 1
+        fi
+        preflight_log=$(awk -F= '$1 == "P4_PREFLIGHT_LOG" { print $2 }' "$receipt")
+        if [[ -z "$preflight_log" ]] || [[ "$preflight_log" == */* ]] ||
+            [[ ! -r "$guest/log/$preflight_log" ]]; then
+            echo "ABORT: missing preflight log for generation $gen_id ($arm)" >&2
+            return 1
+        fi
+        if ! grep -Eq $'^P4_GENERATION='"$gen_id"$'\r?$' "$guest/log/$preflight_log" ||
+            ! grep -Eq $'^P4_PREFLIGHT_PASS\r?$' "$guest/log/$preflight_log" ||
+            ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$guest/log/$preflight_log" ||
+            ! grep -Eq $'^P4_GUEST_EXIT=0\r?$' "$guest/log/$preflight_log" ||
+            ! grep -Eq $'^P4_QEMU_EXIT=0\r?$' "$guest/log/$preflight_log"; then
+            echo "ABORT: preflight log $guest/log/$preflight_log did not pass cleanly for generation $gen_id" >&2
+            return 1
+        fi
+    done
+}
+
 inputs_digest=$(sha256sum < "$gen_dir/inputs.sha256" | cut -d ' ' -f1)
 sqfs_digest=$(manifest_digest "$gen_dir/inputs.sha256" inputs.sqfs)
 guest_inputs_digest=$(manifest_digest "$gen_dir/inputs.sha256" guest-inputs.sha256)
 rust_digest=$(manifest_digest "$gen_dir/guest-inputs.sha256" accept/guest/modules/nvidia_rs.ko)
+verify_inputs --quiet
+pin_generation
 case "$guest_mode" in
     preflight-stock|preflight-rust)
         test "$#" -eq 1
@@ -124,6 +187,7 @@ case "$guest_mode" in
         ;;
     stock|rust)
         test "$#" -eq 2
+        verify_preflights_passed
         exec 9<>"$legacy/ao-p4-guest.lock"
         flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
         host_health
@@ -202,6 +266,12 @@ if ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$log" || ! grep -Eq $'^P4_GUEST_EXIT=0
     exit 1
 fi
 case "$mode" in
-    cuda-preflight-*) grep -q '^P4_PREFLIGHT_PASS' "$log" ;;
-    cuda-stock|cuda-rust) python3 "$repo/tests/p4/compare_cuda_guest.py" --check "$guest_mode" "$log" ;;
+    cuda-preflight-*)
+        grep -Eq $'^P4_PREFLIGHT_PASS\r?$' "$log"
+        record_preflight
+        ;;
+    cuda-stock|cuda-rust)
+        python3 "$repo/tests/p4/compare_cuda_guest.py" --check "$guest_mode" "$log"
+        record_physical_run
+        ;;
 esac
