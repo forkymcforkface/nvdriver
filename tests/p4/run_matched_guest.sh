@@ -9,7 +9,7 @@ case "$mode" in
     cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
     *) exit 2 ;;
 esac
-if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256"; then
+if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256" || ! grep -q '  tests/p4/list_loader_inputs.sh$' "$guest/inputs.sha256"; then
     echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
     exit 1
 fi
@@ -22,6 +22,27 @@ manifest_digest() {
         return 1
     fi
     printf '%s' "$digest"
+}
+
+verify_inputs() {
+    local quiet=${1:-}
+    local current_inputs
+    current_inputs=$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)
+    if [[ "$current_inputs" != "$inputs_digest" ]]; then
+        echo "ABORT: inputs manifest changed during run" >&2
+        return 1
+    fi
+    (
+        cd "$repo"
+        diff -u \
+            <(awk 'NF == 2 && $2 ~ /^target\/p4-validation\/guest-share\/(lib|cuda11)\// { print $2 }' "$guest/inputs.sha256" | LC_ALL=C sort) \
+            <(bash tests/p4/list_loader_inputs.sh target/p4-validation)
+        if [[ "$quiet" = --quiet ]]; then
+            sha256sum -c --strict --quiet "$guest/inputs.sha256"
+        else
+            sha256sum -c --strict "$guest/inputs.sha256"
+        fi
+    )
 }
 
 host_health() {
@@ -95,8 +116,9 @@ printf 'Serial log %s\n' "$log"
 if (( ${#vfio[@]} )); then
     printf 'P4_HOST_BDF=%s\n' "$bdf" >> "$log"
 fi
-printf 'P4_INPUTS_SHA256=%s\n' "$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)" >> "$log"
-(cd "$repo" && sha256sum -c "$guest/inputs.sha256") | tee -a "$log"
+inputs_digest=$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)
+printf 'P4_INPUTS_SHA256=%s\n' "$inputs_digest" >> "$log"
+verify_inputs | tee -a "$log"
 set +e
 timeout -k 5 330 "$legacy/qemu-root/usr/bin/qemu-system-x86_64" \
     -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 \
@@ -118,6 +140,7 @@ if [ "${results[0]}" -ne 0 ] || [ "${results[1]}" -ne 0 ]; then
     printf 'QEMU exit %s, serial recorder exit %s. See %s\n' "${results[@]}" "$log" >&2
     exit 1
 fi
+verify_inputs --quiet
 echo 'P4_QEMU_EXIT=0' >> "$log"
 if ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$log" || ! grep -Eq $'^P4_GUEST_EXIT=0\r?$' "$log"; then
     printf 'Guest or teardown failed. Last recorded steps from %s\n' "$log" >&2

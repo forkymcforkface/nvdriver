@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -117,6 +118,60 @@ class ComparisonTest(unittest.TestCase):
             with self.subTest(field=before), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.assertIn(before, original)
                 self.compare(original.replace(before, after, 1))
+
+    def test_loader_inputs_covers_full_trees_and_detects_unlisted_addition(self):
+        script = Path(__file__).resolve().with_name("list_loader_inputs.sh")
+        required_lib = (
+            "libc.so.6",
+            "libm.so.6",
+            "libgcc_s.so.1",
+            "libstdc++.so.6",
+            "libcuda.so.1",
+            "libnvidia-ml.so.1",
+            "libnvidia-gpucomp.so.1",
+            "libnvidia-ptxjitcompiler.so.1",
+        )
+        required_cuda11 = (
+            "libcublas.so.11",
+            "libcublasLt.so.11",
+            "libcufft.so.10",
+            "libcurand.so.10",
+            "libnvrtc.so.11.2",
+            "libnvrtc-builtins.so.11.8",
+            "libcusparse.so.11",
+            "libcusolver.so.11",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = root / "target" / "p4-validation"
+            for name in required_lib:
+                path = legacy / "guest-share" / "lib" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            for name in required_cuda11:
+                path = legacy / "guest-share" / "cuda11" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            extra = legacy / "guest-share" / "lib" / "libcuda.so.580.178.04"
+            extra.write_text("driver")
+
+            listed = subprocess.check_output(
+                ["bash", str(script), "target/p4-validation"],
+                cwd=root,
+                text=True,
+            ).splitlines()
+            self.assertIn("target/p4-validation/guest-share/lib/libcuda.so.580.178.04", listed)
+            self.assertEqual(len(listed), len(required_lib) + len(required_cuda11) + 1)
+
+            shadow = legacy / "guest-share" / "cuda11" / "libcuda.so.1"
+            shadow.write_text("unlisted")
+            updated = subprocess.check_output(
+                ["bash", str(script), "target/p4-validation"],
+                cwd=root,
+                text=True,
+            ).splitlines()
+            self.assertIn("target/p4-validation/guest-share/cuda11/libcuda.so.1", updated)
+            self.assertNotEqual(listed, updated)
 
 
 if __name__ == "__main__":
