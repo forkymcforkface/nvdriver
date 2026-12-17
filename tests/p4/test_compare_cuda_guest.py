@@ -2,9 +2,11 @@
 """Check deterministic matching, capacity reporting, and rejection of bad evidence."""
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -172,6 +174,75 @@ class ComparisonTest(unittest.TestCase):
             ).splitlines()
             self.assertIn("target/p4-validation/guest-share/cuda11/libcuda.so.1", updated)
             self.assertNotEqual(listed, updated)
+
+            # Adding an unexpected directory fails enumeration with empty stdout, and
+            # verify_inputs rejects failed enumerations, unlisted additions, and empty manifests.
+            runner = Path(__file__).resolve().with_name("run_matched_guest.sh").read_text()
+            start = runner.index("verify_inputs() {")
+            end = runner.index("\nhost_health() {", start)
+            verify_fn = runner[start:end]
+
+            p4_dir = root / "tests" / "p4"
+            p4_dir.mkdir(parents=True)
+            shutil.copy2(script, p4_dir / "list_loader_inputs.sh")
+
+            manifest = root / "target" / "p4-acceptance" / "guest" / "inputs.sha256"
+            manifest.parent.mkdir(parents=True)
+            other = root / "target" / "p4-acceptance" / "guest" / "initramfs.cpio.gz"
+            other.write_text("initramfs")
+            hashed = [*updated, "target/p4-acceptance/guest/initramfs.cpio.gz"]
+            manifest.write_text("".join(
+                f"{hashlib.sha256((root / rel).read_bytes()).hexdigest()}  {rel}\n"
+                for rel in hashed
+            ))
+            inputs_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+            def run_verify(manifest_path=manifest, expected_digest=inputs_digest):
+                return subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        f"repo=$1; guest=$2; inputs_digest=$3\n{verify_fn}\nverify_inputs --quiet",
+                        "_",
+                        str(root),
+                        str(manifest_path.parent),
+                        expected_digest,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            self.assertEqual(run_verify().returncode, 0)
+
+            empty_manifest = root / "empty.sha256"
+            empty_manifest.write_text(
+                f"{hashlib.sha256(other.read_bytes()).hexdigest()}  target/p4-acceptance/guest/initramfs.cpio.gz\n"
+            )
+            empty_digest = hashlib.sha256(empty_manifest.read_bytes()).hexdigest()
+            manifest_backup = manifest.read_text()
+            manifest.write_text(empty_manifest.read_text())
+            self.assertNotEqual(run_verify(manifest, empty_digest).returncode, 0)
+            manifest.write_text(manifest_backup)
+
+            unlisted = legacy / "guest-share" / "cuda11" / "extra.so"
+            unlisted.write_text("extra")
+            self.assertNotEqual(run_verify().returncode, 0)
+            unlisted.unlink()
+            self.assertEqual(run_verify().returncode, 0)
+
+            extra_dir = legacy / "guest-share" / "cuda11" / "extra"
+            extra_dir.mkdir()
+            failed = subprocess.run(
+                ["bash", str(script), "target/p4-validation"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, "")
+            self.assertNotEqual(run_verify().returncode, 0)
 
 
 if __name__ == "__main__":
