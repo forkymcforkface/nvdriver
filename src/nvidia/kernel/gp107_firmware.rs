@@ -476,6 +476,11 @@ const SCRATCH_BYTES: usize = GRAPHICS_INSTANCE_BYTES
     + USERD_INSTANCE_BYTES
     + 2 * MMU_BUFFER_BYTES
     + USERD_POOL_BYTES;
+#[cfg(not(nv_rs_edu_guest))]
+const _: () = assert!(
+    (2 * REGION_BYTES as usize + ACR_CODE_BYTES + INSTANCE_BYTES + SCRATCH_BYTES) as u64
+        <= nv_rs_core::mmu::vram::GP104_SIGNED_SHADOW_RESERVE_BYTES
+);
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
@@ -2112,10 +2117,18 @@ impl PreparedFirmware {
         fb_bytes: u64,
         graphics: &NonContextInit,
         encoders: (nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology, u8),
+        signed_vram: Option<&nv_rs_core::mmu::vram::SignedVramPlacement>,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
         self.run_runtime_inner(
-            lease, shadow, fb_bytes, graphics, None, Some(encoders), |resources, _| run(resources),
+            lease,
+            shadow,
+            fb_bytes,
+            graphics,
+            None,
+            Some(encoders),
+            signed_vram,
+            |resources, _| run(resources),
         )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
@@ -2142,10 +2155,12 @@ impl PreparedFirmware {
             graphics,
             Some(board),
             None,
+            None,
             |resources, control| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn run_runtime_inner(
         self,
@@ -2155,6 +2170,7 @@ impl PreparedFirmware {
         graphics: &NonContextInit,
         board: Option<&RuntimeClockBoard>,
         encoders: Option<(nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology, u8)>,
+        signed_vram: Option<&nv_rs_core::mmu::vram::SignedVramPlacement>,
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<&mut RuntimeClockControl<'_, '_>>,
@@ -2185,9 +2201,14 @@ impl PreparedFirmware {
 
         #[cfg(not(nv_rs_edu_guest))]
         if let Some((topology, placement)) = encoders {
-            let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+            let (cursor, floor) = if let Some(vram) = signed_vram {
+                (shadow, vram.runtime_floor)
+            } else {
+                let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+                (cursor.min(shadow), floor)
+            };
             cycle.encoders = Some(crate::gp104_nvenc::Runtime::new(
-                cursor.min(shadow), floor, topology, placement,
+                cursor, floor, topology, placement,
             ));
         }
         let started = cycle.start(&mut aperture, graphics, board);
@@ -2217,26 +2238,41 @@ impl PreparedFirmware {
         }
 
         let mut aperture_lost = false;
-        let result = cycle
-            .resources()
-            .map_err(Gp107RuntimeError::Clean)
-            .and_then(|mut resources| {
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some(encoders) = cycle.encoders.as_mut() {
-                    encoders.load(lease, &mut resources)?;
-                }
-                let mut control = cycle.clock.as_mut().and_then(|clock| {
-                    cycle.pmu.as_mut().map(|session| RuntimeClockControl {
-                        lease,
-                        session: session.get(),
-                        clock,
-                        aperture_lost: false,
-                    })
-                });
-                let result = run(&resources, control.as_mut());
-                aperture_lost = control.is_some_and(|control| control.aperture_lost);
-                result
-            });
+        let result = match cycle.checked_resources() {
+            Err(error) => Err(Gp107RuntimeError::Clean(error)),
+            Ok((channel, context_bytes, global_bytes, floorsweeping)) => {
+                let mut resources = Gp107RuntimeResources {
+                    encoders: [None; 2],
+                    topology: None,
+                    vram_limit: cycle.shadow,
+                    vram_floor: signed_vram.map(|vram| vram.runtime_floor),
+                    video_region: signed_vram.and_then(|vram| vram.client),
+                    template: channel.data + CONTEXT_PREFIX as u64,
+                    template_bytes: context_bytes as u64,
+                    globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
+                    global_bytes: global_bytes as u64,
+                    graphics_runlist: channel.runlist,
+                    floorsweeping,
+                };
+                (|| {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if let Some(encoders) = cycle.encoders.as_mut() {
+                        encoders.load(lease, &mut resources)?;
+                    }
+                    let mut control = cycle.clock.as_mut().and_then(|clock| {
+                        cycle.pmu.as_mut().map(|session| RuntimeClockControl {
+                            lease,
+                            session: session.get(),
+                            clock,
+                            aperture_lost: false,
+                        })
+                    });
+                    let result = run(&resources, control.as_mut());
+                    aperture_lost = control.is_some_and(|control| control.aperture_lost);
+                    result
+                })()
+            }
+        };
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
             reservation.retain(allocation);
             return Err(Fatal(error));
@@ -2458,22 +2494,28 @@ impl ActiveAcrCycle {
         Ok(())
     }
 
-    fn resources(&self) -> Result<Gp107RuntimeResources, i32> {
+    fn checked_resources(
+        &self,
+    ) -> Result<
+        (
+            &ScratchChannel,
+            usize,
+            usize,
+            nv_rs_core::rmapi::gpu::GrFloorsweeping,
+        ),
+        i32,
+    > {
         let channel = self.state.channel.as_ref().ok_or(-5)?;
         if self.state.context_bytes == 0 || !self.state.scratch_detached {
             return Err(-5);
         }
-        Ok(Gp107RuntimeResources {
-            encoders: [None; 2],
-            topology: None,
-            vram_limit: self.shadow,
-            template: channel.data + CONTEXT_PREFIX as u64,
-            template_bytes: self.state.context_bytes as u64,
-            globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
-            global_bytes: self.state.global_bytes as u64,
-            graphics_runlist: channel.runlist,
-            floorsweeping: self.state.floorsweeping.ok_or(-5)?,
-        })
+        let floorsweeping = self.state.floorsweeping.ok_or(-5)?;
+        Ok((
+            channel,
+            self.state.context_bytes,
+            self.state.global_bytes,
+            floorsweeping,
+        ))
     }
 
     #[inline(never)]
@@ -2556,6 +2598,8 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) encoders: [Option<nv_rs_core::gpu::video_context_gp104::Gp104ReadyMedia>; 2],
     pub(crate) topology: Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology>,
     pub(crate) vram_limit: u64,
+    pub(crate) vram_floor: Option<u64>,
+    pub(crate) video_region: Option<nv_rs_core::rmapi::memory::VideoRegion>,
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
     globals: u64,

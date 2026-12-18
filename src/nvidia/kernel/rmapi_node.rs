@@ -2301,10 +2301,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         let client = match engines.by_gpu(gpu_id).and_then(|e| e.p4_memory.as_ref()) {
             Some(memory) => memory.client,
-            None => {
-                let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
-                Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last })
-            }
+            None => graphics
+                .and_then(|resources| resources.video_region)
+                .or_else(|| {
+                    let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+                    Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last })
+                }),
         };
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;

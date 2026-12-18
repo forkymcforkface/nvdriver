@@ -2582,6 +2582,39 @@ mod p4_placement_trace;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn signed_gp104_placement(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    framebuffer: &P4FramebufferFacts,
+    posted_vram: u64,
+    fb_bytes: u64,
+) -> Result<Option<nv_rs_core::mmu::vram::SignedVramPlacement>, i32> {
+    type Cold = nv_rs_core::mmu::gp106::gp104::Cold;
+    let registry = p4_registry_options(lease)?;
+    let storage = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Cold>())
+        .filter(|storage| storage.aligned_for::<Cold>())
+        .ok_or(-12)?;
+    // SAFETY: `storage` is zeroed, uniquely owned, sized for `Cold`, and verified aligned via `aligned_for::<Cold>()`.
+    let output = unsafe {
+        storage
+            .pointer
+            .cast::<core::mem::MaybeUninit<Cold>>()
+            .as_mut()
+    };
+    let cold = nv_rs_core::mmu::gp106::gp104::cold_into(
+        guard,
+        framebuffer.ram_type,
+        framebuffer.geometry.fbio_count,
+        0,
+        &registry,
+        output,
+    )
+    .map_err(status_errno)?;
+    nv_rs_core::mmu::vram::gp104_signed_vram_placement(fb_bytes, posted_vram, cold.client)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn try_gp107_signed_runtime(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
@@ -2595,14 +2628,16 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
-    let (fb_bytes, debug) = {
+    let (posted_vram, debug) = {
+        // SAFETY: `lease` owns a valid, live PCI BAR0 register aperture for the duration of the lock guard.
         let mut guard = unsafe { lease.lock_register_io()? };
         (
             nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?,
             guard.read(0x8_7408)? & 0x0010_0000 != 0,
         )
     };
-    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let fb_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(posted_vram, effective_vram_limit_mb(pci));
     if fb_bytes <= 512 << 20 {
         const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
         unsafe {
@@ -2611,11 +2646,14 @@ fn try_gp107_signed_runtime(
         return Err(-19);
     }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
-    if shadow <= runtime_floor {
+    let Some(placement) = ({
+        // SAFETY: `lease` owns a valid, live PCI BAR0 register aperture and no concurrent guard is active.
+        let mut guard = unsafe { lease.lock_register_io()? };
+        signed_gp104_placement(lease, &mut guard, &framebuffer, posted_vram, fb_bytes)?
+    }) else {
         return Ok(false);
-    }
+    };
+    let shadow = placement.shadow;
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
@@ -2639,6 +2677,7 @@ fn try_gp107_signed_runtime(
         fb_bytes,
         &graphics,
         (topology, locations.falcon_instance),
+        Some(&placement),
         |resources| serve_gp107_runtime(pci, profile, fb_bytes, framebuffer, resources),
     );
     note_gp107_retirement(pci);

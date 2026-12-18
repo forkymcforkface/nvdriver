@@ -395,6 +395,52 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Top-of-VRAM reservation (24 MiB, 256 KiB-aligned) for the signed GP104
+/// ACR/WPR/scratch cycle (`gp107_firmware::ActiveAcrCycle` non-PMU layout uses
+/// `~0x115_3000` bytes above `shadow`, keeping `[shadow, end)` strictly below
+/// `internal_end` `fb_bytes - 0x2_0000`).
+pub const GP104_SIGNED_SHADOW_RESERVE_BYTES: u64 = 0x0180_0000;
+
+/// Signed-runtime GP104 framebuffer bounds derived from `gp104::cold_into`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedVramPlacement {
+    pub shadow: u64,
+    pub runtime_floor: u64,
+    pub client: Option<crate::rmapi::memory::VideoRegion>,
+}
+
+/// Derives the signed Pascal ACR shadow address, internal firmware/channel floor,
+/// and client video-heap region from a cold GP104 framebuffer layout.
+pub fn gp104_signed_vram_placement(
+    fb_bytes: u64,
+    usable_bytes: u64,
+    cold_client: Option<Range>,
+) -> Result<Option<SignedVramPlacement>, i32> {
+    let shadow = fb_bytes
+        .checked_sub(GP104_SIGNED_SHADOW_RESERVE_BYTES)
+        .ok_or(-19)?;
+    let Some(range) = cold_client else {
+        return Ok(None);
+    };
+    let runtime_floor = if fb_bytes >= usable_bytes {
+        range.end
+    } else {
+        let carved = usable_bytes.saturating_sub(range.end);
+        range.end.min(fb_bytes.saturating_sub(carved))
+    };
+    if shadow <= runtime_floor || runtime_floor <= range.start {
+        return Ok(None);
+    }
+    Ok(Some(SignedVramPlacement {
+        shadow,
+        runtime_floor,
+        client: Some(crate::rmapi::memory::VideoRegion {
+            base: range.start,
+            last: runtime_floor - 1,
+        }),
+    }))
+}
+
 #[test]
 fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     use crate::gpu::chip_arch::ArchFamily;
@@ -1043,6 +1089,53 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+
+        let p4_usable = 7680u64 << 20;
+        let p4_cold = Some(Range {
+            start: 0,
+            end: 0x1_daf6_0000,
+        });
+        let p4 = gp104_signed_vram_placement(p4_usable, p4_usable, p4_cold)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p4.runtime_floor, 0x1_daf6_0000);
+        assert_eq!(p4.shadow, 0x1_de80_0000);
+        assert_eq!(
+            p4.client,
+            Some(crate::rmapi::memory::VideoRegion {
+                base: 0,
+                last: 0x1_daf5_ffff,
+            })
+        );
+        // Clamped below physical VRAM preserves the carved internal span below `fb_bytes`.
+        let clamped_1g = gp104_signed_vram_placement(1024u64 << 20, p4_usable, p4_cold)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clamped_1g.runtime_floor, (1024u64 << 20) - 0x050a_0000);
+        assert_eq!(
+            clamped_1g.shadow,
+            (1024u64 << 20) - GP104_SIGNED_SHADOW_RESERVE_BYTES
+        );
+        assert_eq!(
+            gp104_signed_vram_placement(p4_usable, p4_usable, None),
+            Ok(None)
+        );
+        assert_eq!(
+            gp104_signed_vram_placement(16u64 << 20, p4_usable, p4_cold),
+            Err(-19)
+        );
+        // Non-zero start base (`OverrideFbStartKB`) above floor rejects cleanly.
+        assert_eq!(
+            gp104_signed_vram_placement(
+                p4_usable,
+                p4_usable,
+                Some(Range {
+                    start: 0x1_daf6_0000,
+                    end: 0x1_daf6_0000,
+                })
+            ),
+            Ok(None)
+        );
     }
 
     /// Register file of a GM20x/GM10x board for the Maxwell FB-size tests. Unlisted offsets

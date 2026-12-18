@@ -265,4 +265,64 @@ mod tests {
             3,
         );
     }
+
+    #[test]
+    fn tesla_p4_cold_client_matches_stock_7599_mib() {
+        use crate::gpu::{gr_level, registers::RegisterIo};
+        use crate::mmu::vram::{self, GP104_SIGNED_SHADOW_RESERVE_BYTES};
+        use core::mem::MaybeUninit;
+        use nv_rs_abi::NvStatus;
+
+        struct P4Io;
+        impl RegisterIo for P4Io {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x0000_2008 => 0x0000_1000,
+                    0x0000_2a78 => 0x0000_1200,
+                    0x0002_2430 => 0x0000_0004,
+                    0x0002_2434 => 0x0000_0005,
+                    0x0002_2438 => 0x0000_0004,
+                    0x0010_0a0c => 0x0000_1000,
+                    0x0010_0cd4 => 0,
+                    0x0010_0ce0 => 0x4000_0208,
+                    0x0010_0e34 => 0x6000_2061,
+                    0x0010_0e48 => 0x4000_1800,
+                    0x0010_4028 => 0x0000_01ff,
+                    0x0012_006c => 0x0000_0008,
+                    0x0012_0070 => 0x0000_0001,
+                    0x0012_0078 => 0x0000_0004,
+                    0x0017_e3f4 => 0x221b_0008,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, _address: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        impl gr_level::FuseDiagnostics for P4Io {
+            fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = P4Io;
+        let mut storage = MaybeUninit::uninit();
+        let cold = super::cold_into(&mut io, 8, 8, 0, |_| None, &mut storage).unwrap();
+        // Stock 580.178.04 P4 total_mem = 7,968,522,240 bytes (7,599 MiB).
+        assert_eq!(
+            cold.client,
+            Some(vram::Range {
+                start: 0,
+                end: 0x1_daf6_0000,
+            })
+        );
+        let usable = vram::usable_bytes(0x4000_0208);
+        assert_eq!(usable, 7680 << 20);
+        let placement = vram::gp104_signed_vram_placement(usable, usable, cold.client)
+            .unwrap()
+            .unwrap();
+        assert_eq!(placement.runtime_floor, 0x1_daf6_0000);
+        assert_eq!(placement.shadow, usable - GP104_SIGNED_SHADOW_RESERVE_BYTES);
+        assert_eq!(placement.client.unwrap().last + 1, 7_968_522_240);
+    }
 }

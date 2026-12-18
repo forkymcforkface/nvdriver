@@ -4418,9 +4418,14 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let (cursor, floor) = if let Some(floor) = graphics.vram_floor {
+            (graphics.vram_limit, floor)
+        } else {
+            let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+            (cursor.min(graphics.vram_limit), floor)
+        };
         self.vram_floor = floor;
-        self.vram_cursor = cursor.min(graphics.vram_limit);
+        self.vram_cursor = cursor;
         if self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
