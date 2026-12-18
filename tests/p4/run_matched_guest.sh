@@ -158,6 +158,93 @@ record_physical_run() {
     exec 7>&-
 }
 
+read_kv_field() {
+    local file=$1 key=$2 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "$key="* ]]; then
+            printf '%s\n' "${line#"$key="}"
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+verify_private_dir() {
+    local dir=$1 uid_expected mode_dec uid owner_mode
+    uid_expected=$(id -u)
+    if [[ -L "$dir" ]] || [[ ! -d "$dir" ]]; then
+        echo "ABORT: host state path $dir must be a real directory (not a symlink)" >&2
+        return 1
+    fi
+    uid=$(stat -c '%u' "$dir") || return 1
+    owner_mode=$(stat -c '%a' "$dir") || return 1
+    if [[ "$uid" != "$uid_expected" ]]; then
+        echo "ABORT: host state directory $dir must be owned by uid $uid_expected (found uid=$uid)" >&2
+        return 1
+    fi
+    mode_dec=$((8#$owner_mode))
+    if (( (mode_dec & 0077) != 0 )); then
+        echo "ABORT: host state directory $dir must have 0700 permissions (found mode=$owner_mode); fix with chmod 0700 $dir" >&2
+        return 1
+    fi
+}
+
+ensure_host_state_dir() {
+    local parent real_parent parent_uid parent_mode parent_dec uid_expected lock_file lock_uid
+    uid_expected=$(id -u)
+    if [[ -L "$host_state" ]]; then
+        echo "ABORT: host state path $host_state must not be a symlink" >&2
+        return 1
+    fi
+    parent=$(dirname -- "$host_state")
+    real_parent=$(readlink -f -- "$parent" 2>/dev/null || true)
+    if [[ -z "$real_parent" ]] || [[ ! -d "$real_parent" ]]; then
+        echo "ABORT: parent of host state path $host_state ($parent) must be an existing directory" >&2
+        return 1
+    fi
+    parent_uid=$(stat -c '%u' "$real_parent") || return 1
+    parent_mode=$(stat -c '%a' "$real_parent") || return 1
+    parent_dec=$((8#$parent_mode))
+    if [[ "$parent_uid" != "$uid_expected" ]] && [[ "$parent_uid" != 0 ]]; then
+        echo "ABORT: parent directory $real_parent must be owned by root or uid $uid_expected (found uid=$parent_uid)" >&2
+        return 1
+    fi
+    if (( (parent_dec & 0022) != 0 )) && (( (parent_dec & 01000) == 0 )); then
+        echo "ABORT: parent directory $real_parent is writable by group/others without sticky bit (mode=$parent_mode)" >&2
+        return 1
+    fi
+    if [[ ! -e "$host_state" ]]; then
+        install -d -m 0700 "$host_state" || return 1
+    fi
+    verify_private_dir "$host_state" || return 1
+    if [[ -L "$host_state/quarantine" ]]; then
+        echo "ABORT: quarantine directory $host_state/quarantine must not be a symlink" >&2
+        return 1
+    fi
+    if [[ ! -e "$host_state/quarantine" ]]; then
+        install -d -m 0700 "$host_state/quarantine" || return 1
+    fi
+    verify_private_dir "$host_state/quarantine" || return 1
+    lock_file="$host_state/ao-p4-guest.lock"
+    if [[ -L "$lock_file" ]]; then
+        echo "ABORT: host lock $lock_file must not be a symlink" >&2
+        return 1
+    fi
+    if [[ -e "$lock_file" ]]; then
+        if [[ ! -f "$lock_file" ]]; then
+            echo "ABORT: host lock $lock_file must be a regular file" >&2
+            return 1
+        fi
+        lock_uid=$(stat -c '%u' "$lock_file") || return 1
+        if [[ "$lock_uid" != "$uid_expected" ]]; then
+            echo "ABORT: host lock $lock_file must be owned by uid $uid_expected (found uid=$lock_uid)" >&2
+            return 1
+        fi
+    else
+        (umask 077 && : > "$lock_file") || return 1
+    fi
+}
+
 verify_preflights_passed() {
     local token=${pair_token:-${P4_PAIR_TOKEN:-}} arm receipt preflight_log
     if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -176,7 +263,7 @@ verify_preflights_passed() {
             echo "ABORT: preflight receipt $receipt does not match generation $gen_id and pair token $token" >&2
             return 1
         fi
-        preflight_log=$(awk -F= '$1 == "P4_PREFLIGHT_LOG" { print $2 }' "$receipt")
+        preflight_log=$(read_kv_field "$receipt" P4_PREFLIGHT_LOG 2>/dev/null || true)
         if [[ -z "$preflight_log" ]] || [[ "$preflight_log" == */* ]] ||
             [[ ! -r "$guest/log/$preflight_log" ]]; then
             echo "ABORT: missing preflight log for generation $gen_id ($arm)" >&2
@@ -197,11 +284,15 @@ quarantine_path() {
     printf '%s/quarantine/%s' "$host_state" "$1"
 }
 
+legacy_quarantine_path() {
+    printf '%s/quarantine/%s' "$legacy" "$1"
+}
+
 check_device_quarantine() {
-    local bdf=$1 qfile qlog
+    local bdf=$1 qfile legacy_qfile qlog
     qfile=$(quarantine_path "$bdf")
-    if [[ -e "$qfile" ]]; then
-        qlog=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    if [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
+        qlog=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
         echo "ABORT: device $bdf is quarantined due to an unresolved teardown or interrupted run ($qfile):" >&2
         cat "$qfile" >&2 || true
         if [[ -n "$qlog" ]]; then
@@ -214,16 +305,37 @@ check_device_quarantine() {
         fi
         return 1
     fi
+    legacy_qfile=$(legacy_quarantine_path "$bdf")
+    if [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
+        qlog=$(read_kv_field "$legacy_qfile" P4_LOG 2>/dev/null || true)
+        echo "ABORT: legacy quarantine marker exists for $bdf at $legacy_qfile:" >&2
+        cat "$legacy_qfile" >&2 || true
+        echo "Carry it forward to $qfile before resuming physical runs:" >&2
+        echo "  tests/p4/run_matched_guest.sh --migrate-legacy-quarantine" >&2
+        if [[ -n "$qlog" ]]; then
+            if [[ "$qlog" != */* ]]; then
+                qlog="$guest/log/$qlog"
+            fi
+            echo "Then inspect $qlog, verify host health and vfio-pci binding, and clear with:" >&2
+            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $qlog" >&2
+        fi
+        return 1
+    fi
 }
 
 write_device_quarantine() {
     local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_ref=$6 reason=${7:-}
-    local qfile tmp boot_id ts
-    mkdir -p "$host_state/quarantine" || return 1
+    local boot_id=${8:-} ts=${9:-}
+    local qfile tmp
+    ensure_host_state_dir || return 1
     qfile=$(quarantine_path "$bdf")
-    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
-    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    tmp=$(mktemp "$host_state/quarantine/.$bdf.XXXXXX") || return 1
+    if [[ -L "$qfile" ]]; then
+        echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
+        return 1
+    fi
+    [[ -n "$boot_id" ]] || boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+    [[ -n "$ts" ]] || ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    tmp=$(umask 077 && mktemp "$host_state/quarantine/.$bdf.XXXXXX") || return 1
     if ! {
         printf 'P4_STATUS=%s\n' "$status"
         printf 'P4_HOST_BDF=%s\n' "$bdf"
@@ -236,7 +348,7 @@ write_device_quarantine() {
         if [[ -n "$reason" ]]; then
             printf 'P4_REASON=%s\n' "$reason"
         fi
-    } > "$tmp"; then
+    } > "$tmp" || ! chmod 0600 "$tmp"; then
         rm -f -- "$tmp"
         return 1
     fi
@@ -244,7 +356,10 @@ write_device_quarantine() {
         rm -f -- "$tmp"
         return 1
     fi
-    sync -f "$qfile" 2>/dev/null || true
+    if ! sync -f "$qfile"; then
+        echo "ABORT: failed to flush quarantine marker $qfile to durable storage" >&2
+        return 1
+    fi
 }
 
 arm_device_quarantine() {
@@ -254,10 +369,10 @@ arm_device_quarantine() {
 mark_quarantine_unresolved() {
     local bdf=$1 reason=$2 qfile mode_val gen_val token_val log_ref
     qfile=$(quarantine_path "$bdf")
-    mode_val=$(awk -F= '$1 == "P4_MODE" { print $2; exit }' "$qfile" 2>/dev/null || true)
-    gen_val=$(awk -F= '$1 == "P4_GENERATION" { print $2; exit }' "$qfile" 2>/dev/null || true)
-    token_val=$(awk -F= '$1 == "P4_PAIR_TOKEN" { print $2; exit }' "$qfile" 2>/dev/null || true)
-    log_ref=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    mode_val=$(read_kv_field "$qfile" P4_MODE 2>/dev/null || true)
+    gen_val=$(read_kv_field "$qfile" P4_GENERATION 2>/dev/null || true)
+    token_val=$(read_kv_field "$qfile" P4_PAIR_TOKEN 2>/dev/null || true)
+    log_ref=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
     [[ -n "$mode_val" ]] || mode_val=${mode:-unknown}
     [[ -n "$gen_val" ]] || gen_val=${gen_id:-unknown}
     [[ -n "$token_val" ]] || token_val=${pair_token:-unknown}
@@ -269,7 +384,15 @@ release_in_flight_quarantine() {
     local bdf=$1 expected_log=$2 qfile recorded_log
     qfile=$(quarantine_path "$bdf")
     [[ -r "$qfile" ]] || return 0
-    recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
+    if [[ -L "$qfile" ]]; then
+        echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
+        return 1
+    fi
+    recorded_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
+    if [[ -z "$recorded_log" ]]; then
+        echo "ABORT: missing P4_LOG in $qfile" >&2
+        return 1
+    fi
     if [[ "$recorded_log" != "$expected_log" ]] &&
         [[ "$(basename -- "$recorded_log")" != "$(basename -- "$expected_log")" ]]; then
         echo "ABORT: quarantine log mismatch for $bdf (expected $expected_log, found $recorded_log)" >&2
@@ -278,8 +401,80 @@ release_in_flight_quarantine() {
     rm -f -- "$qfile"
 }
 
+migrate_legacy_quarantine() {
+    local -a roots=("$@")
+    local src qdir lf bdf qfile status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val
+    local accept_root conflict=0 migrated=0
+    if [[ ${#roots[@]} -eq 0 ]]; then
+        roots=("$repo")
+    fi
+    for src in "${roots[@]}"; do
+        if [[ -d "$src/target/p4-validation/quarantine" ]]; then
+            qdir="$src/target/p4-validation/quarantine"
+            accept_root="$src/target/p4-acceptance"
+        elif [[ -d "$src/quarantine" ]]; then
+            qdir="$src/quarantine"
+            accept_root="$(cd -- "$src/.." 2>/dev/null && pwd)/p4-acceptance"
+        elif [[ "$(basename -- "$src")" == "quarantine" ]] && [[ -d "$src" ]]; then
+            qdir="$src"
+            accept_root="$(cd -- "$src/../.." 2>/dev/null && pwd)/p4-acceptance"
+        elif [[ ! -e "$src" ]]; then
+            echo "Missing path for --migrate-legacy-quarantine: $src" >&2
+            return 1
+        else
+            continue
+        fi
+        shopt -s nullglob
+        for lf in "$qdir"/*; do
+            shopt -u nullglob
+            bdf=$(basename -- "$lf")
+            if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+                continue
+            fi
+            if [[ -L "$lf" ]] || [[ ! -f "$lf" ]]; then
+                echo "ABORT: legacy quarantine marker $lf must be a regular file (not a symlink)" >&2
+                conflict=1
+                continue
+            fi
+            status_val=$(read_kv_field "$lf" P4_STATUS 2>/dev/null || true)
+            mode_val=$(read_kv_field "$lf" P4_MODE 2>/dev/null || true)
+            gen_val=$(read_kv_field "$lf" P4_GENERATION 2>/dev/null || true)
+            token_val=$(read_kv_field "$lf" P4_PAIR_TOKEN 2>/dev/null || true)
+            log_ref=$(read_kv_field "$lf" P4_LOG 2>/dev/null || true)
+            boot_val=$(read_kv_field "$lf" P4_BOOT_ID 2>/dev/null || true)
+            ts_val=$(read_kv_field "$lf" P4_RECORDED_AT 2>/dev/null || true)
+            reason_val=$(read_kv_field "$lf" P4_REASON 2>/dev/null || true)
+            [[ -n "$status_val" ]] || status_val=unresolved_teardown
+            [[ -n "$mode_val" ]] || mode_val=unknown
+            [[ -n "$gen_val" ]] || gen_val=unknown
+            [[ -n "$token_val" ]] || token_val=unknown
+            [[ -n "$log_ref" ]] || log_ref=unknown
+            if [[ "$log_ref" != "unknown" ]] && [[ "$log_ref" != */* ]] && [[ -n "$accept_root" ]]; then
+                log_ref="$accept_root/guest/log/$log_ref"
+            fi
+            qfile=$(quarantine_path "$bdf")
+            if [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
+                echo "CONFLICT: shared quarantine $qfile already exists; keeping newer shared record and leaving legacy marker $lf in place (legacy P4_LOG=$log_ref)" >&2
+                conflict=1
+                continue
+            fi
+            write_device_quarantine "$bdf" "$status_val" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"
+            rm -f -- "$lf"
+            printf 'Migrated legacy quarantine for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$qfile" "$log_ref"
+            migrated=$((migrated + 1))
+        done
+        shopt -u nullglob
+    done
+    if [[ "$conflict" -ne 0 ]]; then
+        return 1
+    fi
+    if [[ "$migrated" -eq 0 ]]; then
+        printf 'No legacy quarantine markers found.\n'
+    fi
+}
+
 clear_device_quarantine() {
-    local bdf=$1 ack=$2 qfile recorded_log ack_matched=0 ack_canon rec_canon
+    local bdf=$1 ack=$2 qfile legacy_qfile recorded_log ack_matched=0 ack_canon rec_canon
     if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "Invalid PCI BDF: $bdf" >&2
         return 1
@@ -289,11 +484,20 @@ clear_device_quarantine() {
         return 1
     fi
     qfile=$(quarantine_path "$bdf")
-    if [[ ! -r "$qfile" ]]; then
-        echo "No active quarantine record for $bdf at $qfile" >&2
+    legacy_qfile=$(legacy_quarantine_path "$bdf")
+    if [[ -L "$qfile" ]]; then
+        echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
         return 1
     fi
-    recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
+    if [[ ! -r "$qfile" ]]; then
+        if [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
+            echo "Legacy quarantine marker exists at $legacy_qfile; run tests/p4/run_matched_guest.sh --migrate-legacy-quarantine before clearing" >&2
+        else
+            echo "No active quarantine record for $bdf at $qfile" >&2
+        fi
+        return 1
+    fi
+    recorded_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
     if [[ -z "$recorded_log" ]]; then
         echo "ABORT: missing P4_LOG in $qfile" >&2
         return 1
@@ -326,6 +530,7 @@ local gen_id=${P4_GENERATION:-}
 local pair_token=${P4_PAIR_TOKEN:-}
 local clear_quarantine_bdf=
 local ack_log=
+local migrate_legacy=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --generation)
@@ -344,6 +549,10 @@ while [[ $# -gt 0 ]]; do
             ack_log=${2:?expected log path or basename after --ack-log}
             shift 2
             ;;
+        --migrate-legacy-quarantine)
+            migrate_legacy=1
+            shift
+            ;;
         --)
             shift
             break
@@ -353,9 +562,20 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+if [[ "$migrate_legacy" -eq 1 ]] && [[ -n "${clear_quarantine_bdf:-}" || -n "${ack_log:-}" ]]; then
+    echo "Cannot combine --migrate-legacy-quarantine with --clear-quarantine or --ack-log" >&2
+    exit 2
+fi
+if [[ "$migrate_legacy" -eq 1 ]]; then
+    ensure_host_state_dir
+    exec 9<>"$host_state/ao-p4-guest.lock"
+    flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
+    migrate_legacy_quarantine "$@"
+    return 0
+fi
 if [[ -n "${clear_quarantine_bdf:-}" ]]; then
     test "$#" -eq 0
-    mkdir -p "$host_state"
+    ensure_host_state_dir
     exec 9<>"$host_state/ao-p4-guest.lock"
     flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
     clear_device_quarantine "$clear_quarantine_bdf" "$ack_log"
@@ -425,7 +645,7 @@ case "$guest_mode" in
     stock|rust)
         test "$#" -eq 2
         verify_preflights_passed
-        mkdir -p "$host_state"
+        ensure_host_state_dir
         exec 9<>"$host_state/ao-p4-guest.lock"
         flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
         host_health
