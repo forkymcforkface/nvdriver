@@ -3112,6 +3112,7 @@ pub(crate) unsafe fn activate_runtime(
             refresh_live_fb_geometry(f, &rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
@@ -3751,6 +3752,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp100_pdi = None;
             }
             refresh_live_fb_geometry(facts, &rd);
+            facts.thermal_event_regs = if profile.id.is_pascal() {
+                nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
+            } else {
+                None
+            };
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;

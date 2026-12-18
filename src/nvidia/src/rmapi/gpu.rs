@@ -2747,6 +2747,9 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
+    /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
+    pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -3085,6 +3088,7 @@ impl GpuFacts {
             bios_oem_version: 0x03,
             bios_version_read: false,
             vbios_clocks: None,
+            thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
             gp100_pdi: None,

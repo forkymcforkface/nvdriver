@@ -1769,6 +1769,127 @@ pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8])
     }
 }
 
+/// Hardware `NV_THERM` threshold registers captured after Devinit/PMU initialization on
+/// Pascal (`GP10x`) and Volta (`GV100`) GPUs (`0x20808546`, `_nv016237rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalEventRegs {
+    /// `NV_THERM_I2CS_SENSOR_01` (`0x20054`) — dedicated thermal shutdown (`hw_evt = 0x11`).
+    pub shutdown_20054: u32,
+    /// `NV_THERM_SENSOR_9` (`0x204a0`) — TSENSE hotspot offset (`therm->0x7044`).
+    pub offset_204a0: u32,
+    /// `NV_THERM_EVT_EXT_OVERT` (`0x2070c`, `hw_evt = 0x03`, API event `0x0a`).
+    pub evt_ext_overt_2070c: u32,
+    /// `NV_THERM_EVT_THERMAL_0` (`0x20714`, `hw_evt = 0x05`, API event `0x0c`).
+    pub evt_thermal0_20714: u32,
+    /// `NV_THERM_EVT_THERMAL_1` (`0x20718`, `hw_evt = 0x06`, API event `0x0d`).
+    pub evt_thermal1_20718: u32,
+}
+
+impl ThermalEventRegs {
+    /// Reads the five `NV_THERM` threshold registers from BAR0.
+    ///
+    /// A failed read is stored as `u32::MAX` so individual unreadable slots fall back rather
+    /// than misdecoding stale words.
+    pub fn read_with(mut try_rd: impl FnMut(u64) -> Option<u32>) -> Option<Self> {
+        let rd_or_invalid =
+            |try_rd: &mut dyn FnMut(u64) -> Option<u32>, off: u64| try_rd(off).unwrap_or(u32::MAX);
+        let regs = Self {
+            shutdown_20054: rd_or_invalid(&mut try_rd, 0x2_0054),
+            offset_204a0: rd_or_invalid(&mut try_rd, 0x2_04a0),
+            evt_ext_overt_2070c: rd_or_invalid(&mut try_rd, 0x2_070c),
+            evt_thermal0_20714: rd_or_invalid(&mut try_rd, 0x2_0714),
+            evt_thermal1_20718: rd_or_invalid(&mut try_rd, 0x2_0718),
+        };
+        let any_valid = [
+            regs.shutdown_20054,
+            regs.evt_ext_overt_2070c,
+            regs.evt_thermal0_20714,
+            regs.evt_thermal1_20718,
+        ]
+        .into_iter()
+        .any(Self::is_programmed_word);
+        any_valid.then_some(regs)
+    }
+
+    fn is_programmed_word(word: u32) -> bool {
+        word != 0 && word != u32::MAX && !crate::gpu::bar0_poll::is_pri_fault_word(word)
+    }
+
+    /// Decodes Pascal/Volta signed 14-bit `SFXP9.5` bits `[16:3]` into `SFXP24.8`
+    /// (`((reg << 15) as i32 >> 18) << 3`), matching `_nv059341rm`, `_nv059337rm`,
+    /// `_nv058936rm`, and `_nv059298rm`.
+    #[inline]
+    pub fn decode_nv_therm_temp_fxp(reg: u32) -> i32 {
+        (((reg << 15) as i32) >> 18) << 3
+    }
+
+    /// Decodes one `0x20808546` event from captured `NV_THERM` registers, matching
+    /// `_nv016237rm` + `_nv058936rm`/`_nv059341rm`/`_nv059331rm`/`_nv059081rm`/`_nv059358rm`.
+    ///
+    /// Returns `(temp_fxp, factor_a, factor_b, flags)`.
+    pub fn decode_event(
+        &self,
+        event_id: u8,
+        apply_offset: bool,
+        pre_gp106: bool,
+    ) -> Option<(u32, u32, u32, u8)> {
+        let reg = match event_id {
+            0x0a => self.evt_ext_overt_2070c,
+            0x0c => self.evt_thermal0_20714,
+            0x0d => self.evt_thermal1_20718,
+            0x16 => self.shutdown_20054,
+            _ => return None,
+        };
+        if !Self::is_programmed_word(reg) {
+            return None;
+        }
+        let mut temp_fxp = Self::decode_nv_therm_temp_fxp(reg);
+        if temp_fxp <= 0 {
+            return None;
+        }
+        let raw_flags = ((reg >> 20) & 0xf) as u8;
+        let max_flag = if pre_gp106 { 3 } else { 8 };
+        let (factor_a, factor_b, mut flags) = if event_id == 0x16 {
+            let flags = if pre_gp106 {
+                0
+            } else if raw_flags <= max_flag {
+                raw_flags
+            } else {
+                return None;
+            };
+            (1u32, 1u32, flags)
+        } else {
+            if raw_flags > max_flag {
+                return None;
+            }
+            let slow_idx = (reg >> 24) & 0x3f;
+            let div = slow_idx + 2;
+            let factor_a = (0x200 + (div >> 1)) / div;
+            (factor_a, 1u32 << 8, raw_flags)
+        };
+        let offset_fxp = if self.offset_204a0 == u32::MAX
+            || crate::gpu::bar0_poll::is_pri_fault_word(self.offset_204a0)
+        {
+            0
+        } else {
+            Self::decode_nv_therm_temp_fxp(self.offset_204a0)
+        };
+        if !apply_offset {
+            if flags == 1 {
+                temp_fxp = temp_fxp.saturating_sub(offset_fxp);
+                flags = 0;
+            }
+        } else if flags == 0 {
+            temp_fxp = temp_fxp.saturating_add(offset_fxp);
+            flags = 1;
+        }
+        if temp_fxp <= 0 {
+            return None;
+        }
+        Some((temp_fxp as u32, factor_a, factor_b, flags))
+    }
+}
+
 /// 0x20808546 `_nv058647rm` -> `_nv016237rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` /
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
@@ -1776,14 +1897,34 @@ pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
 }
 
-/// 0x20808546 with the P106-090 (`10de:1c09`) board thresholds: stock 580.196.07
-/// `nvidia-smi -q` reports GPU Shutdown Temp 101 C and GPU Slowdown Temp 98 C on that
-/// board [O], instead of the GV100 90 C / 87 C programme.
+/// 0x20808546 (`_nv016237rm`) using the board's live `NV_THERM_EVT_*` / `NV_THERM_I2CS_SENSOR_01`
+/// / `NV_THERM_SENSOR_9` BAR0 threshold registers when captured after Devinit (`GP10x`/`GV100`),
+/// falling back to per-board (`P106-090` `10de:1c09` vs `GV100`) constants when unattached.
 #[inline(never)]
 pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let event_id = params[0];
+    let apply_offset = params[8] != 0;
+    let [arch, impl_, _] = gpu.arch();
+    let pascal_or_volta = matches!(arch, 0x130 | 0x140);
+    if pascal_or_volta {
+        let pre_gp106 = matches!((arch, impl_), (0x130, 0 | 2 | 4));
+        if let Some((temp_fxp, factor_a, factor_b, flags)) = gpu
+            .thermal_event_regs
+            .and_then(|regs| regs.decode_event(event_id, apply_offset, pre_gp106))
+        {
+            put(params, 0x04, temp_fxp);
+            put(params, 0x0c, factor_a);
+            put(params, 0x10, factor_b);
+            params[0x14] = flags;
+            return status::OK;
+        }
+    }
     thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
 }
 
