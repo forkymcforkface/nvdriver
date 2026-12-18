@@ -8,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import stat
 import subprocess
@@ -991,7 +990,15 @@ class ComparisonTest(unittest.TestCase):
                 # Unreadable in-flight marker must fail release instead of returning success silently.
                 # When running as root (CAP_DAC_OVERRIDE), drop privileges for the chmod 0000 read check.
                 if os.geteuid() != 0 or shutil.which("setpriv"):
-                    with tempfile.TemporaryDirectory(prefix="p4-unpriv-") as unpriv_tmp:
+                    unpriv_base = next(
+                        (
+                            cand
+                            for cand in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp")
+                            if cand and os.path.isdir(cand) and (os.stat(cand).st_mode & stat.S_IXOTH)
+                        ),
+                        "/tmp",
+                    )
+                    with tempfile.TemporaryDirectory(prefix="p4-unpriv-", dir=unpriv_base) as unpriv_tmp:
                         unpriv_root = Path(unpriv_tmp)
                         unpriv_root.chmod(0o755)
                         u_host = unpriv_root / "host_state"
@@ -1008,6 +1015,22 @@ class ComparisonTest(unittest.TestCase):
                             cmd_prefix = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"]
                         else:
                             cmd_prefix = []
+                        unpriv_precheck = subprocess.run(
+                            [
+                                *cmd_prefix,
+                                "bash",
+                                "-euo",
+                                "pipefail",
+                                "-c",
+                                'test -x "$1" && test -r "$2" && test -w "$2"',
+                                "_",
+                                str(unpriv_root),
+                                str(u_host / "quarantine"),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(unpriv_precheck.returncode, 0, unpriv_precheck.stderr)
                         unreadable_q = subprocess.run(
                             [
                                 *cmd_prefix,
@@ -1017,6 +1040,7 @@ class ComparisonTest(unittest.TestCase):
                                 "-c",
                                 f"legacy=$1; guest=$2; host_state=$3; gen_id=$4; inputs_digest=$4\n{helpers}\n"
                                 'arm_device_quarantine "$5" cuda-rust "$gen_id" tok1 "$6"\n'
+                                'test -r "$host_state/quarantine/$5"\n'
                                 'chmod 0000 "$host_state/quarantine/$5"\n'
                                 'release_in_flight_quarantine "$5" "$6"',
                                 "_",
@@ -1043,10 +1067,26 @@ class ComparisonTest(unittest.TestCase):
                         u_scripts.mkdir(parents=True)
                         shutil.copy2(runner_path, u_scripts / "run_matched_guest.sh")
                         (u_lq / bdf).write_text("P4_STATUS=unresolved_teardown\nP4_LOG=u.log\n")
-                        (u_lq / bdf).chmod(0o000)
                         if os.geteuid() == 0:
                             for p in [u_co, *u_co.rglob("*")]:
                                 os.chown(p, 65534, 65534)
+                        legacy_precheck = subprocess.run(
+                            [
+                                *cmd_prefix,
+                                "bash",
+                                "-euo",
+                                "pipefail",
+                                "-c",
+                                'test -r "$1" && test -r "$2"',
+                                "_",
+                                str(u_scripts / "run_matched_guest.sh"),
+                                str(u_lq / bdf),
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(legacy_precheck.returncode, 0, legacy_precheck.stderr)
+                        (u_lq / bdf).chmod(0o000)
                         unreadable_leg = subprocess.run(
                             [
                                 *cmd_prefix,
@@ -1116,12 +1156,18 @@ class ComparisonTest(unittest.TestCase):
                 self.assertNotEqual(blocked_b.returncode, 0)
                 self.assertIn("quarantined", blocked_b.stderr)
                 self.assertIn(recorded_log, blocked_b.stderr)
+                def bash_printf_q(value: str) -> str:
+                    return subprocess.check_output(
+                        ["bash", "-c", 'printf "%q" "$1"', "_", value],
+                        text=True,
+                    )
+
                 clear_cmd = next(
                     line.strip() for line in blocked_b.stderr.splitlines() if "--clear-quarantine" in line
                 )
                 self.assertEqual(
-                    shlex.split(clear_cmd),
-                    ["tests/p4/run_matched_guest.sh", "--clear-quarantine", bdf, "--ack-log", recorded_log],
+                    clear_cmd,
+                    f"tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(recorded_log)}",
                 )
                 self.assertNotIn("STUB_QEMU_ATTACHED", blocked_b.stdout + blocked_b.stderr)
 
@@ -1179,9 +1225,27 @@ class ComparisonTest(unittest.TestCase):
                     line.strip() for line in blocked_legacy.stderr.splitlines() if "--clear-quarantine" in line
                 )
                 self.assertEqual(
-                    shlex.split(legacy_clear_cmd),
-                    ["tests/p4/run_matched_guest.sh", "--clear-quarantine", bdf, "--ack-log", str(legacy_log_b)],
+                    legacy_clear_cmd,
+                    f"tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(str(legacy_log_b))}",
                 )
+
+                # Verify tab-containing paths in recovery output match Bash %q quoting without executing the command.
+                tab_log = guest / "log" / "lab\tdebug" / "tabbed.log"
+                tab_q = run_q(
+                    'arm_device_quarantine "$5" cuda-rust "$gen_id" tok1 "$6"\n'
+                    'check_device_quarantine "$5" || true',
+                    bdf,
+                    tab_log,
+                )
+                self.assertEqual(tab_q.returncode, 0, tab_q.stderr)
+                tab_clear_cmd = next(
+                    line.strip() for line in tab_q.stderr.splitlines() if "--clear-quarantine" in line
+                )
+                self.assertEqual(
+                    tab_clear_cmd,
+                    f"tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(str(tab_log))}",
+                )
+                qfile.unlink()
                 self.assertNotIn("STUB_QEMU_ATTACHED", blocked_legacy.stdout + blocked_legacy.stderr)
 
                 # Active legacy lock must block migration before fencing or reading/modifying markers.
@@ -1234,8 +1298,22 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(fenced_legacy_open.returncode, 0)
 
+                # Retrying migration through a physical path after an interrupted symlink-alias migration must
+                # normalize to physical identity and flush the existing record rather than queueing a duplicate.
+                sym_co = root / "sym_checkout_b"
+                sym_co.symlink_to(checkout_b)
+                sym_interrupted = run_cli_with_stubs(
+                    checkout_b,
+                    host_state,
+                    ["--migrate-legacy-quarantine", str(sym_co)],
+                    sync_ok=False,
+                )
+                self.assertNotEqual(sym_interrupted.returncode, 0)
+                self.assertTrue(qfile.is_file())
+                self.assertTrue((legacy_qdir_b / bdf).is_file())
+
                 # Retrying migration from a different working directory with relative checkout resolves absolute P4_LOG
-                # and completes the interrupted migration cleanly.
+                # and completes the interrupted migration cleanly without duplicating the record.
                 rel_checkout = os.path.relpath(checkout_b, start=root / "checkout_a_cwd")
                 (root / "checkout_a_cwd").mkdir()
                 retried_mig = subprocess.run(
@@ -1258,15 +1336,17 @@ class ComparisonTest(unittest.TestCase):
                 self.assertEqual(retried_mig.returncode, 0, retried_mig.stderr)
                 self.assertFalse((legacy_qdir_b / bdf).exists())
                 self.assertTrue(qfile.is_file())
-                self.assertIn(f"P4_LOG={legacy_log_b}", qfile.read_text())
+                self.assertEqual(list((host_state / "quarantine").glob(f"{bdf}.pending.*")), [])
+                self.assertIn(f"P4_LOG={legacy_log_b.resolve()}", qfile.read_text())
 
-                # A second legacy marker in another checkout must NOT overwrite the existing shared marker,
-                # and must be queued in shared host state so checkout C stays blocked until BOTH are cleared.
+                # A second legacy marker in another checkout (using the same log basename) must convert qfile into
+                # a queue-gate sentinel (without P4_LOG=) and queue both records under $bdf.pending.*, blocking both
+                # older shared-state launchers and basename-only acknowledgements until sequentially cleared.
                 legacy_qdir_a = checkout_a / "target/p4-validation/quarantine"
                 legacy_qdir_a.mkdir(parents=True)
-                legacy_log_a = checkout_a / "target/p4-acceptance/guest/log/other.log"
+                legacy_log_a = checkout_a / "target/p4-acceptance/guest/log/legacy=old.log"
                 legacy_log_a.write_text("other\n")
-                (legacy_qdir_a / bdf).write_text("P4_STATUS=unresolved_teardown\nP4_LOG=other.log\n")
+                (legacy_qdir_a / bdf).write_text("P4_STATUS=unresolved_teardown\nP4_LOG=legacy=old.log\n")
                 queued_mig = run_cli_with_stubs(
                     checkout_b,
                     host_state,
@@ -1275,20 +1355,54 @@ class ComparisonTest(unittest.TestCase):
                 self.assertEqual(queued_mig.returncode, 0, queued_mig.stderr)
                 self.assertFalse((legacy_qdir_a / bdf).exists())
                 self.assertTrue((checkout_a / "target/p4-validation/ao-p4-guest.lock").is_dir())
-                self.assertIn(f"P4_LOG={legacy_log_b}", qfile.read_text())
-                pending_markers = list((host_state / "quarantine").glob(f"{bdf}.pending.*"))
-                self.assertEqual(len(pending_markers), 1)
-                self.assertIn(f"P4_LOG={legacy_log_a}", pending_markers[0].read_text())
+                qtext_gate = qfile.read_text()
+                self.assertIn("P4_STATUS=queued_reconcile_required", qtext_gate)
+                self.assertNotIn("P4_LOG=", qtext_gate)
+                pending_markers = sorted((host_state / "quarantine").glob(f"{bdf}.pending.*"))
+                self.assertEqual(len(pending_markers), 2)
+                pending_logs = {
+                    next(ln.split("=", 1)[1] for ln in pm.read_text().splitlines() if ln.startswith("P4_LOG="))
+                    for pm in pending_markers
+                }
+                self.assertEqual(pending_logs, {str(legacy_log_b.resolve()), str(legacy_log_a.resolve())})
 
-                # Clear first record from checkout C -> promotes queued second record into qfile; checkout C remains blocked.
+                # Older shared-state launcher (requiring P4_LOG in $bdf and ignoring .pending.*) cannot clear or attach.
+                old_launcher_probe = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'q=$1\n'
+                        'test -e "$q"\n'
+                        'if grep -q "^P4_LOG=" "$q"; then exit 0; else echo "ABORT: missing P4_LOG in $q" >&2; exit 1; fi',
+                        "_",
+                        str(qfile),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(old_launcher_probe.returncode, 0)
+                self.assertIn("missing P4_LOG", old_launcher_probe.stderr)
+
+                # Basename-only --ack-log must be rejected when queued records have full paths.
+                basename_ack = run_cli_with_stubs(
+                    checkout_c,
+                    host_state,
+                    ["--clear-quarantine", bdf, "--ack-log", "legacy=old.log"],
+                )
+                self.assertNotEqual(basename_ack.returncode, 0)
+                self.assertEqual(len(list((host_state / "quarantine").glob(f"{bdf}.pending.*"))), 2)
+
+                # Clear first record (promoted from P4_HEAD_PENDING = legacy_log_b) -> promotes remaining record into qfile.
                 cleared_first = run_cli_with_stubs(
                     checkout_c,
                     host_state,
-                    ["--clear-quarantine", bdf, "--ack-log", str(legacy_log_b)],
+                    ["--clear-quarantine", bdf, "--ack-log", str(legacy_log_b.resolve())],
                 )
                 self.assertEqual(cleared_first.returncode, 0, cleared_first.stderr)
                 self.assertTrue(qfile.is_file())
-                self.assertIn(f"P4_LOG={legacy_log_a}", qfile.read_text())
+                self.assertIn(f"P4_LOG={legacy_log_a.resolve()}", qfile.read_text())
                 self.assertEqual(list((host_state / "quarantine").glob(f"{bdf}.pending.*")), [])
 
                 still_blocked_c = run_cli_with_stubs(
@@ -1297,14 +1411,14 @@ class ComparisonTest(unittest.TestCase):
                     ["--generation", gen_c, "--pair-token", "tok_c", "cuda-stock", bdf],
                 )
                 self.assertNotEqual(still_blocked_c.returncode, 0)
-                self.assertIn(str(legacy_log_a), still_blocked_c.stderr)
+                self.assertIn(str(legacy_log_a.resolve()), still_blocked_c.stderr)
                 self.assertNotIn("STUB_QEMU_ATTACHED", still_blocked_c.stdout + still_blocked_c.stderr)
 
                 # Clear second (promoted) record -> qfile is now removed and checkout C launches cleanly.
                 cleared_second = run_cli_with_stubs(
                     checkout_c,
                     host_state,
-                    ["--clear-quarantine", bdf, "--ack-log", str(legacy_log_a)],
+                    ["--clear-quarantine", bdf, "--ack-log", str(legacy_log_a.resolve())],
                 )
                 self.assertEqual(cleared_second.returncode, 0, cleared_second.stderr)
                 self.assertFalse(qfile.exists())
@@ -1317,6 +1431,68 @@ class ComparisonTest(unittest.TestCase):
                 self.assertIn("STUB_QEMU_ATTACHED", unblocked_c.stdout)
                 # Clean up quarantine left by stub qemu exit 1.
                 qfile.unlink(missing_ok=True)
+
+                # Legacy basename-only record without '/' accepts basename only when unique across queued records.
+                qfile.write_text("P4_STATUS=unresolved_teardown\nP4_LOG=unique_legacy.log\n")
+                dup_pending = host_state / "quarantine" / f"{bdf}.pending.ffffffffffffffff"
+                dup_pending.write_text(f"P4_STATUS=unresolved_teardown\nP4_LOG={checkout_a}/unique_legacy.log\n")
+                ambig_res = run_cli_with_stubs(
+                    checkout_c,
+                    host_state,
+                    ["--clear-quarantine", bdf, "--ack-log", "unique_legacy.log"],
+                )
+                self.assertNotEqual(ambig_res.returncode, 0)
+                self.assertIn("ambiguous", ambig_res.stderr)
+                dup_pending.unlink()
+                uniq_res = run_cli_with_stubs(
+                    checkout_c,
+                    host_state,
+                    ["--clear-quarantine", bdf, "--ack-log", "unique_legacy.log"],
+                )
+                self.assertEqual(uniq_res.returncode, 0, uniq_res.stderr)
+                self.assertFalse(qfile.exists())
+
+                # Verify 3-record queue transitions (3 -> 2 keeps queue-gate sentinel; 2 -> 1 promotes; 1 -> 0 removes).
+                for idx, co_name in enumerate(("q3_a", "q3_b", "q3_c"), 1):
+                    co = root / co_name
+                    (co / "target/p4-validation/quarantine").mkdir(parents=True)
+                    (co / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                    (co / f"target/p4-acceptance/guest/log/q3_{idx}.log").write_text(f"{idx}\n")
+                    (co / "target/p4-validation/quarantine" / bdf).write_text(
+                        f"P4_STATUS=unresolved_teardown\nP4_LOG=q3_{idx}.log\n"
+                    )
+                mig3 = run_cli_with_stubs(
+                    checkout_c,
+                    host_state,
+                    ["--migrate-legacy-quarantine", str(root / "q3_a"), str(root / "q3_b"), str(root / "q3_c")],
+                )
+                self.assertEqual(mig3.returncode, 0, mig3.stderr)
+                self.assertIn("P4_STATUS=queued_reconcile_required", qfile.read_text())
+                self.assertIn("P4_PENDING_COUNT=3", qfile.read_text())
+                self.assertEqual(len(list((host_state / "quarantine").glob(f"{bdf}.pending.*"))), 3)
+
+                for expected_remaining in (2, 1, 0):
+                    head_log = next(
+                        ln.split("=", 1)[1]
+                        for ln in qfile.read_text().splitlines()
+                        if ln.startswith("P4_HEAD_LOG=") or ln.startswith("P4_LOG=")
+                    )
+                    clr = run_cli_with_stubs(
+                        checkout_c,
+                        host_state,
+                        ["--clear-quarantine", bdf, "--ack-log", head_log],
+                    )
+                    self.assertEqual(clr.returncode, 0, clr.stderr)
+                    if expected_remaining == 2:
+                        self.assertIn("P4_STATUS=queued_reconcile_required", qfile.read_text())
+                        self.assertIn("P4_PENDING_COUNT=2", qfile.read_text())
+                        self.assertEqual(len(list((host_state / "quarantine").glob(f"{bdf}.pending.*"))), 2)
+                    elif expected_remaining == 1:
+                        self.assertNotIn("queued_reconcile_required", qfile.read_text())
+                        self.assertIn("P4_LOG=", qfile.read_text())
+                        self.assertEqual(list((host_state / "quarantine").glob(f"{bdf}.pending.*")), [])
+                    else:
+                        self.assertFalse(qfile.exists())
             finally:
                 for p in root.rglob("*"):
                     try:
