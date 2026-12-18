@@ -13003,6 +13003,7 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
             base_gpc_khz: 1_290_000,
             boost_gpc_khz: 1_480_000,
             cuda_max_gpc_khz: 1_607_000,
+            p0_gpc_max_khz: 1_607_000,
             p0_mclk_khz: 877_000,
         });
     }
@@ -13588,6 +13589,7 @@ fn maxwell_boost_only_vbios_clock_fills_the_missing_fields() {
         base_gpc_khz: 0,
         boost_gpc_khz: 901_500,
         cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
         p0_mclk_khz: 0,
     });
     g.facts = Some(facts);
@@ -24940,6 +24942,7 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
             base_gpc_khz: 0,
             boost_gpc_khz: 0,
             cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
             p0_mclk_khz,
         };
         assert_eq!(
@@ -24962,6 +24965,7 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm20x() {
         base_gpc_khz: 0,
         boost_gpc_khz: 0,
         cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
         p0_mclk_khz: 3_505_000,
     };
     for (boot0, device_id) in [(0x1200_80a1u32, 0x17c8u16), (0x1240_00a1, 0x13c2)] {
@@ -25536,4 +25540,44 @@ fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
         ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
         0x19
     );
+}
+
+#[test]
+fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
+    let half = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    p4.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 885_500,
+        boost_gpc_khz: 1_113_500,
+        cuda_max_gpc_khz: 1_113_500,
+        p0_gpc_max_khz: 1_531_000,
+        p0_mclk_khz: 3_003_000,
+    });
+
+    let mut pstates_info = std::vec![0u8; 14988];
+    assert_eq!(p4.control(CMD_PERF_PSTATES_GET_INFO, &mut pstates_info), 0);
+    assert_eq!(word(&pstates_info, 0x5a8), 1_531_000);
+    assert_eq!(word(&pstates_info, 0x5d8), 3_003_000);
+
+    let mut pstates_status = std::vec![0u8; 19724];
+    assert_eq!(
+        p4.control(CMD_PERF_PSTATES_GET_STATUS, &mut pstates_status),
+        0
+    );
+    assert_eq!(word(&pstates_status, 0x758), 1_531_000);
+    assert_eq!(word(&pstates_status, 0x788), 3_003_000);
+
+    let mut vp_info = std::vec![0u8; 67396];
+    assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info), 0);
+    assert_eq!(half(&vp_info, 0x4c + 6), 885);
+    assert_eq!(half(&vp_info, 0x4c + 6 + 16), 3003);
+    assert_eq!(half(&vp_info, 0x154 + 6), 1113);
+    assert_eq!(half(&vp_info, 0x364 + 6), 1531);
+
+    let mut vp_ctrl = std::vec![0u8; 34720];
+    assert_eq!(p4.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl), 0);
+    assert_eq!(half(&vp_ctrl, 0x28 + 6), 885);
+    assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
+    assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
+    assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
 }
