@@ -289,19 +289,39 @@ legacy_quarantine_path() {
 }
 
 check_device_quarantine() {
-    local bdf=$1 qfile legacy_qfile qlog
+    local bdf=$1 qfile legacy_qfile qlog quoted_qlog pfile
+    local -a pending_files=()
     qfile=$(quarantine_path "$bdf")
+    shopt -s nullglob
+    pending_files=("$host_state/quarantine/$bdf.pending."*)
+    shopt -u nullglob
     if [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
         qlog=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
         echo "ABORT: device $bdf is quarantined due to an unresolved teardown or interrupted run ($qfile):" >&2
         cat "$qfile" >&2 || true
+        if [[ ${#pending_files[@]} -gt 0 ]]; then
+            echo "Additional queued quarantine markers (${#pending_files[@]}) remain for $bdf and will require sequential acknowledgment after clearing $qfile." >&2
+        fi
         if [[ -n "$qlog" ]]; then
             if [[ "$qlog" == */* ]]; then
                 echo "Inspect $qlog, verify host health and vfio-pci binding, then clear with:" >&2
             else
                 echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then clear with:" >&2
             fi
-            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $qlog" >&2
+            printf -v quoted_qlog '%q' "$qlog"
+            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $quoted_qlog" >&2
+        fi
+        return 1
+    fi
+    if [[ ${#pending_files[@]} -gt 0 ]]; then
+        pfile=${pending_files[0]}
+        qlog=$(read_kv_field "$pfile" P4_LOG 2>/dev/null || true)
+        echo "ABORT: device $bdf has queued unresolved quarantine marker ($pfile):" >&2
+        cat "$pfile" >&2 || true
+        if [[ -n "$qlog" ]]; then
+            printf -v quoted_qlog '%q' "$qlog"
+            echo "Inspect $qlog, verify host health and vfio-pci binding, then clear with:" >&2
+            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $quoted_qlog" >&2
         fi
         return 1
     fi
@@ -316,21 +336,21 @@ check_device_quarantine() {
             if [[ "$qlog" != */* ]]; then
                 qlog="$guest/log/$qlog"
             fi
+            printf -v quoted_qlog '%q' "$qlog"
             echo "Then inspect $qlog, verify host health and vfio-pci binding, and clear with:" >&2
-            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $qlog" >&2
+            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $quoted_qlog" >&2
         fi
         return 1
     fi
 }
 
-write_device_quarantine() {
-    local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_ref=$6 reason=${7:-}
-    local boot_id=${8:-} ts=${9:-}
-    local qfile tmp
+write_quarantine_file() {
+    local dest=$1 status=$2 bdf=$3 mode_val=$4 gen_val=$5 token_val=$6 log_ref=$7 reason=${8:-}
+    local boot_id=${9:-} ts=${10:-}
+    local tmp
     ensure_host_state_dir || return 1
-    qfile=$(quarantine_path "$bdf")
-    if [[ -L "$qfile" ]]; then
-        echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
+    if [[ -L "$dest" ]]; then
+        echo "ABORT: quarantine marker $dest must not be a symlink" >&2
         return 1
     fi
     [[ -n "$boot_id" ]] || boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
@@ -352,14 +372,20 @@ write_device_quarantine() {
         rm -f -- "$tmp"
         return 1
     fi
-    if ! mv -f -- "$tmp" "$qfile"; then
+    if ! mv -f -- "$tmp" "$dest"; then
         rm -f -- "$tmp"
         return 1
     fi
-    if ! sync -f "$qfile"; then
-        echo "ABORT: failed to flush quarantine marker $qfile to durable storage" >&2
+    if ! sync -f "$dest"; then
+        echo "ABORT: failed to flush quarantine marker $dest to durable storage" >&2
         return 1
     fi
+}
+
+write_device_quarantine() {
+    local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_ref=$6 reason=${7:-}
+    local boot_id=${8:-} ts=${9:-}
+    write_quarantine_file "$(quarantine_path "$bdf")" "$status" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason" "$boot_id" "$ts"
 }
 
 arm_device_quarantine() {
@@ -383,9 +409,17 @@ mark_quarantine_unresolved() {
 release_in_flight_quarantine() {
     local bdf=$1 expected_log=$2 qfile recorded_log
     qfile=$(quarantine_path "$bdf")
-    [[ -r "$qfile" ]] || return 0
+    [[ -e "$qfile" ]] || [[ -L "$qfile" ]] || return 0
     if [[ -L "$qfile" ]]; then
         echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
+        return 1
+    fi
+    if [[ ! -f "$qfile" ]]; then
+        echo "ABORT: quarantine marker $qfile must be a regular file" >&2
+        return 1
+    fi
+    if [[ ! -r "$qfile" ]]; then
+        echo "ABORT: cannot read quarantine marker $qfile" >&2
         return 1
     fi
     recorded_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
@@ -401,29 +435,111 @@ release_in_flight_quarantine() {
     rm -f -- "$qfile"
 }
 
+fence_legacy_launcher() {
+    local legacy_dir=$1 legacy_lock tmp_fence
+    legacy_lock="$legacy_dir/ao-p4-guest.lock"
+    if [[ -L "$legacy_lock" ]]; then
+        echo "ABORT: legacy lock $legacy_lock must not be a symlink" >&2
+        return 1
+    fi
+    if [[ -d "$legacy_lock" ]]; then
+        return 0
+    fi
+    if [[ -e "$legacy_lock" ]] && [[ ! -f "$legacy_lock" ]]; then
+        echo "ABORT: legacy lock $legacy_lock must be a regular file or fenced directory" >&2
+        return 1
+    fi
+    if ! exec 8<>"$legacy_lock"; then
+        echo "ABORT: cannot open legacy lock $legacy_lock" >&2
+        return 1
+    fi
+    if ! flock -n -x 8; then
+        exec 8>&-
+        echo "ABORT: legacy launcher is active on $legacy_lock; wait for legacy runs to finish before migrating" >&2
+        return 1
+    fi
+    tmp_fence=$(mktemp -d "$legacy_dir/.ao-p4-guest.lock.fenced.XXXXXX") || {
+        exec 8>&-
+        return 1
+    }
+    if ! printf 'Fenced after migrating legacy quarantine to %s\n' "$host_state" > "$tmp_fence/README" ||
+        ! chmod 0700 "$tmp_fence"; then
+        rm -rf -- "$tmp_fence"
+        exec 8>&-
+        return 1
+    fi
+    rm -f -- "$legacy_lock"
+    if ! mv -T -- "$tmp_fence" "$legacy_lock"; then
+        rm -rf -- "$tmp_fence"
+        exec 8>&-
+        echo "ABORT: failed to fence legacy lock $legacy_lock (concurrent legacy launcher?)" >&2
+        return 1
+    fi
+    exec 8>&-
+}
+
+quarantine_record_matches() {
+    local qfile=$1 status_val=$2 bdf=$3 mode_val=$4 gen_val=$5 token_val=$6 log_ref=$7 reason_val=$8 boot_val=$9 ts_val=${10}
+    local f_status f_bdf f_mode f_gen f_token f_log f_reason f_boot f_ts
+    [[ -f "$qfile" ]] && [[ ! -L "$qfile" ]] && [[ -r "$qfile" ]] || return 1
+    f_status=$(read_kv_field "$qfile" P4_STATUS 2>/dev/null || true)
+    f_bdf=$(read_kv_field "$qfile" P4_HOST_BDF 2>/dev/null || true)
+    f_mode=$(read_kv_field "$qfile" P4_MODE 2>/dev/null || true)
+    f_gen=$(read_kv_field "$qfile" P4_GENERATION 2>/dev/null || true)
+    f_token=$(read_kv_field "$qfile" P4_PAIR_TOKEN 2>/dev/null || true)
+    f_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
+    f_reason=$(read_kv_field "$qfile" P4_REASON 2>/dev/null || true)
+    f_boot=$(read_kv_field "$qfile" P4_BOOT_ID 2>/dev/null || true)
+    f_ts=$(read_kv_field "$qfile" P4_RECORDED_AT 2>/dev/null || true)
+    [[ "$f_status" == "$status_val" ]] || return 1
+    [[ "$f_bdf" == "$bdf" ]] || return 1
+    [[ "$f_mode" == "$mode_val" ]] || return 1
+    [[ "$f_gen" == "$gen_val" ]] || return 1
+    [[ "$f_token" == "$token_val" ]] || return 1
+    [[ "$f_log" == "$log_ref" ]] || return 1
+    [[ "$f_reason" == "$reason_val" ]] || return 1
+    if [[ -n "$boot_val" ]] && [[ "$f_boot" != "$boot_val" ]]; then
+        return 1
+    fi
+    if [[ -n "$ts_val" ]] && [[ "$f_ts" != "$ts_val" ]]; then
+        return 1
+    fi
+    return 0
+}
+
 migrate_legacy_quarantine() {
     local -a roots=("$@")
-    local src qdir lf bdf qfile status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val
-    local accept_root conflict=0 migrated=0
+    local src legacy_dir qdir lf bdf qfile pending_file rec_hash
+    local status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val
+    local abs_src accept_root err=0 migrated=0
     if [[ ${#roots[@]} -eq 0 ]]; then
         roots=("$repo")
     fi
     for src in "${roots[@]}"; do
+        accept_root=
+        abs_src=
         if [[ -d "$src/target/p4-validation/quarantine" ]]; then
-            qdir="$src/target/p4-validation/quarantine"
-            accept_root="$src/target/p4-acceptance"
+            abs_src=$(cd -- "$src" && pwd)
+            legacy_dir=$(cd -- "$abs_src/target/p4-validation" && pwd)
+            qdir="$legacy_dir/quarantine"
+            accept_root="$abs_src/target/p4-acceptance"
         elif [[ -d "$src/quarantine" ]]; then
-            qdir="$src/quarantine"
-            accept_root="$(cd -- "$src/.." 2>/dev/null && pwd)/p4-acceptance"
+            legacy_dir=$(cd -- "$src" && pwd)
+            qdir="$legacy_dir/quarantine"
+            abs_src=$(cd -- "$legacy_dir/../.." 2>/dev/null && pwd || true)
+            accept_root="$(dirname -- "$legacy_dir")/p4-acceptance"
         elif [[ "$(basename -- "$src")" == "quarantine" ]] && [[ -d "$src" ]]; then
-            qdir="$src"
-            accept_root="$(cd -- "$src/../.." 2>/dev/null && pwd)/p4-acceptance"
+            qdir=$(cd -- "$src" && pwd)
+            legacy_dir=$(dirname -- "$qdir")
+            abs_src=$(cd -- "$legacy_dir/../.." 2>/dev/null && pwd || true)
+            accept_root="$(dirname -- "$legacy_dir")/p4-acceptance"
         elif [[ ! -e "$src" ]]; then
             echo "Missing path for --migrate-legacy-quarantine: $src" >&2
             return 1
         else
             continue
         fi
+        fence_legacy_launcher "$legacy_dir" || return 1
         shopt -s nullglob
         for lf in "$qdir"/*; do
             shopt -u nullglob
@@ -433,14 +549,23 @@ migrate_legacy_quarantine() {
             fi
             if [[ -L "$lf" ]] || [[ ! -f "$lf" ]]; then
                 echo "ABORT: legacy quarantine marker $lf must be a regular file (not a symlink)" >&2
-                conflict=1
+                err=1
+                continue
+            fi
+            if [[ ! -r "$lf" ]]; then
+                echo "ABORT: cannot read legacy quarantine marker $lf" >&2
+                err=1
+                continue
+            fi
+            if ! log_ref=$(read_kv_field "$lf" P4_LOG 2>/dev/null) || [[ -z "$log_ref" ]]; then
+                echo "ABORT: missing or unreadable P4_LOG in legacy quarantine marker $lf" >&2
+                err=1
                 continue
             fi
             status_val=$(read_kv_field "$lf" P4_STATUS 2>/dev/null || true)
             mode_val=$(read_kv_field "$lf" P4_MODE 2>/dev/null || true)
             gen_val=$(read_kv_field "$lf" P4_GENERATION 2>/dev/null || true)
             token_val=$(read_kv_field "$lf" P4_PAIR_TOKEN 2>/dev/null || true)
-            log_ref=$(read_kv_field "$lf" P4_LOG 2>/dev/null || true)
             boot_val=$(read_kv_field "$lf" P4_BOOT_ID 2>/dev/null || true)
             ts_val=$(read_kv_field "$lf" P4_RECORDED_AT 2>/dev/null || true)
             reason_val=$(read_kv_field "$lf" P4_REASON 2>/dev/null || true)
@@ -448,24 +573,77 @@ migrate_legacy_quarantine() {
             [[ -n "$mode_val" ]] || mode_val=unknown
             [[ -n "$gen_val" ]] || gen_val=unknown
             [[ -n "$token_val" ]] || token_val=unknown
-            [[ -n "$log_ref" ]] || log_ref=unknown
-            if [[ "$log_ref" != "unknown" ]] && [[ "$log_ref" != */* ]] && [[ -n "$accept_root" ]]; then
-                log_ref="$accept_root/guest/log/$log_ref"
+            if [[ "$log_ref" != /* ]]; then
+                if [[ "$log_ref" != */* ]] && [[ -n "$accept_root" ]]; then
+                    log_ref="$accept_root/guest/log/$log_ref"
+                elif [[ -n "$abs_src" ]]; then
+                    log_ref="$abs_src/$log_ref"
+                fi
             fi
             qfile=$(quarantine_path "$bdf")
             if [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
-                echo "CONFLICT: shared quarantine $qfile already exists; keeping newer shared record and leaving legacy marker $lf in place (legacy P4_LOG=$log_ref)" >&2
-                conflict=1
+                if [[ -L "$qfile" ]]; then
+                    echo "ABORT: shared quarantine $qfile must not be a symlink" >&2
+                    err=1
+                    continue
+                fi
+                if quarantine_record_matches "$qfile" "$status_val" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"; then
+                    if ! sync -f "$qfile"; then
+                        echo "ABORT: failed to flush quarantine marker $qfile to durable storage" >&2
+                        err=1
+                        continue
+                    fi
+                    rm -f -- "$lf"
+                    printf 'Completed interrupted quarantine migration for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$qfile" "$log_ref"
+                    migrated=$((migrated + 1))
+                    continue
+                fi
+                rec_hash=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+                    "$status_val" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$boot_val" "$ts_val" "$reason_val" |
+                    sha256sum | cut -d ' ' -f1)
+                pending_file="$host_state/quarantine/$bdf.pending.${rec_hash:0:16}"
+                if [[ -L "$pending_file" ]]; then
+                    echo "ABORT: pending quarantine marker $pending_file must not be a symlink" >&2
+                    err=1
+                    continue
+                fi
+                if [[ -e "$pending_file" ]]; then
+                    if quarantine_record_matches "$pending_file" "$status_val" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"; then
+                        if ! sync -f "$pending_file"; then
+                            echo "ABORT: failed to flush pending quarantine marker $pending_file to durable storage" >&2
+                            err=1
+                            continue
+                        fi
+                        rm -f -- "$lf"
+                        printf 'Completed interrupted queued quarantine migration for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$pending_file" "$log_ref"
+                        migrated=$((migrated + 1))
+                        continue
+                    fi
+                    echo "ABORT: pending quarantine hash collision at $pending_file" >&2
+                    err=1
+                    continue
+                fi
+                if ! write_quarantine_file "$pending_file" "$status_val" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"; then
+                    err=1
+                    continue
+                fi
+                rm -f -- "$lf"
+                printf 'Queued additional legacy quarantine for %s from %s at %s (preserving existing %s; P4_LOG=%s)\n' \
+                    "$bdf" "$lf" "$pending_file" "$qfile" "$log_ref"
+                migrated=$((migrated + 1))
                 continue
             fi
-            write_device_quarantine "$bdf" "$status_val" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"
+            if ! write_quarantine_file "$qfile" "$status_val" "$bdf" "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason_val" "$boot_val" "$ts_val"; then
+                err=1
+                continue
+            fi
             rm -f -- "$lf"
             printf 'Migrated legacy quarantine for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$qfile" "$log_ref"
             migrated=$((migrated + 1))
         done
         shopt -u nullglob
     done
-    if [[ "$conflict" -ne 0 ]]; then
+    if [[ "$err" -ne 0 ]]; then
         return 1
     fi
     if [[ "$migrated" -eq 0 ]]; then
@@ -475,6 +653,8 @@ migrate_legacy_quarantine() {
 
 clear_device_quarantine() {
     local bdf=$1 ack=$2 qfile legacy_qfile recorded_log ack_matched=0 ack_canon rec_canon
+    local next_pending next_log quoted_next_log
+    local -a pending_files=()
     if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "Invalid PCI BDF: $bdf" >&2
         return 1
@@ -489,12 +669,32 @@ clear_device_quarantine() {
         echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
         return 1
     fi
-    if [[ ! -r "$qfile" ]]; then
-        if [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
+    shopt -s nullglob
+    pending_files=("$host_state/quarantine/$bdf.pending."*)
+    shopt -u nullglob
+    if [[ ! -e "$qfile" ]]; then
+        if [[ ${#pending_files[@]} -gt 0 ]]; then
+            next_pending=${pending_files[0]}
+            if [[ -L "$next_pending" ]] || [[ ! -r "$next_pending" ]]; then
+                echo "ABORT: invalid pending quarantine marker $next_pending" >&2
+                return 1
+            fi
+            mv -f -- "$next_pending" "$qfile"
+            if ! sync -f "$qfile"; then
+                echo "ABORT: failed to flush promoted quarantine marker $qfile to durable storage" >&2
+                return 1
+            fi
+            pending_files=("${pending_files[@]:1}")
+        elif [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
             echo "Legacy quarantine marker exists at $legacy_qfile; run tests/p4/run_matched_guest.sh --migrate-legacy-quarantine before clearing" >&2
+            return 1
         else
             echo "No active quarantine record for $bdf at $qfile" >&2
+            return 1
         fi
+    fi
+    if [[ ! -r "$qfile" ]]; then
+        echo "ABORT: cannot read quarantine marker $qfile" >&2
         return 1
     fi
     recorded_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
@@ -521,6 +721,27 @@ clear_device_quarantine() {
     fi
     host_health
     verify_vfio_device "$bdf"
+    if [[ ${#pending_files[@]} -gt 0 ]]; then
+        next_pending=${pending_files[0]}
+        if [[ -L "$next_pending" ]] || [[ ! -r "$next_pending" ]]; then
+            echo "ABORT: invalid pending quarantine marker $next_pending" >&2
+            return 1
+        fi
+        next_log=$(read_kv_field "$next_pending" P4_LOG 2>/dev/null || true)
+        mv -f -- "$next_pending" "$qfile"
+        if ! sync -f "$qfile"; then
+            echo "ABORT: failed to flush promoted quarantine marker $qfile to durable storage" >&2
+            return 1
+        fi
+        printf 'Cleared quarantine for %s (acknowledged %s); promoted remaining pending record (%s remaining, next P4_LOG=%s)\n' \
+            "$bdf" "$recorded_log" "${#pending_files[@]}" "${next_log:-unknown}"
+        if [[ -n "$next_log" ]]; then
+            printf -v quoted_next_log '%q' "$next_log"
+            printf 'Inspect %s, verify host health and vfio-pci binding, then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine %s --ack-log %s\n' \
+                "$next_log" "$bdf" "$quoted_next_log"
+        fi
+        return 0
+    fi
     rm -f -- "$qfile"
     printf 'Cleared quarantine for %s (acknowledged %s)\n' "$bdf" "$recorded_log"
 }
