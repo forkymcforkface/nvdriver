@@ -95,17 +95,28 @@ the first physical run on a host, provision the shared state directory with trus
 ownership and restrictive permissions (`install -d -m 0700 -o "$USER" /var/tmp/nvdriver-p4`,
 or `chmod 0700 /var/tmp/nvdriver-p4 /var/tmp/nvdriver-p4/quarantine` when upgrading); the
 launcher rejects symlinks and directory ownership/permissions outside `0700` owned by
-the running user. When upgrading from an earlier checkout that may hold unresolved
-`target/p4-validation/quarantine/$P4_BDF` markers, carry them forward once before
-resuming physical runs with
+the running user. Neither `chmod 0700` nor `--migrate-legacy-quarantine` repairs an
+existing shared marker whose `P4_LOG=` field was already truncated at `=` by an older
+runner (for example, from a checkout directory containing `=`). Before running normal
+clearance on such a truncated shared marker, verify the original serial log on disk and
+repair `P4_LOG=` in `/var/tmp/nvdriver-p4/quarantine/$P4_BDF` atomically under
+`/var/tmp/nvdriver-p4/ao-p4-guest.lock` (`flock -x`, write temp file with the verified
+full `P4_LOG` path, `sync -f`, `mv -f`) so `--clear-quarantine` still performs all host
+and `vfio-pci` checks. When upgrading from earlier checkouts that may hold unresolved
+`target/p4-validation/quarantine/$P4_BDF` markers, stop all legacy physical runs first
+and carry the markers forward before resuming physical runs with
 `tests/p4/run_matched_guest.sh --migrate-legacy-quarantine [prior-checkout...]` (which
-preserves the original log path and never overwrites a newer shared marker); the
-launcher also rejects any active-checkout legacy marker until resolved. Any
-interrupted run or failed teardown leaves a shared host-level quarantine marker at
+verifies legacy lock quiescence, fences migrated legacy `ao-p4-guest.lock` files against
+further legacy runs, resolves relative log references to absolute paths, never overwrites
+an existing shared marker, and queues conflicting per-BDF legacy markers in shared host
+state for sequential `--clear-quarantine` acknowledgment); the launcher also rejects any
+active-checkout legacy marker until migrated and resolved. Any interrupted run or failed
+teardown leaves a shared host-level quarantine marker at
 `/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and shares `/var/tmp/nvdriver-p4/ao-p4-guest.lock`
 across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`)
 and blocks further physical attachments across all checkouts until host health and
-`vfio-pci` binding are verified and the recorded log is explicitly acknowledged with
+`vfio-pci` binding are verified and the recorded log (plus any queued conflict records) is
+explicitly acknowledged with
 `tests/p4/run_matched_guest.sh --clear-quarantine "$P4_BDF" --ack-log <failed-log>`.
 Stop on a timeout, bad baseline or failed teardown (to release this pair's pin on
 an abandoned sequence, run
