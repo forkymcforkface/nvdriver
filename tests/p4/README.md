@@ -90,7 +90,17 @@ PCI address of an isolated Tesla P4 already on `vfio-pci`. The launcher
 never changes the host binding. Run each command separately with the same
 `$P4_GENERATION` and `$P4_PAIR_TOKEN` that passed both preflights (`run_matched_guest.sh`
 requires an explicit pair token via `P4_PAIR_TOKEN` or `--pair-token`, and preflight
-receipts are keyed to that pair token) and save the serial log path it prints. Any
+receipts are keyed to that pair token) and save the serial log path it prints. Before
+the first physical run on a host, provision the shared state directory with trusted
+ownership and restrictive permissions (`install -d -m 0700 -o "$USER" /var/tmp/nvdriver-p4`,
+or `chmod 0700 /var/tmp/nvdriver-p4 /var/tmp/nvdriver-p4/quarantine` when upgrading); the
+launcher rejects symlinks and directory ownership/permissions outside `0700` owned by
+the running user. When upgrading from an earlier checkout that may hold unresolved
+`target/p4-validation/quarantine/$P4_BDF` markers, carry them forward once before
+resuming physical runs with
+`tests/p4/run_matched_guest.sh --migrate-legacy-quarantine [prior-checkout...]` (which
+preserves the original log path and never overwrites a newer shared marker); the
+launcher also rejects any active-checkout legacy marker until resolved. Any
 interrupted run or failed teardown leaves a shared host-level quarantine marker at
 `/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and shares `/var/tmp/nvdriver-p4/ao-p4-guest.lock`
 across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`)
