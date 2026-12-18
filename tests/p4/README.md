@@ -108,10 +108,13 @@ do not start new legacy physical runs during or after migration, and carry the m
 forward before resuming physical runs with
 `tests/p4/run_matched_guest.sh --migrate-legacy-quarantine [prior-checkout...]` (which
 verifies legacy lock quiescence, fences migrated legacy `ao-p4-guest.lock` files against
-further legacy runs, resolves checkout and relative log paths physically, never overwrites
-an existing shared marker, and queues conflicting per-BDF legacy markers under
-`/var/tmp/nvdriver-p4/quarantine/$P4_BDF.pending.*` behind a `P4_STATUS=queued_reconcile_required`
-gate marker for sequential `--clear-quarantine` acknowledgment); the launcher also rejects any
+further legacy runs, resolves checkout and relative log paths physically, never discards
+an existing shared record—moving the original record into a `.pending.*` file before
+replacing the primary per-BDF marker with the `P4_STATUS=queued_reconcile_required` gate
+marker—and queues conflicting per-BDF legacy markers under
+`/var/tmp/nvdriver-p4/quarantine/$P4_BDF.pending.*` for sequential `--clear-quarantine`
+acknowledgment, which requires the recorded absolute path for full-path records); the
+launcher also rejects any
 active-checkout legacy marker until migrated and resolved. Do not roll back to an older
 shared-state checkout while queued records (`*.pending.*` or
 `P4_STATUS=queued_reconcile_required`) exist: the queue-gate marker omits `P4_LOG=` so
