@@ -7,6 +7,8 @@ guest="$accept/guest"
 
 gen_id=${P4_GENERATION:-}
 pair_token=${P4_PAIR_TOKEN:-}
+clear_quarantine_bdf=
+ack_log=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --generation)
@@ -15,6 +17,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --pair-token)
             pair_token=${2:?expected pair token after --pair-token}
+            shift 2
+            ;;
+        --clear-quarantine)
+            clear_quarantine_bdf=${2:?expected PCI BDF after --clear-quarantine}
+            shift 2
+            ;;
+        --ack-log)
+            ack_log=${2:?expected log path or basename after --ack-log}
             shift 2
             ;;
         --)
@@ -26,12 +36,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-if [[ -z "$pair_token" ]]; then
-    pair_token=default
-fi
-if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
-    echo "Invalid P4 pair token: $pair_token" >&2
-    exit 1
+if [[ -z "$clear_quarantine_bdf" ]]; then
+    if [[ -n "$ack_log" ]]; then
+        echo "--ack-log requires --clear-quarantine" >&2
+        exit 2
+    fi
+    if [[ -z "$pair_token" ]]; then
+        echo "Missing P4 pair token; export P4_PAIR_TOKEN from build_matched_guest.sh --pin or pass --pair-token" >&2
+        exit 1
+    fi
+    if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Invalid P4 pair token: $pair_token" >&2
+        exit 1
+    fi
 fi
 
 mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
@@ -131,8 +148,38 @@ host_health() {
     fi
 }
 
+verify_vfio_device() {
+    local bdf=$1 p
+    [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]
+    p=/sys/bus/pci/devices/$bdf
+    test "$(cat "$p/vendor")" = 0x10de
+    test "$(cat "$p/device")" = 0x1bb3
+    test -L "$p/driver"
+    test "$(basename "$(readlink "$p/driver")")" = vfio-pci
+    test -c /dev/kvm
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$repo/tools/vm" "$bdf" <<'PYTHON'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from run_vfio_guest import bindable_members, validate_iommu_group
+
+bdf = sys.argv[2]
+devices = Path("/sys/bus/pci/devices")
+members = [entry.name for entry in (devices / bdf / "iommu_group/devices").iterdir()]
+transfer = bindable_members(bdf, validate_iommu_group(bdf, members))
+if transfer != [bdf]:
+    raise SystemExit(f"Expected one GPU endpoint for this run, would transfer {transfer}")
+print(f"IOMMU members {sorted(members)}; transferring {transfer}")
+PYTHON
+}
+
 pin_generation() {
-    local token=${pair_token:-${P4_PAIR_TOKEN:-default}} pin_lock tmp
+    local token=${pair_token:-${P4_PAIR_TOKEN:-}} pin_lock tmp
+    if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Missing or invalid P4 pair token: $token" >&2
+        return 1
+    fi
     mkdir -p "$guest/pins"
     pin_lock="$guest/pins/.$gen_id.lock"
     exec 7<>"$pin_lock"
@@ -156,7 +203,11 @@ record_preflight() {
 }
 
 record_physical_run() {
-    local token=${pair_token:-${P4_PAIR_TOKEN:-default}} pin_lock pin_file tmp
+    local token=${pair_token:-${P4_PAIR_TOKEN:-}} pin_lock pin_file tmp
+    if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Missing or invalid P4 pair token: $token" >&2
+        return 1
+    fi
     mkdir -p "$guest/pins" "$guest/runs"
     pin_lock="$guest/pins/.$gen_id.lock"
     exec 7<>"$pin_lock"
@@ -209,6 +260,115 @@ verify_preflights_passed() {
     done
 }
 
+quarantine_path() {
+    printf '%s/quarantine/%s' "$legacy" "$1"
+}
+
+check_device_quarantine() {
+    local bdf=$1 qfile qlog
+    qfile=$(quarantine_path "$bdf")
+    if [[ -e "$qfile" ]]; then
+        qlog=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
+        echo "ABORT: device $bdf is quarantined due to an unresolved teardown or interrupted run ($qfile):" >&2
+        cat "$qfile" >&2 || true
+        if [[ -n "$qlog" ]]; then
+            echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then clear with:" >&2
+            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $qlog" >&2
+        fi
+        return 1
+    fi
+}
+
+write_device_quarantine() {
+    local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_name=$6 reason=${7:-}
+    local qfile tmp boot_id ts
+    mkdir -p "$legacy/quarantine"
+    qfile=$(quarantine_path "$bdf")
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    tmp=$(mktemp "$legacy/quarantine/.$bdf.XXXXXX")
+    {
+        printf 'P4_STATUS=%s\n' "$status"
+        printf 'P4_HOST_BDF=%s\n' "$bdf"
+        printf 'P4_MODE=%s\n' "$mode_val"
+        printf 'P4_GENERATION=%s\n' "$gen_val"
+        printf 'P4_PAIR_TOKEN=%s\n' "$token_val"
+        printf 'P4_LOG=%s\n' "$log_name"
+        printf 'P4_BOOT_ID=%s\n' "$boot_id"
+        printf 'P4_RECORDED_AT=%s\n' "$ts"
+        if [[ -n "$reason" ]]; then
+            printf 'P4_REASON=%s\n' "$reason"
+        fi
+    } > "$tmp"
+    mv "$tmp" "$qfile"
+}
+
+arm_device_quarantine() {
+    write_device_quarantine "$1" in_flight "$2" "$3" "$4" "$5" "attached to guest"
+}
+
+mark_quarantine_unresolved() {
+    local bdf=$1 reason=$2 qfile mode_val gen_val token_val log_name
+    qfile=$(quarantine_path "$bdf")
+    mode_val=$(awk -F= '$1 == "P4_MODE" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    gen_val=$(awk -F= '$1 == "P4_GENERATION" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    token_val=$(awk -F= '$1 == "P4_PAIR_TOKEN" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    log_name=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    [[ -n "$mode_val" ]] || mode_val=${mode:-unknown}
+    [[ -n "$gen_val" ]] || gen_val=${gen_id:-unknown}
+    [[ -n "$token_val" ]] || token_val=${pair_token:-unknown}
+    [[ -n "$log_name" ]] || log_name=$(basename "${log:-unknown}")
+    write_device_quarantine "$bdf" unresolved_teardown "$mode_val" "$gen_val" "$token_val" "$log_name" "$reason"
+}
+
+release_in_flight_quarantine() {
+    local bdf=$1 expected_log=$2 qfile recorded_log
+    qfile=$(quarantine_path "$bdf")
+    [[ -r "$qfile" ]] || return 0
+    recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
+    if [[ "$recorded_log" != "$expected_log" ]]; then
+        echo "ABORT: quarantine log mismatch for $bdf (expected $expected_log, found $recorded_log)" >&2
+        return 1
+    fi
+    rm -f -- "$qfile"
+}
+
+clear_device_quarantine() {
+    local bdf=$1 ack=$2 qfile recorded_log ack_base
+    if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+        echo "Invalid PCI BDF: $bdf" >&2
+        return 1
+    fi
+    if [[ -z "$ack" ]]; then
+        echo "Missing --ack-log for --clear-quarantine $bdf" >&2
+        return 1
+    fi
+    qfile=$(quarantine_path "$bdf")
+    if [[ ! -r "$qfile" ]]; then
+        echo "No active quarantine record for $bdf at $qfile" >&2
+        return 1
+    fi
+    recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
+    ack_base=$(basename -- "$ack")
+    if [[ -z "$recorded_log" ]] || [[ "$ack_base" != "$recorded_log" ]]; then
+        echo "ABORT: --ack-log ($ack_base) does not match recorded P4_LOG ($recorded_log) in $qfile" >&2
+        return 1
+    fi
+    host_health
+    verify_vfio_device "$bdf"
+    rm -f -- "$qfile"
+    printf 'Cleared quarantine for %s (acknowledged %s)\n' "$bdf" "$recorded_log"
+}
+
+if [[ -n "${clear_quarantine_bdf:-}" ]]; then
+    test "$#" -eq 0
+    mkdir -p "$legacy"
+    exec 9<>"$legacy/ao-p4-guest.lock"
+    flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
+    clear_device_quarantine "$clear_quarantine_bdf" "$ack_log"
+    exit 0
+fi
+
 inputs_digest=$(sha256sum < "$gen_dir/inputs.sha256" | cut -d ' ' -f1)
 sqfs_digest=$(manifest_digest "$gen_dir/inputs.sha256" inputs.sqfs)
 guest_inputs_digest=$(manifest_digest "$gen_dir/inputs.sha256" guest-inputs.sha256)
@@ -232,27 +392,9 @@ case "$guest_mode" in
         flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
         host_health
         bdf=$2
-        [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]
+        verify_vfio_device "$bdf"
+        check_device_quarantine "$bdf"
         p=/sys/bus/pci/devices/$bdf
-        test "$(cat "$p/vendor")" = 0x10de
-        test "$(cat "$p/device")" = 0x1bb3
-        test "$(basename "$(readlink "$p/driver")")" = vfio-pci
-        test -c /dev/kvm
-        PYTHONDONTWRITEBYTECODE=1 python3 - "$repo/tools/vm" "$bdf" <<'PYTHON'
-from pathlib import Path
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from run_vfio_guest import bindable_members, validate_iommu_group
-
-bdf = sys.argv[2]
-devices = Path("/sys/bus/pci/devices")
-members = [entry.name for entry in (devices / bdf / "iommu_group/devices").iterdir()]
-transfer = bindable_members(bdf, validate_iommu_group(bdf, members))
-if transfer != [bdf]:
-    raise SystemExit(f"Expected one GPU endpoint for this run, would transfer {transfer}")
-print(f"IOMMU members {sorted(members)}; transferring {transfer}")
-PYTHON
         ulimit -l 8388608
         accel=kvm cpu=host
         vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1")
@@ -278,6 +420,25 @@ fi
 printf 'P4_GENERATION=%s\n' "$gen_id" >> "$log"
 printf 'P4_INPUTS_SHA256=%s\n' "$inputs_digest" >> "$log"
 verify_inputs | tee -a "$log"
+active_quarantine_bdf=
+active_quarantine_reason=
+on_exit_quarantine() {
+    if [[ -n "${active_quarantine_bdf:-}" ]]; then
+        mark_quarantine_unresolved "$active_quarantine_bdf" "$active_quarantine_reason" || true
+    fi
+}
+on_signal_quarantine() {
+    active_quarantine_reason="terminated by signal $1"
+    exit 1
+}
+if (( ${#vfio[@]} )); then
+    arm_device_quarantine "$bdf" "$mode" "$gen_id" "$pair_token" "$(basename "$log")"
+    active_quarantine_bdf=$bdf
+    active_quarantine_reason="interrupted or failed before teardown verification"
+    trap on_exit_quarantine EXIT
+    trap 'on_signal_quarantine INT' INT
+    trap 'on_signal_quarantine TERM' TERM
+fi
 set +e
 timeout -k 5 330 "$gen_dir/qemu-system-x86_64" \
     -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 \
@@ -291,16 +452,21 @@ timeout -k 5 330 "$gen_dir/qemu-system-x86_64" \
 results=("${PIPESTATUS[@]}")
 set -e
 if (( ${#vfio[@]} )); then
+    active_quarantine_reason="host health or vfio-pci check failed after guest exit"
     host_health
+    test -L "$p/driver"
     test "$(basename "$(readlink "$p/driver")")" = vfio-pci
 fi
 if [ "${results[0]}" -ne 0 ] || [ "${results[1]}" -ne 0 ]; then
+    active_quarantine_reason="qemu=${results[0]} serial=${results[1]}"
     printf 'QEMU exit %s, serial recorder exit %s. See %s\n' "${results[@]}" "$log" >&2
     exit 1
 fi
+active_quarantine_reason="input verification failed after guest exit"
 verify_inputs --quiet
 echo 'P4_QEMU_EXIT=0' >> "$log"
 if ! grep -Eq $'^P4_TEARDOWN_EXIT=0\r?$' "$log" || ! grep -Eq $'^P4_GUEST_EXIT=0\r?$' "$log"; then
+    active_quarantine_reason="guest or teardown exit non-zero"
     printf 'Guest or teardown failed. Last recorded steps from %s\n' "$log" >&2
     grep -E '^P4_(MODE|STEP|TEARDOWN_EXIT|GUEST_EXIT)' "$log" | tail -12 >&2
     exit 1
@@ -311,7 +477,11 @@ case "$mode" in
         record_preflight
         ;;
     cuda-stock|cuda-rust)
+        active_quarantine_reason="guest log verification or run recording failed"
         python3 "$repo/tests/p4/compare_cuda_guest.py" --check "$guest_mode" "$log"
         record_physical_run
+        release_in_flight_quarantine "$bdf" "$(basename "$log")"
+        active_quarantine_bdf=
+        trap - EXIT INT TERM
         ;;
 esac
