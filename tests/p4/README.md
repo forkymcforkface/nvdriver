@@ -117,9 +117,10 @@ acknowledgment, which requires the recorded absolute path for full-path records)
 launcher also rejects any
 active-checkout legacy marker until migrated and resolved. Do not roll back to an older
 shared-state checkout while queued records (`*.pending.*` or
-`P4_STATUS=queued_reconcile_required`) exist: the queue-gate marker omits `P4_LOG=` so
-older shared-state launchers cannot clear or bypass the queue, and all queued records must
-be reconciled with the current `--clear-quarantine` launcher first. Any interrupted run or
+`P4_STATUS=queued_reconcile_required`) or any shared quarantine records (including
+`P4_LOG=` paths containing `=`) remain unresolved: older shared-state readers split
+values at `=` or cannot reconcile queued records, and all remaining quarantine records must
+be cleared with the current `--clear-quarantine` launcher first. Any interrupted run or
 failed teardown leaves a shared host-level quarantine marker at
 `/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and shares `/var/tmp/nvdriver-p4/ao-p4-guest.lock`
 across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`)
