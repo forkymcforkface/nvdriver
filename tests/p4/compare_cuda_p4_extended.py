@@ -26,6 +26,14 @@ BOOL_CHECKS = (
     "host_reg_ok",
     "graph_child_node_ok",
     "mp_concurrent_ok",
+    "cublas_batched_ok",
+    "cusparse_broad_ok",
+    "cusolver_broad_ok",
+    "nvrtc_jit_ok",
+    "memcpy3d_hostalloc_ok",
+    "multi_ctx_graph_ok",
+    "uvm_readmostly_ok",
+    "ipc_async_event_ok",
 )
 
 DIGEST_KEYS = (
@@ -52,6 +60,17 @@ DIGEST_KEYS = (
     "host_reg_digest",
     "graph_child_node_digest",
     "mp_concurrent_digest",
+    "cublas_batched_digest",
+    "cublas_fp16_digest",
+    "cusparse_spmv_digest",
+    "cusparse_spmm_digest",
+    "cusolver_lu_digest",
+    "cusolver_chol_digest",
+    "nvrtc_jit_digest",
+    "memcpy3d_hostalloc_digest",
+    "multi_ctx_graph_digest",
+    "uvm_readmostly_digest",
+    "ipc_async_event_digest",
 )
 
 
