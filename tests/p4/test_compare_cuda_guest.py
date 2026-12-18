@@ -424,7 +424,7 @@ class ComparisonTest(unittest.TestCase):
         p4_src = Path(__file__).resolve().parent
         runner = (p4_src / "run_matched_guest.sh").read_text()
         start = runner.index("pin_generation() {")
-        end = runner.index("\ninputs_digest=", start)
+        end = runner.index('\nif [[ -n "${clear_quarantine_bdf:-}" ]]; then', start)
         helpers = runner[start:end]
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -613,6 +613,113 @@ class ComparisonTest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(bad.returncode, 0)
+
+    def test_explicit_pair_token_and_device_quarantine_enforcement(self):
+        p4_src = Path(__file__).resolve().parent
+        runner_path = p4_src / "run_matched_guest.sh"
+        runner = runner_path.read_text()
+
+        # CLI must fail closed when neither P4_PAIR_TOKEN nor --pair-token is provided.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("P4_GENERATION", "P4_PAIR_TOKEN")}
+        no_token = subprocess.run(
+            ["bash", str(runner_path), "--generation", "0" * 64, "cuda-preflight-stock"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(no_token.returncode, 0)
+        self.assertIn("Missing P4 pair token", no_token.stderr)
+
+        # --clear-quarantine must require --ack-log.
+        missing_ack = subprocess.run(
+            ["bash", str(runner_path), "--clear-quarantine", "0000:01:00.0"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(missing_ack.returncode, 0)
+
+        start = runner.index("pin_generation() {")
+        end = runner.index('\nif [[ -n "${clear_quarantine_bdf:-}" ]]; then', start)
+        helpers = runner[start:end]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = root / "legacy"
+            guest = root / "guest"
+            (guest / "log").mkdir(parents=True)
+            gen_id = "c" * 64
+            inputs_digest = gen_id
+            bdf = "0000:01:00.0"
+
+            def run_q(cmd, health_ok=True, vfio_ok=True):
+                stubs = (
+                    f"host_health() {{ return {0 if health_ok else 1}; }}\n"
+                    f"verify_vfio_device() {{ return {0 if vfio_ok else 1}; }}\n"
+                )
+                return subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        f"legacy=$1; guest=$2; gen_id=$3; inputs_digest=$3\n{helpers}\n{stubs}\n{cmd}",
+                        "_",
+                        str(legacy),
+                        str(guest),
+                        gen_id,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # Helpers must also reject an empty pair_token / P4_PAIR_TOKEN.
+            self.assertNotEqual(run_q("pair_token=; P4_PAIR_TOKEN=; pin_generation").returncode, 0)
+            self.assertNotEqual(
+                run_q(f"pair_token=; P4_PAIR_TOKEN=; guest_mode=stock; log={guest / 'log' / 'x.log'}; record_physical_run").returncode,
+                0,
+            )
+
+            # Clean armed run releases quarantine only when recorded P4_LOG matches.
+            ok_rel = run_q(
+                f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 cuda-rust.ok.log\n"
+                f"test -e {legacy}/quarantine/{bdf}\n"
+                f"release_in_flight_quarantine {bdf} cuda-rust.ok.log\n"
+                f"test ! -e {legacy}/quarantine/{bdf}"
+            )
+            self.assertEqual(ok_rel.returncode, 0, ok_rel.stderr)
+
+            # Teardown failure leaves quarantine intact and blocks subsequent attachment.
+            fail_run = run_q(
+                f"active_quarantine_bdf={bdf}\n"
+                f"active_quarantine_reason='guest or teardown exit non-zero'\n"
+                f"on_exit_quarantine() {{ if [[ -n \"${{active_quarantine_bdf:-}}\" ]]; then mark_quarantine_unresolved \"$active_quarantine_bdf\" \"$active_quarantine_reason\" || true; fi; }}\n"
+                f"trap on_exit_quarantine EXIT\n"
+                f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 cuda-rust.fail.log\n"
+                f"exit 1"
+            )
+            self.assertNotEqual(fail_run.returncode, 0)
+            qfile = legacy / "quarantine" / bdf
+            self.assertTrue(qfile.is_file())
+            qtext = qfile.read_text()
+            self.assertIn("P4_STATUS=unresolved_teardown", qtext)
+            self.assertIn("P4_LOG=cuda-rust.fail.log", qtext)
+
+            blocked = run_q(f"check_device_quarantine {bdf}")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("--clear-quarantine", blocked.stderr)
+
+            # Clearance must fail on wrong ack-log, unhealthy host, or non-vfio-pci device.
+            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} wrong.log").returncode, 0)
+            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} cuda-rust.fail.log", health_ok=False).returncode, 0)
+            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} cuda-rust.fail.log", vfio_ok=False).returncode, 0)
+            self.assertTrue(qfile.is_file())
+
+            # Verified clearance removes the quarantine file and unblocks attachment.
+            cleared = run_q(f"clear_device_quarantine {bdf} {guest / 'log' / 'cuda-rust.fail.log'}")
+            self.assertEqual(cleared.returncode, 0, cleared.stderr)
+            self.assertFalse(qfile.exists())
+            self.assertEqual(run_q(f"check_device_quarantine {bdf}").returncode, 0)
 
 
 if __name__ == "__main__":
