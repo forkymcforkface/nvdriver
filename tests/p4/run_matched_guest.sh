@@ -46,6 +46,11 @@ verify_inputs() {
             return 1
         fi
     done
+    if [[ ${mode:-} == cuda-extended-* ]] &&
+        ! grep -Fxq accept/bin/p4-extended-parity <<<"$(awk 'NF == 2 { print $2 }' "$gen_dir/guest-inputs.sha256")"; then
+        echo "ABORT: missing required guest input accept/bin/p4-extended-parity in guest-inputs.sha256" >&2
+        return 1
+    fi
     for script in run_matched_guest.sh matched_guest_init.sh matched_guest_shm_probe.c firmware.sha256 list_loader_inputs.sh; do
         if ! cmp -s "$repo/tests/p4/$script" "$gen_dir/scripts/$script"; then
             echo "ABORT: host script $script differs from built generation $gen_id" >&2
@@ -816,8 +821,9 @@ if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
     exit 1
 fi
 
-mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
+mode=${1:?expected cuda-stock, cuda-rust, cuda-extended-stock, cuda-extended-rust, cuda-preflight-stock or cuda-preflight-rust}
 case "$mode" in
+    cuda-extended-stock|cuda-extended-rust) guest_mode=${mode#cuda-extended-} ;;
     cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
     *) exit 2 ;;
 esac
@@ -890,6 +896,10 @@ case "$guest_mode" in
         rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest"
         ;;
 esac
+extended_args=
+case "$mode" in
+    cuda-extended-*) extended_args=" p4_extended_only=1" ;;
+esac
 mkdir -p "$guest/log"
 log=$(mktemp "$guest/log/$mode.XXXXXX.log")
 printf 'Serial log %s\n' "$log"
@@ -925,7 +935,7 @@ timeout -k 5 330 "$gen_dir/qemu-system-x86_64" \
     -bios "$gen_dir/bios-256k.bin" \
     -kernel "$gen_dir/vmlinuz" \
     -initrd "$gen_dir/initramfs.cpio.gz" \
-    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode p4_gen_sha256=$gen_id p4_sqfs_sha256=$sqfs_digest p4_guest_inputs_sha256=$guest_inputs_digest$rust_args" \
+    -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode p4_gen_sha256=$gen_id p4_sqfs_sha256=$sqfs_digest p4_guest_inputs_sha256=$guest_inputs_digest$rust_args$extended_args" \
     -drive "file=$gen_dir/inputs.sqfs,if=virtio,format=raw,readonly=on" \
     "${vfio[@]}" 2>&1 | tee -a "$log"
 results=("${PIPESTATUS[@]}")
@@ -959,6 +969,13 @@ case "$mode" in
         active_quarantine_reason="guest log verification or run recording failed"
         python3 "$repo/tests/p4/compare_cuda_guest.py" --check "$guest_mode" "$log"
         record_physical_run
+        release_in_flight_quarantine "$bdf" "$log"
+        active_quarantine_bdf=
+        trap - EXIT INT TERM
+        ;;
+    cuda-extended-stock|cuda-extended-rust)
+        active_quarantine_reason="extended guest log verification failed"
+        python3 "$repo/tests/p4/compare_cuda_p4_extended.py" --check "$guest_mode" "$log"
         release_in_flight_quarantine "$bdf" "$log"
         active_quarantine_bdf=
         trap - EXIT INT TERM

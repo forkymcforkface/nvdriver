@@ -238,7 +238,7 @@ main() {
                     ;;
                 preflight-rust) load_rust pci_target= ;;
             esac
-            for payload in /lab/bin/nvidia-smi /lab/bin/native-hello /accept/bin/p4_smoke /accept/bin/cuda_parity_suite /accept/bin/cuda_llm_engine_parity; do
+            for payload in /lab/bin/nvidia-smi /lab/bin/native-hello /accept/bin/p4_smoke /accept/bin/cuda_parity_suite /accept/bin/cuda_llm_engine_parity /accept/bin/p4-extended-parity; do
                 step loaders 30 /lib64/ld-linux-x86-64.so.2 --list "$payload"
             done
             for library in /lab/lib/libcuda.so.1 /lab/lib/libnvidia-ptxjitcompiler.so.1 \
@@ -289,6 +289,12 @@ main() {
         [ -r "$irq" ] || continue
         printf 'P4_IRQ vector=%s mode=%s\n' "${irq##*/}" "$(cat "$irq")"
     done
+    if grep -qw p4_extended_only=1 /proc/cmdline; then
+        step cuda-extended 120 /accept/bin/p4-extended-parity "$bdf"
+        baseline nvidia-smi-after
+        echo P4_EXTENDED_PASS
+        return
+    fi
     for seed in 317735713 3630928240; do
         step "native-hello-$seed" 30 /lab/bin/native-hello /accept/bin/native_hello.sm61.cubin "$bdf" "$seed"
     done

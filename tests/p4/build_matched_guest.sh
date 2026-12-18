@@ -172,6 +172,9 @@ cp -a "$legacy/guest-share/cuda11/." "$rootfs/lab/cuda11/"
 for payload in p4_smoke cuda_parity_suite cuda_llm_engine_parity; do
     install -D -m 0755 "$accept/bin/$payload" "$rootfs/accept/bin/$payload"
 done
+"${CC:-cc}" -O2 -Wall -Wextra -Werror -pthread tools/cuda_p4_extended_parity.c -ldl -lm \
+    -o "$rootfs/accept/bin/p4-extended-parity"
+chmod 0755 "$rootfs/accept/bin/p4-extended-parity"
 install -D -m 0644 "$accept/bin/native_hello.sm61.cubin" "$rootfs/accept/bin/native_hello.sm61.cubin"
 rust_module_src=${rust_module:-$guest/modules/nvidia_rs.ko}
 if [[ ! -r "$rust_module_src" ]]; then
@@ -202,7 +205,7 @@ loader_libs=("${loader_libs[@]/#/lab/}")
         accept/guest/modules/nvidia_rs.ko \
         lab/bin/{nvidia-smi,native-hello} \
         "${loader_libs[@]}" \
-        accept/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity}
+        accept/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity,p4-extended-parity}
 ) > "$gen_stage/guest-inputs.sha256"
 (cd "$rootfs" && sha256sum -c --strict --quiet "$gen_stage/guest-inputs.sha256")
 
