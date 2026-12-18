@@ -352,14 +352,18 @@ class ComparisonTest(unittest.TestCase):
 
             gen_current = "a" * 64
             gen_pinned = "b" * 64
+            gen_pair_pinned = "1" * 64
             gen_unpinned = "c" * 64
-            for gid in (gen_current, gen_pinned, gen_unpinned):
+            for gid in (gen_current, gen_pinned, gen_pair_pinned, gen_unpinned):
                 gdir = guest / "generations" / gid
                 gdir.mkdir()
                 (gdir / "inputs.sha256").write_text(gid)
                 (guest / "generations" / f"{gid}.lock").touch()
                 (guest / "preflights" / f"{gid}.stock").write_text(gid)
             (guest / "pins" / gen_pinned).write_text(f"P4_GENERATION={gen_pinned}\n")
+            (guest / "pins" / f"{gen_pair_pinned}.seq2").write_text(
+                f"P4_GENERATION={gen_pair_pinned}\nP4_PAIR_TOKEN=seq2\n"
+            )
             unpinned_lock = guest / "generations" / f"{gen_unpinned}.lock"
             lock_inode = unpinned_lock.stat().st_ino
 
@@ -380,6 +384,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue((guest / "generations" / gen_current).is_dir())
             self.assertTrue((guest / "generations" / gen_pinned).is_dir())
+            self.assertTrue((guest / "generations" / gen_pair_pinned).is_dir())
             self.assertFalse((guest / "generations" / gen_unpinned).exists())
             self.assertFalse((guest / "preflights" / f"{gen_unpinned}.stock").exists())
             self.assertTrue(unpinned_lock.exists())
@@ -473,39 +478,141 @@ class ComparisonTest(unittest.TestCase):
             )
             self.assertNotEqual(run_gate().returncode, 0)
 
-            # Completing both physical runs consumes pair receipts and releases the pin.
-            run_gate("pin_generation").check_returncode()
-            self.assertTrue((guest / "pins" / gen_id).exists())
-            run_gate(f"guest_mode=stock; log={guest / 'log' / 'stock.log'}; record_physical_run").check_returncode()
-            self.assertTrue((guest / "pins" / gen_id).exists())
-            run_gate(f"guest_mode=rust; log={guest / 'log' / 'rust.log'}; record_physical_run").check_returncode()
-            self.assertFalse((guest / "pins" / gen_id).exists())
-            self.assertFalse((guest / "runs" / f"{gen_id}.stock").exists())
-            self.assertFalse((guest / "runs" / f"{gen_id}.rust").exists())
+            # Completing both physical runs consumes pair receipts and releases only that pair's pin.
+            run_gate("pair_token=pair1; pin_generation").check_returncode()
+            self.assertTrue((guest / "pins" / f"{gen_id}.pair1").exists())
+            run_gate(f"pair_token=pair1; guest_mode=stock; log={guest / 'log' / 'stock.log'}; record_physical_run").check_returncode()
+            self.assertTrue((guest / "pins" / f"{gen_id}.pair1").exists())
+            run_gate(f"pair_token=pair1; guest_mode=rust; log={guest / 'log' / 'rust.log'}; record_physical_run").check_returncode()
+            self.assertFalse((guest / "pins" / f"{gen_id}.pair1").exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.pair1.stock").exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.pair1.rust").exists())
 
-            # A second paired run on the same generation must still retain the pin until rust2 finishes.
-            run_gate("pin_generation").check_returncode()
-            run_gate(f"guest_mode=stock; log={guest / 'log' / 'stock2.log'}; record_physical_run").check_returncode()
-            self.assertTrue((guest / "pins" / gen_id).exists())
-            run_gate(f"guest_mode=rust; log={guest / 'log' / 'rust2.log'}; record_physical_run").check_returncode()
-            self.assertFalse((guest / "pins" / gen_id).exists())
+            # Interleaved paired runs on the same generation keep each pair's pin isolated.
+            run_gate("pair_token=seq1; pin_generation").check_returncode()
+            run_gate(f"pair_token=seq1; guest_mode=stock; log={guest / 'log' / 'stock1.log'}; record_physical_run").check_returncode()
+            run_gate("pair_token=seq2; pin_generation").check_returncode()
+            run_gate(f"pair_token=seq2; guest_mode=stock; log={guest / 'log' / 'stock2.log'}; record_physical_run").check_returncode()
+            self.assertTrue((guest / "pins" / f"{gen_id}.seq1").exists())
+            self.assertTrue((guest / "pins" / f"{gen_id}.seq2").exists())
+            run_gate(f"pair_token=seq1; guest_mode=rust; log={guest / 'log' / 'rust1.log'}; record_physical_run").check_returncode()
+            self.assertFalse((guest / "pins" / f"{gen_id}.seq1").exists())
+            self.assertTrue((guest / "pins" / f"{gen_id}.seq2").exists())
+            # A mismatched owner token in seq2's pin must prevent deletion until its owning pair matches.
+            (guest / "pins" / f"{gen_id}.seq2").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=other\n")
+            run_gate(f"pair_token=seq2; guest_mode=rust; log={guest / 'log' / 'rust2.log'}; record_physical_run").check_returncode()
+            self.assertTrue((guest / "pins" / f"{gen_id}.seq2").exists())
+            (guest / "pins" / f"{gen_id}.seq2").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=seq2\n")
+            run_gate(f"pair_token=seq2; guest_mode=stock; log={guest / 'log' / 'stock2b.log'}; record_physical_run").check_returncode()
+            run_gate(f"pair_token=seq2; guest_mode=rust; log={guest / 'log' / 'rust2b.log'}; record_physical_run").check_returncode()
+            self.assertFalse((guest / "pins" / f"{gen_id}.seq2").exists())
 
     def test_readme_build_handoff_fails_closed_on_error(self):
         readme = (Path(__file__).resolve().parent / "README.md").read_text()
-        self.assertIn("unset P4_GENERATION", readme)
-        self.assertIn("generation_assignment=$(tests/p4/build_matched_guest.sh --pin)", readme)
+        self.assertIn("unset P4_GENERATION P4_PAIR_TOKEN", readme)
+        self.assertIn("generation_assignment=$(tests/p4/build_matched_guest.sh --pin", readme)
+        self.assertIn('--rust-module "$rust_module" --rust-sha256 "$rust_sha256"', readme)
         self.assertIn('eval "$generation_assignment"', readme)
         self.assertIn('test -n "${P4_GENERATION:-}"', readme)
+        self.assertIn('test -n "${P4_PAIR_TOKEN:-}"', readme)
         res = subprocess.run(
             [
                 "bash",
                 "-ec",
-                'P4_GENERATION=stale; unset P4_GENERATION; generation_assignment=$(false); eval "$generation_assignment"',
+                'P4_GENERATION=stale; P4_PAIR_TOKEN=stale; unset P4_GENERATION P4_PAIR_TOKEN; '
+                'generation_assignment=$(false); eval "$generation_assignment"',
             ],
             capture_output=True,
             text=True,
         )
         self.assertNotEqual(res.returncode, 0)
+
+    def test_unpin_scopes_to_pair_token_and_module_digest_is_validated(self):
+        p4_src = Path(__file__).resolve().parent
+        builder = (p4_src / "build_matched_guest.sh").read_text()
+        start = builder.index('if [[ -n "$unpin_generation" ]]; then')
+        end = builder.index("\nfor module in", start)
+        unpin_block = builder[start:end]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = Path(temporary)
+            gen_id = "f" * 64
+            (guest / "generations").mkdir()
+            (guest / "pins").mkdir()
+            (guest / "runs").mkdir()
+            (guest / "pins" / f"{gen_id}.pair1").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=pair1\n")
+            (guest / "pins" / f"{gen_id}.pair2").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=pair2\n")
+            (guest / "runs" / f"{gen_id}.pair1.stock").write_text("s1")
+            (guest / "runs" / f"{gen_id}.pair2.stock").write_text("s2")
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; unpin_generation=$2; pair_token=$3\n{unpin_block}",
+                    "_",
+                    str(guest),
+                    gen_id,
+                    "pair1",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((guest / "pins" / f"{gen_id}.pair1").exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.pair1.stock").exists())
+            self.assertTrue((guest / "pins" / f"{gen_id}.pair2").exists())
+            self.assertTrue((guest / "runs" / f"{gen_id}.pair2.stock").exists())
+
+            cap_start = builder.index("rust_module_src=")
+            cap_end = builder.index("\nloader_output=", cap_start)
+            capture_block = builder[cap_start:cap_end]
+            rootfs = guest / "rootfs"
+            rootfs.mkdir()
+            mod_file = guest / "nvidia_rs.ko"
+            mod_bytes = b"module-bytes"
+            mod_file.write_bytes(mod_bytes)
+            good_digest = hashlib.sha256(mod_bytes).hexdigest()
+            bad_digest = "0" * 64
+
+            good = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; rootfs=$2; rust_module=$3; rust_sha256=$4\n{capture_block}",
+                    "_",
+                    str(guest),
+                    str(rootfs),
+                    str(mod_file),
+                    good_digest,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual((rootfs / "accept/guest/modules/nvidia_rs.ko").read_bytes(), mod_bytes)
+
+            bad = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; rootfs=$2; rust_module=$3; rust_sha256=$4\n{capture_block}",
+                    "_",
+                    str(guest),
+                    str(rootfs),
+                    str(mod_file),
+                    bad_digest,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
 
 
 if __name__ == "__main__":

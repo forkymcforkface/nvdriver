@@ -5,6 +5,9 @@ cd "$repo"
 
 pin_generation=0
 unpin_generation=
+pair_token=
+rust_module=${P4_RUST_MODULE:-}
+rust_sha256=${P4_RUST_SHA256:-}
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --pin)
@@ -15,12 +18,33 @@ while [[ $# -gt 0 ]]; do
             unpin_generation=${2:?expected generation SHA-256 after --unpin}
             shift 2
             ;;
+        --pair-token)
+            pair_token=${2:?expected pair token after --pair-token}
+            shift 2
+            ;;
+        --rust-module)
+            rust_module=${2:?expected module path after --rust-module}
+            shift 2
+            ;;
+        --rust-sha256)
+            rust_sha256=${2:?expected module SHA-256 after --rust-sha256}
+            shift 2
+            ;;
         *)
             echo "Unknown argument: $1" >&2
             exit 2
             ;;
     esac
 done
+
+if [[ -n "$pair_token" ]] && [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Invalid P4 pair token: $pair_token" >&2
+    exit 1
+fi
+if [[ -n "$rust_sha256" ]] && [[ ! $rust_sha256 =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Invalid Rust module SHA-256: $rust_sha256" >&2
+    exit 1
+fi
 
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
@@ -33,10 +57,25 @@ if [[ -n "$unpin_generation" ]]; then
         echo "Invalid P4 generation identifier: $unpin_generation" >&2
         exit 1
     fi
-    mkdir -p "$guest" "$guest/pins"
+    mkdir -p "$guest/generations" "$guest/pins" "$guest/runs"
     exec 9<>"$guest/.build.lock"
     flock 9
-    rm -f -- "$guest/pins/$unpin_generation" "$guest/runs/$unpin_generation".{stock,rust}
+    exec 7<>"$guest/generations/$unpin_generation.lock"
+    flock -x 7
+    exec 5<>"$guest/pins/.$unpin_generation.lock"
+    flock -x 5
+    if [[ -n "$pair_token" ]]; then
+        rm -f -- "$guest/pins/$unpin_generation.$pair_token" \
+            "$guest/runs/$unpin_generation.$pair_token".{stock,rust}
+    else
+        rm -f -- "$guest/pins/$unpin_generation" \
+            "$guest/pins/$unpin_generation".* \
+            "$guest/runs/$unpin_generation".*
+    fi
+    flock -u 5
+    exec 5>&-
+    flock -u 7
+    exec 7>&-
     exit 0
 fi
 
@@ -90,7 +129,19 @@ for payload in p4_smoke cuda_parity_suite cuda_llm_engine_parity; do
     install -D -m 0755 "$accept/bin/$payload" "$rootfs/accept/bin/$payload"
 done
 install -D -m 0644 "$accept/bin/native_hello.sm61.cubin" "$rootfs/accept/bin/native_hello.sm61.cubin"
-install -D -m 0644 "$guest/modules/nvidia_rs.ko" "$rootfs/accept/guest/modules/nvidia_rs.ko"
+rust_module_src=${rust_module:-$guest/modules/nvidia_rs.ko}
+if [[ ! -r "$rust_module_src" ]]; then
+    echo "Missing readable Rust module at $rust_module_src" >&2
+    exit 1
+fi
+install -D -m 0644 "$rust_module_src" "$rootfs/accept/guest/modules/nvidia_rs.ko"
+if [[ -n "$rust_sha256" ]]; then
+    captured_rust_sha256=$(sha256sum "$rootfs/accept/guest/modules/nvidia_rs.ko" | cut -d ' ' -f1)
+    if [[ "$captured_rust_sha256" != "$rust_sha256" ]]; then
+        echo "Captured Rust module digest $captured_rust_sha256 does not match expected $rust_sha256" >&2
+        exit 1
+    fi
+fi
 
 loader_output=$(tests/p4/list_loader_inputs.sh --share "$rootfs/lab")
 if [[ -z "$loader_output" ]]; then
@@ -192,15 +243,19 @@ if [[ ! -d "$gen_dir" ]]; then
     mv "$gen_stage" "$gen_dir"
     chmod a-w -- "$gen_dir"
 fi
+if [[ "$pin_generation" -eq 1 ]]; then
+    pair_token="$(date -u +%Y%m%dT%H%M%SZ)-$$-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+    pin_lock="$guest/pins/.$gen_id.lock"
+    exec 5<>"$pin_lock"
+    flock -x 5
+    pin_tmp=$(mktemp "$guest/pins/.$gen_id.$pair_token.XXXXXX")
+    printf 'P4_GENERATION=%s\nP4_PAIR_TOKEN=%s\n' "$gen_id" "$pair_token" > "$pin_tmp"
+    mv "$pin_tmp" "$guest/pins/$gen_id.$pair_token"
+    flock -u 5
+    exec 5>&-
+fi
 flock -u 7
 exec 7>&-
-
-if [[ "$pin_generation" -eq 1 ]]; then
-    rm -f -- "$guest/runs/$gen_id".{stock,rust}
-    pin_tmp=$(mktemp "$guest/pins/.$gen_id.XXXXXX")
-    printf 'P4_GENERATION=%s\n' "$gen_id" > "$pin_tmp"
-    mv "$pin_tmp" "$guest/pins/$gen_id"
-fi
 
 printf '%s\n' "$gen_id" > "$guest/current-generation.new"
 mv "$guest/current-generation.new" "$guest/current-generation"
@@ -209,17 +264,36 @@ for old_dir in "$guest"/generations/*; do
     [[ -d "$old_dir" ]] || continue
     [[ "$old_dir" != "$gen_dir" ]] || continue
     old_id=${old_dir##*/}
-    if [[ -e "$guest/pins/$old_id" ]]; then
+    old_pinned=0
+    for pin_path in "$guest/pins/$old_id" "$guest/pins/$old_id".*; do
+        if [[ -e "$pin_path" ]]; then
+            old_pinned=1
+            break
+        fi
+    done
+    if [[ "$old_pinned" -eq 1 ]]; then
         continue
     fi
     old_lock="$old_dir.lock"
     exec 6<>"$old_lock"
     if flock -n -x 6; then
-        if [[ ! -e "$guest/pins/$old_id" ]]; then
+        old_pin_lock="$guest/pins/.$old_id.lock"
+        exec 5<>"$old_pin_lock"
+        flock -x 5
+        old_pinned=0
+        for pin_path in "$guest/pins/$old_id" "$guest/pins/$old_id".*; do
+            if [[ -e "$pin_path" ]]; then
+                old_pinned=1
+                break
+            fi
+        done
+        if [[ "$old_pinned" -eq 0 ]]; then
             chmod -R u+w -- "$old_dir" 2>/dev/null || true
             rm -rf -- "$old_dir"
-            rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".{stock,rust}
+            rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".*
         fi
+        flock -u 5
+        exec 5>&-
         flock -u 6
         exec 6>&-
     else
@@ -228,3 +302,6 @@ for old_dir in "$guest"/generations/*; do
 done
 
 printf 'P4_GENERATION=%s\n' "$gen_id"
+if [[ "$pin_generation" -eq 1 ]]; then
+    printf 'export P4_GENERATION P4_PAIR_TOKEN=%s\n' "$pair_token"
+fi
