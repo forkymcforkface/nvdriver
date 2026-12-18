@@ -6,9 +6,32 @@ legacy="$repo/target/p4-validation"
 guest="$accept/guest"
 
 gen_id=${P4_GENERATION:-}
-if [[ ${1:-} == --generation ]]; then
-    gen_id=${2:?expected generation SHA-256 after --generation}
-    shift 2
+pair_token=${P4_PAIR_TOKEN:-}
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --generation)
+            gen_id=${2:?expected generation SHA-256 after --generation}
+            shift 2
+            ;;
+        --pair-token)
+            pair_token=${2:?expected pair token after --pair-token}
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+if [[ -z "$pair_token" ]]; then
+    pair_token=default
+fi
+if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Invalid P4 pair token: $pair_token" >&2
+    exit 1
 fi
 
 mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
@@ -109,11 +132,18 @@ host_health() {
 }
 
 pin_generation() {
-    local tmp
+    local token=${pair_token:-${P4_PAIR_TOKEN:-default}} pin_lock tmp
     mkdir -p "$guest/pins"
-    tmp=$(mktemp "$guest/pins/.$gen_id.XXXXXX")
-    printf 'P4_GENERATION=%s\n' "$gen_id" > "$tmp"
-    mv "$tmp" "$guest/pins/$gen_id"
+    pin_lock="$guest/pins/.$gen_id.lock"
+    exec 7<>"$pin_lock"
+    flock -x 7
+    if [[ ! -e "$guest/pins/$gen_id.$token" ]]; then
+        tmp=$(mktemp "$guest/pins/.$gen_id.$token.XXXXXX")
+        printf 'P4_GENERATION=%s\nP4_PAIR_TOKEN=%s\n' "$gen_id" "$token" > "$tmp"
+        mv "$tmp" "$guest/pins/$gen_id.$token"
+    fi
+    flock -u 7
+    exec 7>&-
 }
 
 record_preflight() {
@@ -126,19 +156,27 @@ record_preflight() {
 }
 
 record_physical_run() {
-    local tmp
-    mkdir -p "$guest/runs"
-    tmp=$(mktemp "$guest/runs/.$gen_id.$guest_mode.XXXXXX")
-    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_LOG=%s\n' \
-        "$gen_id" "$inputs_digest" "$(basename "$log")" > "$tmp"
-    mv "$tmp" "$guest/runs/$gen_id.$guest_mode"
-    if [[ -r "$guest/runs/$gen_id.stock" ]] &&
-        [[ -r "$guest/runs/$gen_id.rust" ]]; then
-        rm -f -- "$guest/runs/$gen_id.stock" "$guest/runs/$gen_id.rust"
-        if [[ "${P4_KEEP_PIN:-0}" != 1 ]]; then
-            rm -f -- "$guest/pins/$gen_id"
+    local token=${pair_token:-${P4_PAIR_TOKEN:-default}} pin_lock pin_file tmp
+    mkdir -p "$guest/pins" "$guest/runs"
+    pin_lock="$guest/pins/.$gen_id.lock"
+    exec 7<>"$pin_lock"
+    flock -x 7
+    tmp=$(mktemp "$guest/runs/.$gen_id.$token.$guest_mode.XXXXXX")
+    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_PAIR_TOKEN=%s\nP4_LOG=%s\n' \
+        "$gen_id" "$inputs_digest" "$token" "$(basename "$log")" > "$tmp"
+    mv "$tmp" "$guest/runs/$gen_id.$token.$guest_mode"
+    if [[ -r "$guest/runs/$gen_id.$token.stock" ]] &&
+        [[ -r "$guest/runs/$gen_id.$token.rust" ]]; then
+        rm -f -- "$guest/runs/$gen_id.$token.stock" "$guest/runs/$gen_id.$token.rust"
+        pin_file="$guest/pins/$gen_id.$token"
+        if [[ "${P4_KEEP_PIN:-0}" != 1 ]] && [[ -r "$pin_file" ]] &&
+            grep -Fxq "P4_GENERATION=$gen_id" "$pin_file" &&
+            grep -Fxq "P4_PAIR_TOKEN=$token" "$pin_file"; then
+            rm -f -- "$pin_file"
         fi
     fi
+    flock -u 7
+    exec 7>&-
 }
 
 verify_preflights_passed() {

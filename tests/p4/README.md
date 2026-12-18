@@ -63,12 +63,14 @@ headers="$PWD/target/p4-validation/guest-sys/usr/src/linux-headers-$version"
 NV_RS_KERNEL_IBT=1 make -C "$GUEST_SRC" modules CONFIG_DRM= \
     KERNEL_UNAME="$version" KERNEL_SOURCES="$headers" KERNEL_OUTPUT="$headers" \
     KCFLAGS="-fcf-protection=branch -include linux/pagemap.h"
-install -D -m 0644 "$GUEST_SRC/kernel-open/nvidia_rs.ko" \
-    target/p4-acceptance/guest/modules/nvidia_rs.ko
-unset P4_GENERATION
-generation_assignment=$(tests/p4/build_matched_guest.sh --pin)
+rust_module="$GUEST_SRC/kernel-open/nvidia_rs.ko"
+rust_sha256=$(sha256sum "$rust_module" | cut -d ' ' -f1)
+unset P4_GENERATION P4_PAIR_TOKEN
+generation_assignment=$(tests/p4/build_matched_guest.sh --pin \
+    --rust-module "$rust_module" --rust-sha256 "$rust_sha256")
 eval "$generation_assignment"
 test -n "${P4_GENERATION:-}"
+test -n "${P4_PAIR_TOKEN:-}"
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-stock
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-rust
 ```
@@ -77,8 +79,8 @@ The preflights attach no GPU. They check POSIX shared memory across exec,
 generation image and mounted-input checksums, SysRq emergency-exit readiness,
 payload and library loading, and module initialization. The stock module must
 report no GPU. The Rust module uses an empty PCI target. Passing both preflights
-pins `$P4_GENERATION` across the paired sequence and records generation-bound
-preflight receipts required before attaching a physical GPU.
+pins `$P4_GENERATION` for `$P4_PAIR_TOKEN` across the paired sequence and records
+generation-bound preflight receipts required before attaching a physical GPU.
 
 ## Physical P4
 
@@ -87,8 +89,9 @@ Follow the repository's hardware rules, including specific approval, a clean
 PCI address of an isolated Tesla P4 already on `vfio-pci`. The launcher
 never changes the host binding. Run each command separately with the same
 `$P4_GENERATION` that passed both preflights and save the serial log path it
-prints. Stop on a timeout, bad baseline or failed teardown (to release a pin on
-an abandoned generation, run `tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION"`).
+prints. Stop on a timeout, bad baseline or failed teardown (to release this
+pair's pin on an abandoned sequence, run
+`tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION" --pair-token "$P4_PAIR_TOKEN"`).
 
 ```bash
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-stock "$P4_BDF"
