@@ -1,86 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 accept="$repo/target/p4-acceptance"
 legacy="$repo/target/p4-validation"
 guest="$accept/guest"
-
-gen_id=${P4_GENERATION:-}
-pair_token=${P4_PAIR_TOKEN:-}
-clear_quarantine_bdf=
-ack_log=
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --generation)
-            gen_id=${2:?expected generation SHA-256 after --generation}
-            shift 2
-            ;;
-        --pair-token)
-            pair_token=${2:?expected pair token after --pair-token}
-            shift 2
-            ;;
-        --clear-quarantine)
-            clear_quarantine_bdf=${2:?expected PCI BDF after --clear-quarantine}
-            shift 2
-            ;;
-        --ack-log)
-            ack_log=${2:?expected log path or basename after --ack-log}
-            shift 2
-            ;;
-        --)
-            shift
-            break
-            ;;
-        *)
-            break
-            ;;
-    esac
-done
-if [[ -z "$clear_quarantine_bdf" ]]; then
-    if [[ -n "$ack_log" ]]; then
-        echo "--ack-log requires --clear-quarantine" >&2
-        exit 2
-    fi
-    if [[ -z "$pair_token" ]]; then
-        echo "Missing P4 pair token; export P4_PAIR_TOKEN from build_matched_guest.sh --pin or pass --pair-token" >&2
-        exit 1
-    fi
-    if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
-        echo "Invalid P4 pair token: $pair_token" >&2
-        exit 1
-    fi
-fi
-
-mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
-case "$mode" in
-    cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
-    *) exit 2 ;;
-esac
-
-if [[ -z "$gen_id" ]]; then
-    if [[ ! -r "$guest/current-generation" ]]; then
-        echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
-        exit 1
-    fi
-    gen_id=$(tr -d '[:space:]' < "$guest/current-generation")
-fi
-if [[ ! $gen_id =~ ^[0-9a-f]{64}$ ]]; then
-    echo "Invalid P4 generation identifier: $gen_id" >&2
-    exit 1
-fi
-gen_dir="$guest/generations/$gen_id"
-gen_lock="$guest/generations/$gen_id.lock"
-if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
-    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
-    exit 1
-fi
-
-exec 8<>"$gen_lock"
-flock -s 8
-if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
-    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
-    exit 1
-fi
+host_state=${P4_HOST_STATE_DIR:-/var/tmp/nvdriver-p4}
 
 manifest_digest() {
     local manifest=$1 path=$2 digest
@@ -194,12 +118,16 @@ pin_generation() {
 }
 
 record_preflight() {
-    local arm=${guest_mode#preflight-} tmp
+    local arm=${guest_mode#preflight-} token=${pair_token:-${P4_PAIR_TOKEN:-}} tmp
+    if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Missing or invalid P4 pair token: $token" >&2
+        return 1
+    fi
     mkdir -p "$guest/preflights"
-    tmp=$(mktemp "$guest/preflights/.$gen_id.$arm.XXXXXX")
-    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_PREFLIGHT_LOG=%s\n' \
-        "$gen_id" "$inputs_digest" "$(basename "$log")" > "$tmp"
-    mv "$tmp" "$guest/preflights/$gen_id.$arm"
+    tmp=$(mktemp "$guest/preflights/.$gen_id.$token.$arm.XXXXXX")
+    printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_PAIR_TOKEN=%s\nP4_PREFLIGHT_LOG=%s\n' \
+        "$gen_id" "$inputs_digest" "$token" "$(basename "$log")" > "$tmp"
+    mv "$tmp" "$guest/preflights/$gen_id.$token.$arm"
 }
 
 record_physical_run() {
@@ -231,16 +159,21 @@ record_physical_run() {
 }
 
 verify_preflights_passed() {
-    local arm receipt preflight_log
+    local token=${pair_token:-${P4_PAIR_TOKEN:-}} arm receipt preflight_log
+    if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Missing or invalid P4 pair token: $token" >&2
+        return 1
+    fi
     for arm in stock rust; do
-        receipt="$guest/preflights/$gen_id.$arm"
+        receipt="$guest/preflights/$gen_id.$token.$arm"
         if [[ ! -r "$receipt" ]]; then
-            echo "ABORT: missing $arm preflight receipt for generation $gen_id; run tests/p4/run_matched_guest.sh --generation $gen_id cuda-preflight-$arm" >&2
+            echo "ABORT: missing $arm preflight receipt for generation $gen_id and pair token $token; run tests/p4/run_matched_guest.sh --generation $gen_id --pair-token $token cuda-preflight-$arm" >&2
             return 1
         fi
         if ! grep -Fxq "P4_GENERATION=$gen_id" "$receipt" ||
-            ! grep -Fxq "P4_INPUTS_SHA256=$inputs_digest" "$receipt"; then
-            echo "ABORT: preflight receipt $receipt does not match generation $gen_id" >&2
+            ! grep -Fxq "P4_INPUTS_SHA256=$inputs_digest" "$receipt" ||
+            ! grep -Fxq "P4_PAIR_TOKEN=$token" "$receipt"; then
+            echo "ABORT: preflight receipt $receipt does not match generation $gen_id and pair token $token" >&2
             return 1
         fi
         preflight_log=$(awk -F= '$1 == "P4_PREFLIGHT_LOG" { print $2 }' "$receipt")
@@ -261,7 +194,7 @@ verify_preflights_passed() {
 }
 
 quarantine_path() {
-    printf '%s/quarantine/%s' "$legacy" "$1"
+    printf '%s/quarantine/%s' "$host_state" "$1"
 }
 
 check_device_quarantine() {
@@ -272,7 +205,11 @@ check_device_quarantine() {
         echo "ABORT: device $bdf is quarantined due to an unresolved teardown or interrupted run ($qfile):" >&2
         cat "$qfile" >&2 || true
         if [[ -n "$qlog" ]]; then
-            echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then clear with:" >&2
+            if [[ "$qlog" == */* ]]; then
+                echo "Inspect $qlog, verify host health and vfio-pci binding, then clear with:" >&2
+            else
+                echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then clear with:" >&2
+            fi
             echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $qlog" >&2
         fi
         return 1
@@ -280,27 +217,34 @@ check_device_quarantine() {
 }
 
 write_device_quarantine() {
-    local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_name=$6 reason=${7:-}
+    local bdf=$1 status=$2 mode_val=$3 gen_val=$4 token_val=$5 log_ref=$6 reason=${7:-}
     local qfile tmp boot_id ts
-    mkdir -p "$legacy/quarantine"
+    mkdir -p "$host_state/quarantine" || return 1
     qfile=$(quarantine_path "$bdf")
     boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
     ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    tmp=$(mktemp "$legacy/quarantine/.$bdf.XXXXXX")
-    {
+    tmp=$(mktemp "$host_state/quarantine/.$bdf.XXXXXX") || return 1
+    if ! {
         printf 'P4_STATUS=%s\n' "$status"
         printf 'P4_HOST_BDF=%s\n' "$bdf"
         printf 'P4_MODE=%s\n' "$mode_val"
         printf 'P4_GENERATION=%s\n' "$gen_val"
         printf 'P4_PAIR_TOKEN=%s\n' "$token_val"
-        printf 'P4_LOG=%s\n' "$log_name"
+        printf 'P4_LOG=%s\n' "$log_ref"
         printf 'P4_BOOT_ID=%s\n' "$boot_id"
         printf 'P4_RECORDED_AT=%s\n' "$ts"
         if [[ -n "$reason" ]]; then
             printf 'P4_REASON=%s\n' "$reason"
         fi
-    } > "$tmp"
-    mv "$tmp" "$qfile"
+    } > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if ! mv -f -- "$tmp" "$qfile"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    sync -f "$qfile" 2>/dev/null || true
 }
 
 arm_device_quarantine() {
@@ -308,17 +252,17 @@ arm_device_quarantine() {
 }
 
 mark_quarantine_unresolved() {
-    local bdf=$1 reason=$2 qfile mode_val gen_val token_val log_name
+    local bdf=$1 reason=$2 qfile mode_val gen_val token_val log_ref
     qfile=$(quarantine_path "$bdf")
     mode_val=$(awk -F= '$1 == "P4_MODE" { print $2; exit }' "$qfile" 2>/dev/null || true)
     gen_val=$(awk -F= '$1 == "P4_GENERATION" { print $2; exit }' "$qfile" 2>/dev/null || true)
     token_val=$(awk -F= '$1 == "P4_PAIR_TOKEN" { print $2; exit }' "$qfile" 2>/dev/null || true)
-    log_name=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
+    log_ref=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile" 2>/dev/null || true)
     [[ -n "$mode_val" ]] || mode_val=${mode:-unknown}
     [[ -n "$gen_val" ]] || gen_val=${gen_id:-unknown}
     [[ -n "$token_val" ]] || token_val=${pair_token:-unknown}
-    [[ -n "$log_name" ]] || log_name=$(basename "${log:-unknown}")
-    write_device_quarantine "$bdf" unresolved_teardown "$mode_val" "$gen_val" "$token_val" "$log_name" "$reason"
+    [[ -n "$log_ref" ]] || log_ref=${log:-unknown}
+    write_device_quarantine "$bdf" unresolved_teardown "$mode_val" "$gen_val" "$token_val" "$log_ref" "$reason"
 }
 
 release_in_flight_quarantine() {
@@ -326,7 +270,8 @@ release_in_flight_quarantine() {
     qfile=$(quarantine_path "$bdf")
     [[ -r "$qfile" ]] || return 0
     recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
-    if [[ "$recorded_log" != "$expected_log" ]]; then
+    if [[ "$recorded_log" != "$expected_log" ]] &&
+        [[ "$(basename -- "$recorded_log")" != "$(basename -- "$expected_log")" ]]; then
         echo "ABORT: quarantine log mismatch for $bdf (expected $expected_log, found $recorded_log)" >&2
         return 1
     fi
@@ -334,7 +279,7 @@ release_in_flight_quarantine() {
 }
 
 clear_device_quarantine() {
-    local bdf=$1 ack=$2 qfile recorded_log ack_base
+    local bdf=$1 ack=$2 qfile recorded_log ack_matched=0 ack_canon rec_canon
     if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "Invalid PCI BDF: $bdf" >&2
         return 1
@@ -349,9 +294,25 @@ clear_device_quarantine() {
         return 1
     fi
     recorded_log=$(awk -F= '$1 == "P4_LOG" { print $2; exit }' "$qfile")
-    ack_base=$(basename -- "$ack")
-    if [[ -z "$recorded_log" ]] || [[ "$ack_base" != "$recorded_log" ]]; then
-        echo "ABORT: --ack-log ($ack_base) does not match recorded P4_LOG ($recorded_log) in $qfile" >&2
+    if [[ -z "$recorded_log" ]]; then
+        echo "ABORT: missing P4_LOG in $qfile" >&2
+        return 1
+    fi
+    if [[ "$ack" == "$recorded_log" ]]; then
+        ack_matched=1
+    elif [[ "$ack" == */* ]] && [[ "$recorded_log" == */* ]]; then
+        ack_canon=$(readlink -f -- "$ack" 2>/dev/null || printf '%s' "$ack")
+        rec_canon=$(readlink -f -- "$recorded_log" 2>/dev/null || printf '%s' "$recorded_log")
+        if [[ "$ack_canon" == "$rec_canon" ]]; then
+            ack_matched=1
+        fi
+    elif [[ "$ack" != */* ]] && [[ "$ack" == "$(basename -- "$recorded_log")" ]]; then
+        ack_matched=1
+    elif [[ "$recorded_log" != */* ]] && [[ "$(basename -- "$ack")" == "$recorded_log" ]]; then
+        ack_matched=1
+    fi
+    if [[ "$ack_matched" -ne 1 ]]; then
+        echo "ABORT: --ack-log ($ack) does not match recorded P4_LOG ($recorded_log) in $qfile" >&2
         return 1
     fi
     host_health
@@ -360,13 +321,89 @@ clear_device_quarantine() {
     printf 'Cleared quarantine for %s (acknowledged %s)\n' "$bdf" "$recorded_log"
 }
 
+run_matched_guest_main() {
+local gen_id=${P4_GENERATION:-}
+local pair_token=${P4_PAIR_TOKEN:-}
+local clear_quarantine_bdf=
+local ack_log=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --generation)
+            gen_id=${2:?expected generation SHA-256 after --generation}
+            shift 2
+            ;;
+        --pair-token)
+            pair_token=${2:?expected pair token after --pair-token}
+            shift 2
+            ;;
+        --clear-quarantine)
+            clear_quarantine_bdf=${2:?expected PCI BDF after --clear-quarantine}
+            shift 2
+            ;;
+        --ack-log)
+            ack_log=${2:?expected log path or basename after --ack-log}
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 if [[ -n "${clear_quarantine_bdf:-}" ]]; then
     test "$#" -eq 0
-    mkdir -p "$legacy"
-    exec 9<>"$legacy/ao-p4-guest.lock"
+    mkdir -p "$host_state"
+    exec 9<>"$host_state/ao-p4-guest.lock"
     flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
     clear_device_quarantine "$clear_quarantine_bdf" "$ack_log"
-    exit 0
+    return 0
+fi
+if [[ -n "$ack_log" ]]; then
+    echo "--ack-log requires --clear-quarantine" >&2
+    exit 2
+fi
+
+if [[ -z "$pair_token" ]]; then
+    echo "Missing P4 pair token; export P4_PAIR_TOKEN from build_matched_guest.sh --pin or pass --pair-token" >&2
+    exit 1
+fi
+if [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Invalid P4 pair token: $pair_token" >&2
+    exit 1
+fi
+
+mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
+case "$mode" in
+    cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
+    *) exit 2 ;;
+esac
+
+if [[ -z "$gen_id" ]]; then
+    if [[ ! -r "$guest/current-generation" ]]; then
+        echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
+        exit 1
+    fi
+    gen_id=$(tr -d '[:space:]' < "$guest/current-generation")
+fi
+if [[ ! $gen_id =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Invalid P4 generation identifier: $gen_id" >&2
+    exit 1
+fi
+gen_dir="$guest/generations/$gen_id"
+gen_lock="$guest/generations/$gen_id.lock"
+if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
+    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
+    exit 1
+fi
+
+exec 8<>"$gen_lock"
+flock -s 8
+if [[ ! -d "$gen_dir" ]] || [[ ! -r "$gen_dir/inputs.sha256" ]]; then
+    echo "Missing built generation $gen_dir; rebuild with tests/p4/build_matched_guest.sh" >&2
+    exit 1
 fi
 
 inputs_digest=$(sha256sum < "$gen_dir/inputs.sha256" | cut -d ' ' -f1)
@@ -388,7 +425,8 @@ case "$guest_mode" in
     stock|rust)
         test "$#" -eq 2
         verify_preflights_passed
-        exec 9<>"$legacy/ao-p4-guest.lock"
+        mkdir -p "$host_state"
+        exec 9<>"$host_state/ao-p4-guest.lock"
         flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
         host_health
         bdf=$2
@@ -432,7 +470,7 @@ on_signal_quarantine() {
     exit 1
 }
 if (( ${#vfio[@]} )); then
-    arm_device_quarantine "$bdf" "$mode" "$gen_id" "$pair_token" "$(basename "$log")"
+    arm_device_quarantine "$bdf" "$mode" "$gen_id" "$pair_token" "$log"
     active_quarantine_bdf=$bdf
     active_quarantine_reason="interrupted or failed before teardown verification"
     trap on_exit_quarantine EXIT
@@ -480,8 +518,13 @@ case "$mode" in
         active_quarantine_reason="guest log verification or run recording failed"
         python3 "$repo/tests/p4/compare_cuda_guest.py" --check "$guest_mode" "$log"
         record_physical_run
-        release_in_flight_quarantine "$bdf" "$(basename "$log")"
+        release_in_flight_quarantine "$bdf" "$log"
         active_quarantine_bdf=
         trap - EXIT INT TERM
         ;;
 esac
+}
+
+if [[ "${P4_RUNNER_SOURCE_ONLY:-0}" != 1 ]]; then
+    run_matched_guest_main "$@"
+fi

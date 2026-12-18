@@ -5,7 +5,9 @@ cd "$repo"
 
 pin_generation=0
 unpin_generation=
+retire_generation=
 pair_token=
+pair_token_cli=
 rust_module=${P4_RUST_MODULE:-}
 rust_sha256=${P4_RUST_SHA256:-}
 while [[ $# -gt 0 ]]; do
@@ -18,8 +20,13 @@ while [[ $# -gt 0 ]]; do
             unpin_generation=${2:?expected generation SHA-256 after --unpin}
             shift 2
             ;;
+        --retire-all-pairs)
+            retire_generation=${2:?expected generation SHA-256 after --retire-all-pairs}
+            shift 2
+            ;;
         --pair-token)
             pair_token=${2:?expected pair token after --pair-token}
+            pair_token_cli=$pair_token
             shift 2
             ;;
         --rust-module)
@@ -37,6 +44,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -n "$unpin_generation" ]] && [[ -n "$retire_generation" ]]; then
+    echo "Cannot combine --unpin with --retire-all-pairs" >&2
+    exit 2
+fi
+if [[ "$pin_generation" -eq 1 ]] && [[ -n "$unpin_generation" || -n "$retire_generation" ]]; then
+    echo "Cannot combine --pin with --unpin or --retire-all-pairs" >&2
+    exit 2
+fi
+if [[ -n "$retire_generation" ]] && [[ -n "$pair_token_cli" ]]; then
+    echo "Cannot combine --retire-all-pairs with --pair-token" >&2
+    exit 2
+fi
+if [[ -z "$pair_token" ]] && [[ -n "$unpin_generation" ]]; then
+    pair_token=${P4_PAIR_TOKEN:-}
+fi
 if [[ -n "$pair_token" ]] && [[ ! $pair_token =~ ^[A-Za-z0-9._-]+$ ]]; then
     echo "Invalid P4 pair token: $pair_token" >&2
     exit 1
@@ -57,21 +79,43 @@ if [[ -n "$unpin_generation" ]]; then
         echo "Invalid P4 generation identifier: $unpin_generation" >&2
         exit 1
     fi
-    mkdir -p "$guest/generations" "$guest/pins" "$guest/runs"
+    if [[ -z "$pair_token" ]]; then
+        echo "Missing P4 pair token for --unpin; pass --pair-token or export P4_PAIR_TOKEN (use --retire-all-pairs $unpin_generation to remove all pair pins)" >&2
+        exit 1
+    fi
+    mkdir -p "$guest/generations" "$guest/pins" "$guest/preflights" "$guest/runs"
     exec 9<>"$guest/.build.lock"
     flock 9
     exec 7<>"$guest/generations/$unpin_generation.lock"
     flock -x 7
     exec 5<>"$guest/pins/.$unpin_generation.lock"
     flock -x 5
-    if [[ -n "$pair_token" ]]; then
-        rm -f -- "$guest/pins/$unpin_generation.$pair_token" \
-            "$guest/runs/$unpin_generation.$pair_token".{stock,rust}
-    else
-        rm -f -- "$guest/pins/$unpin_generation" \
-            "$guest/pins/$unpin_generation".* \
-            "$guest/runs/$unpin_generation".*
+    rm -f -- "$guest/pins/$unpin_generation.$pair_token" \
+        "$guest/runs/$unpin_generation.$pair_token".{stock,rust} \
+        "$guest/preflights/$unpin_generation.$pair_token".{stock,rust}
+    flock -u 5
+    exec 5>&-
+    flock -u 7
+    exec 7>&-
+    exit 0
+fi
+
+if [[ -n "$retire_generation" ]]; then
+    if [[ ! $retire_generation =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Invalid P4 generation identifier: $retire_generation" >&2
+        exit 1
     fi
+    mkdir -p "$guest/generations" "$guest/pins" "$guest/preflights" "$guest/runs"
+    exec 9<>"$guest/.build.lock"
+    flock 9
+    exec 7<>"$guest/generations/$retire_generation.lock"
+    flock -x 7
+    exec 5<>"$guest/pins/.$retire_generation.lock"
+    flock -x 5
+    rm -f -- "$guest/pins/$retire_generation" \
+        "$guest/pins/$retire_generation".* \
+        "$guest/runs/$retire_generation".* \
+        "$guest/preflights/$retire_generation".*
     flock -u 5
     exec 5>&-
     flock -u 7
@@ -290,7 +334,7 @@ for old_dir in "$guest"/generations/*; do
         if [[ "$old_pinned" -eq 0 ]]; then
             chmod -R u+w -- "$old_dir" 2>/dev/null || true
             rm -rf -- "$old_dir"
-            rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".*
+            rm -f -- "$guest/preflights/$old_id".* "$guest/runs/$old_id".*
         fi
         flock -u 5
         exec 5>&-

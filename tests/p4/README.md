@@ -89,15 +89,19 @@ Follow the repository's hardware rules, including specific approval, a clean
 PCI address of an isolated Tesla P4 already on `vfio-pci`. The launcher
 never changes the host binding. Run each command separately with the same
 `$P4_GENERATION` and `$P4_PAIR_TOKEN` that passed both preflights (`run_matched_guest.sh`
-requires an explicit pair token via `P4_PAIR_TOKEN` or `--pair-token`) and save
-the serial log path it prints. Any interrupted run or failed teardown leaves
-`target/p4-validation/quarantine/$P4_BDF` in place and blocks further physical
-attachments until host health and `vfio-pci` binding are verified and the
-recorded log is explicitly acknowledged with
+requires an explicit pair token via `P4_PAIR_TOKEN` or `--pair-token`, and preflight
+receipts are keyed to that pair token) and save the serial log path it prints. Any
+interrupted run or failed teardown leaves a shared host-level quarantine marker at
+`/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and shares `/var/tmp/nvdriver-p4/ao-p4-guest.lock`
+across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`)
+and blocks further physical attachments across all checkouts until host health and
+`vfio-pci` binding are verified and the recorded log is explicitly acknowledged with
 `tests/p4/run_matched_guest.sh --clear-quarantine "$P4_BDF" --ack-log <failed-log>`.
 Stop on a timeout, bad baseline or failed teardown (to release this pair's pin on
 an abandoned sequence, run
-`tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION" --pair-token "$P4_PAIR_TOKEN"`).
+`tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION" --pair-token "$P4_PAIR_TOKEN"`,
+or `tests/p4/build_matched_guest.sh --retire-all-pairs "$P4_GENERATION"` to explicitly
+retire all pairs for a generation).
 
 ```bash
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-stock "$P4_BDF"
