@@ -65,7 +65,10 @@ NV_RS_KERNEL_IBT=1 make -C "$GUEST_SRC" modules CONFIG_DRM= \
     KCFLAGS="-fcf-protection=branch -include linux/pagemap.h"
 install -D -m 0644 "$GUEST_SRC/kernel-open/nvidia_rs.ko" \
     target/p4-acceptance/guest/modules/nvidia_rs.ko
-eval "$(tests/p4/build_matched_guest.sh --pin)"
+unset P4_GENERATION
+generation_assignment=$(tests/p4/build_matched_guest.sh --pin)
+eval "$generation_assignment"
+test -n "${P4_GENERATION:-}"
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-stock
 tests/p4/run_matched_guest.sh --generation "$P4_GENERATION" cuda-preflight-rust
 ```

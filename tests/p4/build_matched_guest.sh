@@ -36,7 +36,7 @@ if [[ -n "$unpin_generation" ]]; then
     mkdir -p "$guest" "$guest/pins"
     exec 9<>"$guest/.build.lock"
     flock 9
-    rm -f -- "$guest/pins/$unpin_generation"
+    rm -f -- "$guest/pins/$unpin_generation" "$guest/runs/$unpin_generation".{stock,rust}
     exit 0
 fi
 
@@ -196,6 +196,7 @@ flock -u 7
 exec 7>&-
 
 if [[ "$pin_generation" -eq 1 ]]; then
+    rm -f -- "$guest/runs/$gen_id".{stock,rust}
     pin_tmp=$(mktemp "$guest/pins/.$gen_id.XXXXXX")
     printf 'P4_GENERATION=%s\n' "$gen_id" > "$pin_tmp"
     mv "$pin_tmp" "$guest/pins/$gen_id"
@@ -214,9 +215,11 @@ for old_dir in "$guest"/generations/*; do
     old_lock="$old_dir.lock"
     exec 6<>"$old_lock"
     if flock -n -x 6; then
-        chmod -R u+w -- "$old_dir" 2>/dev/null || true
-        rm -rf -- "$old_dir"
-        rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".{stock,rust}
+        if [[ ! -e "$guest/pins/$old_id" ]]; then
+            chmod -R u+w -- "$old_dir" 2>/dev/null || true
+            rm -rf -- "$old_dir"
+            rm -f -- "$guest/preflights/$old_id".{stock,rust} "$guest/runs/$old_id".{stock,rust}
+        fi
         flock -u 6
         exec 6>&-
     else

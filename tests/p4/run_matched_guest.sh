@@ -132,10 +132,12 @@ record_physical_run() {
     printf 'P4_GENERATION=%s\nP4_INPUTS_SHA256=%s\nP4_LOG=%s\n' \
         "$gen_id" "$inputs_digest" "$(basename "$log")" > "$tmp"
     mv "$tmp" "$guest/runs/$gen_id.$guest_mode"
-    if [[ "${P4_KEEP_PIN:-0}" != 1 ]] &&
-        [[ -r "$guest/runs/$gen_id.stock" ]] &&
+    if [[ -r "$guest/runs/$gen_id.stock" ]] &&
         [[ -r "$guest/runs/$gen_id.rust" ]]; then
-        rm -f -- "$guest/pins/$gen_id"
+        rm -f -- "$guest/runs/$gen_id.stock" "$guest/runs/$gen_id.rust"
+        if [[ "${P4_KEEP_PIN:-0}" != 1 ]]; then
+            rm -f -- "$guest/pins/$gen_id"
+        fi
     fi
 }
 

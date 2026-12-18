@@ -385,6 +385,36 @@ class ComparisonTest(unittest.TestCase):
             self.assertTrue(unpinned_lock.exists())
             self.assertEqual(unpinned_lock.stat().st_ino, lock_inode)
 
+            # A pin created before the exclusive lock is acquired must prevent deletion.
+            gen_raced = "e" * 64
+            raced_dir = guest / "generations" / gen_raced
+            raced_dir.mkdir()
+            (raced_dir / "inputs.sha256").write_text(gen_raced)
+            (guest / "generations" / f"{gen_raced}.lock").touch()
+            (guest / "preflights" / f"{gen_raced}.stock").write_text(gen_raced)
+            raced_wrapper = (
+                f'flock() {{ if [[ "${{1:-}}" == "-n" ]] && [[ "${{2:-}}" == "-x" ]]; then '
+                f'printf "P4_GENERATION=%s\\n" "{gen_raced}" > "$guest/pins/{gen_raced}"; '
+                f'fi; command flock "$@"; }}\n'
+            )
+            res_race = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; gen_dir=$2\n{raced_wrapper}{gc_loop}",
+                    "_",
+                    str(guest),
+                    str(guest / "generations" / gen_current),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_race.returncode, 0, res_race.stderr)
+            self.assertTrue(raced_dir.is_dir())
+            self.assertTrue((guest / "preflights" / f"{gen_raced}.stock").exists())
+
     def test_preflight_gate_requires_matching_generation_receipts(self):
         p4_src = Path(__file__).resolve().parent
         runner = (p4_src / "run_matched_guest.sh").read_text()
@@ -443,13 +473,39 @@ class ComparisonTest(unittest.TestCase):
             )
             self.assertNotEqual(run_gate().returncode, 0)
 
-            # Completing both physical runs releases the generation pin.
+            # Completing both physical runs consumes pair receipts and releases the pin.
             run_gate("pin_generation").check_returncode()
             self.assertTrue((guest / "pins" / gen_id).exists())
             run_gate(f"guest_mode=stock; log={guest / 'log' / 'stock.log'}; record_physical_run").check_returncode()
             self.assertTrue((guest / "pins" / gen_id).exists())
             run_gate(f"guest_mode=rust; log={guest / 'log' / 'rust.log'}; record_physical_run").check_returncode()
             self.assertFalse((guest / "pins" / gen_id).exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.stock").exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.rust").exists())
+
+            # A second paired run on the same generation must still retain the pin until rust2 finishes.
+            run_gate("pin_generation").check_returncode()
+            run_gate(f"guest_mode=stock; log={guest / 'log' / 'stock2.log'}; record_physical_run").check_returncode()
+            self.assertTrue((guest / "pins" / gen_id).exists())
+            run_gate(f"guest_mode=rust; log={guest / 'log' / 'rust2.log'}; record_physical_run").check_returncode()
+            self.assertFalse((guest / "pins" / gen_id).exists())
+
+    def test_readme_build_handoff_fails_closed_on_error(self):
+        readme = (Path(__file__).resolve().parent / "README.md").read_text()
+        self.assertIn("unset P4_GENERATION", readme)
+        self.assertIn("generation_assignment=$(tests/p4/build_matched_guest.sh --pin)", readme)
+        self.assertIn('eval "$generation_assignment"', readme)
+        self.assertIn('test -n "${P4_GENERATION:-}"', readme)
+        res = subprocess.run(
+            [
+                "bash",
+                "-ec",
+                'P4_GENERATION=stale; unset P4_GENERATION; generation_assignment=$(false); eval "$generation_assignment"',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":
