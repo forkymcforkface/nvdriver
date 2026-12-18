@@ -359,7 +359,7 @@ class ComparisonTest(unittest.TestCase):
                 gdir.mkdir()
                 (gdir / "inputs.sha256").write_text(gid)
                 (guest / "generations" / f"{gid}.lock").touch()
-                (guest / "preflights" / f"{gid}.stock").write_text(gid)
+                (guest / "preflights" / f"{gid}.tok1.stock").write_text(gid)
             (guest / "pins" / gen_pinned).write_text(f"P4_GENERATION={gen_pinned}\n")
             (guest / "pins" / f"{gen_pair_pinned}.seq2").write_text(
                 f"P4_GENERATION={gen_pair_pinned}\nP4_PAIR_TOKEN=seq2\n"
@@ -386,7 +386,7 @@ class ComparisonTest(unittest.TestCase):
             self.assertTrue((guest / "generations" / gen_pinned).is_dir())
             self.assertTrue((guest / "generations" / gen_pair_pinned).is_dir())
             self.assertFalse((guest / "generations" / gen_unpinned).exists())
-            self.assertFalse((guest / "preflights" / f"{gen_unpinned}.stock").exists())
+            self.assertFalse((guest / "preflights" / f"{gen_unpinned}.tok1.stock").exists())
             self.assertTrue(unpinned_lock.exists())
             self.assertEqual(unpinned_lock.stat().st_ino, lock_inode)
 
@@ -396,7 +396,7 @@ class ComparisonTest(unittest.TestCase):
             raced_dir.mkdir()
             (raced_dir / "inputs.sha256").write_text(gen_raced)
             (guest / "generations" / f"{gen_raced}.lock").touch()
-            (guest / "preflights" / f"{gen_raced}.stock").write_text(gen_raced)
+            (guest / "preflights" / f"{gen_raced}.tok1.stock").write_text(gen_raced)
             raced_wrapper = (
                 f'flock() {{ if [[ "${{1:-}}" == "-n" ]] && [[ "${{2:-}}" == "-x" ]]; then '
                 f'printf "P4_GENERATION=%s\\n" "{gen_raced}" > "$guest/pins/{gen_raced}"; '
@@ -418,13 +418,13 @@ class ComparisonTest(unittest.TestCase):
             )
             self.assertEqual(res_race.returncode, 0, res_race.stderr)
             self.assertTrue(raced_dir.is_dir())
-            self.assertTrue((guest / "preflights" / f"{gen_raced}.stock").exists())
+            self.assertTrue((guest / "preflights" / f"{gen_raced}.tok1.stock").exists())
 
     def test_preflight_gate_requires_matching_generation_receipts(self):
         p4_src = Path(__file__).resolve().parent
         runner = (p4_src / "run_matched_guest.sh").read_text()
         start = runner.index("pin_generation() {")
-        end = runner.index('\nif [[ -n "${clear_quarantine_bdf:-}" ]]; then', start)
+        end = runner.index("\nrun_matched_guest_main() {", start)
         helpers = runner[start:end]
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -450,7 +450,7 @@ class ComparisonTest(unittest.TestCase):
                 )
 
             # Missing preflight receipts must fail.
-            self.assertNotEqual(run_gate().returncode, 0)
+            self.assertNotEqual(run_gate("pair_token=pair1; verify_preflights_passed").returncode, 0)
 
             for arm in ("stock", "rust"):
                 log_path = guest / "log" / f"cuda-preflight-{arm}.123.log"
@@ -467,16 +467,38 @@ class ComparisonTest(unittest.TestCase):
                         )
                     )
                 )
-                rc = run_gate(f"guest_mode=preflight-{arm}; log={log_path}; record_preflight")
+                rc = run_gate(f"pair_token=pair1; guest_mode=preflight-{arm}; log={log_path}; record_preflight")
                 self.assertEqual(rc.returncode, 0, rc.stderr)
 
-            self.assertEqual(run_gate().returncode, 0)
+            self.assertEqual(run_gate("pair_token=pair1; verify_preflights_passed").returncode, 0)
+            # Token B cannot piggyback on token A's preflight receipts.
+            self.assertNotEqual(run_gate("pair_token=pair2; verify_preflights_passed").returncode, 0)
+            for arm in ("stock", "rust"):
+                log_path = guest / "log" / f"cuda-preflight-{arm}.456.log"
+                log_path.write_text(
+                    "\r\n".join(
+                        (
+                            f"P4_GENERATION={gen_id}",
+                            f"P4_INPUTS_SHA256={inputs_digest}",
+                            "P4_PREFLIGHT_PASS",
+                            "P4_TEARDOWN_EXIT=0",
+                            "P4_GUEST_EXIT=0",
+                            "P4_QEMU_EXIT=0",
+                            "",
+                        )
+                    )
+                )
+                self.assertEqual(
+                    run_gate(f"pair_token=pair2; guest_mode=preflight-{arm}; log={log_path}; record_preflight").returncode,
+                    0,
+                )
+            self.assertEqual(run_gate("pair_token=pair2; verify_preflights_passed").returncode, 0)
 
             # Tampering with one preflight log's exit marker must reject physical launch.
             (guest / "log" / "cuda-preflight-rust.123.log").write_text(
                 f"P4_GENERATION={gen_id}\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=1\nP4_GUEST_EXIT=0\nP4_QEMU_EXIT=0\n"
             )
-            self.assertNotEqual(run_gate().returncode, 0)
+            self.assertNotEqual(run_gate("pair_token=pair1; verify_preflights_passed").returncode, 0)
 
             # Completing both physical runs consumes pair receipts and releases only that pair's pin.
             run_gate("pair_token=pair1; pin_generation").check_returncode()
@@ -539,11 +561,34 @@ class ComparisonTest(unittest.TestCase):
             gen_id = "f" * 64
             (guest / "generations").mkdir()
             (guest / "pins").mkdir()
+            (guest / "preflights").mkdir()
             (guest / "runs").mkdir()
             (guest / "pins" / f"{gen_id}.pair1").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=pair1\n")
             (guest / "pins" / f"{gen_id}.pair2").write_text(f"P4_GENERATION={gen_id}\nP4_PAIR_TOKEN=pair2\n")
             (guest / "runs" / f"{gen_id}.pair1.stock").write_text("s1")
             (guest / "runs" / f"{gen_id}.pair2.stock").write_text("s2")
+            (guest / "preflights" / f"{gen_id}.pair1.stock").write_text("p1")
+            (guest / "preflights" / f"{gen_id}.pair2.stock").write_text("p2")
+
+            # Tokenless --unpin must fail closed and leave both pairs untouched.
+            no_tok = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; unpin_generation=$2; retire_generation=; pair_token=\n{unpin_block}",
+                    "_",
+                    str(guest),
+                    gen_id,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(no_tok.returncode, 0)
+            self.assertIn("Missing P4 pair token for --unpin", no_tok.stderr)
+            self.assertTrue((guest / "pins" / f"{gen_id}.pair1").exists())
+            self.assertTrue((guest / "pins" / f"{gen_id}.pair2").exists())
 
             res = subprocess.run(
                 [
@@ -551,7 +596,7 @@ class ComparisonTest(unittest.TestCase):
                     "-euo",
                     "pipefail",
                     "-c",
-                    f"guest=$1; unpin_generation=$2; pair_token=$3\n{unpin_block}",
+                    f"guest=$1; unpin_generation=$2; retire_generation=; pair_token=$3\n{unpin_block}",
                     "_",
                     str(guest),
                     gen_id,
@@ -563,8 +608,61 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse((guest / "pins" / f"{gen_id}.pair1").exists())
             self.assertFalse((guest / "runs" / f"{gen_id}.pair1.stock").exists())
+            self.assertFalse((guest / "preflights" / f"{gen_id}.pair1.stock").exists())
             self.assertTrue((guest / "pins" / f"{gen_id}.pair2").exists())
             self.assertTrue((guest / "runs" / f"{gen_id}.pair2.stock").exists())
+            self.assertTrue((guest / "preflights" / f"{gen_id}.pair2.stock").exists())
+
+            # --retire-all-pairs explicitly removes all remaining pair pins, runs, and preflights.
+            retire = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"guest=$1; unpin_generation=; retire_generation=$2; pair_token=\n{unpin_block}",
+                    "_",
+                    str(guest),
+                    gen_id,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(retire.returncode, 0, retire.stderr)
+            self.assertFalse((guest / "pins" / f"{gen_id}.pair2").exists())
+            self.assertFalse((guest / "runs" / f"{gen_id}.pair2.stock").exists())
+            self.assertFalse((guest / "preflights" / f"{gen_id}.pair2.stock").exists())
+
+            # Also verify CLI --unpin honors P4_PAIR_TOKEN in an isolated checkout.
+            cli_repo = guest / "cli_repo"
+            (cli_repo / "tests" / "p4").mkdir(parents=True)
+            (cli_repo / "target" / "p4-acceptance" / "guest" / "pins").mkdir(parents=True)
+            (cli_repo / "target" / "p4-acceptance" / "guest" / "runs").mkdir(parents=True)
+            (cli_repo / "target" / "p4-acceptance" / "guest" / "preflights").mkdir(parents=True)
+            shutil.copy2(p4_src / "build_matched_guest.sh", cli_repo / "tests/p4/build_matched_guest.sh")
+            cli_guest = cli_repo / "target/p4-acceptance/guest"
+            (cli_guest / "pins" / f"{gen_id}.envtok").write_text(f"P4_GENERATION={gen_id}\n")
+            (cli_guest / "pins" / f"{gen_id}.keep").write_text(f"P4_GENERATION={gen_id}\n")
+            cli_env = {k: v for k, v in os.environ.items() if k != "P4_PAIR_TOKEN"}
+            self.assertNotEqual(
+                subprocess.run(
+                    ["bash", str(cli_repo / "tests/p4/build_matched_guest.sh"), "--unpin", gen_id],
+                    env=cli_env,
+                    capture_output=True,
+                    text=True,
+                ).returncode,
+                0,
+            )
+            cli_env["P4_PAIR_TOKEN"] = "envtok"
+            cli_res = subprocess.run(
+                ["bash", str(cli_repo / "tests/p4/build_matched_guest.sh"), "--unpin", gen_id],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+            self.assertFalse((cli_guest / "pins" / f"{gen_id}.envtok").exists())
+            self.assertTrue((cli_guest / "pins" / f"{gen_id}.keep").exists())
 
             cap_start = builder.index("rust_module_src=")
             cap_end = builder.index("\nloader_output=", cap_start)
@@ -620,7 +718,7 @@ class ComparisonTest(unittest.TestCase):
         runner = runner_path.read_text()
 
         # CLI must fail closed when neither P4_PAIR_TOKEN nor --pair-token is provided.
-        clean_env = {k: v for k, v in os.environ.items() if k not in ("P4_GENERATION", "P4_PAIR_TOKEN")}
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("P4_GENERATION", "P4_PAIR_TOKEN", "P4_HOST_STATE_DIR")}
         no_token = subprocess.run(
             ["bash", str(runner_path), "--generation", "0" * 64, "cuda-preflight-stock"],
             env=clean_env,
@@ -630,96 +728,284 @@ class ComparisonTest(unittest.TestCase):
         self.assertNotEqual(no_token.returncode, 0)
         self.assertIn("Missing P4 pair token", no_token.stderr)
 
-        # --clear-quarantine must require --ack-log.
-        missing_ack = subprocess.run(
-            ["bash", str(runner_path), "--clear-quarantine", "0000:01:00.0"],
-            env=clean_env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(missing_ack.returncode, 0)
-
         start = runner.index("pin_generation() {")
-        end = runner.index('\nif [[ -n "${clear_quarantine_bdf:-}" ]]; then', start)
+        end = runner.index("\nrun_matched_guest_main() {", start)
         helpers = runner[start:end]
+
+        def stage_checkout(checkout: Path, host_state: Path, pair_token: str, qemu_exit: int):
+            (checkout / "tests/p4").mkdir(parents=True)
+            for name in (
+                "run_matched_guest.sh",
+                "matched_guest_init.sh",
+                "matched_guest_shm_probe.c",
+                "firmware.sha256",
+                "list_loader_inputs.sh",
+                "compare_cuda_guest.py",
+            ):
+                shutil.copy2(p4_src / name, checkout / "tests/p4" / name)
+            guest_dir = checkout / "target/p4-acceptance/guest"
+            (guest_dir / "generations").mkdir(parents=True)
+            (guest_dir / "preflights").mkdir(parents=True)
+            (guest_dir / "log").mkdir(parents=True)
+            stage = guest_dir / "stage"
+            (stage / "scripts").mkdir(parents=True)
+            for name in (
+                "run_matched_guest.sh",
+                "matched_guest_init.sh",
+                "matched_guest_shm_probe.c",
+                "firmware.sha256",
+                "list_loader_inputs.sh",
+            ):
+                shutil.copy2(checkout / "tests/p4" / name, stage / "scripts" / name)
+            for blob in ("inputs.sqfs", "initramfs.cpio.gz", "vmlinuz", "bios-256k.bin"):
+                (stage / blob).write_text(f"{checkout.name}-{blob}\n")
+            (stage / "nvidia_rs.parmtype").write_text("")
+            qemu_stub = stage / "qemu-system-x86_64"
+            qemu_stub.write_text(f"#!/bin/bash\necho STUB_QEMU_ATTACHED\nexit {qemu_exit}\n")
+            qemu_stub.chmod(0o755)
+            required_inputs = [
+                "lab/lib/libc.so.6",
+                "lab/lib/libm.so.6",
+                "lab/lib/libgcc_s.so.1",
+                "lab/lib/libstdc++.so.6",
+                "lab/lib/libcuda.so.1",
+                "lab/lib/libnvidia-ml.so.1",
+                "lab/lib/libnvidia-gpucomp.so.1",
+                "lab/lib/libnvidia-ptxjitcompiler.so.1",
+                "lab/cuda11/libcublas.so.11",
+                "lab/cuda11/libcublasLt.so.11",
+                "lab/cuda11/libcufft.so.10",
+                "lab/cuda11/libcurand.so.10",
+                "lab/cuda11/libnvrtc.so.11.2",
+                "lab/cuda11/libnvrtc-builtins.so.11.8",
+                "lab/cuda11/libcusparse.so.11",
+                "lab/cuda11/libcusolver.so.11",
+                "accept/guest/modules/nvidia_rs.ko",
+                "accept/bin/p4_smoke",
+                "accept/bin/native_hello.sm61.cubin",
+                "accept/bin/cuda_parity_suite",
+                "accept/bin/cuda_llm_engine_parity",
+            ]
+            (stage / "guest-inputs.sha256").write_text(
+                "".join(f"{'0' * 64}  {item}\n" for item in required_inputs)
+            )
+            manifest_paths = [
+                "scripts/run_matched_guest.sh",
+                "scripts/matched_guest_init.sh",
+                "scripts/matched_guest_shm_probe.c",
+                "scripts/firmware.sha256",
+                "scripts/list_loader_inputs.sh",
+                "initramfs.cpio.gz",
+                "inputs.sqfs",
+                "guest-inputs.sha256",
+                "nvidia_rs.parmtype",
+                "vmlinuz",
+                "qemu-system-x86_64",
+                "bios-256k.bin",
+            ]
+            manifest_text = "".join(
+                f"{hashlib.sha256((stage / rel).read_bytes()).hexdigest()}  {rel}\n"
+                for rel in manifest_paths
+            )
+            (stage / "inputs.sha256").write_text(manifest_text)
+            gen_id = hashlib.sha256(manifest_text.encode()).hexdigest()
+            gen_dir = guest_dir / "generations" / gen_id
+            stage.rename(gen_dir)
+            for root_path, dirs, files in os.walk(gen_dir):
+                for fname in files:
+                    p = Path(root_path) / fname
+                    p.chmod(p.stat().st_mode & ~0o222)
+                for dname in dirs:
+                    d = Path(root_path) / dname
+                    d.chmod(d.stat().st_mode & ~0o222)
+            gen_dir.chmod(gen_dir.stat().st_mode & ~0o222)
+            for arm in ("stock", "rust"):
+                plog = guest_dir / "log" / f"cuda-preflight-{arm}.{pair_token}.log"
+                plog.write_text(
+                    "\r\n".join(
+                        (
+                            f"P4_GENERATION={gen_id}",
+                            f"P4_INPUTS_SHA256={gen_id}",
+                            "P4_PREFLIGHT_PASS",
+                            "P4_TEARDOWN_EXIT=0",
+                            "P4_GUEST_EXIT=0",
+                            "P4_QEMU_EXIT=0",
+                            "",
+                        )
+                    )
+                )
+                (guest_dir / "preflights" / f"{gen_id}.{pair_token}.{arm}").write_text(
+                    f"P4_GENERATION={gen_id}\n"
+                    f"P4_INPUTS_SHA256={gen_id}\n"
+                    f"P4_PAIR_TOKEN={pair_token}\n"
+                    f"P4_PREFLIGHT_LOG={plog.name}\n"
+                )
+            return gen_id, guest_dir
+
+        def run_cli_with_stubs(checkout: Path, host_state: Path, args, health_ok=True, vfio_ok=True):
+            env = {**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"}
+            cmd = (
+                f'source "$1"\n'
+                f'host_health() {{ return {0 if health_ok else 1}; }}\n'
+                f'verify_vfio_device() {{ return {0 if vfio_ok else 1}; }}\n'
+                f'ulimit() {{ :; }}\n'
+                f'shift\n'
+                f'run_matched_guest_main "$@"'
+            )
+            return subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", cmd, "_", str(checkout / "tests/p4/run_matched_guest.sh"), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             legacy = root / "legacy"
             guest = root / "guest"
+            host_state = root / "host_state"
             (guest / "log").mkdir(parents=True)
             gen_id = "c" * 64
             inputs_digest = gen_id
             bdf = "0000:01:00.0"
 
-            def run_q(cmd, health_ok=True, vfio_ok=True):
-                stubs = (
-                    f"host_health() {{ return {0 if health_ok else 1}; }}\n"
-                    f"verify_vfio_device() {{ return {0 if vfio_ok else 1}; }}\n"
-                )
-                return subprocess.run(
-                    [
-                        "bash",
-                        "-euo",
-                        "pipefail",
-                        "-c",
-                        f"legacy=$1; guest=$2; gen_id=$3; inputs_digest=$3\n{helpers}\n{stubs}\n{cmd}",
-                        "_",
-                        str(legacy),
-                        str(guest),
-                        gen_id,
-                    ],
+            try:
+                # Direct CLI invocation without --ack-log must dispatch clearance and report missing acknowledgement.
+                missing_ack = subprocess.run(
+                    ["bash", str(runner_path), "--clear-quarantine", bdf],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state)},
                     capture_output=True,
                     text=True,
                 )
+                self.assertNotEqual(missing_ack.returncode, 0)
+                self.assertIn("Missing --ack-log", missing_ack.stderr)
 
-            # Helpers must also reject an empty pair_token / P4_PAIR_TOKEN.
-            self.assertNotEqual(run_q("pair_token=; P4_PAIR_TOKEN=; pin_generation").returncode, 0)
-            self.assertNotEqual(
-                run_q(f"pair_token=; P4_PAIR_TOKEN=; guest_mode=stock; log={guest / 'log' / 'x.log'}; record_physical_run").returncode,
-                0,
-            )
+                def run_q(cmd, health_ok=True, vfio_ok=True):
+                    stubs = (
+                        f"host_health() {{ return {0 if health_ok else 1}; }}\n"
+                        f"verify_vfio_device() {{ return {0 if vfio_ok else 1}; }}\n"
+                    )
+                    return subprocess.run(
+                        [
+                            "bash",
+                            "-euo",
+                            "pipefail",
+                            "-c",
+                            f"legacy=$1; guest=$2; host_state=$3; gen_id=$4; inputs_digest=$4\n{helpers}\n{stubs}\n{cmd}",
+                            "_",
+                            str(legacy),
+                            str(guest),
+                            str(host_state),
+                            gen_id,
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
 
-            # Clean armed run releases quarantine only when recorded P4_LOG matches.
-            ok_rel = run_q(
-                f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 cuda-rust.ok.log\n"
-                f"test -e {legacy}/quarantine/{bdf}\n"
-                f"release_in_flight_quarantine {bdf} cuda-rust.ok.log\n"
-                f"test ! -e {legacy}/quarantine/{bdf}"
-            )
-            self.assertEqual(ok_rel.returncode, 0, ok_rel.stderr)
+                # Helpers must also reject an empty pair_token / P4_PAIR_TOKEN.
+                self.assertNotEqual(run_q("pair_token=; P4_PAIR_TOKEN=; pin_generation").returncode, 0)
+                self.assertNotEqual(
+                    run_q(f"pair_token=; P4_PAIR_TOKEN=; guest_mode=stock; log={guest / 'log' / 'x.log'}; record_physical_run").returncode,
+                    0,
+                )
 
-            # Teardown failure leaves quarantine intact and blocks subsequent attachment.
-            fail_run = run_q(
-                f"active_quarantine_bdf={bdf}\n"
-                f"active_quarantine_reason='guest or teardown exit non-zero'\n"
-                f"on_exit_quarantine() {{ if [[ -n \"${{active_quarantine_bdf:-}}\" ]]; then mark_quarantine_unresolved \"$active_quarantine_bdf\" \"$active_quarantine_reason\" || true; fi; }}\n"
-                f"trap on_exit_quarantine EXIT\n"
-                f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 cuda-rust.fail.log\n"
-                f"exit 1"
-            )
-            self.assertNotEqual(fail_run.returncode, 0)
-            qfile = legacy / "quarantine" / bdf
-            self.assertTrue(qfile.is_file())
-            qtext = qfile.read_text()
-            self.assertIn("P4_STATUS=unresolved_teardown", qtext)
-            self.assertIn("P4_LOG=cuda-rust.fail.log", qtext)
+                # Clean armed run releases quarantine only when recorded P4_LOG matches.
+                ok_rel = run_q(
+                    f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 {guest / 'log' / 'cuda-rust.ok.log'}\n"
+                    f"test -e {host_state}/quarantine/{bdf}\n"
+                    f"release_in_flight_quarantine {bdf} {guest / 'log' / 'cuda-rust.ok.log'}\n"
+                    f"test ! -e {host_state}/quarantine/{bdf}"
+                )
+                self.assertEqual(ok_rel.returncode, 0, ok_rel.stderr)
 
-            blocked = run_q(f"check_device_quarantine {bdf}")
-            self.assertNotEqual(blocked.returncode, 0)
-            self.assertIn("--clear-quarantine", blocked.stderr)
+                # Write failure during mark_quarantine_unresolved must keep original in-flight marker and P4_LOG intact.
+                orig_log = guest / "log" / "cuda-rust.orig.log"
+                write_guard = run_q(
+                    f"arm_device_quarantine {bdf} cuda-rust {gen_id} tok1 {orig_log}\n"
+                    f"(trap '' XFSZ; ulimit -f 0; mark_quarantine_unresolved {bdf} 'disk full' || true)\n"
+                )
+                self.assertEqual(write_guard.returncode, 0, write_guard.stderr)
+                qfile = host_state / "quarantine" / bdf
+                self.assertIn(f"P4_LOG={orig_log}", qfile.read_text())
+                qfile.unlink()
 
-            # Clearance must fail on wrong ack-log, unhealthy host, or non-vfio-pci device.
-            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} wrong.log").returncode, 0)
-            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} cuda-rust.fail.log", health_ok=False).returncode, 0)
-            self.assertNotEqual(run_q(f"clear_device_quarantine {bdf} cuda-rust.fail.log", vfio_ok=False).returncode, 0)
-            self.assertTrue(qfile.is_file())
+                # Exercise the real production launcher failure path in checkout A, then verify
+                # checkout B is blocked by the shared host-level quarantine until cleared via CLI.
+                checkout_a = root / "checkout_a"
+                checkout_b = root / "checkout_b"
+                gen_a, guest_a = stage_checkout(checkout_a, host_state, "tok_a", qemu_exit=1)
+                gen_b, _ = stage_checkout(checkout_b, host_state, "tok_b", qemu_exit=1)
 
-            # Verified clearance removes the quarantine file and unblocks attachment.
-            cleared = run_q(f"clear_device_quarantine {bdf} {guest / 'log' / 'cuda-rust.fail.log'}")
-            self.assertEqual(cleared.returncode, 0, cleared.stderr)
-            self.assertFalse(qfile.exists())
-            self.assertEqual(run_q(f"check_device_quarantine {bdf}").returncode, 0)
+                fail_launch = run_cli_with_stubs(
+                    checkout_a,
+                    host_state,
+                    ["--generation", gen_a, "--pair-token", "tok_a", "cuda-stock", bdf],
+                )
+                self.assertNotEqual(fail_launch.returncode, 0)
+                self.assertTrue(qfile.is_file())
+                qtext = qfile.read_text()
+                self.assertIn("P4_STATUS=unresolved_teardown", qtext)
+                recorded_log = next(
+                    line.split("=", 1)[1] for line in qtext.splitlines() if line.startswith("P4_LOG=")
+                )
+                self.assertTrue(Path(recorded_log).is_file())
+                self.assertIn(str(guest_a / "log"), recorded_log)
+
+                blocked_b = run_cli_with_stubs(
+                    checkout_b,
+                    host_state,
+                    ["--generation", gen_b, "--pair-token", "tok_b", "cuda-stock", bdf],
+                )
+                self.assertNotEqual(blocked_b.returncode, 0)
+                self.assertIn("quarantined", blocked_b.stderr)
+                self.assertIn(recorded_log, blocked_b.stderr)
+                self.assertNotIn("STUB_QEMU_ATTACHED", blocked_b.stdout + blocked_b.stderr)
+
+                # CLI clearance must fail on wrong ack-log, unhealthy host, or non-vfio-pci device.
+                self.assertNotEqual(
+                    run_cli_with_stubs(
+                        checkout_b, host_state, ["--clear-quarantine", bdf, "--ack-log", "wrong.log"]
+                    ).returncode,
+                    0,
+                )
+                self.assertNotEqual(
+                    run_cli_with_stubs(
+                        checkout_b, host_state, ["--clear-quarantine", bdf, "--ack-log", recorded_log], health_ok=False
+                    ).returncode,
+                    0,
+                )
+                self.assertNotEqual(
+                    run_cli_with_stubs(
+                        checkout_b, host_state, ["--clear-quarantine", bdf, "--ack-log", recorded_log], vfio_ok=False
+                    ).returncode,
+                    0,
+                )
+                self.assertTrue(qfile.is_file())
+
+                # Verified CLI clearance from checkout B removes the shared marker and unblocks attachment.
+                cleared = run_cli_with_stubs(
+                    checkout_b,
+                    host_state,
+                    ["--clear-quarantine", bdf, "--ack-log", recorded_log],
+                )
+                self.assertEqual(cleared.returncode, 0, cleared.stderr)
+                self.assertFalse(qfile.exists())
+
+                # Next launch in checkout B now reaches QEMU attachment cleanly.
+                unblocked_b = run_cli_with_stubs(
+                    checkout_b,
+                    host_state,
+                    ["--generation", gen_b, "--pair-token", "tok_b", "cuda-stock", bdf],
+                )
+                self.assertIn("STUB_QEMU_ATTACHED", unblocked_b.stdout)
+                # Clean up quarantine left by stub qemu exit 1.
+                qfile.unlink(missing_ok=True)
+            finally:
+                for p in root.rglob("*"):
+                    try:
+                        p.chmod(p.stat().st_mode | stat.S_IWUSR)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":
