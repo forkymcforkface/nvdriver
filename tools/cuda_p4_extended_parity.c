@@ -53,10 +53,28 @@ enum {
     CU_STREAM_NON_BLOCKING = 0x1,
     CU_EVENT_DISABLE_TIMING = 0x2,
     CU_EVENT_INTERPROCESS = 0x4,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
+    CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS = 92,
+    CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 95,
     CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED = 103,
     CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED = 115,
+    CU_LIMIT_STACK_SIZE = 0,
+    CU_LIMIT_MALLOC_HEAP_SIZE = 2,
+    CU_STREAM_WAIT_VALUE_GEQ = 0x0,
+    CU_STREAM_WAIT_VALUE_EQ = 0x1,
+    CU_STREAM_MEM_OP_WAIT_VALUE_32 = 1,
+    CU_STREAM_MEM_OP_WRITE_VALUE_32 = 2,
+    CU_STREAM_MEM_OP_BARRIER = 6,
+    CU_STREAM_MEMORY_BARRIER_TYPE_GPU = 0x1,
+    CU_POINTER_ATTRIBUTE_MEMORY_TYPE = 2,
+    CU_POINTER_ATTRIBUTE_DEVICE_POINTER = 3,
+    CU_POINTER_ATTRIBUTE_IS_MANAGED = 8,
+    CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL = 9,
+    CU_POINTER_ATTRIBUTE_RANGE_START_ADDR = 11,
+    CU_POINTER_ATTRIBUTE_RANGE_SIZE = 12,
+    CU_POINTER_ATTRIBUTE_MAPPED = 13,
     CU_MEM_ALLOCATION_TYPE_PINNED = 1,
     CU_MEM_LOCATION_TYPE_DEVICE = 1,
     CU_MEM_HANDLE_TYPE_NONE = 0,
@@ -92,7 +110,13 @@ enum {
     CUSPARSE_INDEX_32I = 2,
     CUSPARSE_SPMV_ALG_DEFAULT = 0,
     CUSPARSE_SPMM_ALG_DEFAULT = 0,
+    CUSPARSE_SPGEMM_DEFAULT = 0,
     CUBLAS_FILL_MODE_LOWER = 0,
+    CUBLAS_FILL_MODE_UPPER = 1,
+    CUBLAS_DIAG_NON_UNIT = 0,
+    CUBLAS_SIDE_LEFT = 0,
+    CUBLAS_OP_N = 0,
+    CUBLAS_OP_T = 1,
     CUBLAS_COMPUTE_32F = 68,
     CUBLAS_COMPUTE_32I = 72,
     CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5,
@@ -180,6 +204,51 @@ typedef struct {
     size_t width;
     size_t height;
 } CUDA_MEMSET_NODE_PARAMS_local;
+
+typedef struct {
+    size_t srcXInBytes, srcY;
+    int srcMemoryType;
+    const void *srcHost;
+    CUdeviceptr srcDevice;
+    void *srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes, dstY;
+    int dstMemoryType;
+    void *dstHost;
+    CUdeviceptr dstDevice;
+    void *dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes, Height;
+} CUDA_MEMCPY2D_local;
+
+typedef union {
+    int operation;
+    struct {
+        int operation;
+        CUdeviceptr address;
+        union {
+            uint32_t value;
+            uint64_t value64;
+        };
+        unsigned int flags;
+        CUdeviceptr alias;
+    } waitValue;
+    struct {
+        int operation;
+        CUdeviceptr address;
+        union {
+            uint32_t value;
+            uint64_t value64;
+        };
+        unsigned int flags;
+        CUdeviceptr alias;
+    } writeValue;
+    struct {
+        int operation;
+        unsigned int flags;
+    } memoryBarrier;
+    uint64_t pad[6];
+} CUstreamBatchMemOpParams_local;
 
 typedef struct { uint64_t data[8]; } cublasLtMatrixLayoutOpaque_t;
 typedef cublasLtMatrixLayoutOpaque_t *cublasLtMatrixLayout_t;
@@ -517,6 +586,21 @@ typedef struct {
     CUresult (*cuIpcCloseMemHandle)(CUdeviceptr);
     CUresult (*cuIpcGetEventHandle)(CUipcHandle_local *, CUevent);
     CUresult (*cuIpcOpenEventHandle)(CUevent *, CUipcHandle_local);
+    CUresult (*cuCtxSetLimit)(int, size_t);
+    CUresult (*cuCtxGetLimit)(size_t *, int);
+    CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int *, CUfunction, int, size_t);
+    CUresult (*cuLaunchCooperativeKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                          unsigned int, unsigned int, unsigned int,
+                                          unsigned int, CUstream, void **);
+    CUresult (*cuStreamWriteValue32)(CUstream, CUdeviceptr, uint32_t, unsigned int);
+    CUresult (*cuStreamWaitValue32)(CUstream, CUdeviceptr, uint32_t, unsigned int);
+    CUresult (*cuStreamBatchMemOp)(CUstream, unsigned int, CUstreamBatchMemOpParams_local *, unsigned int);
+    CUresult (*cuMemGetAddressRange)(CUdeviceptr *, size_t *, CUdeviceptr);
+    CUresult (*cuMemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
+    CUresult (*cuMemcpy2D)(const CUDA_MEMCPY2D_local *);
+    CUresult (*cuMemcpy2DAsync)(const CUDA_MEMCPY2D_local *, CUstream);
+    CUresult (*cuMemsetD2D32)(CUdeviceptr, size_t, unsigned int, size_t, size_t);
+    CUresult (*cuPointerGetAttributes)(unsigned int, int *, void **, CUdeviceptr);
 } CudaApi;
 
 static void load_cuda_api(void *lib, CudaApi *api) {
@@ -602,6 +686,19 @@ static void load_cuda_api(void *lib, CudaApi *api) {
     api->cuIpcCloseMemHandle = must_sym(lib, "cuIpcCloseMemHandle");
     api->cuIpcGetEventHandle = must_sym(lib, "cuIpcGetEventHandle");
     api->cuIpcOpenEventHandle = must_sym(lib, "cuIpcOpenEventHandle");
+    api->cuCtxSetLimit = must_sym(lib, "cuCtxSetLimit");
+    api->cuCtxGetLimit = must_sym(lib, "cuCtxGetLimit");
+    api->cuOccupancyMaxActiveBlocksPerMultiprocessor = must_sym(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+    api->cuLaunchCooperativeKernel = must_sym(lib, "cuLaunchCooperativeKernel");
+    api->cuStreamWriteValue32 = must_sym(lib, "cuStreamWriteValue32_v2");
+    api->cuStreamWaitValue32 = must_sym(lib, "cuStreamWaitValue32_v2");
+    api->cuStreamBatchMemOp = must_sym(lib, "cuStreamBatchMemOp_v2");
+    api->cuMemGetAddressRange = must_sym(lib, "cuMemGetAddressRange_v2");
+    api->cuMemcpyDtoD = must_sym(lib, "cuMemcpyDtoD_v2");
+    api->cuMemcpy2D = must_sym(lib, "cuMemcpy2D_v2");
+    api->cuMemcpy2DAsync = must_sym(lib, "cuMemcpy2DAsync_v2");
+    api->cuMemsetD2D32 = must_sym(lib, "cuMemsetD2D32_v2");
+    api->cuPointerGetAttributes = must_sym(lib, "cuPointerGetAttributes");
 }
 
 static CUresult select_device(const CudaApi *api, CUdevice *out, const char *selector) {
@@ -1439,6 +1536,461 @@ static int run_nvrtc_jit(const CudaApi *api, CUcontext ctx, CUstream stream, int
     free(jptx);
     CHECK(api->cuCtxSetCurrent(ctx));
     return 1;
+}
+
+static int run_cusparse_spgemm(const CudaApi *api, CUcontext ctx, CUstream stream,
+                               int *ok_out, uint64_t *spgemm_dig) {
+    const char *names[] = {"libcusparse.so.11", "libcusparse.so.12"};
+    void *lib = dlopen_any(names, 2);
+    if (!lib) return 0;
+
+    typedef void *cusparseHandle_t;
+    typedef void *cusparseSpMatDescr_t;
+    typedef void *cusparseSpGEMMDescr_t;
+    int (*cusparseCreate)(cusparseHandle_t *) = must_sym(lib, "cusparseCreate");
+    int (*cusparseDestroy)(cusparseHandle_t) = must_sym(lib, "cusparseDestroy");
+    int (*cusparseSetStream)(cusparseHandle_t, CUstream) = must_sym(lib, "cusparseSetStream");
+    int (*cusparseCreateCsr)(cusparseSpMatDescr_t *, int64_t, int64_t, int64_t,
+                             void *, void *, void *, int, int, int, int) = must_sym(lib, "cusparseCreateCsr");
+    int (*cusparseDestroySpMat)(cusparseSpMatDescr_t) = must_sym(lib, "cusparseDestroySpMat");
+    int (*cusparseSpMatGetSize)(cusparseSpMatDescr_t, int64_t *, int64_t *, int64_t *) =
+        must_sym(lib, "cusparseSpMatGetSize");
+    int (*cusparseCsrSetPointers)(cusparseSpMatDescr_t, void *, void *, void *) =
+        must_sym(lib, "cusparseCsrSetPointers");
+    int (*cusparseSpGEMM_createDescr)(cusparseSpGEMMDescr_t *) = must_sym(lib, "cusparseSpGEMM_createDescr");
+    int (*cusparseSpGEMM_destroyDescr)(cusparseSpGEMMDescr_t) = must_sym(lib, "cusparseSpGEMM_destroyDescr");
+    int (*cusparseSpGEMM_workEstimation)(cusparseHandle_t, int, int, const void *,
+                                         cusparseSpMatDescr_t, cusparseSpMatDescr_t,
+                                         const void *, cusparseSpMatDescr_t, int, int,
+                                         cusparseSpGEMMDescr_t, size_t *, void *) =
+        must_sym(lib, "cusparseSpGEMM_workEstimation");
+    int (*cusparseSpGEMM_compute)(cusparseHandle_t, int, int, const void *,
+                                  cusparseSpMatDescr_t, cusparseSpMatDescr_t,
+                                  const void *, cusparseSpMatDescr_t, int, int,
+                                  cusparseSpGEMMDescr_t, size_t *, void *) =
+        must_sym(lib, "cusparseSpGEMM_compute");
+    int (*cusparseSpGEMM_copy)(cusparseHandle_t, int, int, const void *,
+                               cusparseSpMatDescr_t, cusparseSpMatDescr_t,
+                               const void *, cusparseSpMatDescr_t, int, int,
+                               cusparseSpGEMMDescr_t) = must_sym(lib, "cusparseSpGEMM_copy");
+
+    const int N = 32, NNZ = 32 * 2;
+    int32_t *h_row = must_malloc((size_t)(N + 1) * sizeof(int32_t));
+    int32_t *h_colA = must_malloc((size_t)NNZ * sizeof(int32_t));
+    int32_t *h_colB = must_malloc((size_t)NNZ * sizeof(int32_t));
+    float *h_valA = must_malloc((size_t)NNZ * sizeof(float));
+    float *h_valB = must_malloc((size_t)NNZ * sizeof(float));
+
+    for (int r = 0; r < N; r++) {
+        h_row[r] = r * 2;
+        int ca0 = r, ca1 = (r + 1) % N;
+        if (ca0 > ca1) { int t = ca0; ca0 = ca1; ca1 = t; }
+        h_colA[r * 2 + 0] = ca0; h_colA[r * 2 + 1] = ca1;
+        h_valA[r * 2 + 0] = 0.5f + 0.25f * (float)(ca0 % 3);
+        h_valA[r * 2 + 1] = 0.5f + 0.25f * (float)(ca1 % 3);
+
+        int cb0 = r, cb1 = (r + 3) % N;
+        if (cb0 > cb1) { int t = cb0; cb0 = cb1; cb1 = t; }
+        h_colB[r * 2 + 0] = cb0; h_colB[r * 2 + 1] = cb1;
+        h_valB[r * 2 + 0] = 1.0f + 0.5f * (float)(cb0 % 4);
+        h_valB[r * 2 + 1] = 1.0f + 0.5f * (float)(cb1 % 4);
+    }
+    h_row[N] = NNZ;
+
+    CUdeviceptr d_ra = 0, d_ca = 0, d_va = 0, d_rb = 0, d_cb = 0, d_vb = 0;
+    CHECK(api->cuMemAlloc(&d_ra, (size_t)(N + 1) * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_ca, (size_t)NNZ * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_va, (size_t)NNZ * sizeof(float)));
+    CHECK(api->cuMemAlloc(&d_rb, (size_t)(N + 1) * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_cb, (size_t)NNZ * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_vb, (size_t)NNZ * sizeof(float)));
+    CHECK(api->cuMemcpyHtoDAsync(d_ra, h_row, (size_t)(N + 1) * sizeof(int32_t), stream));
+    CHECK(api->cuMemcpyHtoDAsync(d_ca, h_colA, (size_t)NNZ * sizeof(int32_t), stream));
+    CHECK(api->cuMemcpyHtoDAsync(d_va, h_valA, (size_t)NNZ * sizeof(float), stream));
+    CHECK(api->cuMemcpyHtoDAsync(d_rb, h_row, (size_t)(N + 1) * sizeof(int32_t), stream));
+    CHECK(api->cuMemcpyHtoDAsync(d_cb, h_colB, (size_t)NNZ * sizeof(int32_t), stream));
+    CHECK(api->cuMemcpyHtoDAsync(d_vb, h_valB, (size_t)NNZ * sizeof(float), stream));
+
+    cusparseHandle_t sh = NULL;
+    cusparseSpMatDescr_t matA = NULL, matB = NULL, matC = NULL;
+    cusparseSpGEMMDescr_t sg = NULL;
+    CHECK(cusparseCreate(&sh));
+    CHECK(cusparseSetStream(sh, stream));
+    CHECK(cusparseSpGEMM_createDescr(&sg));
+    CHECK(cusparseCreateCsr(&matA, N, N, NNZ, (void *)(uintptr_t)d_ra, (void *)(uintptr_t)d_ca,
+                            (void *)(uintptr_t)d_va, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                            CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+    CHECK(cusparseCreateCsr(&matB, N, N, NNZ, (void *)(uintptr_t)d_rb, (void *)(uintptr_t)d_cb,
+                            (void *)(uintptr_t)d_vb, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                            CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+    CHECK(cusparseCreateCsr(&matC, N, N, 0, NULL, NULL, NULL,
+                            CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                            CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F));
+
+    float alpha = 1.0f, beta = 0.0f;
+    size_t sz1 = 0, sz2 = 0;
+    CUdeviceptr d_b1 = 0, d_b2 = 0;
+    CHECK(cusparseSpGEMM_workEstimation(sh, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                        &alpha, matA, matB, &beta, matC, CUDA_R_32F,
+                                        CUSPARSE_SPGEMM_DEFAULT, sg, &sz1, NULL));
+    CHECK(api->cuMemAlloc(&d_b1, sz1 ? sz1 : 1024u));
+    CHECK(cusparseSpGEMM_workEstimation(sh, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                        &alpha, matA, matB, &beta, matC, CUDA_R_32F,
+                                        CUSPARSE_SPGEMM_DEFAULT, sg, &sz1, (void *)(uintptr_t)d_b1));
+    CHECK(cusparseSpGEMM_compute(sh, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                 &alpha, matA, matB, &beta, matC, CUDA_R_32F,
+                                 CUSPARSE_SPGEMM_DEFAULT, sg, &sz2, NULL));
+    CHECK(api->cuMemAlloc(&d_b2, sz2 ? sz2 : 1024u));
+    CHECK(cusparseSpGEMM_compute(sh, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                 &alpha, matA, matB, &beta, matC, CUDA_R_32F,
+                                 CUSPARSE_SPGEMM_DEFAULT, sg, &sz2, (void *)(uintptr_t)d_b2));
+
+    int64_t cr = 0, cc = 0, cnnz = 0;
+    CHECK(cusparseSpMatGetSize(matC, &cr, &cc, &cnnz));
+    CUdeviceptr d_rc = 0, d_cc = 0, d_vc = 0;
+    CHECK(api->cuMemAlloc(&d_rc, (size_t)(cr + 1) * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_cc, (size_t)(cnnz ? cnnz : 1) * sizeof(int32_t)));
+    CHECK(api->cuMemAlloc(&d_vc, (size_t)(cnnz ? cnnz : 1) * sizeof(float)));
+    CHECK(cusparseCsrSetPointers(matC, (void *)(uintptr_t)d_rc, (void *)(uintptr_t)d_cc, (void *)(uintptr_t)d_vc));
+    CHECK(cusparseSpGEMM_copy(sh, CUSPARSE_OPERATION_NON_TRANSPOSE, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                              &alpha, matA, matB, &beta, matC, CUDA_R_32F, CUSPARSE_SPGEMM_DEFAULT, sg));
+
+    int32_t *h_rc = must_malloc((size_t)(cr + 1) * sizeof(int32_t));
+    int32_t *h_cc = must_malloc((size_t)(cnnz ? cnnz : 1) * sizeof(int32_t));
+    float *h_vc = must_malloc((size_t)(cnnz ? cnnz : 1) * sizeof(float));
+    CHECK(api->cuMemcpyDtoHAsync(h_rc, d_rc, (size_t)(cr + 1) * sizeof(int32_t), stream));
+    if (cnnz > 0) {
+        CHECK(api->cuMemcpyDtoHAsync(h_cc, d_cc, (size_t)cnnz * sizeof(int32_t), stream));
+        CHECK(api->cuMemcpyDtoHAsync(h_vc, d_vc, (size_t)cnnz * sizeof(float), stream));
+    }
+    CHECK(api->cuStreamSynchronize(stream));
+
+    float *dense_ref = must_calloc((size_t)N * N, sizeof(float));
+    float *dense_got = must_calloc((size_t)N * N, sizeof(float));
+    for (int r = 0; r < N; r++) {
+        for (int pa = h_row[r]; pa < h_row[r + 1]; pa++) {
+            int k = h_colA[pa];
+            for (int pb = h_row[k]; pb < h_row[k + 1]; pb++) {
+                dense_ref[(size_t)r * N + (size_t)h_colB[pb]] += h_valA[pa] * h_valB[pb];
+            }
+        }
+    }
+    int ok = (cr == N && cc == N && cnnz > 0 && h_rc[N] == cnnz);
+    for (int r = 0; r < N && ok; r++) {
+        for (int p = h_rc[r]; p < h_rc[r + 1]; p++) {
+            dense_got[(size_t)r * N + (size_t)h_cc[p]] = h_vc[p];
+        }
+    }
+    for (size_t i = 0; i < (size_t)N * N && ok; i++) {
+        if (fabsf(dense_got[i] - dense_ref[i]) > 1e-4f) ok = 0;
+    }
+    *spgemm_dig = hash_f32(dense_got, (size_t)N * N);
+    *ok_out = ok;
+
+    free(dense_got); free(dense_ref);
+    free(h_vc); free(h_cc); free(h_rc);
+    api->cuMemFree(d_vc); api->cuMemFree(d_cc); api->cuMemFree(d_rc);
+    api->cuMemFree(d_b2); api->cuMemFree(d_b1);
+    cusparseDestroySpMat(matC); cusparseDestroySpMat(matB); cusparseDestroySpMat(matA);
+    cusparseSpGEMM_destroyDescr(sg);
+    cusparseDestroy(sh);
+    CHECK(api->cuCtxSetCurrent(ctx));
+    api->cuMemFree(d_vb); api->cuMemFree(d_cb); api->cuMemFree(d_rb);
+    api->cuMemFree(d_va); api->cuMemFree(d_ca); api->cuMemFree(d_ra);
+    free(h_valB); free(h_valA); free(h_colB); free(h_colA); free(h_row);
+    return 1;
+}
+
+static int run_cusolver_qr(const CudaApi *api, CUcontext ctx, CUstream stream,
+                           int *ok_out, uint64_t *qr_dig) {
+    const char *bl_names[] = {"libcublas.so.11", "libcublas.so.12", "libcublas.so.13"};
+    const char *cs_names[] = {"libcusolver.so.11", "libcusolver.so.12"};
+    void *bl_lib = dlopen_any(bl_names, 3);
+    void *cs_lib = dlopen_any(cs_names, 2);
+    if (!bl_lib || !cs_lib) return 0;
+
+    typedef void *cublasHandle_t;
+    typedef void *cusolverDnHandle_t;
+    int (*cublasCreate)(cublasHandle_t *) = must_sym(bl_lib, "cublasCreate_v2");
+    int (*cublasDestroy)(cublasHandle_t) = must_sym(bl_lib, "cublasDestroy_v2");
+    int (*cublasSetStream)(cublasHandle_t, CUstream) = must_sym(bl_lib, "cublasSetStream_v2");
+    int (*cublasDtrsm)(cublasHandle_t, int, int, int, int, int, int,
+                       const double *, const double *, int, double *, int) = must_sym(bl_lib, "cublasDtrsm_v2");
+
+    int (*cusolverDnCreate)(cusolverDnHandle_t *) = must_sym(cs_lib, "cusolverDnCreate");
+    int (*cusolverDnDestroy)(cusolverDnHandle_t) = must_sym(cs_lib, "cusolverDnDestroy");
+    int (*cusolverDnSetStream)(cusolverDnHandle_t, CUstream) = must_sym(cs_lib, "cusolverDnSetStream");
+    int (*cusolverDnDgeqrf_bufferSize)(cusolverDnHandle_t, int, int, double *, int, int *) =
+        must_sym(cs_lib, "cusolverDnDgeqrf_bufferSize");
+    int (*cusolverDnDgeqrf)(cusolverDnHandle_t, int, int, double *, int, double *, double *, int, int *) =
+        must_sym(cs_lib, "cusolverDnDgeqrf");
+    int (*cusolverDnDormqr_bufferSize)(cusolverDnHandle_t, int, int, int, int, int, const double *,
+                                       int, const double *, const double *, int, int *) =
+        must_sym(cs_lib, "cusolverDnDormqr_bufferSize");
+    int (*cusolverDnDormqr)(cusolverDnHandle_t, int, int, int, int, int, const double *, int,
+                            const double *, double *, int, double *, int, int *) = must_sym(cs_lib, "cusolverDnDormqr");
+
+    const int N = 24, NRHS = 3;
+    double *hA0 = must_malloc((size_t)N * N * sizeof(double));
+    double *hB0 = must_malloc((size_t)N * NRHS * sizeof(double));
+    double *hX = must_malloc((size_t)N * NRHS * sizeof(double));
+    for (int c = 0; c < N; c++) {
+        for (int r = 0; r < N; r++) {
+            hA0[(size_t)c * N + (size_t)r] = (r == c) ? (32.0 + 0.5 * (double)r)
+                                                      : ((double)(((r * 5 + c * 7) % 9) - 4) * 0.125);
+        }
+    }
+    for (int c = 0; c < NRHS; c++) {
+        for (int r = 0; r < N; r++) {
+            hB0[(size_t)c * N + (size_t)r] = (double)(((r * 3 + c * 11) % 13) - 6) * 0.25;
+        }
+    }
+
+    CUdeviceptr dA = 0, dB = 0, dTau = 0, dInfo = 0, dWs = 0;
+    CHECK(api->cuMemAlloc(&dA, (size_t)N * N * sizeof(double)));
+    CHECK(api->cuMemAlloc(&dB, (size_t)N * NRHS * sizeof(double)));
+    CHECK(api->cuMemAlloc(&dTau, (size_t)N * sizeof(double)));
+    CHECK(api->cuMemAlloc(&dInfo, sizeof(int)));
+    CHECK(api->cuMemcpyHtoDAsync(dA, hA0, (size_t)N * N * sizeof(double), stream));
+    CHECK(api->cuMemcpyHtoDAsync(dB, hB0, (size_t)N * NRHS * sizeof(double), stream));
+
+    cusolverDnHandle_t ch = NULL;
+    cublasHandle_t bh = NULL;
+    CHECK(cusolverDnCreate(&ch));
+    CHECK(cusolverDnSetStream(ch, stream));
+    CHECK(cublasCreate(&bh));
+    CHECK(cublasSetStream(bh, stream));
+
+    int lw1 = 0, lw2 = 0;
+    CHECK(cusolverDnDgeqrf_bufferSize(ch, N, N, (double *)(uintptr_t)dA, N, &lw1));
+    CHECK(cusolverDnDormqr_bufferSize(ch, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, N, NRHS, N,
+                                      (const double *)(uintptr_t)dA, N, (const double *)(uintptr_t)dTau,
+                                      (const double *)(uintptr_t)dB, N, &lw2));
+    int lw = (lw1 > lw2) ? lw1 : lw2;
+    if (lw < 1) lw = 1;
+    CHECK(api->cuMemAlloc(&dWs, (size_t)lw * sizeof(double)));
+
+    CHECK(cusolverDnDgeqrf(ch, N, N, (double *)(uintptr_t)dA, N, (double *)(uintptr_t)dTau,
+                           (double *)(uintptr_t)dWs, lw, (int *)(uintptr_t)dInfo));
+    int i_qr = -1, i_mqr = -1;
+    CHECK(api->cuMemcpyDtoHAsync(&i_qr, dInfo, sizeof(int), stream));
+    CHECK(cusolverDnDormqr(ch, CUBLAS_SIDE_LEFT, CUBLAS_OP_T, N, NRHS, N,
+                           (const double *)(uintptr_t)dA, N, (const double *)(uintptr_t)dTau,
+                           (double *)(uintptr_t)dB, N, (double *)(uintptr_t)dWs, lw, (int *)(uintptr_t)dInfo));
+    CHECK(api->cuMemcpyDtoHAsync(&i_mqr, dInfo, sizeof(int), stream));
+    double one = 1.0;
+    CHECK(cublasDtrsm(bh, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                      CUBLAS_DIAG_NON_UNIT, N, NRHS, &one, (const double *)(uintptr_t)dA, N,
+                      (double *)(uintptr_t)dB, N));
+    CHECK(api->cuMemcpyDtoHAsync(hX, dB, (size_t)N * NRHS * sizeof(double), stream));
+    CHECK(api->cuStreamSynchronize(stream));
+
+    int qr_ok = (i_qr == 0 && i_mqr == 0);
+    for (int c = 0; c < NRHS && qr_ok; c++) {
+        for (int r = 0; r < N; r++) {
+            double ax = 0.0;
+            for (int k = 0; k < N; k++) ax += hA0[(size_t)k * N + (size_t)r] * hX[(size_t)c * N + (size_t)k];
+            if (fabs(ax - hB0[(size_t)c * N + (size_t)r]) > 1e-10) {
+                qr_ok = 0;
+                break;
+            }
+        }
+    }
+    *qr_dig = hash_f64(hX, (size_t)N * NRHS);
+    *ok_out = qr_ok;
+
+    cublasDestroy(bh);
+    cusolverDnDestroy(ch);
+    CHECK(api->cuCtxSetCurrent(ctx));
+    api->cuMemFree(dWs); api->cuMemFree(dInfo); api->cuMemFree(dTau); api->cuMemFree(dB); api->cuMemFree(dA);
+    free(hX); free(hB0); free(hA0);
+    return 1;
+}
+
+static int run_coop_malloc(const CudaApi *api, CUcontext ctx, CUstream stream, int maj, int min,
+                           int *ok_out, uint64_t *coop_dig) {
+    const char *names[] = {"libnvrtc.so.11.2", "libnvrtc.so.12"};
+    void *lib = dlopen_any(names, 2);
+    if (!lib) return 0;
+
+    typedef void *nvrtcProgram;
+    int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int,
+                              const char *const *, const char *const *) = must_sym(lib, "nvrtcCreateProgram");
+    int (*nvrtcCompileProgram)(nvrtcProgram, int, const char *const *) = must_sym(lib, "nvrtcCompileProgram");
+    int (*nvrtcGetPTXSize)(nvrtcProgram, size_t *) = must_sym(lib, "nvrtcGetPTXSize");
+    int (*nvrtcGetPTX)(nvrtcProgram, char *) = must_sym(lib, "nvrtcGetPTX");
+    int (*nvrtcDestroyProgram)(nvrtcProgram *) = must_sym(lib, "nvrtcDestroyProgram");
+
+    static const char *src =
+        "extern \"C\" __global__ void coop_dev_malloc(\n"
+        "    unsigned int *out, unsigned int seed) {\n"
+        "    __shared__ unsigned int *blk_buf;\n"
+        "    if (threadIdx.x == 0) {\n"
+        "        blk_buf = (unsigned int *)malloc(blockDim.x * sizeof(unsigned int));\n"
+        "    }\n"
+        "    __syncthreads();\n"
+        "    if (blk_buf) {\n"
+        "        blk_buf[threadIdx.x] = ((blockIdx.x * blockDim.x + threadIdx.x) * 2654435761u) ^ seed;\n"
+        "        __syncthreads();\n"
+        "        out[blockIdx.x * blockDim.x + threadIdx.x] = blk_buf[threadIdx.x] ^ 0x13572468u;\n"
+        "        __syncthreads();\n"
+        "        if (threadIdx.x == 0) free(blk_buf);\n"
+        "    }\n"
+        "}\n";
+
+    nvrtcProgram prog = NULL;
+    CHECK(nvrtcCreateProgram(&prog, src, "coop_malloc.cu", 0, NULL, NULL));
+    char arch_opt[64];
+    int cap_maj = (maj > 8) ? 8 : maj;
+    int cap_min = (maj > 8) ? 0 : min;
+    snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", cap_maj, cap_min);
+    const char *opts[] = {arch_opt};
+    if (nvrtcCompileProgram(prog, 1, opts) != 0) {
+        nvrtcDestroyProgram(&prog);
+        *ok_out = 0;
+        return 1;
+    }
+    size_t ptx_sz = 0;
+    CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
+    char *cptx = must_malloc(ptx_sz);
+    CHECK(nvrtcGetPTX(prog, cptx));
+    CHECK(nvrtcDestroyProgram(&prog));
+
+    size_t old_heap = 0, got_heap = 0, got_stk = 0;
+    CHECK(api->cuCtxGetLimit(&old_heap, CU_LIMIT_MALLOC_HEAP_SIZE));
+    CHECK(api->cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 16u * 1024u * 1024u));
+    CHECK(api->cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 4096u));
+    CHECK(api->cuCtxGetLimit(&got_heap, CU_LIMIT_MALLOC_HEAP_SIZE));
+    CHECK(api->cuCtxGetLimit(&got_stk, CU_LIMIT_STACK_SIZE));
+
+    CUmodule cmod = NULL;
+    CUfunction cfn = NULL;
+    CHECK(api->cuModuleLoadData(&cmod, cptx));
+    CHECK(api->cuModuleGetFunction(&cfn, cmod, "coop_dev_malloc"));
+    int max_blk = 0;
+    CHECK(api->cuOccupancyMaxActiveBlocksPerMultiprocessor(&max_blk, cfn, 128, 0));
+
+    const uint32_t grids = 4u, blk = 128u, total = grids * blk;
+    const size_t bytes = (size_t)total * sizeof(uint32_t);
+    CUdeviceptr d_out = 0;
+    CHECK(api->cuMemAlloc(&d_out, bytes));
+    CHECK(api->cuMemsetD32(d_out, 0u, total));
+    CHECK(api->cuCtxSynchronize());
+    uint32_t seed = 0x557799BBu;
+    void *args[] = {&d_out, &seed};
+    CHECK(api->cuLaunchCooperativeKernel(cfn, grids, 1, 1, blk, 1, 1, 0, stream, args));
+    uint32_t *h_out = must_calloc(total, sizeof(uint32_t));
+    CHECK(api->cuMemcpyDtoHAsync(h_out, d_out, bytes, stream));
+    CHECK(api->cuStreamSynchronize(stream));
+
+    int ok = (max_blk > 0 && got_heap >= 16u * 1024u * 1024u && got_stk >= 4096u);
+    for (uint32_t i = 0; i < total && ok; i++) {
+        if (h_out[i] != (((i * 2654435761u) ^ seed) ^ 0x13572468u)) ok = 0;
+    }
+    *ok_out = ok;
+    *coop_dig = fnv1a_64(h_out, bytes);
+
+    free(h_out);
+    api->cuMemFree(d_out);
+    api->cuModuleUnload(cmod);
+    free(cptx);
+    CHECK(api->cuCtxSetCurrent(ctx));
+    (void)old_heap;
+    return 1;
+}
+
+static void dump_attr_and_nvml_telemetry(const CudaApi *api, CUdevice dev, const char *selector) {
+    printf("P4_EXTENDED_ATTR_SWEEP");
+    for (int attr = 1; attr <= 124; attr++) {
+        int val = 0;
+        CUresult r = api->cuDeviceGetAttribute(&val, attr, dev);
+        if (r == 0) {
+            printf(" %d=%d", attr, val);
+        } else {
+            printf(" %d=ERR(%d)", attr, r);
+        }
+    }
+    printf("\n");
+
+    void *nlib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!nlib) {
+        printf("P4_EXTENDED_NVML_INFO dlopen_err=1\n");
+        return;
+    }
+    typedef void *nvmlDevice_t;
+    typedef struct { unsigned long long total, free, used; } nvmlMemory_t_local;
+    typedef struct { unsigned long long total, free, used; } nvmlBAR1Memory_t_local;
+    int (*nvmlInit)(void) = dlsym(nlib, "nvmlInit_v2");
+    int (*nvmlShutdown)(void) = dlsym(nlib, "nvmlShutdown");
+    int (*nvmlGetByBdf)(const char *, nvmlDevice_t *) = dlsym(nlib, "nvmlDeviceGetHandleByPciBusId_v2");
+    int (*nvmlGetByIdx)(unsigned int, nvmlDevice_t *) = dlsym(nlib, "nvmlDeviceGetHandleByIndex_v2");
+    int (*nvmlGetMem)(nvmlDevice_t, nvmlMemory_t_local *) = dlsym(nlib, "nvmlDeviceGetMemoryInfo");
+    int (*nvmlGetBar1)(nvmlDevice_t, nvmlBAR1Memory_t_local *) = dlsym(nlib, "nvmlDeviceGetBAR1MemoryInfo");
+    int (*nvmlGetMaxClk)(nvmlDevice_t, int, unsigned int *) = dlsym(nlib, "nvmlDeviceGetMaxClockInfo");
+    int (*nvmlGetClk)(nvmlDevice_t, int, unsigned int *) = dlsym(nlib, "nvmlDeviceGetClockInfo");
+    int (*nvmlGetPwrLim)(nvmlDevice_t, unsigned int *) = dlsym(nlib, "nvmlDeviceGetPowerManagementLimit");
+    int (*nvmlGetPwrLimC)(nvmlDevice_t, unsigned int *, unsigned int *) =
+        dlsym(nlib, "nvmlDeviceGetPowerManagementLimitConstraints");
+    int (*nvmlGetEnfPwr)(nvmlDevice_t, unsigned int *) = dlsym(nlib, "nvmlDeviceGetEnforcedPowerLimit");
+    int (*nvmlGetPstate)(nvmlDevice_t, int *) = dlsym(nlib, "nvmlDeviceGetPerformanceState");
+    int (*nvmlGetPersist)(nvmlDevice_t, int *) = dlsym(nlib, "nvmlDeviceGetPersistenceMode");
+    int (*nvmlGetCompMode)(nvmlDevice_t, int *) = dlsym(nlib, "nvmlDeviceGetComputeMode");
+    int (*nvmlGetEcc)(nvmlDevice_t, int *, int *) = dlsym(nlib, "nvmlDeviceGetEccMode");
+    int (*nvmlGetTemp)(nvmlDevice_t, int, unsigned int *) = dlsym(nlib, "nvmlDeviceGetTemperature");
+    int (*nvmlGetProcs)(nvmlDevice_t, unsigned int *, void *) =
+        dlsym(nlib, "nvmlDeviceGetComputeRunningProcesses_v3");
+
+    if (!nvmlInit || !nvmlShutdown || nvmlInit() != 0) {
+        printf("P4_EXTENDED_NVML_INFO init_err=1\n");
+        dlclose(nlib);
+        return;
+    }
+    nvmlDevice_t ndev = NULL;
+    int hrc = (strncmp(selector, "dev:", 4) == 0 && nvmlGetByIdx)
+                  ? nvmlGetByIdx((unsigned int)strtoul(selector + 4, NULL, 10), &ndev)
+                  : (nvmlGetByBdf ? nvmlGetByBdf(selector, &ndev) : -1);
+    if (hrc != 0 || !ndev) {
+        printf("P4_EXTENDED_NVML_INFO handle_err=%d\n", hrc);
+        nvmlShutdown();
+        dlclose(nlib);
+        return;
+    }
+
+    nvmlMemory_t_local mem = {0, 0, 0};
+    nvmlBAR1Memory_t_local bar1 = {0, 0, 0};
+    unsigned int max_gfx = 0, max_mem = 0, cur_gfx = 0, cur_mem = 0, pwr = 0, pmin = 0, pmax = 0, epwr = 0, temp = 0;
+    int pstate = -1, persist = -1, cmode = -1, ecc_c = -1, ecc_p = -1;
+    unsigned int nprocs = 8;
+    unsigned char proc_buf[512];
+    memset(proc_buf, 0, sizeof(proc_buf));
+
+    int r_mem = nvmlGetMem ? nvmlGetMem(ndev, &mem) : -1;
+    int r_bar1 = nvmlGetBar1 ? nvmlGetBar1(ndev, &bar1) : -1;
+    int r_mgfx = nvmlGetMaxClk ? nvmlGetMaxClk(ndev, 0, &max_gfx) : -1;
+    int r_mmem = nvmlGetMaxClk ? nvmlGetMaxClk(ndev, 2, &max_mem) : -1;
+    int r_cgfx = nvmlGetClk ? nvmlGetClk(ndev, 0, &cur_gfx) : -1;
+    int r_cmem = nvmlGetClk ? nvmlGetClk(ndev, 2, &cur_mem) : -1;
+    int r_pwr = nvmlGetPwrLim ? nvmlGetPwrLim(ndev, &pwr) : -1;
+    int r_pwrc = nvmlGetPwrLimC ? nvmlGetPwrLimC(ndev, &pmin, &pmax) : -1;
+    int r_epwr = nvmlGetEnfPwr ? nvmlGetEnfPwr(ndev, &epwr) : -1;
+    int r_ps = nvmlGetPstate ? nvmlGetPstate(ndev, &pstate) : -1;
+    int r_pm = nvmlGetPersist ? nvmlGetPersist(ndev, &persist) : -1;
+    int r_cm = nvmlGetCompMode ? nvmlGetCompMode(ndev, &cmode) : -1;
+    int r_ecc = nvmlGetEcc ? nvmlGetEcc(ndev, &ecc_c, &ecc_p) : -1;
+    int r_tmp = nvmlGetTemp ? nvmlGetTemp(ndev, 0, &temp) : -1;
+    int r_prc = nvmlGetProcs ? nvmlGetProcs(ndev, &nprocs, proc_buf) : -1;
+
+    printf("P4_EXTENDED_NVML_INFO mem=(rc=%d,%llu,%llu,%llu) bar1=(rc=%d,%llu,%llu,%llu) "
+           "maxclk=(%d:%u,%d:%u) curclk=(%d:%u,%d:%u) pwr=(%d:%u,%d:%u..%u,%d:%u) "
+           "pstate=(%d:%d) persist=(%d:%d) cmode=(%d:%d) ecc=(%d:%d,%d) temp=(%d:%u) procs=(%d:%u)\n",
+           r_mem, mem.total, mem.free, mem.used,
+           r_bar1, bar1.total, bar1.free, bar1.used,
+           r_mgfx, max_gfx, r_mmem, max_mem, r_cgfx, cur_gfx, r_cmem, cur_mem,
+           r_pwr, pwr, r_pwrc, pmin, pmax, r_epwr, epwr,
+           r_ps, pstate, r_pm, persist, r_cm, cmode,
+           r_ecc, ecc_c, ecc_p, r_tmp, temp, r_prc, nprocs);
+    nvmlShutdown();
+    dlclose(nlib);
 }
 
 typedef struct {
@@ -3201,6 +3753,196 @@ int main(int argc, char **argv) {
         api.cuMemFree(d_ap);
     }
 
+    /* 23. StreamBatchMemOp_v2 + StreamWriteValue32_v2 + StreamWaitValue32_v2 */
+    int stream_batch_memop_ok = 0;
+    uint64_t stream_batch_memop_dig = 0;
+    {
+        int can_memop = 0;
+        api.cuDeviceGetAttribute(&can_memop, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS, dev);
+        const uint32_t mcnt = 1024u;
+        const size_t mbytes = (size_t)mcnt * sizeof(uint32_t);
+        CUdeviceptr d_sem = 0, d_mbuf = 0;
+        CHECK(api.cuMemAlloc(&d_sem, 4096));
+        CHECK(api.cuMemAlloc(&d_mbuf, mbytes));
+        CHECK(api.cuMemsetD32(d_sem, 0u, 1024));
+        CHECK(api.cuMemsetD32(d_mbuf, 0u, mcnt));
+        CHECK(api.cuCtxSynchronize());
+
+        CUstreamBatchMemOpParams_local ops[3];
+        memset(ops, 0, sizeof(ops));
+        ops[0].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_32;
+        ops[0].waitValue.address = d_sem;
+        ops[0].waitValue.value = 1u;
+        ops[0].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
+        ops[1].memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
+        ops[1].memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_GPU;
+        ops[2].writeValue.operation = CU_STREAM_MEM_OP_WRITE_VALUE_32;
+        ops[2].writeValue.address = d_sem + 4u;
+        ops[2].writeValue.value = 0xCAFE0001u;
+
+        uint32_t mseed = 0x10293847u, mxor = 0x0A0A5555u, madd = 13u;
+        void *mp1[] = {&d_mbuf, (void *)&mcnt, &mseed};
+        void *mp2[] = {&d_mbuf, &d_mbuf, (void *)&mcnt, &mxor, &madd};
+        CHECK(api.cuStreamBatchMemOp(s1, 1, &ops[0], 0));
+        CHECK(api.cuLaunchKernel(fn_fill, mcnt / 256u, 1, 1, 256, 1, 1, 0, s1, mp1, NULL));
+        CHECK(api.cuStreamBatchMemOp(s1, 2, &ops[1], 0));
+        CHECK(api.cuStreamWriteValue32(s2, d_sem, 1u, 0));
+        CHECK(api.cuStreamWaitValue32(s2, d_sem + 4u, 0xCAFE0001u, CU_STREAM_WAIT_VALUE_EQ));
+        CHECK(api.cuLaunchKernel(fn_xform, mcnt / 256u, 1, 1, 256, 1, 1, 0, s2, mp2, NULL));
+
+        uint32_t *h_m = must_malloc(mbytes);
+        uint32_t sem_check[2] = {0, 0};
+        CHECK(api.cuMemcpyDtoHAsync(h_m, d_mbuf, mbytes, s2));
+        CHECK(api.cuMemcpyDtoHAsync(sem_check, d_sem, sizeof(sem_check), s2));
+        CHECK(api.cuStreamSynchronize(s2));
+        CHECK(api.cuStreamSynchronize(s1));
+
+        int ok = (sem_check[0] == 1u && sem_check[1] == 0xCAFE0001u);
+        for (uint32_t i = 0; i < mcnt && ok; i++) {
+            if (h_m[i] != (((i * 2654435761u) ^ mseed ^ mxor) + madd)) ok = 0;
+        }
+        stream_batch_memop_ok = ok;
+        stream_batch_memop_dig = fnv1a_64(h_m, mbytes) ^ ((uint64_t)sem_check[1] << 16);
+        free(h_m);
+        api.cuMemFree(d_mbuf);
+        api.cuMemFree(d_sem);
+        (void)can_memop;
+    }
+
+    /* 24. NVRTC Device malloc/free + Ctx limits + Cooperative Launch */
+    int coop_malloc_ok = 0;
+    uint64_t coop_malloc_dig = 0;
+    run_coop_malloc(&api, ctx, s1, maj, min, &coop_malloc_ok, &coop_malloc_dig);
+
+    /* 25. cuSOLVER QR (Dgeqrf + Dormqr + cublasDtrsm) */
+    int cusolver_qr_ok = 0;
+    uint64_t cusolver_qr_dig = 0;
+    run_cusolver_qr(&api, ctx, s2, &cusolver_qr_ok, &cusolver_qr_dig);
+
+    /* 26. cuSPARSE SpGEMM (CSR * CSR -> CSR) */
+    int cusparse_spgemm_ok = 0;
+    uint64_t cusparse_spgemm_dig = 0;
+    run_cusparse_spgemm(&api, ctx, s1, &cusparse_spgemm_ok, &cusparse_spgemm_dig);
+
+    /* 27. 2D Pitched Memset/Memcpy2D + DtoD DMA */
+    int memcpy2d_d2d_ok = 0;
+    uint64_t memcpy2d_d2d_dig = 0;
+    {
+        const size_t w_el = 32u, rows = 12u;
+        const size_t row_bytes = w_el * sizeof(uint32_t);
+        const size_t pad_pitch = 256u, pad_rows = 16u;
+        uint32_t *h_src2 = must_malloc(row_bytes * rows);
+        uint32_t *h_dst2 = must_calloc(w_el * rows, sizeof(uint32_t));
+        for (size_t y = 0; y < rows; y++) {
+            for (size_t x = 0; x < w_el; x++) {
+                h_src2[y * w_el + x] = (uint32_t)(((y + 1u) << 16) | (x + 0x100u));
+            }
+        }
+        CUdeviceptr d_p1 = 0, d_p2 = 0, d_flat = 0;
+        CHECK(api.cuMemAlloc(&d_p1, pad_pitch * pad_rows));
+        CHECK(api.cuMemAlloc(&d_p2, row_bytes * rows));
+        CHECK(api.cuMemAlloc(&d_flat, row_bytes * rows));
+        CHECK(api.cuMemsetD2D32(d_p1, pad_pitch, 0xA5A55A5Au, pad_pitch / 4u, pad_rows));
+        CHECK(api.cuCtxSynchronize());
+
+        CUDA_MEMCPY2D_local c2h;
+        memset(&c2h, 0, sizeof(c2h));
+        c2h.srcMemoryType = 1; c2h.srcHost = h_src2; c2h.srcPitch = row_bytes;
+        c2h.dstMemoryType = 2; c2h.dstDevice = d_p1; c2h.dstXInBytes = 32u; c2h.dstY = 2u; c2h.dstPitch = pad_pitch;
+        c2h.WidthInBytes = row_bytes; c2h.Height = rows;
+        CHECK(api.cuMemcpy2D(&c2h));
+
+        CUDA_MEMCPY2D_local c2d;
+        memset(&c2d, 0, sizeof(c2d));
+        c2d.srcMemoryType = 2; c2d.srcDevice = d_p1; c2d.srcXInBytes = 32u; c2d.srcY = 2u; c2d.srcPitch = pad_pitch;
+        c2d.dstMemoryType = 2; c2d.dstDevice = d_p2; c2d.dstPitch = row_bytes;
+        c2d.WidthInBytes = row_bytes; c2d.Height = rows;
+        CHECK(api.cuMemcpy2D(&c2d));
+
+        CHECK(api.cuMemcpyDtoD(d_flat, d_p2, row_bytes * rows));
+        CHECK(api.cuCtxSynchronize());
+        CUDA_MEMCPY2D_local c2o;
+        memset(&c2o, 0, sizeof(c2o));
+        c2o.srcMemoryType = 2; c2o.srcDevice = d_flat; c2o.srcPitch = row_bytes;
+        c2o.dstMemoryType = 1; c2o.dstHost = h_dst2; c2o.dstPitch = row_bytes;
+        c2o.WidthInBytes = row_bytes; c2o.Height = rows;
+        CHECK(api.cuMemcpy2DAsync(&c2o, s2));
+        CHECK(api.cuStreamSynchronize(s2));
+
+        memcpy2d_d2d_ok = (memcmp(h_src2, h_dst2, row_bytes * rows) == 0);
+        if (!memcpy2d_d2d_ok) {
+            fprintf(stderr,
+                    "DIAG memcpy2d_d2d mismatch: got=[0x%08x,0x%08x,0x%08x,0x%08x] exp=[0x%08x,0x%08x,0x%08x,0x%08x]\n",
+                    h_dst2[0], h_dst2[1], h_dst2[32], h_dst2[33],
+                    h_src2[0], h_src2[1], h_src2[32], h_src2[33]);
+        }
+        memcpy2d_d2d_dig = fnv1a_64(h_dst2, row_bytes * rows);
+
+        api.cuMemFree(d_flat); api.cuMemFree(d_p2); api.cuMemFree(d_p1);
+        free(h_dst2); free(h_src2);
+    }
+
+    /* 28. Pointer Attributes + Address Range + Telemetry Sweep */
+    int ptr_attrs_ok = 0;
+    uint64_t ptr_attrs_dig = 0;
+    {
+        const size_t psz = 65536u;
+        CUdeviceptr d_vram = 0, d_mgd = 0, d_hdev = 0;
+        void *h_pin = NULL;
+        CHECK(api.cuMemAlloc(&d_vram, psz));
+        CHECK(api.cuMemAllocManaged(&d_mgd, psz, CU_MEM_ATTACH_GLOBAL));
+        CHECK(api.cuMemHostAlloc(&h_pin, psz, CU_MEMHOSTALLOC_PORTABLE | 0x2 /* DEVICEMAP */));
+        CHECK(api.cuMemHostGetDevicePointer(&d_hdev, h_pin, 0));
+
+        CUdeviceptr sub_vram = d_vram + 4096u, base_q = 0;
+        size_t size_q = 0;
+        CHECK(api.cuMemGetAddressRange(&base_q, &size_q, sub_vram));
+
+        int attrs[7] = {
+            CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+            CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+            CU_POINTER_ATTRIBUTE_IS_MANAGED,
+            CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+            CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+            CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+            CU_POINTER_ATTRIBUTE_MAPPED,
+        };
+        int mem_t = 0, is_mgd = 0, dev_ord = -1, mapped = 0;
+        CUdeviceptr dev_p = 0, rng_start = 0;
+        size_t rng_sz = 0;
+        void *vals[7] = {&mem_t, &dev_p, &is_mgd, &dev_ord, &rng_start, &rng_sz, &mapped};
+        CHECK(api.cuPointerGetAttributes(7, attrs, vals, sub_vram));
+
+        int h_mem_t = 0, h_is_mgd = 0, h_dev_ord = -1, h_mapped = 0;
+        CUdeviceptr h_dev_p = 0, h_rng_s = 0;
+        size_t h_rng_sz = 0;
+        void *hvals[7] = {&h_mem_t, &h_dev_p, &h_is_mgd, &h_dev_ord, &h_rng_s, &h_rng_sz, &h_mapped};
+        CHECK(api.cuPointerGetAttributes(7, attrs, hvals, (CUdeviceptr)(uintptr_t)h_pin));
+
+        int m_mem_t = 0, m_is_mgd = 0, m_dev_ord = -1, m_mapped = 0;
+        CUdeviceptr m_dev_p = 0, m_rng_s = 0;
+        size_t m_rng_sz = 0;
+        void *mvals[7] = {&m_mem_t, &m_dev_p, &m_is_mgd, &m_dev_ord, &m_rng_s, &m_rng_sz, &m_mapped};
+        CHECK(api.cuPointerGetAttributes(7, attrs, mvals, d_mgd + 1024u));
+
+        ptr_attrs_ok = (base_q == d_vram && size_q >= psz &&
+                        mem_t == 2 /* DEVICE */ && dev_p == sub_vram && is_mgd == 0 && mapped == 1 &&
+                        rng_start == d_vram && rng_sz >= psz &&
+                        h_mem_t == 1 /* HOST */ && h_dev_p == d_hdev && h_is_mgd == 0 && h_mapped == 1 &&
+                        m_is_mgd == 1 && m_mapped == 1 && m_rng_s == d_mgd);
+        uint32_t summary[8] = {
+            (uint32_t)mem_t, (uint32_t)is_mgd, (uint32_t)dev_ord, (uint32_t)mapped,
+            (uint32_t)h_mem_t, (uint32_t)h_mapped, (uint32_t)m_is_mgd, (uint32_t)(size_q == m_rng_sz),
+        };
+        ptr_attrs_dig = fnv1a_64(summary, sizeof(summary));
+
+        dump_attr_and_nvml_telemetry(&api, dev, selector);
+
+        api.cuMemFreeHost(h_pin);
+        api.cuMemFree(d_mgd);
+        api.cuMemFree(d_vram);
+    }
+
     int passed = has_cublas && has_cublaslt && has_cufft && has_curand &&
                  has_cublas_batched && has_cusparse && has_cusolver && has_nvrtc &&
                  cublas_broad_ok && cublaslt_broad_ok && cufft_broad_ok && curand_broad_ok &&
@@ -3209,7 +3951,9 @@ int main(int argc, char **argv) {
                  vram_highwater_ok && uvm_pingpong_ok && host_reg_ok &&
                  graph_child_node_ok && mp_concurrent_ok &&
                  cublas_batched_ok && cusparse_broad_ok && cusolver_broad_ok && nvrtc_jit_ok &&
-                 memcpy3d_hostalloc_ok && multi_ctx_graph_ok && uvm_readmostly_ok && ipc_async_event_ok;
+                 memcpy3d_hostalloc_ok && multi_ctx_graph_ok && uvm_readmostly_ok && ipc_async_event_ok &&
+                 stream_batch_memop_ok && coop_malloc_ok && cusolver_qr_ok &&
+                 cusparse_spgemm_ok && memcpy2d_d2d_ok && ptr_attrs_ok;
 
     printf("P4_EXTENDED_VRAM_INFO total_mib=%zu free_mib=%zu alloc_mib=%zu chunks=%zu\n",
            hw_total_bytes / (1024u * 1024u), hw_free_bytes / (1024u * 1024u),
@@ -3242,7 +3986,13 @@ int main(int argc, char **argv) {
            "\"memcpy3d_hostalloc_ok\":%s,\"memcpy3d_hostalloc_digest\":\"0x%016llx\","
            "\"multi_ctx_graph_ok\":%s,\"multi_ctx_graph_digest\":\"0x%016llx\","
            "\"uvm_readmostly_ok\":%s,\"uvm_readmostly_digest\":\"0x%016llx\","
-           "\"ipc_async_event_ok\":%s,\"ipc_async_event_digest\":\"0x%016llx\"}\n",
+           "\"ipc_async_event_ok\":%s,\"ipc_async_event_digest\":\"0x%016llx\","
+           "\"stream_batch_memop_ok\":%s,\"stream_batch_memop_digest\":\"0x%016llx\","
+           "\"coop_malloc_ok\":%s,\"coop_malloc_digest\":\"0x%016llx\","
+           "\"cusolver_qr_ok\":%s,\"cusolver_qr_digest\":\"0x%016llx\","
+           "\"cusparse_spgemm_ok\":%s,\"cusparse_spgemm_digest\":\"0x%016llx\","
+           "\"memcpy2d_d2d_ok\":%s,\"memcpy2d_d2d_digest\":\"0x%016llx\","
+           "\"ptr_attrs_ok\":%s,\"ptr_attrs_digest\":\"0x%016llx\"}\n",
            passed ? "true" : "false", maj, min, attr_fd, attr_pool,
            cublas_broad_ok ? "true" : "false", cublas_int8_skipped ? "true" : "false",
            (unsigned long long)cublas_trans_dig, (unsigned long long)cublas_dgemm_dig,
@@ -3276,7 +4026,13 @@ int main(int argc, char **argv) {
            memcpy3d_hostalloc_ok ? "true" : "false", (unsigned long long)memcpy3d_hostalloc_dig,
            multi_ctx_graph_ok ? "true" : "false", (unsigned long long)multi_ctx_graph_dig,
            uvm_readmostly_ok ? "true" : "false", (unsigned long long)uvm_readmostly_dig,
-           ipc_async_event_ok ? "true" : "false", (unsigned long long)ipc_async_event_dig);
+           ipc_async_event_ok ? "true" : "false", (unsigned long long)ipc_async_event_dig,
+           stream_batch_memop_ok ? "true" : "false", (unsigned long long)stream_batch_memop_dig,
+           coop_malloc_ok ? "true" : "false", (unsigned long long)coop_malloc_dig,
+           cusolver_qr_ok ? "true" : "false", (unsigned long long)cusolver_qr_dig,
+           cusparse_spgemm_ok ? "true" : "false", (unsigned long long)cusparse_spgemm_dig,
+           memcpy2d_d2d_ok ? "true" : "false", (unsigned long long)memcpy2d_d2d_dig,
+           ptr_attrs_ok ? "true" : "false", (unsigned long long)ptr_attrs_dig);
 
     api.cuStreamDestroy(s3);
     api.cuStreamDestroy(s2);

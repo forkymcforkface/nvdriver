@@ -34,6 +34,12 @@ BOOL_CHECKS = (
     "multi_ctx_graph_ok",
     "uvm_readmostly_ok",
     "ipc_async_event_ok",
+    "stream_batch_memop_ok",
+    "coop_malloc_ok",
+    "cusolver_qr_ok",
+    "cusparse_spgemm_ok",
+    "memcpy2d_d2d_ok",
+    "ptr_attrs_ok",
 )
 
 DIGEST_KEYS = (
@@ -71,6 +77,12 @@ DIGEST_KEYS = (
     "multi_ctx_graph_digest",
     "uvm_readmostly_digest",
     "ipc_async_event_digest",
+    "stream_batch_memop_digest",
+    "coop_malloc_digest",
+    "cusolver_qr_digest",
+    "cusparse_spgemm_digest",
+    "memcpy2d_d2d_digest",
+    "ptr_attrs_digest",
 )
 
 
