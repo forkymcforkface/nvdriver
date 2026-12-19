@@ -2120,12 +2120,23 @@ impl VbiosThermalDevice {
     };
 }
 
+/// Resets a `VbiosThermalDevice` record to empty field-by-field without emitting `memcpy`/`memset`.
 #[inline(never)]
-fn reset_vbios_thermal_device(out: &mut VbiosThermalDevice) {
+pub fn reset_vbios_thermal_device(out: &mut VbiosThermalDevice) {
     out.device_mask = 0;
     for e in &mut out.entries {
         e.dev_type = 0;
         e.param0 = 0;
+    }
+}
+
+/// Copies a `VbiosThermalDevice` record field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn copy_vbios_thermal_device(dst: &mut VbiosThermalDevice, src: &VbiosThermalDevice) {
+    dst.device_mask = src.device_mask;
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        d.dev_type = s.dev_type;
+        d.param0 = s.param0;
     }
 }
 
