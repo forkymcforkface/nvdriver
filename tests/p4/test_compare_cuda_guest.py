@@ -85,44 +85,24 @@ def session_members(sid: int) -> list[tuple[int, int, str]]:
     return members
 
 
-def cleanup_test_session(
-    proc: subprocess.Popen[str],
-    pid_file: Path | None = None,
-    extra_pids: tuple[int | None, ...] = (),
-    extra_pgids: tuple[int | None, ...] = (),
-) -> None:
-    """Stop the test process, every PGID in its session, and any recorded PIDs without needing a PID file."""
+def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
+    """Stop the test process and live members currently belonging to session `proc.pid`.
+
+    `proc` stays un-reaped until session cleanup finishes so `proc.pid` (and therefore
+    `sid == proc.pid`) cannot be recycled by another process while signaling targets."""
     own_pid = os.getpid()
     own_pgid = os.getpgrp()
     try:
         initial_members = session_members(proc.pid)
     except RuntimeError:
         initial_members = []
-    file_pids: set[int] = set()
-    if pid_file is not None and pid_file.is_file():
-        for tok in pid_file.read_text().split():
-            if tok.isdigit():
-                file_pids.add(int(tok))
     if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-    pgids = {pg for pg, _, _ in initial_members} | {pg for pg in extra_pgids if pg is not None} | {proc.pid}
-    pids = {pid for _, pid, _ in initial_members} | {p for p in extra_pids if p is not None} | file_pids
-    # Only query os.getpgid for PIDs currently confirmed inside this fixture session so
-    # reused/stale PIDs from pid_file or extra_pids never target an unrelated process group.
-    for _, pid_target, _ in initial_members:
-        if pid_target > 0 and pid_target != own_pid:
-            try:
-                pgids.add(os.getpgid(pid_target))
-            except OSError:
-                pass
+    pgids = {pg for pg, _, _ in initial_members}
+    pids = {pid for _, pid, _ in initial_members}
     for pgid_target in pgids:
         if pgid_target > 0 and pgid_target != own_pgid:
             try:
@@ -157,6 +137,12 @@ def cleanup_test_session(
                 except OSError:
                     pass
         time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None:
             pipe.close()
@@ -4032,7 +4018,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(sig_proc, sig_pid_file, (q_pid, child_pid), (q_pgid,))
+                    cleanup_test_session(sig_proc)
 
                 # Readiness timeout before stub writes any PID file: session cleanup must still stop
                 # the separate-PGID QEMU job and its descendants without relying on a PID file.
@@ -4171,7 +4157,7 @@ class ComparisonTest(unittest.TestCase):
                             os.kill(pid_check, 0)
                     self.assertFalse(qfile.exists(), "GPU-free preflight must not arm quarantine")
                 finally:
-                    cleanup_test_session(pf_proc, pf_pid_file, (pf_pid, pf_child), (pf_pgid,))
+                    cleanup_test_session(pf_proc)
 
                 # SIGTERM ignored -> SIGKILL escalation must wait for >25 post-KILL polls (~1.25s)
                 # even when kill -0 and ps report live group members tearing down after leader exit.
@@ -4273,7 +4259,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(kill_proc, kill_pid_file, (kq_pid, kchild_pid), (kq_pgid,))
+                    cleanup_test_session(kill_proc)
 
                 # Zombie-only process group after SIGKILL must return promptly instead of hanging,
                 # while D-state members keep waiting until cleared.
@@ -4350,7 +4336,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(z_proc, z_pid_file, (zq_pid,), (zq_pgid,))
+                    cleanup_test_session(z_proc)
 
                 d_co = root / "d_co"
                 d_pid_file = root / "d_qemu.pid"
@@ -4429,7 +4415,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(d_proc, d_pid_file, (dq_pid,), (dq_pgid,))
+                    cleanup_test_session(d_proc)
 
                 # Pending-only stage->qfile rename failure must preserve head A for retry without advancing to B;
                 # resume hints must also recompute shared/ambiguous follow-up record IDs.
