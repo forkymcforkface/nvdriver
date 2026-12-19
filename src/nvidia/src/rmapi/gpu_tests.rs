@@ -5564,22 +5564,23 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     raw_sbe[9] = 2305;
     raw_dbe[9] = 1830;
     facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (0, 0));
+    assert_eq!((facts.live_ecc.dram_sbe, facts.live_ecc.dram_dbe), (0, 0));
+    assert!(facts.live_ecc.valid);
     assert_eq!(
         (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
+            facts.live_ecc.per_fbpa_sbe[9],
+            facts.live_ecc.per_fbpa_dbe[9]
         ),
         (0, 0)
     );
     raw_sbe[9] = 2308;
     raw_dbe[9] = 1831;
     facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (3, 1));
+    assert_eq!((facts.live_ecc.dram_sbe, facts.live_ecc.dram_dbe), (3, 1));
     assert_eq!(
         (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
+            facts.live_ecc.per_fbpa_sbe[9],
+            facts.live_ecc.per_fbpa_dbe[9]
         ),
         (3, 1)
     );
@@ -5587,7 +5588,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     raw_sbe[9] = 2;
     raw_dbe[9] = 0;
     facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (2, 0));
+    assert_eq!((facts.live_ecc.dram_sbe, facts.live_ecc.dram_dbe), (2, 0));
 
     // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
     let mut pwr = std::vec![0u8; 16916];
@@ -26154,8 +26155,9 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         ltc_count: 8,
         lts_count: 16,
     });
-    facts.live_ecc_per_fbpa_sbe[2] = 9;
-    facts.live_ecc_per_fbpa_dbe[2] = 1;
+    facts.live_ecc.per_subp_sbe[2][0] = 9;
+    facts.live_ecc.per_subp_dbe[2][0] = 1;
+    facts.live_ecc.valid = true;
     p4_gpu.facts = Some(facts);
     node.gpus.add(p4_gpu).unwrap();
     node.gpus.open(0).unwrap();
@@ -26234,7 +26236,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     assert_eq!(word(&counts, p2 + 0x30), 0); // subp 1 cleared
     assert_eq!(word(&counts, p2 + 0x38), 0);
 
-    // 0xc0e10103 / 0xc0e10104 validate bounds (`< 4` partitions, `< 2` subp).
+    // 0xc0e10103 / 0xc0e10104 validate bounds (`< 4` partitions, `< 2` subp) and return NOT_SUPPORTED
+    // until a live ECC address tracker exists (while zeroing the output region).
     let mut addrs = [0xAAu8; 76];
     addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
     addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -26247,7 +26250,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             ctrl_ext10::CMD_CLS_C0E1_0103,
             &mut addrs
         ),
-        status::OK.0
+        status::NOT_SUPPORTED.0
     );
     assert_eq!(word(&addrs, 8), 0);
     addrs[0..4].copy_from_slice(&4u32.to_le_bytes());
@@ -26329,10 +26332,156 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             ctrl_ext10::CMD_CLS_C0E1_0106,
             &mut latest
         ),
-        status::OK.0
+        status::NOT_SUPPORTED.0
     );
     assert_eq!(word(&latest, 0), 0);
     assert_eq!(word(&latest, 4), 0);
+
+    // 1b. Invalid/missing live ECC sample returns NOT_SUPPORTED on 0xc0e10101 and 0xc0e10109,
+    //     valid zero sample preserves OK, partial poll failures preserve baselines without
+    //     resetting to zero, and GP100 LTC-enabled 0xc0e10101 returns NOT_SUPPORTED.
+    {
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.live_ecc.clear();
+        assert!(!p4_facts.live_ecc.valid);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        let mut snap = FbpaEccSnapshot::zero();
+        for p in 0..4 {
+            snap.valid_subp_mask |= 0b11 << (p * 2);
+            snap.per_subp_sbe[p][0] = 100;
+            snap.per_subp_sbe[p][1] = 200;
+        }
+        snap.per_subp_sbe[1][0] = 100;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 0);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 0);
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 transiently unreadable (mask missing partition 1): must invalidate sample
+        // without clobbering partition 1's baseline (100, 200).
+        let mut partial = FbpaEccSnapshot::zero();
+        partial.valid_subp_mask = 0b11_11_00_11; // partitions 0, 2, 3 valid; partition 1 unreadable
+        for p in [0, 2, 3] {
+            partial.per_subp_sbe[p][0] = 100;
+            partial.per_subp_sbe[p][1] = 200;
+        }
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][0], 100);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][1], 200);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 recovers at 105 / 65535 (plus 65535 on subp 1): delta is 5 / 65335 without u16 clipping.
+        let mut recovered = FbpaEccSnapshot::zero();
+        recovered.valid_subp_mask = 0xff;
+        for slot in recovered.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        recovered.per_subp_sbe[1][0] = 105;
+        recovered.per_subp_sbe[1][1] = 65535;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&recovered);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][0], 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][1], 65335);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 65340);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    let p1_entry = 0x10 + 0x40;
+    assert_eq!(word(&counts, p1_entry + 0x20), 5);
+    assert_eq!(word(&counts, p1_entry + 0x30), 65335);
+    // GP100 with LTC ECC enabled returns NOT_SUPPORTED on 0xc0e10101 until live LTC counters exist.
+    let gp100_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        partition_count: 16,
+        subpartition_count: 2,
+        ltc_slice_count: 2,
+        dram_ecc_enabled: true,
+        ltc_ecc_enabled: true,
+    };
+    let mut gp100_counts = [0xAAu8; 0x410];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_geo,
+            true,
+            &[[0; 2]; 16],
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
 
     // 2. Populate InfoROM ECC v4.1 (4032 B) from PROM and check 0xc0e10105 / 010b / 010c.
     let mut prom = std::vec![0u8; 0x2000];

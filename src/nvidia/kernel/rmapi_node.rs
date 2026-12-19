@@ -426,6 +426,10 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_ecc_lock_acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_ecc_lock_release();
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32, static_end: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_bar1_static_ready(gpu_id: u32, static_end: u64);
@@ -4467,6 +4471,12 @@ mod test_locks {
             hook();
         }
     }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_live_ecc_lock_acquire() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_live_ecc_lock_release() {}
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -4730,47 +4740,130 @@ pub(crate) unsafe fn service_replayable_faults(
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(nv_rs_edu_guest))]
-#[inline]
-unsafe fn facts_mut_for_pci(pci: *mut core::ffi::c_void) -> Option<&'static mut GpuFacts> {
-    unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+const LIVE_ECC_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_OWNER: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_STATES: [nv_rs_core::rmapi::gpu::LiveEccState; LIVE_ECC_SLOTS] =
+    [nv_rs_core::rmapi::gpu::LiveEccState::EMPTY; LIVE_ECC_SLOTS];
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn live_ecc_slot_for(gpu_id: u32, claim: bool) -> Option<usize> {
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return None;
     }
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return None;
-        }
-        let gpu_id = nv_rs_pci_gpu_id(pci);
-        if gpu_id == u32::MAX {
-            return None;
-        }
-        (&mut *node_ptr).gpus.facts_mut(gpu_id)
+    let owners = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_OWNER) };
+    if let Some(slot) = owners.iter().position(|&o| o == gpu_id) {
+        return Some(slot);
     }
+    if !claim {
+        return None;
+    }
+    let slot = owners.iter().position(|&o| o == 0)?;
+    owners[slot] = gpu_id;
+    Some(slot)
 }
 
 /// Returns whether BAR0 DRAM ECC is enabled in `GpuFacts` for the GPU owned by `pci`.
+/// Caller holds `nv_rs_rm_api_lock` and does NOT hold `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gpu_ecc_enabled(pci: *mut core::ffi::c_void) -> bool {
-    unsafe { facts_mut_for_pci(pci) }.is_some_and(|f| f.ecc_enabled)
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    if pci.is_null() {
+        return false;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return false;
+    }
+    unsafe { nv_rs_rmapi_node_lock() };
+    let enabled = unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        !node_ptr.is_null() && (*node_ptr).gpus.facts(gpu_id).is_some_and(|f| f.ecc_enabled)
+    };
+    unsafe { nv_rs_rmapi_node_unlock() };
+    enabled
 }
 
-/// Updates live BAR0 FBPA DRAM ECC counts for the GPU owned by `pci`.
+/// Updates live BAR0 FBPA DRAM ECC counts for the GPU owned by `pci` under the
+/// dedicated `nv_rs_live_ecc_lock` leaf spinlock (never touches `RMAPI_NODE_PTR`).
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
     snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
 ) {
-    if let Some(f) = unsafe { facts_mut_for_pci(pci) } {
-        f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
+    if pci.is_null() {
+        return;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return;
+    }
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) } {
+        unsafe { (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(snap) };
+    }
+    unsafe { nv_rs_live_ecc_lock_release() };
 }
 
-/// Clears live BAR0 FBPA DRAM ECC counts and baseline for the GPU owned by `pci` on teardown.
+/// Clears live BAR0 FBPA DRAM ECC counts and baselines for the GPU owned by `pci` on teardown.
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn clear_live_ecc(pci: *mut core::ffi::c_void) {
-    if let Some(f) = unsafe { facts_mut_for_pci(pci) } {
-        f.clear_live_ecc();
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
+    if pci.is_null() {
+        return;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return;
+    }
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        unsafe { (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear() };
+    }
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Releases any live ECC slot owned by `gpu_id` during GPU removal under `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn release_live_ecc_slot(gpu_id: u32) {
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return;
+    }
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_OWNER))[slot] = 0;
+        }
+    }
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Copies the synchronized `LIVE_ECC_STATES` outputs into `GpuFacts` under `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn sync_live_ecc_into_facts(
+    gpu_id: u32,
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+) {
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        let src = unsafe { &(&*ptr::addr_of!(LIVE_ECC_STATES))[slot] };
+        facts.live_ecc.copy_outputs_from(src);
+    } else {
+        facts.live_ecc.clear();
+    }
+    unsafe { nv_rs_live_ecc_lock_release() };
 }
 
 /// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
@@ -6403,7 +6496,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                release_inforom_slots(gpu_id);
+                {
+                    release_inforom_slots(gpu_id);
+                    release_live_ecc_slot(gpu_id);
+                }
                 0
             }
             Err(error) => error,
@@ -8162,6 +8258,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 } else {
                                     f.clear_vbios_pwr_limits();
                                 }
+                            }
+                        }
+                        if matches!(
+                            cmd,
+                            0x2080_b400 | 0x2080_b402 | 0xc3e1_0101 | 0xc0e1_0101 | 0xc0e1_0109
+                        ) {
+                            if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                                sync_live_ecc_into_facts(target_gpu, f);
                             }
                         }
                         if !crate::ga10x::is_ga10x(target_gpu)
@@ -10401,5 +10505,61 @@ mod dmabuf_hybrid_bar1_tests {
         ops.unmap_dyn(c1);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
         ops.hw.clear_and_free();
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod live_ecc_tests {
+    use super::*;
+    use nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot;
+
+    #[test]
+    fn live_ecc_slot_updates_syncs_and_clears_safely() {
+        let gpu_id = 0x4200;
+        let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+        facts.ecc_enabled = true;
+
+        unsafe {
+            nv_rs_live_ecc_lock_acquire();
+            let slot = live_ecc_slot_for(gpu_id, true).expect("live ecc slot");
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            nv_rs_live_ecc_lock_release();
+        }
+
+        let mut base = FbpaEccSnapshot::zero();
+        base.valid_subp_mask = 0b11;
+        base.per_subp_sbe[0] = [10, 20];
+        unsafe {
+            nv_rs_live_ecc_lock_acquire();
+            if let Some(slot) = live_ecc_slot_for(gpu_id, true) {
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(&base);
+            }
+            nv_rs_live_ecc_lock_release();
+            sync_live_ecc_into_facts(gpu_id, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
+
+        let mut next = FbpaEccSnapshot::zero();
+        next.valid_subp_mask = 0b11;
+        next.per_subp_sbe[0] = [14, 21];
+        unsafe {
+            nv_rs_live_ecc_lock_acquire();
+            if let Some(slot) = live_ecc_slot_for(gpu_id, true) {
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(&next);
+            }
+            nv_rs_live_ecc_lock_release();
+            sync_live_ecc_into_facts(gpu_id, &mut facts);
+        }
+        assert!(facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.per_subp_sbe[0], [4, 1]);
+        assert_eq!(facts.live_ecc.dram_sbe, 5);
+
+        unsafe {
+            release_live_ecc_slot(gpu_id);
+            sync_live_ecc_into_facts(gpu_id, &mut facts);
+        }
+        assert!(!facts.live_ecc.valid);
+        assert_eq!(facts.live_ecc.dram_sbe, 0);
     }
 }

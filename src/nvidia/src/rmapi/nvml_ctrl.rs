@@ -1673,15 +1673,21 @@ fn write_u64_le(params: &mut [u8], off: usize, val: u64) {
 /// clamps `[ltcSliceCount, subPartitionCount, partitionCount]`, zeroes `params[0x10..0x410]`,
 /// and writes 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at
 /// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `ltc_ecc_enabled` is true (live LTC counters
+/// unavailable) or when `dram_ecc_enabled` is true without a valid live FBPA sample.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_counts(
     geo: C0e1EccGeometry,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    live_ecc_valid: bool,
+    per_subp_sbe: &[[u16; 2]; 16],
+    per_subp_dbe: &[[u16; 2]; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x410 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if geo.ltc_ecc_enabled || (geo.dram_ecc_enabled && !live_ecc_valid) {
+        return status::NOT_SUPPORTED;
     }
     let in_slices = get(params, 0x00);
     let in_subp = get(params, 0x04);
@@ -1698,9 +1704,12 @@ pub fn fb_c0e1_get_ecc_counts(
         let mut p = 0usize;
         while p < parts as usize {
             let entry = 0x10 + p * 0x40;
-            // Report summed per-FBPA volatile counts on subpartition 0 to avoid 2x double-counting.
-            write_u64_le(params, entry + 0x20, u64::from(per_fbpa_sbe[p]));
-            write_u64_le(params, entry + 0x28, u64::from(per_fbpa_dbe[p]));
+            write_u64_le(params, entry + 0x20, u64::from(per_subp_sbe[p][0]));
+            write_u64_le(params, entry + 0x28, u64::from(per_subp_dbe[p][0]));
+            if subp >= 2 {
+                write_u64_le(params, entry + 0x30, u64::from(per_subp_sbe[p][1]));
+                write_u64_le(params, entry + 0x38, u64::from(per_subp_dbe[p][1]));
+            }
             p += 1;
         }
     }
@@ -1712,7 +1721,8 @@ pub fn fb_c0e1_get_ecc_counts(
 
 /// 0xc0e10103 `_nv029287rm` -> `_nv045111rm` (`SBE`) and 0xc0e10104 `_nv029271rm` -> `_nv044836rm` (`DBE`),
 /// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
-/// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+/// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`); returns `NV_ERR_NOT_SUPPORTED` (`0x56`) until a live
+/// ECC address tracker is implemented.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_addresses(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
     if params.len() < 76 {
@@ -1724,7 +1734,7 @@ pub fn fb_c0e1_get_ecc_addresses(geo: C0e1EccGeometry, params: &mut [u8]) -> NvS
         return status::INVALID_ARGUMENT;
     }
     zero_slice(&mut params[8..76]);
-    status::OK
+    status::NOT_SUPPORTED
 }
 
 /// 0xc0e10105 `_nv029267rm` (`NVC0E1_CTRL_CMD_FB_GET_AGGREGATE_ECC_COUNTS`,
@@ -1772,13 +1782,14 @@ pub fn fb_c0e1_get_aggregate_ecc_counts(
 }
 
 /// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) until a live ECC address tracker is implemented.
 #[inline(never)]
 pub fn fb_c0e1_get_latest_ecc_addresses(params: &mut [u8]) -> NvStatus {
     if params.len() < 1544 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(&mut params[..1544]);
-    status::OK
+    status::NOT_SUPPORTED
 }
 
 /// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
@@ -1801,14 +1812,17 @@ pub fn fb_c0e1_get_fbpa_ecc_counts(
     aggregate: bool,
     inforom_ecc_v41_valid: bool,
     inforom_ecc_v41: &[[u32; 8]; 16],
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    live_ecc_valid: bool,
+    per_subp_sbe: &[[u16; 2]; 16],
+    per_subp_dbe: &[[u16; 2]; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 784 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if aggregate && !inforom_ecc_v41_valid {
+    if (aggregate && !inforom_ecc_v41_valid)
+        || (!aggregate && geo.dram_ecc_enabled && !live_ecc_valid)
+    {
         return status::NOT_SUPPORTED;
     }
     zero_slice(&mut params[..784]);
@@ -1832,8 +1846,8 @@ pub fn fb_c0e1_get_fbpa_ecc_counts(
                         u64::from(inforom_ecc_v41[p][7]),
                     )
                 }
-            } else if geo.dram_ecc_enabled && s == 0 {
-                (u64::from(per_fbpa_sbe[p]), u64::from(per_fbpa_dbe[p]))
+            } else if geo.dram_ecc_enabled {
+                (u64::from(per_subp_sbe[p][s]), u64::from(per_subp_dbe[p][s]))
             } else {
                 (0, 0)
             };

@@ -801,25 +801,32 @@ pub const FBPA_ECC_STATUS_OFF: u32 = 0x0478;
 pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0480;
 pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
 
-/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
-/// GV100 FBPA hardware ECC counters are 16-bit saturating (`& 0xffff`).
+/// Live snapshot of GV100/Pascal BAR0 FBPA DRAM ECC counters across all 16 partitions.
+/// Hardware FBPA ECC subpartition counters are 16-bit saturating (`& 0xffff`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbpaEccSnapshot {
     pub total_sbe: u64,
     pub total_dbe: u64,
     pub per_fbpa_sbe: [u16; FBPA_COUNT],
     pub per_fbpa_dbe: [u16; FBPA_COUNT],
+    pub per_subp_sbe: [[u16; 2]; FBPA_COUNT],
+    pub per_subp_dbe: [[u16; 2]; FBPA_COUNT],
     pub valid_partitions: u32,
+    /// Bit `i * 2 + s` is set iff partition `i` subpartition `s` (`0..2`) read cleanly.
+    pub valid_subp_mask: u32,
 }
 
 impl FbpaEccSnapshot {
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
             total_sbe: 0,
             total_dbe: 0,
-            per_fbpa_sbe: [0; FBPA_COUNT],
-            per_fbpa_dbe: [0; FBPA_COUNT],
+            per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
+            per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
+            per_subp_sbe: [[core::hint::black_box(0u16); 2]; FBPA_COUNT],
+            per_subp_dbe: [[core::hint::black_box(0u16); 2]; FBPA_COUNT],
             valid_partitions: 0,
+            valid_subp_mask: 0,
         }
     }
 }
@@ -831,14 +838,17 @@ fn is_valid_bar0_word(v: u32) -> bool {
 
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
-/// Floorswept or `0xbadf` partitions are skipped safely.
+/// Floorswept or `0xbadf` partitions are skipped safely and excluded from `valid_subp_mask`.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
     let mut snap = FbpaEccSnapshot {
         total_sbe: 0,
         total_dbe: 0,
         per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
         per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
+        per_subp_sbe: [[core::hint::black_box(0u16); 2]; FBPA_COUNT],
+        per_subp_dbe: [[core::hint::black_box(0u16); 2]; FBPA_COUNT],
         valid_partitions: 0,
+        valid_subp_mask: 0,
     };
     for i in 0..FBPA_COUNT {
         let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
@@ -863,9 +873,14 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
                 continue;
             }
             part_valid = true;
-            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
-            part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
-            part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
+            snap.valid_subp_mask |= 1u32 << (i * 2 + s as usize);
+            // Lower 16 bits hold the saturated subpartition error counter on FBPA.
+            let subp_sbe = (sec & 0xffff) as u16;
+            let subp_dbe = (ded & 0xffff) as u16;
+            snap.per_subp_sbe[i][s as usize] = core::hint::black_box(subp_sbe);
+            snap.per_subp_dbe[i][s as usize] = core::hint::black_box(subp_dbe);
+            part_sbe = part_sbe.saturating_add(subp_sbe);
+            part_dbe = part_dbe.saturating_add(subp_dbe);
         }
         if part_valid {
             snap.per_fbpa_sbe[i] = part_sbe;
@@ -3831,6 +3846,7 @@ mod tests {
         mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
+        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
         assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
         assert_eq!(snap.per_fbpa_sbe[0], 3);
@@ -3838,6 +3854,8 @@ mod tests {
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
+        assert_eq!(snap.per_subp_sbe[6], [137, 2]);
+        assert_eq!(snap.per_subp_dbe[7], [0, 1]);
     }
 
     #[test]

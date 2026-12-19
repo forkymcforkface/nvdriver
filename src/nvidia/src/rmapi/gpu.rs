@@ -2674,6 +2674,162 @@ impl FbGeometry {
     }
 }
 
+/// Session-volatile BAR0 FBPA DRAM ECC counters and per-subpartition baselines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveEccState {
+    pub dram_sbe: u64,
+    pub dram_dbe: u64,
+    pub per_fbpa_sbe: [u16; 16],
+    pub per_fbpa_dbe: [u16; 16],
+    pub per_subp_sbe: [[u16; 2]; 16],
+    pub per_subp_dbe: [[u16; 2]; 16],
+    pub base_subp_sbe: [[u16; 2]; 16],
+    pub base_subp_dbe: [[u16; 2]; 16],
+    pub established_subp_mask: u32,
+    pub valid_subp_mask: u32,
+    pub valid: bool,
+}
+
+impl Default for LiveEccState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveEccState {
+    pub const EMPTY: Self = Self {
+        dram_sbe: 0,
+        dram_dbe: 0,
+        per_fbpa_sbe: [0; 16],
+        per_fbpa_dbe: [0; 16],
+        per_subp_sbe: [[0; 2]; 16],
+        per_subp_dbe: [[0; 2]; 16],
+        base_subp_sbe: [[0; 2]; 16],
+        base_subp_dbe: [[0; 2]; 16],
+        established_subp_mask: 0,
+        valid_subp_mask: 0,
+        valid: false,
+    };
+
+    pub fn new() -> Self {
+        Self {
+            dram_sbe: 0,
+            dram_dbe: 0,
+            per_fbpa_sbe: [core::hint::black_box(0); 16],
+            per_fbpa_dbe: [core::hint::black_box(0); 16],
+            per_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            per_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            base_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            base_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            established_subp_mask: 0,
+            valid_subp_mask: 0,
+            valid: false,
+        }
+    }
+
+    /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
+    /// Unreadable subpartitions (bit `0` in `snap.valid_subp_mask`) never initialize or
+    /// reset their baselines; if no subpartition is valid or any previously established
+    /// subpartition failed in this poll, `self.valid` becomes `false`.
+    #[inline(never)]
+    pub fn update_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut part_sbe = 0u64;
+            let mut part_dbe = 0u64;
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (snap.valid_subp_mask & bit) != 0 {
+                    let raw_s = core::hint::black_box(snap.per_subp_sbe[i][s]);
+                    let raw_d = core::hint::black_box(snap.per_subp_dbe[i][s]);
+                    if (self.established_subp_mask & bit) == 0 {
+                        self.base_subp_sbe[i][s] = core::hint::black_box(raw_s);
+                        self.base_subp_dbe[i][s] = core::hint::black_box(raw_d);
+                        self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                        self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                        self.established_subp_mask |= bit;
+                    } else {
+                        if raw_s < self.base_subp_sbe[i][s] {
+                            self.base_subp_sbe[i][s] = core::hint::black_box(0);
+                        }
+                        if raw_d < self.base_subp_dbe[i][s] {
+                            self.base_subp_dbe[i][s] = core::hint::black_box(0);
+                        }
+                        let ds = raw_s - self.base_subp_sbe[i][s];
+                        let dd = raw_d - self.base_subp_dbe[i][s];
+                        self.per_subp_sbe[i][s] = core::hint::black_box(ds);
+                        self.per_subp_dbe[i][s] = core::hint::black_box(dd);
+                        part_sbe += u64::from(ds);
+                        part_dbe += u64::from(dd);
+                    }
+                } else {
+                    self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                    self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                }
+                s += 1;
+            }
+            self.per_fbpa_sbe[i] = core::hint::black_box(part_sbe.min(u64::from(u16::MAX)) as u16);
+            self.per_fbpa_dbe[i] = core::hint::black_box(part_dbe.min(u64::from(u16::MAX)) as u16);
+            total_sbe = total_sbe.saturating_add(part_sbe);
+            total_dbe = total_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        self.dram_sbe = total_sbe;
+        self.dram_dbe = total_dbe;
+        self.valid_subp_mask = snap.valid_subp_mask;
+        self.valid =
+            snap.valid_subp_mask != 0 && (self.established_subp_mask & !snap.valid_subp_mask) == 0;
+    }
+
+    /// Clears live BAR0 FBPA DRAM ECC telemetry and baselines on teardown.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        let mut i = 0usize;
+        while i < 16 {
+            self.per_fbpa_sbe[i] = core::hint::black_box(0);
+            self.per_fbpa_dbe[i] = core::hint::black_box(0);
+            let mut s = 0usize;
+            while s < 2 {
+                self.per_subp_sbe[i][s] = core::hint::black_box(0);
+                self.per_subp_dbe[i][s] = core::hint::black_box(0);
+                self.base_subp_sbe[i][s] = core::hint::black_box(0);
+                self.base_subp_dbe[i][s] = core::hint::black_box(0);
+                s += 1;
+            }
+            i += 1;
+        }
+        self.dram_sbe = 0;
+        self.dram_dbe = 0;
+        self.established_subp_mask = 0;
+        self.valid_subp_mask = 0;
+        self.valid = false;
+    }
+
+    /// Copies the published volatile outputs from `src` without `memcpy`.
+    #[inline(never)]
+    pub fn copy_outputs_from(&mut self, src: &Self) {
+        let mut i = 0usize;
+        while i < 16 {
+            self.per_fbpa_sbe[i] = core::hint::black_box(src.per_fbpa_sbe[i]);
+            self.per_fbpa_dbe[i] = core::hint::black_box(src.per_fbpa_dbe[i]);
+            let mut s = 0usize;
+            while s < 2 {
+                self.per_subp_sbe[i][s] = core::hint::black_box(src.per_subp_sbe[i][s]);
+                self.per_subp_dbe[i][s] = core::hint::black_box(src.per_subp_dbe[i][s]);
+                s += 1;
+            }
+            i += 1;
+        }
+        self.dram_sbe = src.dram_sbe;
+        self.dram_dbe = src.dram_dbe;
+        self.valid_subp_mask = src.valid_subp_mask;
+        self.valid = src.valid;
+    }
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2808,15 +2964,9 @@ pub struct GpuFacts {
     /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
-    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
+    /// Live BAR0 GV100/Pascal FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
-    pub live_ecc_dram_sbe: u64,
-    pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u16; 16],
-    pub live_ecc_per_fbpa_dbe: [u16; 16],
-    pub live_ecc_baseline_set: bool,
-    pub live_ecc_base_sbe: [u16; 16],
-    pub live_ecc_base_dbe: [u16; 16],
+    pub live_ecc: LiveEccState,
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
     /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
     pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
@@ -3120,75 +3270,32 @@ impl GpuFacts {
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
             live_fan_pwm_fxp16: None,
-            live_ecc_dram_sbe: 0,
-            live_ecc_dram_dbe: 0,
-            live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
-            live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
-            live_ecc_baseline_set: false,
-            live_ecc_base_sbe: [core::hint::black_box(0); 16],
-            live_ecc_base_dbe: [core::hint::black_box(0); 16],
+            live_ecc: LiveEccState::new(),
             pcie_link_caps: None,
             props: GpuProps::new(),
         }
     }
     /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
-    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
-    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
-    /// below its baseline (external reset), that partition's baseline resets to zero.
+    /// snapshot (`per_fbpa_*` mapped onto subpartition 0 with all partitions valid).
     pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
-        if !self.live_ecc_baseline_set {
-            let mut i = 0usize;
-            while i < 16 {
-                // `black_box` prevents LLVM loop-idiom from turning these 16-element
-                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
-                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
-                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
-                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
-                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
-                i += 1;
-            }
-            self.live_ecc_dram_sbe = 0;
-            self.live_ecc_dram_dbe = 0;
-            self.live_ecc_baseline_set = true;
-            return;
-        }
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
+        let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
         let mut i = 0usize;
         while i < 16 {
-            let s = core::hint::black_box(raw_sbe[i]);
-            let d = core::hint::black_box(raw_dbe[i]);
-            if s < self.live_ecc_base_sbe[i] {
-                self.live_ecc_base_sbe[i] = 0;
-            }
-            if d < self.live_ecc_base_dbe[i] {
-                self.live_ecc_base_dbe[i] = 0;
-            }
-            let ds = s - self.live_ecc_base_sbe[i];
-            let dd = d - self.live_ecc_base_dbe[i];
-            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
-            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
-            total_sbe = total_sbe.saturating_add(u64::from(ds));
-            total_dbe = total_dbe.saturating_add(u64::from(dd));
+            snap.per_subp_sbe[i][0] = core::hint::black_box(raw_sbe[i]);
+            snap.per_subp_dbe[i][0] = core::hint::black_box(raw_dbe[i]);
+            snap.valid_subp_mask |= 1u32 << (i * 2);
             i += 1;
         }
-        self.live_ecc_dram_sbe = total_sbe;
-        self.live_ecc_dram_dbe = total_dbe;
+        self.live_ecc.update_from_snapshot(&snap);
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a full `FbpaEccSnapshot`.
+    pub fn update_live_ecc_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        self.live_ecc.update_from_snapshot(snap);
     }
     /// Clears live BAR0 FBPA DRAM ECC telemetry when the producer runtime retires so no
     /// stale counts or prior baseline leak into a subsequent session.
     pub fn clear_live_ecc(&mut self) {
-        let mut i = 0usize;
-        while i < 16 {
-            self.live_ecc_base_sbe[i] = core::hint::black_box(0);
-            self.live_ecc_base_dbe[i] = core::hint::black_box(0);
-            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
-            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
-            i += 1;
-        }
-        self.live_ecc_dram_sbe = 0;
-        self.live_ecc_dram_dbe = 0;
-        self.live_ecc_baseline_set = false;
+        self.live_ecc.clear();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -12992,16 +13099,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
                     gpu.ecc_enabled,
-                    gpu.live_ecc_dram_sbe,
-                    gpu.live_ecc_dram_dbe,
+                    gpu.live_ecc.dram_sbe,
+                    gpu.live_ecc.dram_dbe,
                     params,
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
                     gpu.ecc_enabled,
-                    &gpu.live_ecc_per_fbpa_sbe,
-                    &gpu.live_ecc_per_fbpa_dbe,
+                    &gpu.live_ecc.per_fbpa_sbe,
+                    &gpu.live_ecc.per_fbpa_dbe,
                     params,
                 )
             }
@@ -13127,8 +13234,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_FB_ECC_GET_ERRORS => crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram(
                 gpu.ecc_enabled,
-                &gpu.live_ecc_per_fbpa_sbe,
-                &gpu.live_ecc_per_fbpa_dbe,
+                &gpu.live_ecc.per_fbpa_sbe,
+                &gpu.live_ecc.per_fbpa_dbe,
                 params,
             ),
             ctrl_ext10::CMD_CLS_C0E1_0101
@@ -14748,8 +14855,9 @@ fn dispatch_c0e1_control(
     match method_id {
         ctrl_ext10::CMD_CLS_C0E1_0101 => crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
             geo,
-            &gpu.live_ecc_per_fbpa_sbe,
-            &gpu.live_ecc_per_fbpa_dbe,
+            gpu.live_ecc.valid,
+            &gpu.live_ecc.per_subp_sbe,
+            &gpu.live_ecc.per_subp_dbe,
             params,
         ),
         ctrl_ext10::CMD_CLS_C0E1_0103 | ctrl_ext10::CMD_CLS_C0E1_0104 => {
@@ -14773,8 +14881,9 @@ fn dispatch_c0e1_control(
                 method_id == ctrl_ext10::CMD_CLS_C0E1_010B,
                 ecc_v41_valid,
                 ecc_v41,
-                &gpu.live_ecc_per_fbpa_sbe,
-                &gpu.live_ecc_per_fbpa_dbe,
+                gpu.live_ecc.valid,
+                &gpu.live_ecc.per_subp_sbe,
+                &gpu.live_ecc.per_subp_dbe,
                 params,
             )
         }
