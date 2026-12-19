@@ -2367,7 +2367,7 @@ pub struct VbiosThermalPolicyEntry {
     pub limit_max_raw: i16,
     pub sampling_period_ms: u16,
     pub pwr_flags: u8,
-    pub pwr_misc: u8,
+    pub pwr_policy_type: u8,
     pub pwr_threshold: u16,
     pub dtc_deltas_raw: [i16; 4],
 }
@@ -2381,7 +2381,7 @@ impl VbiosThermalPolicyEntry {
         limit_max_raw: 0,
         sampling_period_ms: 0,
         pwr_flags: 0,
-        pwr_misc: 0,
+        pwr_policy_type: 0,
         pwr_threshold: 0,
         dtc_deltas_raw: [0; 4],
     };
@@ -2529,7 +2529,13 @@ pub fn read_prom_vbios_thermal_policy_into(
                 } else {
                     0
                 };
-                entry.pwr_misc = if is_pwr { ((d4 >> 16) & 0xff) as u8 } else { 0 };
+                // `_nv013046rm` (`0x2a147f..0x2a149c`): on pre-Volta VBIOS v1.0 GPUs,
+                // `pwr_policy_type` is `(d0.bit31 || d4.bit31) as u8`, NOT `(d4 >> 16) & 0xff`.
+                entry.pwr_policy_type = if is_pwr {
+                    u8::from((d0 & 0x8000_0000) != 0 || (d4 & 0x8000_0000) != 0)
+                } else {
+                    0
+                };
                 entry.pwr_threshold = if is_pwr { (d4 & 0xffff) as u16 } else { 0 };
                 entry.dtc_deltas_raw[0] = (d2 & 0xffff) as i16;
                 entry.dtc_deltas_raw[1] = ((d2 >> 16) & 0xffff) as i16;
@@ -2587,7 +2593,7 @@ pub fn read_prom_vbios_thermal_policy_into(
                     entry.dtc_deltas_raw = [0; 4];
                 }
                 entry.pwr_flags = 0;
-                entry.pwr_misc = 0;
+                entry.pwr_policy_type = 0;
                 entry.pwr_threshold = 0;
             }
         }
@@ -2605,6 +2611,7 @@ pub fn read_prom_vbios_thermal_policy_into(
 #[inline(never)]
 pub fn thermal_policy_info_with_vbios(
     policy: Option<&VbiosThermalPolicy>,
+    has_pwr_policy: bool,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 1784 {
@@ -2650,9 +2657,17 @@ pub fn thermal_policy_info_with_vbios(
         }
         if e.policy_type == 4 {
             let flags_word = u32::from(e.pwr_flags & 1) | (u32::from((e.pwr_flags >> 1) & 1) << 8);
+            // `_nv016326rm` (`0xa830c2..0xa83141`): `base + 0x54` (`+0x8c`) is 1-byte
+            // `bPowerPolicy` (`1` iff a valid VBIOS TGP power policy exists and
+            // `pwr_policy_type != 2`), and `base + 0x55` (`+0x8d`) is `pwr_policy_type`.
+            let b_power_policy = u32::from(has_pwr_policy && e.pwr_policy_type != 2);
             put(params, base + 0x48, flags_word);
             put(params, base + 0x50, u32::from(e.pwr_threshold));
-            put(params, base + 0x54, u32::from(e.pwr_misc));
+            put(
+                params,
+                base + 0x54,
+                b_power_policy | (u32::from(e.pwr_policy_type) << 8),
+            );
         }
     }
     status::OK
@@ -2662,7 +2677,7 @@ pub fn thermal_policy_info_with_vbios(
 /// GPU Max Operating Temp (83 C = 0x5300) and Memory Max Operating Temp (85 C = 0x5500).
 #[inline(never)]
 pub fn thermal_policy_info(params: &mut [u8]) -> NvStatus {
-    thermal_policy_info_with_vbios(None, params)
+    thermal_policy_info_with_vbios(None, false, params)
 }
 
 #[inline(never)]
@@ -10081,7 +10096,7 @@ mod tests {
 
         let mut info = [0u8; 1784];
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&tp), true, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x00), 0xff);
@@ -10103,6 +10118,55 @@ mod tests {
         assert_eq!(get(&info, 0x88), 0x1388);
         assert_eq!(get(&info, 0x8c), 0x1);
         assert_eq!(get(&info, 0xa4), 0);
+
+        // Without a TGP power policy table, `bPowerPolicy` (`+0x8c`) is 0 while flags/threshold remain.
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&tp), false, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x80), 0x1);
+        assert_eq!(get(&info, 0x88), 0x1388);
+        assert_eq!(get(&info, 0x8c), 0x0);
+
+        // P40-style VBIOS row where `(d4 >> 16) & 0xff == 0xff`: `+0x80 = 0x101`, `+0x8c = 0x1` (not 0xff).
+        let mut p40_table = P4_TABLE;
+        p40_table[6 + 24 + 2] = 0xff;
+        let p40_rom = build_prom_with_thermal_policy(0x300, 0x300, &p40_table);
+        let mut p40_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&p40_rom),
+            &mut p40_tp
+        ));
+        assert_eq!(p40_tp.entries[0].pwr_flags, 0b11);
+        assert_eq!(p40_tp.entries[0].pwr_policy_type, 0);
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&p40_tp), true, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x80), 0x101);
+        assert_eq!(get(&info, 0x88), 0x1388);
+        assert_eq!(get(&info, 0x8c), 0x1);
+
+        // Pre-Volta bit 31 in `d0` sets `pwr_policy_type` (`+0x8d`) to 1.
+        let mut bit31_table = P4_TABLE;
+        bit31_table[6 + 8 + 3] |= 0x80;
+        let bit31_rom = build_prom_with_thermal_policy(0x300, 0x300, &bit31_table);
+        let mut bit31_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&bit31_rom),
+            &mut bit31_tp
+        ));
+        assert_eq!(bit31_tp.entries[0].pwr_policy_type, 1);
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&bit31_tp), true, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x8c), 0x0101);
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&bit31_tp), false, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x8c), 0x0100);
 
         // Zero objMask control call matches stock 0x2080852c dump byte-for-byte.
         let mut ctrl = [0u8; 1440];

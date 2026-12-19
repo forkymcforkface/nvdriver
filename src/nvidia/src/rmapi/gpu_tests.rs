@@ -15938,7 +15938,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             limit_max_raw: 0x0b20,
             sampling_period_ms: 200,
             pwr_flags: 1,
-            pwr_misc: 1,
+            pwr_policy_type: 0,
             pwr_threshold: 0x1388,
             dtc_deltas_raw: [32, 0, -32, -96],
         };
@@ -15963,10 +15963,23 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(word(&info, 0x04), 1);
     assert_eq!(word(&info, 0x10), 0xffff_ffff);
     assert_eq!(word(&info, 0x40), 0x5900);
+    assert_eq!(word(&info, 0x8c), 0);
     assert_eq!(
         crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&info),
         None
     );
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 35_000,
+            default_mw: 75_000,
+            max_mw: 75_000,
+        });
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x8c), 1);
 
     let mut ctrl = std::vec![0u8; 1440];
     assert_eq!(gp104.control(0x2080_852c, &mut ctrl), status::OK.0);

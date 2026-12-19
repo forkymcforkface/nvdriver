@@ -13637,6 +13637,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info_with_vbios(
                 gpu.vbios_thermal_policy,
+                gpu.vbios_pwr_limits.is_some(),
                 params,
             ),
             CMD_THERMAL_POLICY_GET_CONTROL => {
