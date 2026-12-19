@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check deterministic matching, capacity reporting, and rejection of bad evidence."""
 
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import hashlib
@@ -173,12 +175,41 @@ def wait_session_leader_unreaped(
     return nonzero, b"".join(err_chunks).decode("utf-8", errors="replace")
 
 
+def signal_session_leader_unreaped(proc: subprocess.Popen[str], sig: int) -> None:
+    """Deliver `sig` to `proc` via pidfd without calling `Popen.poll()`, keeping `proc` un-reaped."""
+    if proc.returncode is not None:
+        raise RuntimeError(f"session leader {proc.pid} already reaped before signaling")
+    if _leader_exited_unreaped(proc.pid) is not None:
+        return
+    try:
+        fd = os.pidfd_open(proc.pid, 0)
+    except OSError:
+        return
+    try:
+        if _leader_exited_unreaped(proc.pid) is not None:
+            return
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
     """Stop the test process and live members currently belonging to session `proc.pid`.
 
     `proc` stays un-reaped until session cleanup finishes so `proc.pid` (and therefore
-    `sid == proc.pid`) cannot be recycled by another process while signaling targets."""
-    if _leader_exited_unreaped(proc.pid) is None and proc.returncode is None:
+    `sid == proc.pid`) cannot be recycled by another process while signaling targets.
+    Fails closed without scanning `session_members` if `proc` was already reaped."""
+    if proc.returncode is not None:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        raise RuntimeError(
+            f"cleanup_test_session refused to scan session {proc.pid}: leader already reaped (returncode={proc.returncode})"
+        )
+    if _leader_exited_unreaped(proc.pid) is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
@@ -4109,7 +4140,7 @@ class ComparisonTest(unittest.TestCase):
                         q_pgid = os.getpgid(q_pid)
                     except OSError:
                         q_pgid = None
-                    sig_proc.send_signal(signal.SIGTERM)
+                    signal_session_leader_unreaped(sig_proc, signal.SIGTERM)
                     sig_nonzero, _ = wait_session_leader_unreaped(sig_proc, timeout=10)
                     self.assertTrue(sig_nonzero)
                     live_pids = {pid for _, pid, st in session_members(sig_proc.pid) if not st.startswith("Z")}
@@ -4251,7 +4282,7 @@ class ComparisonTest(unittest.TestCase):
                             self.fail("preflight stubbed qemu did not start in time")
                         time.sleep(0.05)
                     pf_pid, pf_child = (int(tok) for tok in pf_pid_file.read_text().split()[:2])
-                    pf_proc.send_signal(signal.SIGTERM)
+                    signal_session_leader_unreaped(pf_proc, signal.SIGTERM)
                     pf_nonzero, _ = wait_session_leader_unreaped(pf_proc, timeout=10)
                     self.assertTrue(pf_nonzero)
                     live_pids = {pid for _, pid, st in session_members(pf_proc.pid) if not st.startswith("Z")}
@@ -4307,7 +4338,7 @@ class ComparisonTest(unittest.TestCase):
                         '  command kill "$@"\n'
                         '}\n'
                         'ps() {\n'
-                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]] && [[ -f '
+                        '  if [[ "$*" == "-eLo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]] && [[ -f '
                         + kill_seen_quoted
                         + ' ]]; then\n'
                         f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
@@ -4354,7 +4385,7 @@ class ComparisonTest(unittest.TestCase):
                         kq_pgid = os.getpgid(kq_pid)
                     except OSError:
                         kq_pgid = None
-                    kill_proc.send_signal(signal.SIGTERM)
+                    signal_session_leader_unreaped(kill_proc, signal.SIGTERM)
                     kill_nonzero, _ = wait_session_leader_unreaped(kill_proc, timeout=15)
                     self.assertTrue(kill_nonzero)
                     # Post-KILL window stays live for 25 poll iterations (2 probes/iter = 50 probes) before exiting.
@@ -4405,7 +4436,7 @@ class ComparisonTest(unittest.TestCase):
                         '  command kill "$@"\n'
                         '}\n'
                         'ps() {\n'
-                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        '  if [[ "$*" == "-eLo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
                         '    printf "%s Z\\n" "$run_pgid"; return 0\n'
                         '  fi\n'
                         '  command ps "$@"\n'
@@ -4448,7 +4479,7 @@ class ComparisonTest(unittest.TestCase):
                         zq_pgid = os.getpgid(zq_pid)
                     except OSError:
                         zq_pgid = None
-                    z_proc.send_signal(signal.SIGTERM)
+                    signal_session_leader_unreaped(z_proc, signal.SIGTERM)
                     z_nonzero, z_stderr = wait_session_leader_unreaped(z_proc, timeout=10, read_stderr=True)
                     self.assertTrue(z_nonzero)
                     self.assertIn("has only zombie members left; returning", z_stderr)
@@ -4491,7 +4522,7 @@ class ComparisonTest(unittest.TestCase):
                         '  command kill "$@"\n'
                         '}\n'
                         'ps() {\n'
-                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        '  if [[ "$*" == "-eLo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
                         f'    local c=0; [[ -f {d_cnt_quoted} ]] && c=$(<{d_cnt_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {d_cnt_quoted}\n'
                         '    if (( c <= 10 )); then printf "%s D\\n" "$run_pgid"; return 0; fi\n'
                         '  fi\n'
@@ -4535,7 +4566,7 @@ class ComparisonTest(unittest.TestCase):
                         dq_pgid = os.getpgid(dq_pid)
                     except OSError:
                         dq_pgid = None
-                    d_proc.send_signal(signal.SIGTERM)
+                    signal_session_leader_unreaped(d_proc, signal.SIGTERM)
                     d_nonzero, d_stderr = wait_session_leader_unreaped(d_proc, timeout=15, read_stderr=True)
                     self.assertTrue(d_nonzero)
                     self.assertNotIn("has only zombie members left", d_stderr)
@@ -4892,6 +4923,52 @@ class ComparisonTest(unittest.TestCase):
                         p.chmod(p.stat().st_mode | stat.S_IWUSR)
                     except OSError:
                         pass
+
+    def test_session_cleanup_exited_leader_stays_unreaped_and_reaped_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            child_pid_file = root / "child.pid"
+            child_pid_quoted = shlex.quote(str(child_pid_file))
+            proc = subprocess.Popen(
+                [
+                    "bash",
+                    "-c",
+                    f"sleep 60 & echo $! > {child_pid_quoted}; exit 0",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            child_pid = None
+            try:
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.is_file() or not child_pid_file.read_text().strip():
+                    if time.monotonic() > deadline:
+                        self.fail("background child did not write PID file")
+                    time.sleep(0.02)
+                child_pid = int(child_pid_file.read_text().strip())
+                nonzero, _ = wait_session_leader_unreaped(proc, timeout=5)
+                self.assertFalse(nonzero)
+                # Signaling an already-exited leader via signal_session_leader_unreaped must
+                # never call Popen.poll() or reap the zombie leader before cleanup_test_session.
+                signal_session_leader_unreaped(proc, signal.SIGTERM)
+                self.assertIsNone(proc.returncode)
+                self.assertIsNotNone(_leader_exited_unreaped(proc.pid))
+                self.assertTrue(any(pid == child_pid for _, pid, _ in session_members(proc.pid)))
+            finally:
+                cleanup_test_session(proc)
+            self.assertIsNotNone(proc.returncode)
+            if child_pid is not None:
+                self.assertFalse(Path(f"/proc/{child_pid}").exists())
+
+        reaped = subprocess.Popen(["true"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        reaped.wait(timeout=5)
+        with patch(f"{__name__}.session_members", side_effect=AssertionError("must not scan")), patch(
+            f"{__name__}._kill_session_member_pidfd", side_effect=AssertionError("must not signal")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "leader already reaped"):
+                cleanup_test_session(reaped)
 
 
 if __name__ == "__main__":
