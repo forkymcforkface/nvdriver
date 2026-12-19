@@ -1162,6 +1162,18 @@ class ComparisonTest(unittest.TestCase):
                         text=True,
                     )
 
+                def assert_next_ack_command(output: str, expected_log: str) -> None:
+                    expected_header = (
+                        f"Inspect {expected_log}, verify host health and vfio-pci binding, then clear with:"
+                    )
+                    expected_command = (
+                        f"  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} "
+                        f"--ack-log {bash_printf_q(expected_log)}"
+                    )
+                    lines = output.splitlines()
+                    self.assertIn(expected_header, lines)
+                    self.assertIn(expected_command, lines)
+
                 clear_cmd = next(
                     line.strip() for line in blocked_b.stderr.splitlines() if "--clear-quarantine" in line
                 )
@@ -1739,10 +1751,7 @@ class ComparisonTest(unittest.TestCase):
                 second_head_log = next(
                     ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_HEAD_LOG=")
                 )
-                self.assertIn(
-                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(second_head_log)}",
-                    retry_3_2.stdout,
-                )
+                assert_next_ack_command(retry_3_2.stdout, second_head_log)
                 fail_mv_2_1 = subprocess.run(
                     [
                         "bash",
@@ -1799,10 +1808,7 @@ class ComparisonTest(unittest.TestCase):
                 final_log = next(
                     ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")
                 )
-                self.assertIn(
-                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(final_log)}",
-                    retry_sync_2_1.stdout,
-                )
+                assert_next_ack_command(retry_sync_2_1.stdout, final_log)
                 self.assertEqual(
                     run_cli_with_stubs(
                         checkout_c,
@@ -1862,10 +1868,7 @@ class ComparisonTest(unittest.TestCase):
                 ps_head_2 = next(
                     ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_HEAD_LOG=")
                 )
-                self.assertIn(
-                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(ps_head_2)}",
-                    retry_ps_3_2.stdout,
-                )
+                assert_next_ack_command(retry_ps_3_2.stdout, ps_head_2)
                 self.assertEqual(len(list((host_state / "quarantine").glob(f"{bdf}.pending.*"))), 2)
                 for _ in range(2):
                     ps_next = next(
@@ -2141,10 +2144,7 @@ class ComparisonTest(unittest.TestCase):
                             for ln in qfile.read_text().splitlines()
                             if ln.startswith("P4_HEAD_LOG=") or ln.startswith("P4_LOG=")
                         )
-                        self.assertIn(
-                            f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(next_head)}",
-                            retry_dir.stdout,
-                        )
+                        assert_next_ack_command(retry_dir.stdout, next_head)
                 # Also verify clean 1->0 directory flush retry directly.
                 final_ds_log = str((guest / "log" / "final-dirsync.log").resolve())
                 Path(final_ds_log).write_text("fds\n")
