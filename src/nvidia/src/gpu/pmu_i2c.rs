@@ -63,9 +63,9 @@ pub fn pmu_i2c_read_reg16_be<S: pmu_fbq::Io>(
     let mut req = encode_rx_reg16(port, addr_7bit, reg, speed_khz);
     let status = transport
         .execute_with_scratch(io, Queue::Low, &mut req, SCRATCH_ALIGNED_REG16_BYTES)
-        .map_err(map_pmu_status)?;
+        .map_err(|_| I2cError::BusError)?;
     if status != NvStatus::OK {
-        return Err(map_pmu_status(status));
+        return Err(map_pmu_status(status, req[5]));
     }
     let mut raw = [0u8; 4];
     io.surface_read(SURFACE_I2C_OFFSET, &mut raw)
@@ -73,11 +73,13 @@ pub fn pmu_i2c_read_reg16_be<S: pmu_fbq::Io>(
     Ok(u16::from_be_bytes([raw[0], raw[1]]))
 }
 
-fn map_pmu_status(status: NvStatus) -> I2cError {
+fn map_pmu_status(status: NvStatus, fw_status: u8) -> I2cError {
     if status == pmu_fbq::TIMEOUT {
         I2cError::Timeout
-    } else if status == NvStatus(0x1f) || status == NvStatus(0xffff) {
+    } else if status == NvStatus(0x14) && matches!(fw_status, 0x30 | 0x31) {
         I2cError::NoAck
+    } else if status == NvStatus(0x14) && fw_status == 0x33 {
+        I2cError::Timeout
     } else {
         I2cError::BusError
     }
@@ -289,5 +291,64 @@ mod tests {
         assert_eq!(reading.mfg_id, super::super::pmgr_i2c::INA3221_MFG_ID_TI);
         assert_eq!(reading.die_id, super::super::pmgr_i2c::INA3221_DIE_ID_3221);
         assert!(reading.total_mw > 0);
+    }
+
+    #[test]
+    fn maps_transport_and_firmware_errors_cleanly() {
+        assert_eq!(map_pmu_status(pmu_fbq::TIMEOUT, 0x04), I2cError::Timeout);
+        assert_eq!(map_pmu_status(NvStatus(0x14), 0x30), I2cError::NoAck);
+        assert_eq!(map_pmu_status(NvStatus(0x14), 0x31), I2cError::NoAck);
+        assert_eq!(map_pmu_status(NvStatus(0x14), 0x33), I2cError::Timeout);
+        assert_eq!(map_pmu_status(NvStatus(0x14), 0x34), I2cError::BusError);
+        assert_eq!(map_pmu_status(NvStatus(0x1f), 0x02), I2cError::BusError);
+        assert_eq!(map_pmu_status(NvStatus(0xffff), 0xff), I2cError::BusError);
+
+        struct FailTransport;
+        impl pmu_fbq::Io for FailTransport {
+            type Timeout = ();
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn surface_read(&mut self, _offset: u32, _out: &mut [u8]) -> Result<(), NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                Ok(())
+            }
+            fn timeout_check(
+                &mut self,
+                _t: &mut Self::Timeout,
+                _line: u32,
+            ) -> Result<NvStatus, NvStatus> {
+                Ok(NvStatus::OK)
+            }
+            fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                Err(NvStatus(0xffff))
+            }
+            fn init_done(&mut self) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+                Ok(Some(false))
+            }
+        }
+        let mut transport = Transport::for_pascal();
+        let mut io = FailTransport;
+        assert_eq!(
+            pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 0x02, 100),
+            Err(I2cError::BusError)
+        );
     }
 }
