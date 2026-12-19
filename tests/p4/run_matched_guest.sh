@@ -2749,9 +2749,19 @@ stop_run_process_group() {
         for (( i = 0; i < 40; i++ )); do
             stat_val=$(ps -o stat= -p "$run_pgid" 2>/dev/null || true)
             if [[ -z "$stat_val" ]] || [[ "$stat_val" == Z* ]]; then
-                wait "$run_pgid" 2>/dev/null || true
+                if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) && [[ -n "$ps_out" ]]; then
+                    if live=$(printf '%s\n' "$ps_out" | awk -v g="$run_pgid" '$1 == g && $2 !~ /^Z/ { n++ } END { print n + 0 }' 2>/dev/null) &&
+                        [[ "$live" =~ ^[0-9]+$ ]] && [[ "$live" -eq 0 ]]; then
+                        if kill -0 -- "-$run_pgid" 2>/dev/null; then
+                            echo "Process group -$run_pgid has only zombie members left; returning" >&2
+                        fi
+                        wait "$run_pgid" 2>/dev/null || true
+                        return 0
+                    fi
+                fi
             fi
             if ! kill -0 -- "-$run_pgid" 2>/dev/null; then
+                wait "$run_pgid" 2>/dev/null || true
                 return 0
             fi
             sleep 0.05
@@ -2759,18 +2769,12 @@ stop_run_process_group() {
         kill -KILL -- "-$run_pgid" 2>/dev/null || true
         i=0
         while kill -0 -- "-$run_pgid" 2>/dev/null; do
-            stat_val=$(ps -o stat= -p "$run_pgid" 2>/dev/null || true)
-            if [[ -z "$stat_val" ]] || [[ "$stat_val" == Z* ]]; then
-                wait "$run_pgid" 2>/dev/null || true
-            fi
-            if ! kill -0 -- "-$run_pgid" 2>/dev/null; then
-                return 0
-            fi
             if (( i >= 2 )); then
                 if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) && [[ -n "$ps_out" ]]; then
                     if live=$(printf '%s\n' "$ps_out" | awk -v g="$run_pgid" '$1 == g && $2 !~ /^Z/ { n++ } END { print n + 0 }' 2>/dev/null) &&
                         [[ "$live" =~ ^[0-9]+$ ]] && [[ "$live" -eq 0 ]]; then
                         echo "Process group -$run_pgid has only zombie members left; returning" >&2
+                        wait "$run_pgid" 2>/dev/null || true
                         return 0
                     fi
                 fi

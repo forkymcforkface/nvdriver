@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -85,36 +86,104 @@ def session_members(sid: int) -> list[tuple[int, int, str]]:
     return members
 
 
+def _leader_exited_unreaped(pid: int) -> object | None:
+    """Poll session leader `pid` with WNOWAIT so its PID/SID stay reserved until cleanup finishes."""
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except ChildProcessError:
+        return None
+
+
+def _kill_session_member_pidfd(pid: int, expected_sid: int) -> None:
+    """Send SIGKILL to `pid` only after a pidfd pins it and `/proc/<pid>/stat` confirms `sid`."""
+    try:
+        fd = os.pidfd_open(pid, 0)
+    except OSError:
+        return
+    try:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) <= 3:
+            return
+        try:
+            sid = int(fields[3])
+        except ValueError:
+            return
+        if sid != expected_sid:
+            return
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def wait_session_leader_unreaped(
+    proc: subprocess.Popen[str],
+    timeout: float,
+    *,
+    read_stderr: bool = False,
+) -> tuple[bool, str]:
+    """Wait for `proc` to exit without reaping it so `proc.pid` stays pinned as the session ID."""
+    deadline = time.monotonic() + timeout
+    err_chunks: list[bytes] = []
+    err_fd = proc.stderr.fileno() if read_stderr and proc.stderr is not None else None
+    if err_fd is not None:
+        os.set_blocking(err_fd, False)
+    si = None
+    while time.monotonic() < deadline:
+        if err_fd is not None:
+            rlist, _, _ = select.select([err_fd], [], [], 0.02)
+            if rlist:
+                try:
+                    chunk = os.read(err_fd, 65536)
+                    if chunk:
+                        err_chunks.append(chunk)
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    err_fd = None
+        else:
+            time.sleep(0.02)
+        si = _leader_exited_unreaped(proc.pid)
+        if si is not None:
+            break
+    if si is None:
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+    if err_fd is not None:
+        while True:
+            rlist, _, _ = select.select([err_fd], [], [], 0.0)
+            if not rlist:
+                break
+            try:
+                chunk = os.read(err_fd, 65536)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            err_chunks.append(chunk)
+    nonzero = si.si_code != os.CLD_EXITED or si.si_status != 0
+    return nonzero, b"".join(err_chunks).decode("utf-8", errors="replace")
+
+
 def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
     """Stop the test process and live members currently belonging to session `proc.pid`.
 
     `proc` stays un-reaped until session cleanup finishes so `proc.pid` (and therefore
     `sid == proc.pid`) cannot be recycled by another process while signaling targets."""
-    own_pid = os.getpid()
-    own_pgid = os.getpgrp()
-    try:
-        initial_members = session_members(proc.pid)
-    except RuntimeError:
-        initial_members = []
-    if proc.poll() is None:
+    if _leader_exited_unreaped(proc.pid) is None and proc.returncode is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
-            proc.kill()
-    pgids = {pg for pg, _, _ in initial_members}
-    pids = {pid for _, pid, _ in initial_members}
-    for pgid_target in pgids:
-        if pgid_target > 0 and pgid_target != own_pgid:
-            try:
-                os.killpg(pgid_target, signal.SIGKILL)
-            except OSError:
-                pass
-    for pid_target in pids:
-        if pid_target > 0 and pid_target != own_pid:
-            try:
-                os.kill(pid_target, signal.SIGKILL)
-            except OSError:
-                pass
+            pass
+        _kill_session_member_pidfd(proc.pid, proc.pid)
     confirmed_stopped = False
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
@@ -127,24 +196,17 @@ def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
         if not live:
             confirmed_stopped = True
             break
-        for pg, pid in live:
-            if pg > 0 and pg != own_pgid:
-                try:
-                    os.killpg(pg, signal.SIGKILL)
-                except OSError:
-                    pass
-            if pid > 0 and pid != own_pid:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        for _, pid in live:
+            _kill_session_member_pidfd(pid, proc.pid)
         time.sleep(0.05)
-    if proc.poll() is None:
+    if proc.returncode is None:
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_session_member_pidfd(proc.pid, proc.pid)
             proc.wait(timeout=5)
+        except ChildProcessError:
+            pass
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None:
             pipe.close()
@@ -4048,11 +4110,11 @@ class ComparisonTest(unittest.TestCase):
                     except OSError:
                         q_pgid = None
                     sig_proc.send_signal(signal.SIGTERM)
-                    sig_proc.wait(timeout=10)
-                    self.assertNotEqual(sig_proc.returncode, 0)
+                    sig_nonzero, _ = wait_session_leader_unreaped(sig_proc, timeout=10)
+                    self.assertTrue(sig_nonzero)
+                    live_pids = {pid for _, pid, st in session_members(sig_proc.pid) if not st.startswith("Z")}
                     for pid_check, label in ((q_pid, "stubbed qemu"), (child_pid, "qemu descendant")):
-                        with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after runner return"):
-                            os.kill(pid_check, 0)
+                        self.assertNotIn(pid_check, live_pids, f"{label} PID {pid_check} still live after runner return")
                     self.assertTrue(qfile.is_file())
                     q_text = qfile.read_text()
                     self.assertIn("P4_REASON=terminated by signal TERM", q_text)
@@ -4081,7 +4143,7 @@ class ComparisonTest(unittest.TestCase):
                         "#!/bin/bash\n"
                         "( trap '' TERM; sleep 60 ) &\n"
                         f": > {delay_started_quoted}\n"
-                        "sleep 5\n"
+                        "sleep 30\n"
                         f"printf '%s\\n' \"$$\" > {delay_pid_quoted}\n"
                         "wait\n"
                     ),
@@ -4190,8 +4252,8 @@ class ComparisonTest(unittest.TestCase):
                         time.sleep(0.05)
                     pf_pid, pf_child = (int(tok) for tok in pf_pid_file.read_text().split()[:2])
                     pf_proc.send_signal(signal.SIGTERM)
-                    pf_proc.wait(timeout=10)
-                    self.assertNotEqual(pf_proc.returncode, 0)
+                    pf_nonzero, _ = wait_session_leader_unreaped(pf_proc, timeout=10)
+                    self.assertTrue(pf_nonzero)
                     live_pids = {pid for _, pid, st in session_members(pf_proc.pid) if not st.startswith("Z")}
                     for pid_check, label in ((pf_pid, "preflight qemu"), (pf_child, "preflight descendant")):
                         self.assertNotIn(pid_check, live_pids, f"{label} PID {pid_check} still live after SIGTERM")
@@ -4208,6 +4270,8 @@ class ComparisonTest(unittest.TestCase):
                 kill_cnt_quoted = shlex.quote(str(kill_cnt_file))
                 kill_seen_file = root / "kill_seen.flag"
                 kill_seen_quoted = shlex.quote(str(kill_seen_file))
+                kill_early_wait_file = root / "kill_early_wait.flag"
+                kill_early_wait_quoted = shlex.quote(str(kill_early_wait_file))
                 kill_gen, _ = stage_checkout(
                     kill_co,
                     host_state,
@@ -4251,6 +4315,15 @@ class ComparisonTest(unittest.TestCase):
                         '  fi\n'
                         '  command ps "$@"\n'
                         '}\n'
+                        'wait() {\n'
+                        '  if [[ "${1:-}" == "${run_pgid:-}" ]] && [[ -f '
+                        + kill_seen_quoted
+                        + ' ]]; then\n'
+                        f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
+                        f'    if (( c <= 50 )); then : > {kill_early_wait_quoted}; fi\n'
+                        '  fi\n'
+                        '  builtin wait "$@"\n'
+                        '}\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(kill_co / "tests/p4/run_matched_guest.sh"),
@@ -4282,13 +4355,14 @@ class ComparisonTest(unittest.TestCase):
                     except OSError:
                         kq_pgid = None
                     kill_proc.send_signal(signal.SIGTERM)
-                    kill_proc.wait(timeout=15)
-                    self.assertNotEqual(kill_proc.returncode, 0)
+                    kill_nonzero, _ = wait_session_leader_unreaped(kill_proc, timeout=15)
+                    self.assertTrue(kill_nonzero)
                     # Post-KILL window stays live for 25 poll iterations (2 probes/iter = 50 probes) before exiting.
                     self.assertGreaterEqual(int(kill_cnt_file.read_text().strip()), 51)
+                    self.assertFalse(kill_early_wait_file.exists(), "stop_run_process_group reaped run_pgid while probes were still active")
+                    live_pids = {pid for _, pid, st in session_members(kill_proc.pid) if not st.startswith("Z")}
                     for pid_check, label in ((kq_pid, "TERM-ignoring qemu"), (kchild_pid, "qemu descendant")):
-                        with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after SIGKILL wait"):
-                            os.kill(pid_check, 0)
+                        self.assertNotIn(pid_check, live_pids, f"{label} PID {pid_check} still live after SIGKILL wait")
                     self.assertTrue(qfile.is_file())
                     kq_text = qfile.read_text()
                     self.assertIn("P4_REASON=terminated by signal TERM", kq_text)
@@ -4336,6 +4410,15 @@ class ComparisonTest(unittest.TestCase):
                         '  fi\n'
                         '  command ps "$@"\n'
                         '}\n'
+                        'wait() {\n'
+                        '  if [[ "${1:-}" == "${run_pgid:-}" ]] && [[ -f '
+                        + kill_seen_quoted
+                        + ' ]]; then\n'
+                        f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
+                        f'    if (( c <= 50 )); then : > {kill_early_wait_quoted}; fi\n'
+                        '  fi\n'
+                        '  builtin wait "$@"\n'
+                        '}\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(z_co / "tests/p4/run_matched_guest.sh"),
@@ -4366,8 +4449,8 @@ class ComparisonTest(unittest.TestCase):
                     except OSError:
                         zq_pgid = None
                     z_proc.send_signal(signal.SIGTERM)
-                    _, z_stderr = z_proc.communicate(timeout=10)
-                    self.assertNotEqual(z_proc.returncode, 0)
+                    z_nonzero, z_stderr = wait_session_leader_unreaped(z_proc, timeout=10, read_stderr=True)
+                    self.assertTrue(z_nonzero)
                     self.assertIn("has only zombie members left; returning", z_stderr)
                     z_log = [ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")][0]
                     self.assertEqual(
@@ -4414,6 +4497,15 @@ class ComparisonTest(unittest.TestCase):
                         '  fi\n'
                         '  command ps "$@"\n'
                         '}\n'
+                        'wait() {\n'
+                        '  if [[ "${1:-}" == "${run_pgid:-}" ]] && [[ -f '
+                        + kill_seen_quoted
+                        + ' ]]; then\n'
+                        f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
+                        f'    if (( c <= 50 )); then : > {kill_early_wait_quoted}; fi\n'
+                        '  fi\n'
+                        '  builtin wait "$@"\n'
+                        '}\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(d_co / "tests/p4/run_matched_guest.sh"),
@@ -4444,8 +4536,8 @@ class ComparisonTest(unittest.TestCase):
                     except OSError:
                         dq_pgid = None
                     d_proc.send_signal(signal.SIGTERM)
-                    _, d_stderr = d_proc.communicate(timeout=15)
-                    self.assertNotEqual(d_proc.returncode, 0)
+                    d_nonzero, d_stderr = wait_session_leader_unreaped(d_proc, timeout=15, read_stderr=True)
+                    self.assertTrue(d_nonzero)
                     self.assertNotIn("has only zombie members left", d_stderr)
                     self.assertGreaterEqual(int(d_cnt_file.read_text().strip()), 10)
                     d_log = [ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")][0]
