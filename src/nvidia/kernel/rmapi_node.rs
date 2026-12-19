@@ -3708,23 +3708,38 @@ static mut VBIOS_THERMAL_POLICY_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_IN
 #[cfg(not(nv_rs_edu_guest))]
 fn read_vbios_thermal_policy_for_gpu(
     gpu_id: u32,
-    rd32: impl FnMut(u64) -> u32,
+    mut try_rd: impl FnMut(u64) -> Option<u32>,
 ) -> Option<&'static nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy> {
     if gpu_id == 0 {
         return None;
     }
-    // SAFETY: runs under the RM API lock on `activate_legacy_runtime`; slots are never freed
-    // and each GPU owns its stable slot index.
-    let slot = unsafe {
+    // SAFETY: runs under the RM API lock (`ApiGuard` in `activate_legacy_runtime`); slots are
+    // never freed and a GPU claims its slot only after a successful, error-free decode.
+    let (owners, idx, slot) = unsafe {
         let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER);
         let idx = owners
             .iter()
             .position(|&o| o == gpu_id)
             .or_else(|| owners.iter().position(|&o| o == 0))?;
-        owners[idx] = gpu_id;
-        &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_POLICY))[idx]
+        (
+            owners,
+            idx,
+            &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_POLICY))[idx],
+        )
     };
-    if nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_thermal_policy_into(rd32, slot) {
+    let mut read_failed = false;
+    let decoded = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_thermal_policy_into(
+        |off| match try_rd(off) {
+            Some(v) => v,
+            None => {
+                read_failed = true;
+                0
+            }
+        },
+        slot,
+    );
+    if !read_failed && decoded {
+        owners[idx] = gpu_id;
         Some(slot)
     } else {
         None
@@ -4137,6 +4152,80 @@ mod recovery_tests {
             assert!(!deactivate_runtime_gpu(GPU_ENG, engines));
         });
         crate::gsp_bringup::reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn vbios_thermal_policy_slot_not_claimed_on_decode_or_read_failure() {
+        use super::{
+            read_vbios_thermal_policy_for_gpu, VBIOS_THERMAL_POLICY,
+            VBIOS_THERMAL_POLICY_OWNER,
+        };
+        const PROM_BASE: u64 = 0x0030_0000;
+
+        let mut rom = [0u8; 0x300];
+        let bit_off = 0x100usize;
+        rom[bit_off..bit_off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[bit_off + 8] = 12;
+        rom[bit_off + 9] = 6;
+        rom[bit_off + 10] = 1;
+        let mut sum = 0u8;
+        for b in &rom[bit_off..bit_off + 12] {
+            sum = sum.wrapping_add(*b);
+        }
+        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        let tok_off = bit_off + 12;
+        rom[tok_off] = 0x50;
+        rom[tok_off + 1] = 2;
+        rom[tok_off + 2..tok_off + 4].copy_from_slice(&0x58u16.to_le_bytes());
+        rom[tok_off + 4..tok_off + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+
+        let rd_rom = |off: u64| -> Option<u32> {
+            let idx = usize::try_from(off.checked_sub(PROM_BASE)?).ok()?;
+            let bytes = rom.get(idx..idx + 4)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+
+        unsafe {
+            *core::ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER) = [0; super::GP100_INFOROM_SLOTS];
+            *core::ptr::addr_of_mut!(VBIOS_THERMAL_POLICY) =
+                [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY; super::GP100_INFOROM_SLOTS];
+        }
+
+        // Failed decodes across >32 GPU IDs must not consume any owner slot.
+        for gid in 1..=40u32 {
+            assert!(read_vbios_thermal_policy_for_gpu(gid, |_| None).is_none());
+        }
+        unsafe {
+            let owners = &*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER);
+            assert!(owners.iter().all(|&o| o == 0));
+        }
+
+        // Transport error reading BIT 'P' + 0x50 must return None instead of Some(EMPTY).
+        let slot50_addr = PROM_BASE + 0x250;
+        assert!(read_vbios_thermal_policy_for_gpu(50, |addr| {
+            if addr == slot50_addr {
+                None
+            } else {
+                rd_rom(addr)
+            }
+        })
+        .is_none());
+        unsafe {
+            let owners = &*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER);
+            assert!(!owners.contains(&50));
+        }
+
+        // Genuine zero at BIT 'P' + 0x50 claims a slot and returns Some(EMPTY).
+        let empty = read_vbios_thermal_policy_for_gpu(51, rd_rom).expect("valid empty slot");
+        assert_eq!(
+            *empty,
+            nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY
+        );
+        unsafe {
+            let owners = &mut *core::ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER);
+            assert!(owners.contains(&51));
+            *owners = [0; super::GP100_INFOROM_SLOTS];
+        }
     }
 }
 
@@ -4815,7 +4904,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 decoded_thermal_device = decode_vbios_thermal_device(try_rd);
-                facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, &rd);
+                facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, try_rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -4920,7 +5009,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
                         });
                         let acpi_tpol = read_vbios_thermal_policy_for_gpu(gpu_id, |addr| {
-                            acpi_cache.read32(addr, acpi_fetch)
+                            acpi_cache.read32_checked(addr, acpi_fetch)
                         });
                         let acpi_tpol = if acpi_cache.take_read_failure() {
                             None
@@ -4928,7 +5017,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             acpi_tpol
                         };
                         facts.vbios_thermal_policy = acpi_tpol
-                            .or_else(|| read_vbios_thermal_policy_for_gpu(gpu_id, &rd));
+                            .or_else(|| read_vbios_thermal_policy_for_gpu(gpu_id, try_rd));
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -4998,7 +5087,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
-                    facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, &rd);
+                    facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, try_rd);
                 }
             }
             if facts.vbios_volt3x_built == Some(false) && facts.volt_legacy_block.is_none() {

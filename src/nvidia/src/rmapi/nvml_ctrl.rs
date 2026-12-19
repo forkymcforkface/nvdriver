@@ -72,6 +72,24 @@ impl<'a> CachedPromPage<'a> {
         (!self.take_read_failure()).then_some(value)
     }
 
+    /// Reads a little-endian 32-bit word at `addr`, returning `None` when `fetch_page` failed.
+    pub fn read32_checked(
+        &mut self,
+        addr: u64,
+        fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
+    ) -> Option<u32> {
+        let prev = self.read_failed;
+        self.read_failed = false;
+        let v = self.read32(addr, fetch_page);
+        let failed = self.read_failed;
+        self.read_failed |= prev;
+        if failed {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
     /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
     pub fn read32(&mut self, addr: u64, mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool) -> u32 {
         let Some(off) = addr.checked_sub(PROM_BASE) else {
@@ -2399,10 +2417,11 @@ fn sanitize_policy_index(idx: u8, policy_mask: u32) -> u8 {
 }
 
 #[inline(always)]
-fn reset_vbios_thermal_policy_header(out: &mut VbiosThermalPolicy) {
+fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
     out.policy_mask = 0;
     out.therm_channel_mask = 0;
     out.indices = [0xff; 4];
+    out.entries.fill(VbiosThermalPolicyEntry::ZERO);
 }
 
 /// Decode the VBIOS Thermal Policy Table from PROM into `out`.
@@ -2426,7 +2445,7 @@ pub fn read_prom_vbios_thermal_policy_into(
 
     let raw = prom_u32(&mut rd32, dptr + THERMAL_POLICY_TOKEN_SLOT);
     if raw == 0 {
-        reset_vbios_thermal_policy_header(out);
+        reset_vbios_thermal_policy(out);
         return true;
     }
     let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
@@ -2453,7 +2472,7 @@ pub fn read_prom_vbios_thermal_policy_into(
         _ => return false,
     }
 
-    reset_vbios_thermal_policy_header(out);
+    reset_vbios_thermal_policy(out);
     match ver {
         0x10 => {
             // RM stores [gps, acoustic, mem, sw_slow] -> [0x180, 0x181, 0x182, 0x183].
@@ -2468,7 +2487,7 @@ pub fn read_prom_vbios_thermal_policy_into(
             for i in 0..raw_cnt {
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
-                if cls == 0 {
+                if cls != 1 && cls != 2 {
                     continue;
                 }
                 let ch_idx = prom_u8(&mut rd32, eptr + 1);
@@ -2526,7 +2545,7 @@ pub fn read_prom_vbios_thermal_policy_into(
             for i in 0..raw_cnt {
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
-                if cls == 0 {
+                if cls != 1 && cls != 2 {
                     continue;
                 }
                 let ch_idx = prom_u8(&mut rd32, eptr + 1);
@@ -10121,14 +10140,65 @@ mod tests {
             status::INVALID_ARGUMENT
         );
 
-        // BIT 'P' slot 0x50 == 0 disables policies cleanly (policy_mask=0, indices=[0xff; 4]).
+        // BIT 'P' slot 0x50 == 0 resets a previously populated policy to EMPTY.
         let rom_empty = build_prom_with_thermal_policy(0, 0x300, &[]);
-        let mut empty_tp = VbiosThermalPolicy::EMPTY;
         assert!(read_prom_vbios_thermal_policy_into(
             prom_reader(&rom_empty),
-            &mut empty_tp
+            &mut tp
         ));
-        assert_eq!(empty_tp.policy_mask, 0);
-        assert_eq!(empty_tp.indices, [0xff; 4]);
+        assert_eq!(tp, VbiosThermalPolicy::EMPTY);
+
+        // Unsupported row class (e.g. cls=3) must skip payload reads before touching trailing bytes
+        // across both v1.0 and v2.0 tables while preserving earlier valid rows.
+        let mut v1_cls3 = [0u8; 7 + 28 * 2];
+        v1_cls3[..6].copy_from_slice(&P4_TABLE[..6]);
+        v1_cls3[1] = 7;
+        v1_cls3[3] = 2;
+        v1_cls3[6] = 0xff;
+        v1_cls3[7..7 + 28].copy_from_slice(&P4_TABLE[6..6 + 28]);
+        v1_cls3[7 + 28] = 3;
+        let rom_v1_cls3 = build_prom_with_thermal_policy(0x300, 0x300, &v1_cls3);
+        let cls3_payload_off = PROM_BASE + 0x300u64 + 7 + 28 + 1;
+        let mut tp_v1 = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            |addr| {
+                assert!(
+                    addr < (cls3_payload_off & !3) || addr >= (PROM_BASE + 0x300 + 7 + 56),
+                    "unexpected payload read at {addr:#x} for cls=3 in v1.0"
+                );
+                prom_reader(&rom_v1_cls3)(addr)
+            },
+            &mut tp_v1
+        ));
+        assert_eq!(tp_v1.policy_mask, 1);
+
+        let mut v2_cls3 = [0u8; 11 + 40 * 2];
+        v2_cls3[0] = 0x20;
+        v2_cls3[1] = 11;
+        v2_cls3[2] = 40;
+        v2_cls3[3] = 2;
+        v2_cls3[7..11].copy_from_slice(&[0xff; 4]);
+        v2_cls3[11] = 2;
+        v2_cls3[11 + 40] = 3;
+        let rom_v2_cls3 = build_prom_with_thermal_policy(0x300, 0x300, &v2_cls3);
+        let v2_payload_off = PROM_BASE + 0x300u64 + 11 + 40 + 1;
+        let mut tp_v2 = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            |addr| {
+                assert!(
+                    addr < (v2_payload_off & !3) || addr >= (PROM_BASE + 0x300 + 11 + 80),
+                    "unexpected payload read at {addr:#x} for cls=3 in v2.0"
+                );
+                prom_reader(&rom_v2_cls3)(addr)
+            },
+            &mut tp_v2
+        ));
+        assert_eq!(tp_v2.policy_mask, 1);
+
+        // CachedPromPage::read32_checked must return None when a page fetch fails.
+        let mut buf = [0u8; 4096];
+        let mut cache = CachedPromPage::new(&mut buf);
+        assert_eq!(cache.read32_checked(PROM_BASE, |_, _| false), None);
+        assert!(cache.take_read_failure());
     }
 }
