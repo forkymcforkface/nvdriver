@@ -175,7 +175,11 @@ struct AcrIo<'a> {
 
 impl RegisterIo for AcrIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        let value = self.guard.read(offset).map_err(|_| NvStatus(0xffff))?;
+        if offset == acr_wpr_region::INDEXED_REGISTER && value == u32::MAX {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.guard
@@ -666,9 +670,12 @@ pub(crate) fn reconcile_recovery(
     let pci = lease.pci_token();
     let (need_wpr_unload, sec2_root, fuse_word) = {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        guard.try_claim_retained_gp104_recovery();
+        guard.check_or_claim_gp104_recovery()?;
         if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
             return Err(-5);
+        }
+        if guard.gp104_pmu_i2c_recovery().is_clean() {
+            return Ok(());
         }
         reconcile_non_wpr_under_guard(&mut guard)?;
         let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -872,8 +879,8 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
         bl_scratch.as_mut_slice(),
         inputs.max_imem_words,
     ) {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(-22),
+        Ok(Ok((_, _, bytes))) if bytes > 0 => Ok(()),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => Err(-22),
     }
 }
 
@@ -936,6 +943,13 @@ pub struct Session {
     storage: HeapBuf,
 }
 
+fn has_prior_unresolved(lease: &GpuLease) -> bool {
+    !lease.gp104_pmu_i2c_recovery().is_clean()
+        || unsafe { lease.lock_register_io() }
+            .map(|g| g.devinit_progress().get() == DevinitProgress::DmaRetained)
+            .unwrap_or(false)
+}
+
 impl Session {
     fn inner_mut(&mut self) -> &mut SessionInner {
         unsafe { &mut *(self.storage.as_mut_slice().as_mut_ptr() as *mut SessionInner) }
@@ -950,36 +964,45 @@ impl Session {
         vram_bytes: u64,
     ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
-        let has_prior_unresolved = !lease.gp104_pmu_i2c_recovery().is_clean()
-            || unsafe { lease.lock_register_io() }
-                .map(|g| g.devinit_progress().get() == DevinitProgress::DmaRetained)
-                .unwrap_or(false);
+        let prior_unresolved = has_prior_unresolved(lease);
         let Ok(loaded) = fw_pack else {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x10) };
-            return Err(if has_prior_unresolved {
+            return Err(if prior_unresolved {
                 StartError::Unresolved(-2)
             } else {
                 StartError::Clean(-2)
             });
         };
         let pack = loaded.pack().map_err(|_| {
-            if has_prior_unresolved {
+            if prior_unresolved {
                 StartError::Unresolved(-22)
             } else {
                 StartError::Clean(-22)
             }
         })?;
-        if !gp106_acr::records_present(&pack) {
+        Self::start_with_pack(lease, &pack, probed_vram, vram_bytes)
+    }
+
+    #[inline(never)]
+    fn start_with_pack(
+        lease: &GpuLease,
+        pack: &Pack<'_>,
+        probed_vram: Option<u64>,
+        vram_bytes: u64,
+    ) -> Result<Self, StartError> {
+        let pci = lease.pci_token();
+        let prior_unresolved = has_prior_unresolved(lease);
+        if !gp106_acr::records_present(pack) {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x11) };
-            return Err(if has_prior_unresolved {
+            return Err(if prior_unresolved {
                 StartError::Unresolved(-2)
             } else {
                 StartError::Clean(-2)
             });
         }
-        if let Err(err) = preflight_acr_unload(&pack) {
+        if let Err(err) = preflight_acr_unload(pack) {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x13) };
-            return Err(if has_prior_unresolved {
+            return Err(if prior_unresolved {
                 StartError::Unresolved(err)
             } else {
                 StartError::Clean(err)
@@ -987,7 +1010,7 @@ impl Session {
         }
         let Some(layout) = CarveLayout::from_vram(probed_vram, vram_bytes) else {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
-            return Err(if has_prior_unresolved {
+            return Err(if prior_unresolved {
                 StartError::Unresolved(-28)
             } else {
                 StartError::Clean(-28)
@@ -995,21 +1018,21 @@ impl Session {
         };
 
         let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).ok_or(
-            if has_prior_unresolved {
+            if prior_unresolved {
                 StartError::Unresolved(-12)
             } else {
                 StartError::Clean(-12)
             },
         )?;
         let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).ok_or(
-            if has_prior_unresolved {
+            if prior_unresolved {
                 StartError::Unresolved(-12)
             } else {
                 StartError::Clean(-12)
             },
         )?;
         let inner_ptr = NonNull::new(storage.as_mut_slice().as_mut_ptr()).ok_or(
-            if has_prior_unresolved {
+            if prior_unresolved {
                 StartError::Unresolved(-12)
             } else {
                 StartError::Clean(-12)
@@ -1027,7 +1050,7 @@ impl Session {
             });
         }
         let mut session = Self { storage };
-        if let Err(start_err) = session.start_locked(lease, &pack) {
+        if let Err(start_err) = session.start_locked(lease, pack, prior_unresolved) {
             let had_session_state = {
                 let inner = session.inner_mut();
                 inner.sec2_state.is_some()
@@ -1036,7 +1059,7 @@ impl Session {
                     || inner.pramin.recovery_required()
             };
             if had_session_state {
-                if let Err(stop_err) = session.stop(lease, Some(&pack)) {
+                if let Err(stop_err) = session.stop(lease, Some(pack)) {
                     return Err(StartError::Unresolved(stop_err));
                 }
             }
@@ -1047,18 +1070,42 @@ impl Session {
     }
 
     #[inline(never)]
-    fn start_locked(&mut self, lease: &GpuLease, pack: &Pack<'_>) -> Result<(), StartError> {
+    fn start_locked(
+        &mut self,
+        lease: &GpuLease,
+        pack: &Pack<'_>,
+        prior_unresolved: bool,
+    ) -> Result<(), StartError> {
         let pci = lease.pci_token();
         let (sec2_root, stale_wpr, fuse_word) = {
-            let mut guard = unsafe { lease.lock_register_io() }.map_err(StartError::Clean)?;
-            guard.try_claim_retained_gp104_recovery();
+            let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
+                if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
+                    StartError::Unresolved(e)
+                } else {
+                    StartError::Clean(e)
+                }
+            })?;
+            guard
+                .check_or_claim_gp104_recovery()
+                .map_err(StartError::Unresolved)?;
             if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
                 return Err(StartError::Unresolved(-5));
             }
             reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
-            let mut rec = guard.gp104_pmu_i2c_recovery();
-
             let sec2_root = self.inner_mut().layout.sec2_pages[1];
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            let imported = guard.reserve_gp104_recovery_slot().map_err(|e| {
+                if rec.is_clean() {
+                    StartError::Clean(e)
+                } else {
+                    StartError::Unresolved(e)
+                }
+            })?;
+            if imported {
+                reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
+                rec = guard.gp104_pmu_i2c_recovery();
+            }
+
             let existing_wpr = {
                 let mut acr_io = AcrIo {
                     guard: &mut guard,
@@ -1086,9 +1133,6 @@ impl Session {
             } else {
                 0
             };
-            guard
-                .reserve_gp104_recovery_slot()
-                .map_err(|e| if rec.is_clean() { StartError::Clean(e) } else { StartError::Unresolved(e) })?;
             (sec2_root, stale, fuse)
         };
         if stale_wpr {
@@ -1110,9 +1154,17 @@ impl Session {
             }
         }
 
-        let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(StartError::Clean(-12))?;
+        let late_err = |e: i32| {
+            if !lease.gp104_pmu_i2c_recovery().is_clean() {
+                StartError::Unresolved(e)
+            } else {
+                StartError::Clean(e)
+            }
+        };
+        let mut ws_buf =
+            HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or_else(|| late_err(-12))?;
         let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
-        let mut guard = unsafe { lease.lock_register_io() }.map_err(StartError::Clean)?;
+        let mut guard = unsafe { lease.lock_register_io() }.map_err(late_err)?;
 
         let inner = self.inner_mut();
         boot_acr(&mut guard, inner, pack, ws).map_err(StartError::Clean)?;
@@ -1396,12 +1448,19 @@ impl Session {
 
         if self.inner_mut().pramin.recovery_required() {
             if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+                let target = self.inner_mut().pramin.pending_restore();
                 let mut bus = Bus(&mut guard);
                 if self.inner_mut().pramin.recover(&mut bus).is_err() {
                     stop_err.get_or_insert(-5);
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     if rec.pramin_restore().is_none() {
-                        rec.set_pramin_restore(self.inner_mut().pramin.pending_restore());
+                        rec.set_pramin_restore(target);
+                        guard.set_gp104_pmu_i2c_recovery(rec);
+                    }
+                } else {
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    if rec.pramin_restore() == target {
+                        rec.set_pramin_restore(None);
                         guard.set_gp104_pmu_i2c_recovery(rec);
                     }
                 }
@@ -2113,5 +2172,494 @@ mod tests {
         st.resources.space = true;
         st.resources.pinned = true;
         assert!(sec2_recovery_pending(&st));
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    mod host_fault_tests {
+        use super::*;
+        use crate::gpu::{
+            ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
+            nv_rs_gpu_set_probe_identity,
+        };
+        use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        extern crate std;
+        use std::vec::Vec;
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_remove(pci: *mut c_void);
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_module_pins() -> u32;
+            fn fixture_gp104_enable(boot0: u32, devinit_word: u32, fuse_seed: u32, sec2_halted: bool);
+            fn fixture_gp104_disable();
+            fn fixture_gp104_set_fail_uuid(fail: bool);
+            fn fixture_gp104_set_fail_devinit(fail: bool);
+            fn fixture_gp104_set_devinit(word: u32);
+            fn fixture_gp104_set_sec2_halted(halted: bool);
+            fn fixture_gp104_set_pramin_window(win: u32, fail_write: bool, fail_at: u32);
+            fn fixture_gp104_pramin_window() -> u32;
+            fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
+            fn fixture_gp104_reset_counters();
+            fn fixture_gp104_carve_writes_count() -> u32;
+            fn fixture_gp104_unmaps_count() -> u32;
+            fn fixture_gp104_sec2_irq_value() -> u32;
+        }
+
+        static LOCK_HELD: AtomicBool = AtomicBool::new(false);
+        static FAIL_NEXT_LOCK: AtomicBool = AtomicBool::new(false);
+        static FAIL_SECOND_LOCK: AtomicBool = AtomicBool::new(false);
+        static LOCK_CALLS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+
+        unsafe extern "C" fn test_lock(_: *mut c_void) -> i32 {
+            let call = LOCK_CALLS.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+            if FAIL_NEXT_LOCK.load(AtomicOrdering::Acquire) {
+                return -16;
+            }
+            if FAIL_SECOND_LOCK.load(AtomicOrdering::Acquire) && call >= 2 {
+                return -16;
+            }
+            if LOCK_HELD.swap(true, AtomicOrdering::AcqRel) {
+                -16
+            } else {
+                0
+            }
+        }
+
+        unsafe extern "C" fn test_unlock(_: *mut c_void) {
+            LOCK_HELD.store(false, AtomicOrdering::Release);
+        }
+
+        unsafe extern "C" fn test_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn test_retry(_: *mut c_void) {
+            std::process::abort();
+        }
+
+        fn make_test_gp104_pack(loader_transfer_bytes: u32) -> Vec<u8> {
+            let mut rows: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
+            let mut desc = 0x9000_0000u32;
+            for tag in [0x23u32, 0x18, 0x3d, 0x39, 0x3b, 0x3a] {
+                rows.push((desc, gp106_acr::BUNDLE, tag, std::vec![0u8; 32]));
+                desc += 1;
+            }
+            rows.push((desc, ACR_UNLOAD_BUNDLE, 0x23, std::vec![0u8; 256]));
+            desc += 1;
+            rows.push((desc, ACR_UNLOAD_BUNDLE, 0x18, std::vec![0u8; 28]));
+            let mut hdr = std::vec![0u8; 16];
+            hdr[12..16].copy_from_slice(&loader_transfer_bytes.to_le_bytes());
+            rows.push((acr_unload::LOADER_HEADER, 0, 0, hdr));
+            rows.push((acr_unload::LOADER_CODE, 0, 0, std::vec![0u8; 256]));
+
+            let table_end = 48 + 64 * rows.len();
+            let mut out = b"NVRSFW01".to_vec();
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 32]);
+            let mut payload = Vec::new();
+            for (d, b, t, data) in &rows {
+                let off = (table_end + payload.len()) as u32;
+                for w in [*d, *b, *t, data.len() as u32, data.len() as u32, 0u32, off, 0u32] {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+                out.extend_from_slice(&[0u8; 32]);
+                payload.extend_from_slice(data);
+            }
+            out.extend_from_slice(&payload);
+            out
+        }
+
+        fn gp104_probe_info() -> ProbeInfo {
+            ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1bb3,
+                subvendor: 0x10de,
+                subdevice: 0x11d8,
+                boot0: 0x1340_00a1,
+                boot1: 0,
+                boot42: 0x1340_0000,
+            }
+        }
+
+        fn make_session_for_test(
+            layout: CarveLayout,
+            sec2_state: Option<gp106_sec2_run::State>,
+            wpr_loaded: bool,
+            pramin_pending: Option<u64>,
+        ) -> Session {
+            let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).unwrap();
+            let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).unwrap();
+            let mut pramin = pramin::Window::new();
+            pramin.set_pending_restore(pramin_pending);
+            let inner_ptr = NonNull::new(storage.as_mut_slice().as_mut_ptr()).unwrap();
+            unsafe {
+                inner_ptr.cast::<SessionInner>().write(SessionInner {
+                    layout,
+                    transport: pmu_fbq::Transport::for_pascal(),
+                    pramin,
+                    cmd_buf,
+                    sec2_state,
+                    pmu_started: false,
+                    wpr_loaded,
+                });
+            }
+            Session { storage }
+        }
+
+        #[test]
+        fn preflight_rejects_zero_byte_unload_loader() {
+            let zero_bytes = make_test_gp104_pack(0);
+            let zero_pack = Pack::parse(&zero_bytes).unwrap();
+            assert_eq!(preflight_acr_unload(&zero_pack), Err(-22));
+
+            let nonzero_bytes = make_test_gp104_pack(0x100);
+            let nonzero_pack = Pack::parse(&nonzero_bytes).unwrap();
+            assert_eq!(preflight_acr_unload(&nonzero_pack), Ok(()));
+        }
+
+        #[test]
+        fn wpr1_indexed_register_rejects_all_ones_fault_word() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x100, true);
+                fixture_gp104_set_wpr_words(u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(
+                    nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                let mut guard = lease.lock_register_io().unwrap();
+                let mut acr_io = AcrIo {
+                    guard: &mut guard,
+                    sec2_root: 0x1_ffe0_0000,
+                };
+                assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
+                drop(acr_io);
+                drop(guard);
+                assert!(matches!(
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30),
+                    Err(StartError::Clean(-5))
+                ));
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn start_returns_unresolved_on_lock_failure_when_recovery_pending() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x200, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+                rec.set_pramin_restore(Some(0x0010_0000));
+                lease.retain_gp104_pmu_i2c_recovery(rec);
+
+                LOCK_CALLS.store(0, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
+                assert_eq!(
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Some(StartError::Unresolved(-16))
+                );
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+
+                // Clean up retained PRAMIN target before release.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn stop_final_pramin_retry_clears_retained_pramin_target_only() {
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x300, true);
+                // First PRAMIN restore write in stop fails; second (final retry) succeeds.
+                fixture_gp104_set_pramin_window(0x0000_0070, true, 1);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let _ = guard.reserve_gp104_recovery_slot().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_unresolved(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+
+                let session = make_session_for_test(layout, None, false, Some(0x0010_0000));
+                // First write fails (-5), then final retry recovers PRAMIN and clears pramin_restore
+                // while preserving unrelated wpr_unresolved and returning Err(-5).
+                assert_eq!(session.stop(&lease, None), Err(-5));
+                assert_eq!(fixture_gp104_pramin_window(), 0x10);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert_eq!(rec.pramin_restore(), None);
+                assert!(rec.wpr_unresolved());
+
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_halt_timeout_stop_close_rebind_blocks_carve_reuse() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x400, false);
+
+                // 1) Active session hits SEC2 halt timeout in Session::stop, then GPU is removed
+                //    (close_resources hands off unresolved SEC2 + WPR state, keeping module pinned).
+                let mut storage_a = core::mem::MaybeUninit::uninit();
+                let pci_a = fixture_pci_create();
+                let gpu_a = storage_a.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_a,
+                        &info,
+                        gpu_a,
+                        pci_a,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_a, 0, 1, 0, 0, 0), 0);
+                let lease_a = GpuLease::acquire_pinned(gpu_a).unwrap();
+                {
+                    let mut guard = lease_a.lock_register_io().unwrap();
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                }
+                assert_eq!(fixture_module_pins(), 2);
+
+                let mut timed_out_sec2 = gp106_sec2_run::State::new();
+                timed_out_sec2.submitted = true;
+                timed_out_sec2.resources.running = true;
+                timed_out_sec2.resources.mapped = true;
+                timed_out_sec2.resources.pinned = true;
+                timed_out_sec2.resources.space = true;
+                timed_out_sec2.resources.instance = true;
+                timed_out_sec2.saved_irq = Some(0x200);
+
+                let session = make_session_for_test(layout, Some(timed_out_sec2), true, None);
+                assert_eq!(session.stop(&lease_a, Some(&pack)), Err(-5));
+                assert!(lease_a.gp104_pmu_i2c_recovery().has_sec2_state());
+                drop(lease_a);
+                nv_rs_gpu_release_driver(gpu_a);
+                fixture_pci_remove(pci_a);
+                assert_eq!(fixture_pci_close(pci_a), 0);
+                assert_eq!(fixture_module_pins(), 1);
+
+                // 2) An unrelated GP104 die (different fuse seed) with an unreadable UUID fails
+                //    closed before legacy setup instead of falsely matching non-match.
+                fixture_gp104_enable(info.boot0, 0x2, 0x999, false);
+                fixture_gp104_set_fail_uuid(true);
+                let mut storage_other = core::mem::MaybeUninit::uninit();
+                let pci_other = fixture_pci_create();
+                let gpu_other = storage_other.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_other,
+                        &info,
+                        gpu_other,
+                        pci_other,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_other, 0, 2, 0, 0, 0), 0);
+                let lease_other = GpuLease::acquire_pinned(gpu_other).unwrap();
+                assert_eq!(reconcile_recovery(&lease_other, None), Err(-5));
+                // Once UUID is readable, the different die is a confirmed non-match and proceeds.
+                fixture_gp104_set_fail_uuid(false);
+                assert_eq!(reconcile_recovery(&lease_other, None), Ok(()));
+                drop(lease_other);
+                nv_rs_gpu_release_driver(gpu_other);
+                fixture_pci_remove(pci_other);
+                assert_eq!(fixture_pci_close(pci_other), 0);
+                assert_eq!(fixture_module_pins(), 1);
+
+                // 3) Warm rebind of the original die claims retained recovery, blocks carve reuse
+                //    while SEC2 remains unhalted, and retires cleanly once SEC2 halts.
+                fixture_gp104_enable(info.boot0, 0x2, 0x400, false);
+                let mut storage_b = core::mem::MaybeUninit::uninit();
+                let pci_b = fixture_pci_create();
+                let gpu_b = storage_b.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_b,
+                        &info,
+                        gpu_b,
+                        pci_b,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_b, 0, 1, 0, 0, 0), 0);
+                let lease_b = GpuLease::acquire_pinned(gpu_b).unwrap();
+                assert!(lease_b.gp104_pmu_i2c_recovery().has_sec2_state());
+
+                fixture_gp104_reset_counters();
+                assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
+                assert_eq!(
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Some(StartError::Unresolved(-16))
+                );
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+
+                // Once SEC2 halts and WPR1 reads unlocked, reconciliation retires SEC2, restores
+                // the saved IRQ mask, unmaps the SEC2 image, and clears the module pin.
+                fixture_gp104_set_sec2_halted(true);
+                assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
+                assert_eq!(fixture_gp104_unmaps_count(), 1);
+                assert_eq!(fixture_gp104_sec2_irq_value(), 0x200);
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                // 4) Second halt timeout + removal where probe Devinit read fails, followed by a
+                //    verified cold reset (0x2240c == 0) observed at first open: retires waiting
+                //    recovery without replaying stale state and releases the module pin.
+                let mut guard_b = lease_b.lock_register_io().unwrap();
+                assert!(!guard_b.reserve_gp104_recovery_slot().unwrap());
+                drop(guard_b);
+                fixture_gp104_set_sec2_halted(false);
+                let session2 = make_session_for_test(layout, Some(timed_out_sec2), true, Some(0x10_0000));
+                assert_eq!(session2.stop(&lease_b, Some(&pack)), Err(-5));
+                drop(lease_b);
+                nv_rs_gpu_release_driver(gpu_b);
+                fixture_pci_remove(pci_b);
+                assert_eq!(fixture_pci_close(pci_b), 0);
+                assert_eq!(fixture_module_pins(), 1);
+
+                fixture_gp104_enable(info.boot0, 0x0, 0x400, false);
+                fixture_gp104_set_fail_devinit(true);
+                let mut storage_c = core::mem::MaybeUninit::uninit();
+                let pci_c = fixture_pci_create();
+                let gpu_c = storage_c.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_c,
+                        &info,
+                        gpu_c,
+                        pci_c,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_c, 0, 1, 0, 0, 0), 0);
+                let lease_c = GpuLease::acquire_pinned(gpu_c).unwrap();
+                // Unreadable Devinit fails closed instead of replaying or assuming reset.
+                assert_eq!(reconcile_recovery(&lease_c, None), Err(-5));
+                // Once Devinit reads 0 (cold reset), waiting recovery is retired cleanly.
+                fixture_gp104_set_fail_devinit(false);
+                fixture_gp104_set_devinit(0x0);
+                assert_eq!(reconcile_recovery(&lease_c, None), Ok(()));
+                assert_eq!(fixture_gp104_pramin_window(), 0);
+
+                drop(lease_c);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu_c);
+                fixture_pci_remove(pci_c);
+                assert_eq!(fixture_pci_close(pci_c), 0);
+                fixture_gp104_disable();
+            }
+        }
     }
 }
