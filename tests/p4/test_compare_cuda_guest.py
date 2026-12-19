@@ -3277,13 +3277,13 @@ class ComparisonTest(unittest.TestCase):
                     run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "failed.log"]).returncode,
                     0,
                 )
-                # 8b) Queued behind queue-gate where one record is /new/guest/log/failed.log and another is other_q.log.
+                # 8b) Queued behind queue-gate where head is other-q.log and queued second is /new/guest/log/failed.log.
                 other_q_log = str((guest / "log" / "other-q.log").resolve())
                 Path(other_q_log).write_text("oq\n")
                 self.assertEqual(
                     run_q(
-                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q1 "$6" "q1"\n'
-                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q2 "$7" "q2"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q1 "$7" "q1"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q2 "$6" "q2"\n'
                         'shopt -s nullglob; pfs=("$host_state/quarantine/$5.pending."*); shopt -u nullglob\n'
                         'write_queue_gate_file "$host_state/quarantine/$5" "$5" "${pfs[0]}" "${#pfs[@]}"',
                         bdf,
@@ -3295,14 +3295,14 @@ class ComparisonTest(unittest.TestCase):
                 st_qg = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
                 self.assertEqual(st_qg.returncode, 0, st_qg.stderr)
                 head_log_qg = [ln.split("=", 1)[1] for ln in st_qg.stdout.splitlines() if ln.startswith("P4_HEAD_LOG=")][0]
-                second_log_qg = other_q_log if head_log_qg == new_same_base_log else new_same_base_log
-                if head_log_qg == other_q_log:
-                    # Out-of-order full path must NOT falsely replay legacy basename failed.log receipt.
-                    ooo_res = run_cli_with_stubs(
-                        checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", new_same_base_log]
-                    )
-                    self.assertNotEqual(ooo_res.returncode, 0)
-                    self.assertIn("does not match recorded P4_LOG", ooo_res.stderr)
+                self.assertEqual(head_log_qg, other_q_log)
+                second_log_qg = new_same_base_log
+                # Out-of-order full path must NOT falsely replay legacy basename failed.log receipt.
+                ooo_res = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", new_same_base_log]
+                )
+                self.assertNotEqual(ooo_res.returncode, 0)
+                self.assertIn("does not match recorded P4_LOG", ooo_res.stderr)
                 # 8c) Interrupt transition of head_log_qg before receipt update; retrying older completed receipt (failed.log)
                 # must abort expecting head_log_qg, then retrying head_log_qg finishes the transition cleanly.
                 fail_mid_b = subprocess.run(
@@ -3341,6 +3341,50 @@ class ComparisonTest(unittest.TestCase):
                     0,
                 )
                 self.assertFalse(qfile.exists())
+
+                # 8d) Completed receipt replay for an unrelated log (old.log) still succeeds when active
+                # queued records have an ambiguous legacy basename (failed.log + /new/guest/log/failed.log),
+                # while acknowledging the ambiguous basename itself still aborts.
+                self.assertEqual(
+                    run_q(
+                        'write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_old3 "old.log" "old3"',
+                        bdf,
+                    ).returncode,
+                    0,
+                )
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "old.log"]).returncode,
+                    0,
+                )
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_amb1 "failed.log" "amb1"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_amb2 "$6" "amb2"\n'
+                        'shopt -s nullglob; pfs=("$host_state/quarantine/$5.pending."*); shopt -u nullglob\n'
+                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "${pfs[0]}" "${#pfs[@]}"',
+                        bdf,
+                        new_same_base_log,
+                    ).returncode,
+                    0,
+                )
+                replay_old = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "old.log"]
+                )
+                self.assertEqual(replay_old.returncode, 0, replay_old.stderr)
+                self.assertIn("acknowledged old.log", replay_old.stdout)
+                self.assertIn("next P4_LOG=failed.log", replay_old.stdout)
+                amb_res = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "failed.log"]
+                )
+                self.assertNotEqual(amb_res.returncode, 0)
+                self.assertIn("is ambiguous across 2 queued records", amb_res.stderr)
+                self.assertEqual(
+                    run_q(
+                        'rm -f "$host_state/quarantine/$5" "$host_state/quarantine/$5.pending."*',
+                        bdf,
+                    ).returncode,
+                    0,
+                )
 
                 # 9) --quarantine-status on bdf_a uses only its per-device lock so it succeeds while
                 # ao-p4-guest.lock + ao-p4-device.<bdf_b>.lock are held, while bdf_b fails with busy.

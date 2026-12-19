@@ -1607,7 +1607,7 @@ replay_completed_ack_receipt() {
 
 clear_device_quarantine() {
     local bdf=$1 ack=$2 qfile legacy_qfile active_file recorded_log ack_matched=0
-    local next_pending next_log pf rec_log basename_count=0 basename_ok=0 stage_file active_clearing
+    local next_pending next_log pf rec_log basename_count=0 basename_ok=0 recorded_basename_ambiguous=0 stage_file active_clearing
     local transition_file committed_file receipt_file t_committed t_ack_log t_basename_ok t_new_sha t_old_sha t_staged_sha t_final_unlink t_unlink_next t_msg t_next_log current_q_sha new_sha old_q_sha staged_sha ack_msg
     local c_committed c_ack_log c_basename_ok c_msg c_next_log r_status r_synced r_ack_log= r_basename_ok=0 r_msg= r_next_log last_committed_log= completed_receipt_present=0 ack_targets_queued=0 queued_log
     local -a raw_pending=() pending_files=() remaining_files=() dup_staging_files=() all_logs=() clearing_files=()
@@ -1874,10 +1874,10 @@ clear_device_quarantine() {
             fi
         done
         if [[ "$basename_count" -ne 1 ]]; then
-            echo "ABORT: legacy basename P4_LOG ($recorded_log) is ambiguous across $basename_count queued records for $bdf" >&2
-            return 1
+            recorded_basename_ambiguous=1
+        else
+            basename_ok=1
         fi
-        basename_ok=1
     fi
     if ack_log_matches_record "$ack" "$recorded_log" "$basename_ok"; then
         ack_matched=1
@@ -1885,7 +1885,10 @@ clear_device_quarantine() {
     if [[ "$ack_matched" -ne 1 ]]; then
         if [[ "$completed_receipt_present" -eq 1 ]] && [[ -n "$r_ack_log" ]] && ack_log_matches_record "$ack" "$r_ack_log" "${r_basename_ok:-0}"; then
             for queued_log in "${all_logs[@]}"; do
-                if [[ "$queued_log" == /* ]] && ack_log_matches_record "$ack" "$queued_log" 0; then
+                if [[ "$queued_log" == */* ]] && ack_log_matches_record "$ack" "$queued_log" 0; then
+                    ack_targets_queued=1
+                    break
+                elif [[ "$queued_log" != /* ]] && [[ "$queued_log" != */* ]] && ack_log_matches_record "$ack" "$queued_log" 1; then
                     ack_targets_queued=1
                     break
                 fi
@@ -1894,6 +1897,10 @@ clear_device_quarantine() {
                 replay_completed_ack_receipt "$bdf" "$receipt_file" "$qfile" "$legacy_qfile" "$r_ack_log" "$r_msg" "${pending_files[@]}"
                 return $?
             fi
+        fi
+        if [[ "$recorded_basename_ambiguous" -eq 1 ]]; then
+            echo "ABORT: legacy basename P4_LOG ($recorded_log) is ambiguous across $basename_count queued records for $bdf" >&2
+            return 1
         fi
         echo "ABORT: --ack-log ($ack) does not match recorded P4_LOG ($recorded_log) in $active_file" >&2
         return 1
