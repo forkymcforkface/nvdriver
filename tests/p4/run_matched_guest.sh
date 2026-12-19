@@ -480,21 +480,25 @@ check_device_quarantine() {
         return 1
     fi
     transition_file="$host_state/quarantine/.$bdf.ack-transition"
-    if [[ -e "$transition_file" ]] || [[ -L "$transition_file" ]]; then
-        qlog=$(read_kv_field "$transition_file" P4_ACK_LOG 2>/dev/null || true)
-        echo "ABORT: device $bdf has an un-flushed quarantine clearance transition ($transition_file):" >&2
-        cat "$transition_file" >&2 || true
-        if [[ -n "$qlog" ]]; then
-            if [[ "$qlog" == */* ]]; then
-                echo "Inspect $qlog, verify host health and vfio-pci binding, then retry clearance with:" >&2
-            else
-                echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then retry clearance with:" >&2
+    committed_file="$host_state/quarantine/.$bdf.ack-committed"
+    local marker_file
+    for marker_file in "$transition_file" "$committed_file"; do
+        if [[ -e "$marker_file" ]] || [[ -L "$marker_file" ]]; then
+            qlog=$(read_kv_field "$marker_file" P4_ACK_LOG 2>/dev/null || true)
+            echo "ABORT: device $bdf has an un-flushed quarantine clearance transition ($marker_file):" >&2
+            cat "$marker_file" >&2 || true
+            if [[ -n "$qlog" ]]; then
+                if [[ "$qlog" == */* ]]; then
+                    echo "Inspect $qlog, verify host health and vfio-pci binding, then retry clearance with:" >&2
+                else
+                    echo "Inspect $guest/log/$qlog, verify host health and vfio-pci binding, then retry clearance with:" >&2
+                fi
+                printf -v quoted_qlog '%q' "$qlog"
+                echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $quoted_qlog" >&2
             fi
-            printf -v quoted_qlog '%q' "$qlog"
-            echo "  tests/p4/run_matched_guest.sh --clear-quarantine $bdf --ack-log $quoted_qlog" >&2
+            return 1
         fi
-        return 1
-    fi
+    done
     shopt -s nullglob
     local -a retire_journals=("$host_state/quarantine/.$bdf.legacy-retire."*)
     shopt -u nullglob
@@ -1031,9 +1035,17 @@ migrate_legacy_quarantine() {
             fi
             qfile=$(quarantine_path "$bdf")
             transition_file="$host_state/quarantine/.$bdf.ack-transition"
-            if [[ -e "$transition_file" ]] || [[ -L "$transition_file" ]]; then
-                echo "ABORT: device $bdf has an un-flushed quarantine clearance transition ($transition_file); finish --clear-quarantine before migrating" >&2
-                err=1
+            committed_file="$host_state/quarantine/.$bdf.ack-committed"
+            local marker_file pending_ack=0
+            for marker_file in "$transition_file" "$committed_file"; do
+                if [[ -e "$marker_file" ]] || [[ -L "$marker_file" ]]; then
+                    echo "ABORT: device $bdf has an un-flushed quarantine clearance transition ($marker_file); finish --clear-quarantine before migrating" >&2
+                    err=1
+                    pending_ack=1
+                    break
+                fi
+            done
+            if [[ "$pending_ack" -eq 1 ]]; then
                 continue
             fi
             shopt -s nullglob
@@ -1219,27 +1231,61 @@ write_ack_transition_file() {
     fi
 }
 
-finalize_ack_transition() {
-    local bdf=$1 transition_file=$2 ack_log=$3 basename_ok=$4 ack_msg=$5 next_log=${6:-}
+write_committed_ack_file() {
+    local dest=$1 ack_log=$2 basename_ok=$3 ack_msg=$4 next_log=${5:-}
     local tmp
-    rm -f -- "$transition_file"
-    if ! sync -f "$host_state/quarantine"; then
-        # Keep a committed-completion record so check_device_quarantine stays closed
-        # and retrying with the same --ack-log completes without touching any next record.
-        tmp=$(umask 077 && mktemp "$host_state/quarantine/.ack-trans.XXXXXX") || tmp=
-        if [[ -n "$tmp" ]] && {
-            printf 'P4_ACK_COMMITTED=1\n' &&
-            printf 'P4_ACK_LOG=%s\n' "$ack_log" &&
-            printf 'P4_ACK_BASENAME_OK=%s\n' "$basename_ok" &&
-            printf 'P4_ACK_MSG=%s\n' "$ack_msg" &&
-            { [[ -z "$next_log" ]] || printf 'P4_ACK_NEXT_LOG=%s\n' "$next_log"; }
-        } > "$tmp" && chmod 0600 "$tmp" && mv -f -- "$tmp" "$transition_file"; then
-            :
-        else
-            [[ -z "$tmp" ]] || rm -f -- "$tmp"
-        fi
-        echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+    tmp=$(umask 077 && mktemp "$host_state/quarantine/.ack-comm.XXXXXX") || return 1
+    if ! {
+        printf 'P4_ACK_COMMITTED=1\n' &&
+        printf 'P4_ACK_LOG=%s\n' "$ack_log" &&
+        printf 'P4_ACK_BASENAME_OK=%s\n' "$basename_ok" &&
+        printf 'P4_ACK_MSG=%s\n' "$ack_msg" &&
+        { [[ -z "$next_log" ]] || printf 'P4_ACK_NEXT_LOG=%s\n' "$next_log"; }
+    } > "$tmp" || ! chmod 0600 "$tmp" || ! sync -f "$tmp"; then
+        rm -f -- "$tmp"
         return 1
+    fi
+    if ! mv -f -- "$tmp" "$dest" || ! sync -f "$dest"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+finalize_ack_transition() {
+    local bdf=$1 transition_file=$2 committed_file=$3 ack_log=$4 basename_ok=$5 ack_msg=$6 next_log=${7:-}
+    # Persist the committed-completion marker before unlinking transition_file so
+    # a post-unlink directory flush failure cannot lose the recovery record even
+    # if mktemp, write, or rename fails afterward.
+    if [[ ! -f "$committed_file" ]] || [[ ! -r "$committed_file" ]] || [[ "$(read_kv_field "$committed_file" P4_ACK_COMMITTED 2>/dev/null || true)" != "1" ]]; then
+        if ! write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log"; then
+            echo "ABORT: failed to persist committed acknowledgement marker $committed_file for $bdf" >&2
+            return 1
+        fi
+    fi
+    if [[ -e "$transition_file" ]] || [[ -L "$transition_file" ]]; then
+        if ! sync -f "$committed_file"; then
+            echo "ABORT: failed to flush committed acknowledgement marker $committed_file for $bdf" >&2
+            return 1
+        fi
+        if ! rm -f -- "$transition_file"; then
+            echo "ABORT: cannot remove transition journal $transition_file for $bdf" >&2
+            return 1
+        fi
+        if ! sync -f "$host_state/quarantine"; then
+            echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+            return 1
+        fi
+    fi
+    if [[ -e "$committed_file" ]] || [[ -L "$committed_file" ]]; then
+        if ! rm -f -- "$committed_file"; then
+            echo "ABORT: cannot remove committed acknowledgement marker $committed_file for $bdf" >&2
+            return 1
+        fi
+        if ! sync -f "$host_state/quarantine"; then
+            write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log" >/dev/null 2>&1 || true
+            echo "ABORT: failed to flush quarantine directory after removing committed acknowledgement marker for $bdf" >&2
+            return 1
+        fi
     fi
     printf '%s\n' "$ack_msg"
     if [[ -n "$next_log" ]]; then
@@ -1265,7 +1311,8 @@ ack_log_matches_record() {
 clear_device_quarantine() {
     local bdf=$1 ack=$2 qfile legacy_qfile active_file recorded_log ack_matched=0
     local next_pending next_log pf rec_log basename_count=0 basename_ok=0 stage_file active_clearing
-    local transition_file t_committed t_ack_log t_basename_ok t_new_sha t_old_sha t_staged_sha t_final_unlink t_unlink_next t_msg t_next_log current_q_sha new_sha old_q_sha staged_sha ack_msg
+    local transition_file committed_file t_committed t_ack_log t_basename_ok t_new_sha t_old_sha t_staged_sha t_final_unlink t_unlink_next t_msg t_next_log current_q_sha new_sha old_q_sha staged_sha ack_msg
+    local c_committed c_ack_log c_basename_ok c_msg c_next_log
     local -a raw_pending=() pending_files=() remaining_files=() dup_staging_files=() all_logs=() clearing_files=()
     if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "Invalid PCI BDF: $bdf" >&2
@@ -1286,12 +1333,17 @@ clear_device_quarantine() {
     qfile=$(quarantine_path "$bdf")
     legacy_qfile=$(legacy_quarantine_path "$bdf")
     transition_file="$host_state/quarantine/.$bdf.ack-transition"
+    committed_file="$host_state/quarantine/.$bdf.ack-committed"
     if [[ -L "$qfile" ]]; then
         echo "ABORT: quarantine marker $qfile must not be a symlink" >&2
         return 1
     fi
     if [[ -L "$transition_file" ]]; then
         echo "ABORT: transition marker $transition_file must not be a symlink" >&2
+        return 1
+    fi
+    if [[ -L "$committed_file" ]]; then
+        echo "ABORT: committed acknowledgement marker $committed_file must not be a symlink" >&2
         return 1
     fi
     shopt -s nullglob
@@ -1304,6 +1356,29 @@ clear_device_quarantine() {
             pending_files+=("$pf")
         fi
     done
+    if [[ -e "$committed_file" ]]; then
+        if [[ ! -f "$committed_file" ]] || [[ ! -r "$committed_file" ]]; then
+            echo "ABORT: cannot read committed acknowledgement marker $committed_file" >&2
+            return 1
+        fi
+        c_committed=$(read_kv_field "$committed_file" P4_ACK_COMMITTED 2>/dev/null || true)
+        c_ack_log=$(read_kv_field "$committed_file" P4_ACK_LOG 2>/dev/null || true)
+        c_basename_ok=$(read_kv_field "$committed_file" P4_ACK_BASENAME_OK 2>/dev/null || true)
+        c_msg=$(read_kv_field "$committed_file" P4_ACK_MSG 2>/dev/null || true)
+        c_next_log=$(read_kv_field "$committed_file" P4_ACK_NEXT_LOG 2>/dev/null || true)
+        if [[ "${c_committed:-0}" -ne 1 ]] || [[ -z "$c_ack_log" ]]; then
+            echo "ABORT: invalid committed acknowledgement marker $committed_file" >&2
+            return 1
+        fi
+        if ack_log_matches_record "$ack" "$c_ack_log" "${c_basename_ok:-0}"; then
+            host_health
+            verify_vfio_device "$bdf"
+            finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$c_ack_log" "${c_basename_ok:-0}" "$c_msg" "$c_next_log"
+            return $?
+        fi
+        echo "ABORT: pending quarantine clearance completion for $bdf expects --ack-log matching $c_ack_log (got $ack)" >&2
+        return 1
+    fi
     if [[ -f "$transition_file" ]] && [[ -r "$transition_file" ]]; then
         t_committed=$(read_kv_field "$transition_file" P4_ACK_COMMITTED 2>/dev/null || true)
         t_ack_log=$(read_kv_field "$transition_file" P4_ACK_LOG 2>/dev/null || true)
@@ -1319,7 +1394,7 @@ clear_device_quarantine() {
             if ack_log_matches_record "$ack" "$t_ack_log" "${t_basename_ok:-0}"; then
                 host_health
                 verify_vfio_device "$bdf"
-                finalize_ack_transition "$bdf" "$transition_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" "$t_next_log"
+                finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" "$t_next_log"
                 return $?
             fi
             echo "ABORT: pending quarantine clearance completion for $bdf expects --ack-log matching $t_ack_log (got $ack)" >&2
@@ -1341,7 +1416,7 @@ clear_device_quarantine() {
                         echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
                         return 1
                     fi
-                    finalize_ack_transition "$bdf" "$transition_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" ""
+                    finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" ""
                     return $?
                 elif [[ -f "$qfile" ]] && [[ -r "$qfile" ]] && { [[ -n "$t_old_sha" ]] || [[ -n "$t_staged_sha" ]]; }; then
                     current_q_sha=$(sha256sum < "$qfile" | cut -d ' ' -f1)
@@ -1360,7 +1435,7 @@ clear_device_quarantine() {
                             echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
                             return 1
                         fi
-                        finalize_ack_transition "$bdf" "$transition_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" ""
+                        finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" ""
                         return $?
                     fi
                 fi
@@ -1385,7 +1460,7 @@ clear_device_quarantine() {
                         echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
                         return 1
                     fi
-                    finalize_ack_transition "$bdf" "$transition_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" "$t_next_log"
+                    finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$t_ack_log" "${t_basename_ok:-0}" "$t_msg" "$t_next_log"
                     return $?
                 fi
             fi
@@ -1515,7 +1590,7 @@ clear_device_quarantine() {
             echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
             return 1
         fi
-        finalize_ack_transition "$bdf" "$transition_file" "$recorded_log" "$basename_ok" "$ack_msg" "$next_log"
+        finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$recorded_log" "$basename_ok" "$ack_msg" "$next_log"
         return $?
     fi
     if [[ ${#remaining_files[@]} -eq 1 ]]; then
@@ -1575,7 +1650,7 @@ clear_device_quarantine() {
             echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
             return 1
         fi
-        finalize_ack_transition "$bdf" "$transition_file" "$recorded_log" "$basename_ok" "$ack_msg" "$next_log"
+        finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$recorded_log" "$basename_ok" "$ack_msg" "$next_log"
         return $?
     fi
     old_q_sha=
@@ -1645,7 +1720,7 @@ clear_device_quarantine() {
         echo "ABORT: failed to flush quarantine directory after clearing $bdf" >&2
         return 1
     fi
-    finalize_ack_transition "$bdf" "$transition_file" "$recorded_log" "$basename_ok" "$ack_msg" ""
+    finalize_ack_transition "$bdf" "$transition_file" "$committed_file" "$recorded_log" "$basename_ok" "$ack_msg" ""
     return $?
 }
 
