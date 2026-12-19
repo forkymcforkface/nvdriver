@@ -9,13 +9,51 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from compare_cuda_guest import CUDA_CHECKS, LLM_DIGESTS, SEEDS, main
+
+
+def select_unpriv_tmp_base() -> str:
+    """Return a directory traversable and writable by UID 65534 (or current user)."""
+    candidates = [os.environ.get("TMPDIR"), "/tmp", "/var/tmp"]
+    is_root = os.geteuid() == 0
+    has_setpriv = bool(shutil.which("setpriv"))
+    for cand in candidates:
+        if not cand or not os.path.isdir(cand):
+            continue
+        if is_root and has_setpriv:
+            probe = subprocess.run(
+                [
+                    "setpriv",
+                    "--reuid=65534",
+                    "--regid=65534",
+                    "--clear-groups",
+                    "test",
+                    "-r",
+                    cand,
+                    "-a",
+                    "-w",
+                    cand,
+                    "-a",
+                    "-x",
+                    cand,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if probe.returncode == 0:
+                return cand
+        elif os.access(cand, os.R_OK | os.W_OK | os.X_OK):
+            return cand
+    return "/tmp"
 
 
 def serial(arm, memory):
@@ -734,7 +772,7 @@ class ComparisonTest(unittest.TestCase):
         end = runner.index("\nrun_matched_guest_main() {", start)
         helpers = runner[start:end]
 
-        def stage_checkout(checkout: Path, host_state: Path, pair_token: str, qemu_exit: int):
+        def stage_checkout(checkout: Path, host_state: Path, pair_token: str, qemu_exit: int, qemu_script: str = None):
             (checkout / "tests/p4").mkdir(parents=True)
             for name in (
                 "run_matched_guest.sh",
@@ -763,7 +801,7 @@ class ComparisonTest(unittest.TestCase):
                 (stage / blob).write_text(f"{checkout.name}-{blob}\n")
             (stage / "nvidia_rs.parmtype").write_text("")
             qemu_stub = stage / "qemu-system-x86_64"
-            qemu_stub.write_text(f"#!/bin/bash\necho STUB_QEMU_ATTACHED\nexit {qemu_exit}\n")
+            qemu_stub.write_text(qemu_script or f"#!/bin/bash\necho STUB_QEMU_ATTACHED\nexit {qemu_exit}\n")
             qemu_stub.chmod(0o755)
             required_inputs = [
                 "lab/lib/libc.so.6",
@@ -990,14 +1028,7 @@ class ComparisonTest(unittest.TestCase):
                 # Unreadable in-flight marker must fail release instead of returning success silently.
                 # When running as root (CAP_DAC_OVERRIDE), drop privileges for the chmod 0000 read check.
                 if os.geteuid() != 0 or shutil.which("setpriv"):
-                    unpriv_base = next(
-                        (
-                            cand
-                            for cand in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp")
-                            if cand and os.path.isdir(cand) and (os.stat(cand).st_mode & stat.S_IXOTH)
-                        ),
-                        "/tmp",
-                    )
+                    unpriv_base = select_unpriv_tmp_base()
                     with tempfile.TemporaryDirectory(prefix="p4-unpriv-", dir=unpriv_base) as unpriv_tmp:
                         unpriv_root = Path(unpriv_tmp)
                         unpriv_root.chmod(0o755)
@@ -3476,14 +3507,7 @@ class ComparisonTest(unittest.TestCase):
                         fcntl.flock(dfh.fileno(), fcntl.LOCK_UN)
                         fcntl.flock(gfh.fileno(), fcntl.LOCK_UN)
                 if os.geteuid() != 0 or shutil.which("setpriv"):
-                    unpriv_base = next(
-                        (
-                            cand
-                            for cand in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp")
-                            if cand and os.path.isdir(cand) and (os.stat(cand).st_mode & stat.S_IXOTH)
-                        ),
-                        "/tmp",
-                    )
+                    unpriv_base = select_unpriv_tmp_base()
                     with tempfile.TemporaryDirectory(prefix="p4-ro-lock-", dir=unpriv_base) as ro_tmp:
                         ro_root = Path(ro_tmp)
                         ro_root.chmod(0o755)
@@ -3552,6 +3576,14 @@ class ComparisonTest(unittest.TestCase):
                 st_same_1 = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
                 self.assertEqual(st_same_1.returncode, 0, st_same_1.stderr)
                 id_first = [ln.split("=", 1)[1] for ln in st_same_1.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                guard_same_res = run_q('check_device_quarantine "$5" || true', bdf)
+                self.assertIn(f"--record-id {id_first}", guard_same_res.stderr)
+                same_no_id = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", same_abs_log]
+                )
+                self.assertNotEqual(same_no_id.returncode, 0)
+                self.assertIn("queued quarantine records", same_no_id.stderr)
+                self.assertIn(f"--record-id {id_first}", same_no_id.stderr)
                 fail_same_rcpt = subprocess.run(
                     [
                         "bash",
@@ -3568,6 +3600,8 @@ class ComparisonTest(unittest.TestCase):
                         bdf,
                         "--ack-log",
                         same_abs_log,
+                        "--record-id",
+                        id_first,
                     ],
                     env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
                     capture_output=True,
@@ -3601,6 +3635,187 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertEqual(clear_second_rec.returncode, 0, clear_second_rec.stderr)
                 self.assertFalse(qfile.exists())
+
+                # 11) Legacy basename acknowledged by absolute path (/old/log/failed.log) preserves that
+                # absolute path in .ack-receipt (P4_ACK_BASENAME_OK=0) so a subsequent migrated record with
+                # the same absolute path triggers conflict disambiguation instead of clearing B;
+                # .clearing queue head counts in check_device_quarantine basename ambiguity; and explicit
+                # --record-id is rejected when a legacy recovery file lacks P4_ACK_RECORD_ID.
+                abs_base_a = str((root / "abs_legacy_a" / "failed.log").resolve())
+                Path(abs_base_a).parent.mkdir(parents=True, exist_ok=True)
+                Path(abs_base_a).write_text("abs legacy a\n")
+                self.assertEqual(
+                    run_q(
+                        'write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_abs_a "failed.log" "abs_a"',
+                        bdf,
+                    ).returncode,
+                    0,
+                )
+                st_abs_a = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                id_abs_a = [ln.split("=", 1)[1] for ln in st_abs_a.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                fail_abs_a = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync_rcpt=0\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -eq 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        abs_base_a,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(fail_abs_a.returncode, 0)
+                self.assertIn(f"P4_ACK_LOG={abs_base_a}", rcpt_file.read_text())
+                self.assertIn("P4_ACK_BASENAME_OK=0", rcpt_file.read_text())
+                mig_abs_b = root / "mig_abs_b"
+                (mig_abs_b / "target/p4-validation/quarantine").mkdir(parents=True)
+                (mig_abs_b / "target/p4-validation/quarantine" / bdf).write_text(
+                    f"P4_STATUS=unresolved_teardown\nP4_LOG={abs_base_a}\nP4_REASON=abs_b\n"
+                )
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(mig_abs_b)]).returncode,
+                    0,
+                )
+                conflict_abs = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", abs_base_a]
+                )
+                self.assertNotEqual(conflict_abs.returncode, 0)
+                self.assertIn("matches both completed receipt", conflict_abs.stderr)
+                self.assertTrue(qfile.is_file())
+                finish_abs_a = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", abs_base_a, "--record-id", id_abs_a]
+                )
+                self.assertEqual(finish_abs_a.returncode, 0, finish_abs_a.stderr)
+                self.assertTrue(qfile.is_file())
+                st_abs_b = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                id_abs_b = [ln.split("=", 1)[1] for ln in st_abs_b.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                self.assertIn(f"--record-id {id_abs_b}", finish_abs_a.stdout)
+                self.assertNotEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", abs_base_a]).returncode,
+                    0,
+                )
+                self.assertEqual(
+                    run_cli_with_stubs(
+                        checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", abs_base_a, "--record-id", id_abs_b]
+                    ).returncode,
+                    0,
+                )
+                self.assertFalse(qfile.exists())
+
+                # .clearing queue head counts in check_device_quarantine ambiguity check
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb.clearing" unresolved_teardown "$5" cuda-rust "$gen_id" tok_clr1 "failed.log" "clr1"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_clr2 "$6" "clr2"\n'
+                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" 1',
+                        bdf,
+                        new_same_base_log,
+                    ).returncode,
+                    0,
+                )
+                clr_guard = run_q('check_device_quarantine "$5" || true', bdf)
+                self.assertIn("collides with another queued record", clr_guard.stderr)
+                self.assertIn("--record-id", clr_guard.stderr)
+                for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
+                    fn.unlink()
+                rcpt_file.unlink(missing_ok=True)
+
+                # Explicit --record-id rejected when legacy recovery file lacks P4_ACK_RECORD_ID
+                (host_state / "quarantine" / f".{bdf}.ack-committed").write_text(
+                    "P4_ACK_COMMITTED=1\nP4_ACK_LOG=legacy-no-id.log\nP4_ACK_BASENAME_OK=1\nP4_ACK_MSG=cleared\n"
+                )
+                no_id_rec = run_cli_with_stubs(
+                    checkout_c,
+                    host_state,
+                    ["--clear-quarantine", bdf, "--ack-log", "legacy-no-id.log", "--record-id", "a" * 64],
+                )
+                self.assertNotEqual(no_id_rec.returncode, 0)
+                self.assertIn("has no stored P4_ACK_RECORD_ID", no_id_rec.stderr)
+                self.assertEqual(
+                    run_cli_with_stubs(
+                        checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "legacy-no-id.log"]
+                    ).returncode,
+                    0,
+                )
+
+                # 12) SIGTERM stops stubbed QEMU promptly and records terminated by signal TERM.
+                sig_co = root / "sig_co"
+                sig_pid_file = root / "sig_qemu.pid"
+                sig_gen, _ = stage_checkout(
+                    sig_co,
+                    host_state,
+                    "tok_sig",
+                    qemu_exit=0,
+                    qemu_script=f"#!/bin/bash\necho $$ > '{sig_pid_file}'\nexec sleep 60\n",
+                )
+                sig_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(sig_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        sig_gen,
+                        "--pair-token",
+                        "tok_sig",
+                        "cuda-rust",
+                        bdf,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not sig_pid_file.is_file() or not sig_pid_file.read_text().strip():
+                        if time.monotonic() > deadline:
+                            self.fail("stubbed qemu did not start in time")
+                        time.sleep(0.05)
+                    q_pid = int(sig_pid_file.read_text().strip())
+                    sig_proc.send_signal(signal.SIGTERM)
+                    sig_proc.wait(timeout=10)
+                    self.assertNotEqual(sig_proc.returncode, 0)
+                    # Wait briefly for kernel process cleanup and verify QEMU PID is gone.
+                    gone = False
+                    for _ in range(40):
+                        try:
+                            os.kill(q_pid, 0)
+                            time.sleep(0.05)
+                        except ProcessLookupError:
+                            gone = True
+                            break
+                    self.assertTrue(gone, f"stubbed qemu PID {q_pid} survived SIGTERM")
+                    self.assertTrue(qfile.is_file())
+                    q_text = qfile.read_text()
+                    self.assertIn("P4_REASON=terminated by signal TERM", q_text)
+                    q_log = [ln.split("=", 1)[1] for ln in q_text.splitlines() if ln.startswith("P4_LOG=")][0]
+                    self.assertEqual(
+                        run_cli_with_stubs(sig_co, host_state, ["--clear-quarantine", bdf, "--ack-log", q_log]).returncode,
+                        0,
+                    )
+                finally:
+                    if sig_proc.poll() is None:
+                        sig_proc.kill()
+                        sig_proc.wait(timeout=5)
+                    for pipe in (sig_proc.stdout, sig_proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
             finally:
                 for p in root.rglob("*"):
                     try:
