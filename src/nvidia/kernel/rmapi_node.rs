@@ -2871,6 +2871,40 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Decoded VBIOS Thermal Policy Table per GPU, referenced from `GpuFacts`. Kept static so
+/// the ~400-byte entry array stays off the kernel stack and out of `GpuFacts` copies.
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_POLICY: [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy;
+    GP100_INFOROM_SLOTS] = [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_POLICY_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn read_vbios_thermal_policy_for_gpu(
+    gpu_id: u32,
+    rd32: impl FnMut(u64) -> u32,
+) -> Option<&'static nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy> {
+    if gpu_id == 0 {
+        return None;
+    }
+    // SAFETY: runs under the RM API lock on `activate_legacy_runtime`; slots are never freed
+    // and each GPU owns its stable slot index.
+    let slot = unsafe {
+        let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER);
+        let idx = owners
+            .iter()
+            .position(|&o| o == gpu_id)
+            .or_else(|| owners.iter().position(|&o| o == 0))?;
+        owners[idx] = gpu_id;
+        &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_POLICY))[idx]
+    };
+    if nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_thermal_policy_into(rd32, slot) {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -3628,6 +3662,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
+            facts.vbios_thermal_policy = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -3637,6 +3672,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, &rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -3749,6 +3785,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_ina3221 = acpi_ina.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
                         });
+                        let acpi_tpol = read_vbios_thermal_policy_for_gpu(gpu_id, |addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                        let acpi_tpol = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_tpol
+                        };
+                        facts.vbios_thermal_policy = acpi_tpol
+                            .or_else(|| read_vbios_thermal_policy_for_gpu(gpu_id, &rd));
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -3793,6 +3839,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
+                    facts.vbios_thermal_policy = read_vbios_thermal_policy_for_gpu(gpu_id, &rd);
                 }
             }
             if let Some(limits) = vbios_pwr_limits {

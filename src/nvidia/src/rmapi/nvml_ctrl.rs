@@ -1966,10 +1966,318 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Maximum number of thermal policy entries in a VBIOS Thermal Policy Table.
+pub const MAX_VBIOS_THERMAL_POLICIES: usize = 16;
+
+/// One decoded VBIOS Thermal Policy Table entry used to drive `0x2080852a` and `0x2080852c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalPolicyEntry {
+    pub policy_type: u8,
+    pub ch_idx: u8,
+    pub limit_min_raw: i16,
+    pub limit_rated_raw: i16,
+    pub limit_max_raw: i16,
+    pub sampling_period_ms: u16,
+    pub pwr_flags: u8,
+    pub pwr_misc: u8,
+    pub pwr_threshold: u16,
+    pub dtc_deltas_raw: [i16; 4],
+}
+
+impl VbiosThermalPolicyEntry {
+    pub const ZERO: Self = Self {
+        policy_type: 0,
+        ch_idx: 0xff,
+        limit_min_raw: 0,
+        limit_rated_raw: 0,
+        limit_max_raw: 0,
+        sampling_period_ms: 0,
+        pwr_flags: 0,
+        pwr_misc: 0,
+        pwr_threshold: 0,
+        dtc_deltas_raw: [0; 4],
+    };
+}
+
+/// Decoded VBIOS Thermal Policy Table (`BIT 'P'` v2 slot `0x50` -> `_nv000267rm`).
+///
+/// Mirrors stock `_nv059151rm` / `_nv059152rm` / `_nv013046rm` / `_nv013047rm`: when the VBIOS
+/// leaves `BIT 'P' + 0x50` as `0`, `policy_mask` is `0` and `indices` is `[0xff; 4]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosThermalPolicy {
+    pub policy_mask: u32,
+    pub therm_channel_mask: u32,
+    pub indices: [u8; 4],
+    pub entries: [VbiosThermalPolicyEntry; MAX_VBIOS_THERMAL_POLICIES],
+}
+
+impl VbiosThermalPolicy {
+    pub const EMPTY: Self = Self {
+        policy_mask: 0,
+        therm_channel_mask: 0,
+        indices: [0xff; 4],
+        entries: [VbiosThermalPolicyEntry::ZERO; MAX_VBIOS_THERMAL_POLICIES],
+    };
+}
+
+fn sanitize_policy_index(idx: u8, policy_mask: u32) -> u8 {
+    if usize::from(idx) < MAX_VBIOS_THERMAL_POLICIES && (policy_mask & (1u32 << idx)) != 0 {
+        idx
+    } else {
+        0xff
+    }
+}
+
+#[inline(always)]
+fn reset_vbios_thermal_policy_header(out: &mut VbiosThermalPolicy) {
+    out.policy_mask = 0;
+    out.therm_channel_mask = 0;
+    out.indices = [0xff; 4];
+}
+
+/// Decode the VBIOS Thermal Policy Table from PROM into `out`.
+///
+/// Returns `true` when `BIT 'P'` v2 exists and either `slot 0x50 == 0` (`VbiosThermalPolicy::EMPTY`)
+/// or a valid v1.0/v2.0 Thermal Policy Table is decoded; returns `false` on unreadable/malformed
+/// PROM windows so callers can retain fallback behavior.
+#[inline(never)]
+pub fn read_prom_vbios_thermal_policy_into(
+    mut rd32: impl FnMut(u64) -> u32,
+    out: &mut VbiosThermalPolicy,
+) -> bool {
+    const THERMAL_POLICY_TOKEN_SLOT: u32 = 0x50;
+
+    let Some((dptr, size, image0_end, expansion_delta)) = prom_bit_perf_v2_token(&mut rd32) else {
+        return false;
+    };
+    if size < THERMAL_POLICY_TOKEN_SLOT + 4 || PROM_BYTES - dptr < THERMAL_POLICY_TOKEN_SLOT + 4 {
+        return false;
+    }
+
+    let raw = prom_u32(&mut rd32, dptr + THERMAL_POLICY_TOKEN_SLOT);
+    if raw == 0 {
+        reset_vbios_thermal_policy_header(out);
+        return true;
+    }
+    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
+        return false;
+    };
+    if PROM_BYTES - ptr < 4 {
+        return false;
+    }
+
+    let ver = prom_u8(&mut rd32, ptr);
+    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let raw_cnt = usize::from(prom_u8(&mut rd32, ptr + 3));
+    if raw_cnt > MAX_VBIOS_THERMAL_POLICIES || hdr_sz > PROM_BYTES - ptr {
+        return false;
+    }
+    let table_bytes = hdr_sz.saturating_add((raw_cnt as u32).saturating_mul(ent_sz));
+    if table_bytes > PROM_BYTES - ptr {
+        return false;
+    }
+    match ver {
+        0x10 if hdr_sz >= 6 && ent_sz >= 24 => {}
+        0x20 if hdr_sz >= 11 && ent_sz >= 40 => {}
+        _ => return false,
+    }
+
+    reset_vbios_thermal_policy_header(out);
+    match ver {
+        0x10 => {
+            // RM stores [gps, acoustic, mem, sw_slow] -> [0x180, 0x181, 0x182, 0x183].
+            out.indices[1] = prom_u8(&mut rd32, ptr + 4);
+            out.indices[0] = prom_u8(&mut rd32, ptr + 5);
+            if hdr_sz >= 7 {
+                out.indices[2] = prom_u8(&mut rd32, ptr + 6);
+            }
+            if hdr_sz >= 11 {
+                out.indices[3] = prom_u8(&mut rd32, ptr + 9);
+            }
+            for i in 0..raw_cnt {
+                let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
+                let cls = prom_u8(&mut rd32, eptr);
+                if cls == 0 {
+                    continue;
+                }
+                let ch_idx = prom_u8(&mut rd32, eptr + 1);
+                let limit_min_raw = prom_u16(&mut rd32, eptr + 2) as i16;
+                let limit_rated_raw = prom_u16(&mut rd32, eptr + 4) as i16;
+                let limit_max_raw = prom_u16(&mut rd32, eptr + 6) as i16;
+                let d0 = prom_u32(&mut rd32, eptr + 8);
+                let d2 = prom_u32(&mut rd32, eptr + 16);
+                let d3 = prom_u32(&mut rd32, eptr + 20);
+                let d4 = if ent_sz >= 28 {
+                    prom_u32(&mut rd32, eptr + 24)
+                } else {
+                    0
+                };
+                let (policy_type, is_pwr) = match cls {
+                    1 => match (d0 >> 28) & 0x7 {
+                        1 => (1, false),
+                        2 => (2, false),
+                        3 => (7, false),
+                        4 => (4, true),
+                        _ => continue,
+                    },
+                    2 => (7, false),
+                    _ => continue,
+                };
+                out.policy_mask |= 1u32 << i;
+                if ch_idx < 32 {
+                    out.therm_channel_mask |= 1u32 << ch_idx;
+                }
+                let entry = &mut out.entries[i];
+                entry.policy_type = policy_type;
+                entry.ch_idx = ch_idx;
+                entry.limit_min_raw = limit_min_raw;
+                entry.limit_rated_raw = limit_rated_raw;
+                entry.limit_max_raw = limit_max_raw;
+                entry.sampling_period_ms = (d0 & 0xffff) as u16;
+                entry.pwr_flags = if is_pwr {
+                    (((d4 >> 16) & 1) as u8) | ((((d4 >> 17) & 1) as u8) << 1)
+                } else {
+                    0
+                };
+                entry.pwr_misc = if is_pwr { ((d4 >> 16) & 0xff) as u8 } else { 0 };
+                entry.pwr_threshold = if is_pwr { (d4 & 0xffff) as u16 } else { 0 };
+                entry.dtc_deltas_raw[0] = (d2 & 0xffff) as i16;
+                entry.dtc_deltas_raw[1] = ((d2 >> 16) & 0xffff) as i16;
+                entry.dtc_deltas_raw[2] = (d3 & 0xffff) as i16;
+                entry.dtc_deltas_raw[3] = ((d3 >> 16) & 0xffff) as i16;
+            }
+        }
+        0x20 => {
+            out.indices[1] = prom_u8(&mut rd32, ptr + 7);
+            out.indices[0] = prom_u8(&mut rd32, ptr + 8);
+            out.indices[2] = prom_u8(&mut rd32, ptr + 9);
+            out.indices[3] = prom_u8(&mut rd32, ptr + 10);
+            for i in 0..raw_cnt {
+                let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
+                let cls = prom_u8(&mut rd32, eptr);
+                if cls == 0 {
+                    continue;
+                }
+                let ch_idx = prom_u8(&mut rd32, eptr + 1);
+                // `_nv013047rm`: v2.0 encodes w0=limit_rated, w1=limit_min, w2=limit_max.
+                let limit_rated_raw = prom_u16(&mut rd32, eptr + 2) as i16;
+                let limit_min_raw = prom_u16(&mut rd32, eptr + 4) as i16;
+                let limit_max_raw = prom_u16(&mut rd32, eptr + 6) as i16;
+                let d1 = prom_u32(&mut rd32, eptr + 12);
+                let d2 = prom_u32(&mut rd32, eptr + 16);
+                let d4 = prom_u32(&mut rd32, eptr + 24);
+                let d6 = prom_u32(&mut rd32, eptr + 32);
+                let policy_type = match cls {
+                    1 => match d4 & 0x7 {
+                        1 => 1,
+                        2 => 2,
+                        3 => 4,
+                        _ => continue,
+                    },
+                    2 => 7,
+                    _ => continue,
+                };
+                out.policy_mask |= 1u32 << i;
+                if ch_idx < 32 {
+                    out.therm_channel_mask |= 1u32 << ch_idx;
+                }
+                let entry = &mut out.entries[i];
+                entry.policy_type = policy_type;
+                entry.ch_idx = ch_idx;
+                entry.limit_min_raw = limit_min_raw;
+                entry.limit_rated_raw = limit_rated_raw;
+                entry.limit_max_raw = limit_max_raw;
+                entry.sampling_period_ms = (d6 & 0xffff) as u16;
+                if cls == 1 {
+                    entry.dtc_deltas_raw[0] = ((d1 >> 16) & 0xffff) as i16;
+                    entry.dtc_deltas_raw[1] = (d1 & 0xffff) as i16;
+                    entry.dtc_deltas_raw[2] = ((d2 >> 16) & 0xffff) as i16;
+                    entry.dtc_deltas_raw[3] = (d2 & 0xffff) as i16;
+                } else {
+                    entry.dtc_deltas_raw = [0; 4];
+                }
+                entry.pwr_flags = 0;
+                entry.pwr_misc = 0;
+                entry.pwr_threshold = 0;
+            }
+        }
+        _ => return false,
+    }
+
+    for slot in &mut out.indices {
+        *slot = sanitize_policy_index(*slot, out.policy_mask);
+    }
+    true
+}
+
+/// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes), backed
+/// by a decoded VBIOS Thermal Policy Table when present (`None` keeps the GV100 baseline).
+#[inline(never)]
+pub fn thermal_policy_info_with_vbios(
+    policy: Option<&VbiosThermalPolicy>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 1784 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(tp) = policy else {
+        return thermal_policy_info_gv100(params);
+    };
+    zero_slice(params);
+    put(params, 0x00, 0xff);
+    put(params, 0x04, tp.policy_mask);
+    put(params, 0x08, tp.policy_mask);
+    put(params, 0x10, u32::from_le_bytes(tp.indices));
+    put(params, 0x14, tp.therm_channel_mask);
+    for (i, e) in tp.entries.iter().enumerate() {
+        if (tp.policy_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let base = 0x38 + i * 0x6c;
+        put(
+            params,
+            base,
+            u32::from(e.policy_type) | (u32::from(e.ch_idx) << 8),
+        );
+        put(
+            params,
+            base + 0x08,
+            (i32::from(e.limit_min_raw) << 3) as u32,
+        );
+        put(
+            params,
+            base + 0x0c,
+            (i32::from(e.limit_rated_raw) << 3) as u32,
+        );
+        put(
+            params,
+            base + 0x10,
+            (i32::from(e.limit_max_raw) << 3) as u32,
+        );
+        for inf_off in [0x18usize, 0x28, 0x38] {
+            put(params, base + inf_off, 0xff);
+            put(params, base + inf_off + 0x04, 0x1);
+        }
+        if e.policy_type == 4 {
+            let flags_word = u32::from(e.pwr_flags & 1) | (u32::from((e.pwr_flags >> 1) & 1) << 8);
+            put(params, base + 0x48, flags_word);
+            put(params, base + 0x50, u32::from(e.pwr_threshold));
+            put(params, base + 0x54, u32::from(e.pwr_misc));
+        }
+    }
+    status::OK
+}
+
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes):
 /// GPU Max Operating Temp (83 C = 0x5300) and Memory Max Operating Temp (85 C = 0x5500).
 #[inline(never)]
 pub fn thermal_policy_info(params: &mut [u8]) -> NvStatus {
+    thermal_policy_info_with_vbios(None, params)
+}
+
+#[inline(never)]
+fn thermal_policy_info_gv100(params: &mut [u8]) -> NvStatus {
     if params.len() < 1784 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2008,9 +2316,68 @@ pub fn thermal_policy_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x2080852c `_nv058652rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_CONTROL`, 1440 bytes), backed
+/// by a decoded VBIOS Thermal Policy Table when present (`None` keeps the GV100 baseline).
+#[inline(never)]
+pub fn thermal_policy_control_with_vbios(
+    policy: Option<&VbiosThermalPolicy>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 1440 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(tp) = policy else {
+        return thermal_policy_control_gv100(params);
+    };
+    let req4 = get(params, 0x04);
+    let req8 = get(params, 0x08);
+    let req_mask = if req4 != 0 { req4 } else { req8 };
+    if (req_mask & tp.policy_mask) != req_mask {
+        return status::INVALID_ARGUMENT;
+    }
+    zero_slice(params);
+    put(params, 0x00, 0xff);
+    put(params, 0x04, req_mask);
+    put(params, 0x08, req_mask);
+    for off in (0x0c..=0x1c).step_by(4) {
+        put(params, off, 0xff00);
+    }
+    for (i, e) in tp.entries.iter().enumerate() {
+        if (req_mask & (1u32 << i)) == 0 {
+            continue;
+        }
+        let base = 0x20 + i * 0x58;
+        put(params, base, u32::from(e.policy_type));
+        let rated = i32::from(e.limit_rated_raw);
+        put(params, base + 0x04, (rated << 3) as u32);
+        put(params, base + 0x0c, u32::from(e.sampling_period_ms));
+        if matches!(e.policy_type, 1 | 2 | 4 | 7) {
+            put(params, base + 0x3c, 0xffff_0103);
+            put(
+                params,
+                base + 0x40,
+                (((rated << 3).saturating_sub(8)) & 0xffff) as u32 | 0x4_0000,
+            );
+            for (k, &delta) in e.dtc_deltas_raw.iter().enumerate() {
+                put(
+                    params,
+                    base + 0x44 + k * 4,
+                    ((rated + i32::from(delta)) << 3) as u32,
+                );
+            }
+        }
+    }
+    status::OK
+}
+
 /// 0x2080852c `_nv058652rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_CONTROL`, 1440 bytes).
 #[inline(never)]
 pub fn thermal_policy_control(params: &mut [u8]) -> NvStatus {
+    thermal_policy_control_with_vbios(None, params)
+}
+
+#[inline(never)]
+fn thermal_policy_control_gv100(params: &mut [u8]) -> NvStatus {
     if params.len() < 1440 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -6625,5 +6992,122 @@ mod tests {
         assert_eq!(half(&gv_vp_info, 0x4c + 6 + 16), 3505);
         assert_eq!(half(&gv_vp_info, 0x154 + 6), 1178);
         assert_eq!(half(&gv_vp_info, 0x364 + 6), 1178);
+    }
+
+    fn build_prom_with_thermal_policy(
+        slot50_val: u32,
+        table_off: usize,
+        table: &[u8],
+    ) -> [u8; 0x1000] {
+        let mut rom = [0u8; 0x1000];
+        let bit_off = 0x100usize;
+        let perf_off = 0x200usize;
+        bit_header_at(&mut rom, bit_off, 12, 6, 1, true);
+        let tok_off = bit_off + 12;
+        rom[tok_off] = 0x50; // BIT 'P'
+        rom[tok_off + 1] = 2; // v2
+        rom[tok_off + 2..tok_off + 4].copy_from_slice(&0x58u16.to_le_bytes());
+        rom[tok_off + 4..tok_off + 6].copy_from_slice(&(perf_off as u16).to_le_bytes());
+        rom[perf_off + 0x50..perf_off + 0x54].copy_from_slice(&slot50_val.to_le_bytes());
+        rom[table_off..table_off + table.len()].copy_from_slice(table);
+        rom
+    }
+
+    #[test]
+    fn vbios_thermal_policy_tesla_p4_matches_stock_and_clears_gpu_max_operating() {
+        // Exact Tesla P4 VBIOS Thermal Policy Table v1.0 bytes (BIT 'P' + 0x50 -> 0x3083f in image 0):
+        // header 10 06 1c 04 ff ff + Entry 0 DTC_PWR (89.0 C = 0x0b20 << 3 = 0x5900), Entries 1..3 cls=0.
+        #[rustfmt::skip]
+        const P4_TABLE: [u8; 6 + 28 * 4] = [
+            0x10, 0x06, 0x1c, 0x04, 0xff, 0xff,
+            0x01, 0x00, 0x20, 0x0b, 0x20, 0x0b, 0x20, 0x0b, 0xc8, 0x00, 0x13, 0x40, 0xff, 0xff,
+            0xff, 0x7f, 0x20, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xa0, 0xff, 0x88, 0x13, 0x01, 0x00,
+            0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let rom = build_prom_with_thermal_policy(0x300, 0x300, &P4_TABLE);
+        let mut tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&rom),
+            &mut tp
+        ));
+        assert_eq!(tp.policy_mask, 1);
+        assert_eq!(tp.therm_channel_mask, 1);
+        assert_eq!(tp.indices, [0xff; 4]);
+
+        let mut info = [0u8; 1784];
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&tp), &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x00), 0xff);
+        assert_eq!(get(&info, 0x04), 0x1);
+        assert_eq!(get(&info, 0x08), 0x1);
+        assert_eq!(get(&info, 0x10), 0xffff_ffff);
+        assert_eq!(get(&info, 0x14), 0x1);
+        assert_eq!(get(&info, 0x38), 0x4);
+        assert_eq!(get(&info, 0x40), 0x5900);
+        assert_eq!(get(&info, 0x44), 0x5900);
+        assert_eq!(get(&info, 0x48), 0x5900);
+        assert_eq!(get(&info, 0x50), 0xff);
+        assert_eq!(get(&info, 0x54), 0x1);
+        assert_eq!(get(&info, 0x60), 0xff);
+        assert_eq!(get(&info, 0x64), 0x1);
+        assert_eq!(get(&info, 0x70), 0xff);
+        assert_eq!(get(&info, 0x74), 0x1);
+        assert_eq!(get(&info, 0x80), 0x1);
+        assert_eq!(get(&info, 0x88), 0x1388);
+        assert_eq!(get(&info, 0x8c), 0x1);
+        assert_eq!(get(&info, 0xa4), 0);
+
+        // Zero objMask control call matches stock 0x2080852c dump byte-for-byte.
+        let mut ctrl = [0u8; 1440];
+        assert_eq!(
+            thermal_policy_control_with_vbios(Some(&tp), &mut ctrl),
+            status::OK
+        );
+        assert_eq!(get(&ctrl, 0x00), 0xff);
+        assert_eq!(get(&ctrl, 0x04), 0);
+        assert_eq!(get(&ctrl, 0x08), 0);
+        for off in [0x0cusize, 0x10, 0x14, 0x18, 0x1c] {
+            assert_eq!(get(&ctrl, off), 0xff00);
+        }
+        assert!(ctrl[0x20..].iter().all(|&b| b == 0));
+
+        // Mask=0x1 populates entry 0 control block; unknown bit 0x2 rejects INVALID_ARGUMENT.
+        ctrl[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            thermal_policy_control_with_vbios(Some(&tp), &mut ctrl),
+            status::OK
+        );
+        assert_eq!(get(&ctrl, 0x04), 1);
+        assert_eq!(get(&ctrl, 0x20), 0x4);
+        assert_eq!(get(&ctrl, 0x24), 0x5900);
+        assert_eq!(get(&ctrl, 0x2c), 0xc8);
+        assert_eq!(get(&ctrl, 0x5c), 0xffff_0103);
+        assert_eq!(get(&ctrl, 0x64), 0x5a00);
+        assert_eq!(get(&ctrl, 0x68), 0x5900);
+        assert_eq!(get(&ctrl, 0x6c), 0x5800);
+        assert_eq!(get(&ctrl, 0x70), 0x5600);
+
+        ctrl[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            thermal_policy_control_with_vbios(Some(&tp), &mut ctrl),
+            status::INVALID_ARGUMENT
+        );
+
+        // BIT 'P' slot 0x50 == 0 disables policies cleanly (policy_mask=0, indices=[0xff; 4]).
+        let rom_empty = build_prom_with_thermal_policy(0, 0x300, &[]);
+        let mut empty_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&rom_empty),
+            &mut empty_tp
+        ));
+        assert_eq!(empty_tp.policy_mask, 0);
+        assert_eq!(empty_tp.indices, [0xff; 4]);
     }
 }
