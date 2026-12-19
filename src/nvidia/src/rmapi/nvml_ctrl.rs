@@ -1867,20 +1867,16 @@ impl ThermalEventRegs {
             let factor_a = (0x200 + (div >> 1)) / div;
             (factor_a, 1u32 << 8, raw_flags)
         };
-        let offset_fxp = if self.offset_204a0 == u32::MAX
-            || crate::gpu::bar0_poll::is_pri_fault_word(self.offset_204a0)
-        {
-            0
-        } else {
-            Self::decode_nv_therm_temp_fxp(self.offset_204a0)
-        };
+        let offset_fxp = (self.offset_204a0 != u32::MAX
+            && !crate::gpu::bar0_poll::is_pri_fault_word(self.offset_204a0))
+        .then(|| Self::decode_nv_therm_temp_fxp(self.offset_204a0));
         if !apply_offset {
             if flags == 1 {
-                temp_fxp = temp_fxp.saturating_sub(offset_fxp);
+                temp_fxp = temp_fxp.saturating_sub(offset_fxp?);
                 flags = 0;
             }
         } else if flags == 0 {
-            temp_fxp = temp_fxp.saturating_add(offset_fxp);
+            temp_fxp = temp_fxp.saturating_add(offset_fxp?);
             flags = 1;
         }
         if temp_fxp <= 0 {

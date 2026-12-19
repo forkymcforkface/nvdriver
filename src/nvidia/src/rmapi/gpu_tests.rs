@@ -14476,6 +14476,59 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
         status::OK
     );
     assert_eq!(word(&params, 4), 89 << 8);
+    // Unreadable 0x204a0 falls back when conversion is required, while events not needing
+    // conversion still succeed, and a readable 0x204a0 == 0 converts cleanly.
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 87 << 8);
+    assert_eq!(params[0x14], 7);
+    params.fill(0);
+    params[0] = 0x0d;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 1);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 90 << 8);
+    assert_eq!(params[0x14], 7);
+
+    gp104.thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00,
+        offset_204a0: 0,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: 0,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 0);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 94 << 8);
+    assert_eq!(params[0x14], 1);
 
     let mut gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
     gv100.thermal_event_regs = ThermalEventRegs::read_with(|off| match off {
