@@ -8,10 +8,10 @@
 use crate::gpu::registers::RegisterIo;
 use crate::gpu::vbios_devinit::{
     inforom_validate_object_header, inforom_verify_checksum, parse_inforom_directory,
-    parse_inforom_ecc, parse_inforom_header, parse_inforom_img, parse_inforom_obd,
-    parse_inforom_oem, parse_inforom_pbl, parse_inforom_pbl_entries, parse_inforom_pwr,
-    parse_inforom_rrl, InfoRomEcc, InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr,
-    InfoRomRrl, INFOROM_PBL_MAX_ENTRIES,
+    parse_inforom_ecc, parse_inforom_ecc_v41_into, parse_inforom_header, parse_inforom_img,
+    parse_inforom_obd, parse_inforom_oem, parse_inforom_pbl, parse_inforom_pbl_entries,
+    parse_inforom_pwr, parse_inforom_rrl, InfoRomEcc, InfoRomImg, InfoRomObd, InfoRomOem,
+    InfoRomPbl, InfoRomPwr, InfoRomRrl, INFOROM_PBL_MAX_ENTRIES,
 };
 
 /// Base of the BAR0 PROM window (`NV_PROM_DATA`).
@@ -284,18 +284,21 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
 }
 
 /// Reusable caller-owned scratch storage for `scan_inforom_from_prom_with_scratch`.
-/// Keeping the 256-byte directory buffer, 1536-byte object buffer (large enough for
-/// 1040B `PBL` v2.00 and 1292B `PBL` v3.00 objects), decoded `PBL` page lists, and
-/// `LiveInfoRom` output in static/heap scratch eliminates kernel stack usage and
-/// avoids compiler `memset` calls on large stack arrays (#1683).
+/// Keeping the 256-byte directory buffer, 4096-byte object buffer (large enough for
+/// 1040B `PBL` v2.00, 1292B `PBL` v3.00, and 4032B `ECC` v4.1 objects), decoded `PBL`
+/// page lists, decoded `ECC` v4.1 partition counters, and `LiveInfoRom` output in
+/// static/heap scratch eliminates kernel stack usage and avoids compiler `memset`
+/// calls on large stack arrays (#1683).
 pub struct InfoRomScanScratch {
     pub info: LiveInfoRom,
     pub dir_buf: [u8; 256],
-    pub obj_buf: [u8; 1536],
+    pub obj_buf: [u8; 4096],
     pub pbl_ecc_on_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
     pub pbl_ecc_off_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
     pub pbl_sources: [u8; INFOROM_PBL_MAX_ENTRIES],
     pub pbl_entry_count: usize,
+    pub ecc_v41_valid: bool,
+    pub ecc_v41_entries: [[u32; 8]; 16],
 }
 
 impl InfoRomScanScratch {
@@ -303,11 +306,13 @@ impl InfoRomScanScratch {
         Self {
             info: LiveInfoRom::empty(),
             dir_buf: [0u8; 256],
-            obj_buf: [0u8; 1536],
+            obj_buf: [0u8; 4096],
             pbl_ecc_on_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
             pbl_ecc_off_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
             pbl_sources: [0u8; INFOROM_PBL_MAX_ENTRIES],
             pbl_entry_count: 0,
+            ecc_v41_valid: false,
+            ecc_v41_entries: [[0u32; 8]; 16],
         }
     }
 }
@@ -358,6 +363,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
         &mut [u8; INFOROM_PBL_MAX_ENTRIES],
         &mut usize,
     )>,
+    ecc_v41_out: Option<(&mut bool, &mut [[u32; 8]; 16])>,
 ) {
     let mut hdr = [0u8; 8];
     if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
@@ -411,6 +417,9 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
         b"ECC" => {
             if let Ok(v) = parse_inforom_ecc(slice) {
                 info.ecc = Some(v);
+                if let Some((valid_out, entries_out)) = ecc_v41_out {
+                    *valid_out = parse_inforom_ecc_v41_into(slice, entries_out);
+                }
             }
         }
         b"PBL" => {
@@ -451,6 +460,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
 ) {
     scratch.info.clear();
     scratch.pbl_entry_count = 0;
+    scratch.ecc_v41_valid = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
         Some(v) => v,
         None => return,
@@ -491,6 +501,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
                 &mut scratch.pbl_sources,
                 &mut scratch.pbl_entry_count,
             )),
+            Some((&mut scratch.ecc_v41_valid, &mut scratch.ecc_v41_entries)),
         );
         count += 1;
         pos += 5;
@@ -527,7 +538,7 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
         }
         let rel_off = u16::from_le_bytes([dir_buf[pos + 3], dir_buf[pos + 4]]);
         let obj_off = base.saturating_add(rel_off as usize);
-        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None);
+        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None, None);
         count += 1;
         pos += 5;
     }

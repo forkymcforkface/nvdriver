@@ -1652,6 +1652,265 @@ pub fn fb_ecc_get_errors_with_dram(
     status::OK
 }
 
+/// Hardware geometry and ECC enablement inputs shared by Pascal `0xc0e1` (`GP100_SUBDEVICE_FB`)
+/// controls (`_nv044860rm`, `_nv045111rm`, `_nv044836rm`, `_nv037265rm`, `_nv029290rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct C0e1EccGeometry {
+    pub partition_count: u32,
+    pub subpartition_count: u32,
+    pub ltc_slice_count: u32,
+    pub dram_ecc_enabled: bool,
+    pub ltc_ecc_enabled: bool,
+}
+
+fn write_u64_le(params: &mut [u8], off: usize, val: u64) {
+    put(params, off, val as u32);
+    put(params, off + 4, (val >> 32) as u32);
+}
+
+/// 0xc0e10101 `_nv029276rm` -> `_nv044860rm` (`NVC0E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1040 = 0x410 B).
+/// Verified in `nv-kernel.o_binary` (`0x4908d0`) and `libnvidia-ml.so.580.178.04` (`0xd7580`):
+/// clamps `[ltcSliceCount, subPartitionCount, partitionCount]`, zeroes `params[0x10..0x410]`,
+/// and writes 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at
+/// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_counts(
+    geo: C0e1EccGeometry,
+    per_fbpa_sbe: &[u16; 16],
+    per_fbpa_dbe: &[u16; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x410 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let in_slices = get(params, 0x00);
+    let in_subp = get(params, 0x04);
+    let in_part = get(params, 0x08);
+    let parts = in_part.min(geo.partition_count.min(16));
+    let subp = in_subp.min(geo.subpartition_count.min(2));
+    let slices = if parts == 0 {
+        0
+    } else {
+        in_slices.min(geo.ltc_slice_count.min(2))
+    };
+    zero_slice(&mut params[0x10..0x410]);
+    if geo.dram_ecc_enabled && subp > 0 {
+        let mut p = 0usize;
+        while p < parts as usize {
+            let entry = 0x10 + p * 0x40;
+            // Report summed per-FBPA volatile counts on subpartition 0 to avoid 2x double-counting.
+            write_u64_le(params, entry + 0x20, u64::from(per_fbpa_sbe[p]));
+            write_u64_le(params, entry + 0x28, u64::from(per_fbpa_dbe[p]));
+            p += 1;
+        }
+    }
+    put(params, 0x00, slices);
+    put(params, 0x04, subp);
+    put(params, 0x08, parts);
+    status::OK
+}
+
+/// 0xc0e10103 `_nv029287rm` -> `_nv045111rm` (`SBE`) and 0xc0e10104 `_nv029271rm` -> `_nv044836rm` (`DBE`),
+/// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
+/// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_addresses(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
+    if params.len() < 76 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let partition = get(params, 0x00);
+    let subpartition = get(params, 0x04);
+    if partition >= geo.partition_count.min(16) || subpartition >= geo.subpartition_count.min(2) {
+        return status::INVALID_ARGUMENT;
+    }
+    zero_slice(&mut params[8..76]);
+    status::OK
+}
+
+/// 0xc0e10105 `_nv029267rm` -> `_nv037265rm` (`NVC0E1_CTRL_CMD_FB_GET_AGGREGATE_ECC_COUNTS`,
+/// 2112 = 0x840 B). Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) unless a valid InfoROM `ECC` v4.1
+/// object was decoded; otherwise writes 16 × 96-byte partition entries directly from `params[0..]`.
+#[inline(never)]
+pub fn fb_c0e1_get_aggregate_ecc_counts(
+    geo: C0e1EccGeometry,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 2112 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !inforom_ecc_v41_valid {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..2112]);
+    let parts = geo.partition_count.min(16) as usize;
+    let slices = geo.ltc_slice_count.min(2);
+    let subps = geo.subpartition_count.min(2);
+    let mut p = 0usize;
+    while p < parts {
+        let base = p * 0x60;
+        if slices >= 1 {
+            write_u64_le(params, base, u64::from(inforom_ecc_v41[p][0]));
+            write_u64_le(params, base + 0x08, u64::from(inforom_ecc_v41[p][1]));
+        }
+        if slices >= 2 {
+            write_u64_le(params, base + 0x10, u64::from(inforom_ecc_v41[p][2]));
+            write_u64_le(params, base + 0x18, u64::from(inforom_ecc_v41[p][3]));
+        }
+        if subps >= 1 {
+            write_u64_le(params, base + 0x40, u64::from(inforom_ecc_v41[p][4]));
+            write_u64_le(params, base + 0x48, u64::from(inforom_ecc_v41[p][5]));
+        }
+        if subps >= 2 {
+            write_u64_le(params, base + 0x50, u64::from(inforom_ecc_v41[p][6]));
+            write_u64_le(params, base + 0x58, u64::from(inforom_ecc_v41[p][7]));
+        }
+        p += 1;
+    }
+    status::OK
+}
+
+/// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
+#[inline(never)]
+pub fn fb_c0e1_get_latest_ecc_addresses(params: &mut [u8]) -> NvStatus {
+    if params.len() < 1544 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(&mut params[..1544]);
+    status::OK
+}
+
+/// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
+/// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332`).
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = u32::from(geo.dram_ecc_enabled) | (u32::from(geo.ltc_ecc_enabled) << 1);
+    put(params, 0, mask);
+    status::OK
+}
+
+/// 0xc0e10109 (`_nv044840rm`, volatile) and 0xc0e1010b (`_nv037261rm`, aggregate InfoROM v4.1)
+/// FBPA nonzero-entry ECC list (784 = 0x310 B).
+#[inline(never)]
+pub fn fb_c0e1_get_fbpa_ecc_counts(
+    geo: C0e1EccGeometry,
+    aggregate: bool,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    per_fbpa_sbe: &[u16; 16],
+    per_fbpa_dbe: &[u16; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 784 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if aggregate && !inforom_ecc_v41_valid {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..784]);
+    let parts = geo.partition_count.min(16) as usize;
+    let subps = geo.subpartition_count.min(2) as usize;
+    let mut count = 0usize;
+    let mut overflow = 0u32;
+    let mut p = 0usize;
+    while p < parts {
+        let mut s = 0usize;
+        while s < subps {
+            let (sbe, dbe) = if aggregate {
+                if s == 0 {
+                    (
+                        u64::from(inforom_ecc_v41[p][4]),
+                        u64::from(inforom_ecc_v41[p][5]),
+                    )
+                } else {
+                    (
+                        u64::from(inforom_ecc_v41[p][6]),
+                        u64::from(inforom_ecc_v41[p][7]),
+                    )
+                }
+            } else if geo.dram_ecc_enabled && s == 0 {
+                (u64::from(per_fbpa_sbe[p]), u64::from(per_fbpa_dbe[p]))
+            } else {
+                (0, 0)
+            };
+            if sbe != 0 || dbe != 0 {
+                if count < 32 {
+                    let off = 0x08 + count * 24;
+                    put(params, off, p as u32);
+                    put(params, off + 4, s as u32);
+                    write_u64_le(params, off + 8, sbe);
+                    write_u64_le(params, off + 16, dbe);
+                    count += 1;
+                } else {
+                    overflow = 2;
+                }
+            }
+            s += 1;
+        }
+        p += 1;
+    }
+    put(params, 0x00, overflow);
+    put(params, 0x308, count as u32);
+    status::OK
+}
+
+/// 0xc0e1010a (`_nv045005rm`, volatile) and 0xc0e1010c (`_nv037268rm`, aggregate InfoROM v4.1)
+/// LTC slice nonzero-entry ECC list (520 = 0x208 B).
+#[inline(never)]
+pub fn fb_c0e1_get_ltc_ecc_counts(
+    geo: C0e1EccGeometry,
+    aggregate: bool,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 520 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if aggregate && !inforom_ecc_v41_valid {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..520]);
+    let parts = geo.partition_count.min(16) as usize;
+    let slices = geo.ltc_slice_count.min(2) as usize;
+    let mut count = 0usize;
+    let mut overflow = 0u32;
+    if aggregate {
+        let mut p = 0usize;
+        while p < parts {
+            let mut sl = 0usize;
+            while sl < slices {
+                let (sbe, dbe) = if sl == 0 {
+                    (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+                } else {
+                    (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
+                };
+                if sbe != 0 || dbe != 0 {
+                    if count < 32 {
+                        let off = 0x04 + count * 16;
+                        put(params, off, p as u32);
+                        put(params, off + 4, sl as u32);
+                        put(params, off + 8, sbe);
+                        put(params, off + 12, dbe);
+                        count += 1;
+                    } else {
+                        overflow = 2;
+                    }
+                }
+                sl += 1;
+            }
+            p += 1;
+        }
+    }
+    put(params, 0x00, overflow);
+    put(params, 0x204, count as u32);
+    status::OK
+}
+
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {

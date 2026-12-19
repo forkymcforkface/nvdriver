@@ -26053,3 +26053,384 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
 }
+
+#[test]
+fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
+    use crate::gpu::inforom_spi::{InfoRomScanScratch, NV_PROM_DATA_BASE};
+    use crate::gpu::registers::RegisterIo;
+    use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+    use crate::rmapi::ctrl_ext10;
+    use nv_rs_abi::NvStatus;
+
+    struct PromSlice<'a>(&'a [u8]);
+    impl RegisterIo for PromSlice<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+            if offset as usize >= NV_PROM_DATA_BASE && rel + 4 <= self.0.len() {
+                Ok(u32::from_le_bytes([
+                    self.0[rel],
+                    self.0[rel + 1],
+                    self.0[rel + 2],
+                    self.0[rel + 3],
+                ]))
+            } else {
+                Ok(0xffff_ffff)
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    let finish = |buf: &mut [u8], tag: &[u8; 3], ver: u8, subver: u8| {
+        let sz = buf.len() as u16;
+        buf[0..3].copy_from_slice(tag);
+        buf[3] = ver;
+        buf[4] = subver;
+        buf[5..7].copy_from_slice(&sz.to_le_bytes());
+        buf[7] = 0;
+        buf[7] = inforom_calculate_checksum(buf);
+    };
+
+    let alloc = |node: &mut Node,
+                 who: Caller,
+                 client: u32,
+                 parent: u32,
+                 class: u32,
+                 p: &[u8]|
+     -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let ctrl =
+        |node: &mut Node, who: Caller, client: u32, obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&obj.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut buf = params.to_vec();
+            let (rc, top) = escape_call(node, &call, &req, &mut buf);
+            assert_eq!(rc, 0);
+            params.copy_from_slice(&buf[..params.len()]);
+            word(&top, 28)
+        };
+
+    // 1. GP104 admits 0xc0e1 (while keeping 0xc0e0 NOT_SUPPORTED); GV100 rejects 0xc0e1.
+    let mut node = Box::new(Node::new());
+    let mut p4_gpu = v100(0);
+    p4_gpu.card.pci_info.device_id = 0x1bb3;
+    p4_gpu.card.gpu_id = 0x0100;
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        ram_type: 0x0c,
+        fbp_count: 4,
+        fbp_mask: 0x0f,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+    });
+    facts.live_ecc_per_fbpa_sbe[2] = 9;
+    facts.live_ecc_per_fbpa_dbe[2] = 1;
+    p4_gpu.facts = Some(facts);
+    node.gpus.add(p4_gpu).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let mut gv_gpu = v100(1);
+    gv_gpu.card.gpu_id = 0xb300;
+    node.gpus.add(gv_gpu).unwrap();
+    node.gpus.open(1).unwrap();
+
+    let who = caller(1, true, 3);
+    let (res, client) = alloc(&mut node, who, 0, 0, 0x41, &[]);
+    assert_eq!(res, status::OK.0);
+    let (res, dev) = alloc(&mut node, who, client, client, CLASS_DEVICE, &[0u8; 0x28]);
+    assert_eq!(res, status::OK.0);
+    let (res, sub) = alloc(&mut node, who, client, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+
+    // 0xc0e0 stays NOT_SUPPORTED so libnvidia-ml skips SRAM ECC (`N/A`) on GP104.
+    assert_eq!(
+        alloc(&mut node, who, client, sub, 0xc0e0, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+    let (res, c0e1) = alloc(&mut node, who, client, sub, 0xc0e1, &[]);
+    assert_eq!(res, status::OK.0);
+
+    // Wrong object class (0x2080 subdevice) rejected at RM control dispatch before reaching 0xc0e1.
+    let mut mask = [0xAAu8; 4];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            sub,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10108: bit 0 = DRAM ECC (1), bit 1 = LTC ECC (0 on GP104).
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&mask, 0), 1);
+
+    // 0xc0e10101: clamps to (2, 2, 4) and places { u64 corrected_sbe, u64 uncorrected_dbe } at +0x20/+0x28.
+    let mut counts = [0xAAu8; 0x410];
+    counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+    counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+    counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&counts, 0x00), 2);
+    assert_eq!(word(&counts, 0x04), 2);
+    assert_eq!(word(&counts, 0x08), 4);
+    let p2 = 0x10 + 2 * 0x40;
+    assert_eq!(word(&counts, p2 + 0x20), 9); // subp 0 SBE
+    assert_eq!(word(&counts, p2 + 0x28), 1); // subp 0 DBE
+    assert_eq!(word(&counts, p2 + 0x30), 0); // subp 1 cleared
+    assert_eq!(word(&counts, p2 + 0x38), 0);
+
+    // 0xc0e10103 / 0xc0e10104 validate bounds (`< 4` partitions, `< 2` subp).
+    let mut addrs = [0xAAu8; 76];
+    addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+    addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut addrs
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&addrs, 8), 0);
+    addrs[0..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0104,
+            &mut addrs
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 0xc0e10105 / 010b / 010c return NOT_SUPPORTED when InfoROM ECC v4.1 is absent.
+    let mut agg = std::vec![0xAAu8; 2112];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut list_fb = std::vec![0xAAu8; 784];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10109 volatile nonzero FBPA entry list + 0xc0e1010a volatile LTC list + 0106 latest addrs.
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x00), 0);
+    assert_eq!(word(&list_fb, 0x308), 1);
+    assert_eq!(word(&list_fb, 0x08), 2); // partition 2
+    assert_eq!(word(&list_fb, 0x0c), 0); // subpartition 0
+    assert_eq!(word(&list_fb, 0x10), 9); // SBE
+    assert_eq!(word(&list_fb, 0x18), 1); // DBE
+    let mut list_ltc = std::vec![0xAAu8; 520];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010A,
+            &mut list_ltc
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_ltc, 0x00), 0);
+    assert_eq!(word(&list_ltc, 0x204), 0);
+    let mut latest = std::vec![0xAAu8; 1544];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&latest, 0), 0);
+    assert_eq!(word(&latest, 4), 0);
+
+    // 2. Populate InfoROM ECC v4.1 (4032 B) from PROM and check 0xc0e10105 / 010b / 010c.
+    let mut prom = std::vec![0u8; 0x2000];
+    let dir_base = 256usize;
+    prom[dir_base + 0x0e..dir_base + 0x11].copy_from_slice(b"ECC");
+    prom[dir_base + 0x11..dir_base + 0x13].copy_from_slice(&0x40u16.to_le_bytes());
+    finish(&mut prom[dir_base..dir_base + 0x40], b"ROM", 1, 0);
+
+    let mut ecc = std::vec![0u8; 4032];
+    let row = 0x10 + 20;
+    ecc[row..row + 4].copy_from_slice(&4u32.to_le_bytes()); // ltc0 sbe
+    ecc[row + 4] = 1; // ltc0 dbe
+    ecc[row + 10..row + 14].copy_from_slice(&11u32.to_le_bytes()); // fb0 sbe
+    ecc[row + 14] = 2; // fb0 dbe
+    ecc[row + 15..row + 19].copy_from_slice(&3u32.to_le_bytes()); // fb1 sbe
+    finish(&mut ecc, b"ECC", 4, 1);
+    prom[dir_base + 0x40..dir_base + 0x40 + ecc.len()].copy_from_slice(&ecc);
+
+    let mut scratch = InfoRomScanScratch::new();
+    node.gpus
+        .facts_mut(0x0100)
+        .unwrap()
+        .props
+        .populate_inforom_from_prom(&mut PromSlice(&prom), &mut scratch);
+    assert!(scratch.ecc_v41_valid);
+    let ecc_v41: &'static [[u32; 8]; 16] =
+        std::boxed::Box::leak(std::boxed::Box::new(scratch.ecc_v41_entries));
+    node.gpus.facts_mut(0x0100).unwrap().props.inforom_ecc_v41 = Some(ecc_v41);
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::OK.0
+    );
+    let p1 = 0x60;
+    assert_eq!(word(&agg, p1), 4); // ltc0 sbe
+    assert_eq!(word(&agg, p1 + 0x08), 1); // ltc0 dbe
+    assert_eq!(word(&agg, p1 + 0x40), 11); // fb0 sbe
+    assert_eq!(word(&agg, p1 + 0x48), 2); // fb0 dbe
+    assert_eq!(word(&agg, p1 + 0x50), 3); // fb1 sbe
+    assert_eq!(word(&agg, p1 + 0x58), 0); // fb1 dbe
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 2);
+    assert_eq!(word(&list_fb, 0x08), 1);
+    assert_eq!(word(&list_fb, 0x0c), 0);
+    assert_eq!(word(&list_fb, 0x10), 11);
+    assert_eq!(word(&list_fb, 0x18), 2);
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010C,
+            &mut list_ltc
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_ltc, 0x204), 1);
+    assert_eq!(word(&list_ltc, 0x04), 1);
+    assert_eq!(word(&list_ltc, 0x08), 0);
+    assert_eq!(word(&list_ltc, 0x0c), 4);
+    assert_eq!(word(&list_ltc, 0x10), 1);
+
+    // 3. GV100 refuses 0xc0e1 allocation (`class_db_gv100` uses 0xc3e0/0xc3e1).
+    let (res, gv_dev) = alloc(
+        &mut node,
+        who,
+        client,
+        client,
+        CLASS_DEVICE,
+        &1u32.to_le_bytes(),
+    );
+    assert_eq!(res, status::OK.0);
+    let (res, gv_sub) = alloc(&mut node, who, client, gv_dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+    assert_eq!(
+        alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+}

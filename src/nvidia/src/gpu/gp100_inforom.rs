@@ -472,18 +472,21 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
     Some(best)
 }
 
-/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
-/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). Reassembles
-/// iteratively by byte offset so any valid chunk length (1..=112 bytes) is supported
-/// without fixed-size chunk arrays. Returns `Some(obj_size)` when a complete `PBL` object
-/// was reassembled (#1683).
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`. Reassembles iteratively by byte offset so any valid chunk
+/// length (`1..=112` bytes) is supported without fixed-size chunk arrays. Returns `Some(obj_size)`
+/// when a complete object was reassembled.
 #[inline(never)]
-pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+pub fn read_object_into(
+    rd32: impl FnMut(u64) -> u32,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> Option<usize> {
     let mut prom = Prom { rd32 };
     let (base, size) = prom.find_area()?;
-    let mut fill_up_to = |buf: &mut [u8; 1536], pos: &mut usize, limit: usize| -> Option<()> {
+    let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
-            let chunk = pick_chunk_covering(&mut prom, base, size, b"PBL", *pos as u16)??;
+            let chunk = pick_chunk_covering(&mut prom, base, size, tag, *pos as u16)??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
             if end <= *pos || end > buf.len() {
@@ -501,7 +504,7 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
     };
     let mut pos = 0usize;
     fill_up_to(buf, &mut pos, 8)?;
-    if buf[0] != b'P' || buf[1] != b'B' || buf[2] != b'L' {
+    if buf[0] != tag[0] || buf[1] != tag[1] || buf[2] != tag[2] {
         return None;
     }
     let obj_len = usize::from(crate::le::idx::u16(buf, 5));
@@ -509,10 +512,17 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
         return None;
     }
     fill_up_to(buf, &mut pos, obj_len)?;
-    // GP100/GV100 block-FS protects every 128-byte block with its own checksum
-    // (`prom.block_sum_ok` above) and does not maintain the inner InfoROM object
-    // checksum byte, so do not reject objects on `inforom_verify_checksum`.
+    // Block-FS protects every 128-byte block with its own checksum (`prom.block_sum_ok`
+    // above) and does not maintain the inner InfoROM object checksum byte, so callers
+    // must skip `inforom_verify_checksum`.
     Some(obj_len)
+}
+
+/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683).
+#[inline(never)]
+pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+    read_object_into(rd32, b"PBL", buf)
 }
 
 /// Reads the GP100 InfoROM through the PROM window into `out` (cleared first).
@@ -851,5 +861,47 @@ mod tests {
         );
         assert_eq!(sgot, Some(1292));
         assert_eq!(&sbuf[..1292], &pbl[..]);
+    }
+
+    #[test]
+    fn read_object_into_reassembles_4032b_ecc_v41_with_stale_inner_checksum() {
+        let mut ecc = object(b"ECC", 4, 1, 4032);
+        let p1 = 0x10 + 20;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&7u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+
+        let mut im = Image::new(0x4_1000);
+        let mut off = 0usize;
+        while off < ecc.len() {
+            let chunk_len = (ecc.len() - off).min(112);
+            im.block(0x06, b"ECC", off as u16, 1, &ecc[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        let bytes = &im.bytes;
+        let mut buf = [0u8; 4096];
+        let got = read_object_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            b"ECC",
+            &mut buf,
+        );
+        assert_eq!(got, Some(4032));
+
+        let mut parts = [[0u32; 8]; 16];
+        // Strict flat-ROM parser rejects the stale inner checksum, JFFS accepts it.
+        assert!(!crate::gpu::vbios_devinit::parse_inforom_ecc_v41_into(
+            &buf[..4032],
+            &mut parts,
+        ));
+        assert!(
+            crate::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+                &buf[..4032],
+                false,
+                &mut parts,
+            )
+        );
+        assert_eq!(parts[1], [0, 0, 0, 0, 7, 2, 0, 0]);
     }
 }

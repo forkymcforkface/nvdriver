@@ -2907,6 +2907,7 @@ pub struct GpuProps {
     pub inforom_marketing: [u8; 24],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
+    pub inforom_ecc_v41: Option<&'static [[u32; 8]; 16]>,
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
     /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
     pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
@@ -2952,6 +2953,7 @@ impl GpuProps {
             inforom_marketing: [0; 24],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
+            inforom_ecc_v41: None,
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
             preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
             fan: crate::gpu::fan_cooler::FanCoolerState::new(),
@@ -2973,6 +2975,7 @@ impl GpuProps {
         clear(&mut self.inforom_marketing);
         clear(&mut self.inforom_serial);
         clear(&mut self.inforom_part);
+        self.inforom_ecc_v41 = None;
         if !ir.valid {
             return;
         }
@@ -3269,10 +3272,48 @@ impl GpuFacts {
         let p0 = if rating != 0 { rating } else { default };
         p0.max(self.live_mclk_khz)
     }
+    /// Pascal family (`GP100`..`GP108`, `0x130`).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// Hardware partition/subpartition/LTC geometry for Pascal `0xc0e1` (`GP100_SUBDEVICE_FB`)
+    /// controls (`_nv005807rm`, `_nv044860rm`, `_nv044867rm`..`_nv044869rm`).
+    pub fn c0e1_ecc_geometry(&self) -> crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        if self.is_gp100() {
+            return crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+                partition_count: 16,
+                subpartition_count: 2,
+                ltc_slice_count: 2,
+                dram_ecc_enabled: self.ecc_enabled,
+                ltc_ecc_enabled: self.ecc_enabled,
+            };
+        }
+        let (partition_count, subpartition_count, ltc_slice_count) = match self.fb_geo {
+            Some(geo) => {
+                let parts = (geo.bus_width / 64).clamp(1, 16);
+                let subp = if geo.bus_width < parts * 64 { 1 } else { 2 };
+                let slices = geo
+                    .lts_count
+                    .checked_div(geo.ltc_count)
+                    .map_or(2, |s| s.clamp(1, 2));
+                (parts, subp, slices)
+            }
+            None => (4, 2, 2),
+        };
+        crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+            partition_count,
+            subpartition_count,
+            ltc_slice_count,
+            dram_ecc_enabled: self.ecc_enabled,
+            // `_nv005807rm` sets OBJFB+0x1332 (LTC ECC) only on GP100 (chip index 0x1d);
+            // GP102/GP104+ clear OBJFB+0x1332.
+            ltc_ecc_enabled: false,
+        }
     }
     /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
     /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
@@ -11539,6 +11580,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `GP100_SUBDEVICE_FB` (`0xc0e1`, present on Pascal GPUs; `0xc0e0` is absent on GP104
+            // so `libnvidia-ml` skips SRAM ECC and queries DRAM ECC via `0xc0e1`).
+            0xc0e1 => {
+                let is_pascal = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_pascal());
+                if !is_pascal {
+                    return status::NOT_SUPPORTED;
+                }
+                self.child(object, Kind::BinaryApi)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -13063,6 +13116,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &gpu.live_ecc_per_fbpa_dbe,
                 params,
             ),
+            ctrl_ext10::CMD_CLS_C0E1_0101
+            | ctrl_ext10::CMD_CLS_C0E1_0103
+            | ctrl_ext10::CMD_CLS_C0E1_0104
+            | ctrl_ext10::CMD_CLS_C0E1_0105
+            | ctrl_ext10::CMD_CLS_C0E1_0106
+            | ctrl_ext10::CMD_CLS_C0E1_0108
+            | ctrl_ext10::CMD_CLS_C0E1_0109
+            | ctrl_ext10::CMD_CLS_C0E1_010A
+            | ctrl_ext10::CMD_CLS_C0E1_010B
+            | ctrl_ext10::CMD_CLS_C0E1_010C => {
+                dispatch_c0e1_control(object.class, gpu, method.id, params)
+            }
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
                 gpu,
                 &mut self.classes.memory,
@@ -14648,6 +14713,66 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
+    }
+}
+
+#[inline(never)]
+fn dispatch_c0e1_control(
+    object_class: u32,
+    gpu: &GpuFacts,
+    method_id: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if object_class != 0xc0e1 {
+        return status::INVALID_OBJECT;
+    }
+    static ZERO_ECC_V41: [[u32; 8]; 16] = [[0; 8]; 16];
+    let geo = gpu.c0e1_ecc_geometry();
+    let ecc_v41_valid = gpu.props.inforom_ecc_v41.is_some();
+    let ecc_v41 = gpu.props.inforom_ecc_v41.unwrap_or(&ZERO_ECC_V41);
+    match method_id {
+        ctrl_ext10::CMD_CLS_C0E1_0101 => crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            &gpu.live_ecc_per_fbpa_sbe,
+            &gpu.live_ecc_per_fbpa_dbe,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0103 | ctrl_ext10::CMD_CLS_C0E1_0104 => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, params)
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0105 => crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+            geo,
+            ecc_v41_valid,
+            ecc_v41,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0106 => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(params)
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0108 => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_enabled_mask(geo, params)
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0109 | ctrl_ext10::CMD_CLS_C0E1_010B => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                geo,
+                method_id == ctrl_ext10::CMD_CLS_C0E1_010B,
+                ecc_v41_valid,
+                ecc_v41,
+                &gpu.live_ecc_per_fbpa_sbe,
+                &gpu.live_ecc_per_fbpa_dbe,
+                params,
+            )
+        }
+        ctrl_ext10::CMD_CLS_C0E1_010A | ctrl_ext10::CMD_CLS_C0E1_010C => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+                geo,
+                method_id == ctrl_ext10::CMD_CLS_C0E1_010C,
+                ecc_v41_valid,
+                ecc_v41,
+                params,
+            )
+        }
+        _ => status::NOT_SUPPORTED,
     }
 }
 

@@ -2855,6 +2855,9 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_ECC_V41: [[[u32; 8]; 16]; GP100_INFOROM_SLOTS] =
+    [[[0; 8]; 16]; GP100_INFOROM_SLOTS];
 
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2915,12 +2918,46 @@ unsafe fn pci_dev_and_bar0_vaddr(pci: *mut core::ffi::c_void) -> (usize, usize) 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn populate_live_inforom(
+    gpu_id: u32,
     pci: *mut core::ffi::c_void,
     props: &mut nv_rs_core::rmapi::gpu::GpuProps,
 ) {
     let mut regs = PciPromRegs { pci };
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     props.populate_inforom_from_prom(&mut regs, scratch);
+    if !scratch.ecc_v41_valid {
+        let jffs_rd = |off: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(off as u32).unwrap_or(0xbad0_0000)
+        };
+        if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_object_into(
+            jffs_rd,
+            b"ECC",
+            &mut scratch.obj_buf,
+        ) {
+            scratch.ecc_v41_valid =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.ecc_v41_entries,
+                );
+        }
+    }
+    if scratch.ecc_v41_valid {
+        if let Some(slot) = unsafe { gp100_inforom_slot(gpu_id) } {
+            let dst = unsafe { &mut (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot] };
+            let mut p = 0usize;
+            while p < 16 {
+                let mut k = 0usize;
+                while k < 8 {
+                    dst[p][k] = core::hint::black_box(scratch.ecc_v41_entries[p][k]);
+                    k += 1;
+                }
+                p += 1;
+            }
+            props.inforom_ecc_v41 = Some(&*dst);
+        }
+    }
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
@@ -2944,19 +2981,19 @@ unsafe fn apply_live_inforom_retired_pages(
             use nv_rs_core::gpu::registers::RegisterIo;
             regs.read32(addr as u32).unwrap_or(u32::MAX)
         };
-        if let Some(len) =
-            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
-        {
-            if let Ok((_, n)) =
-                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                    &scratch.obj_buf[..len],
-                    false,
-                    &mut scratch.pbl_ecc_on_pages,
-                    &mut scratch.pbl_ecc_off_pages,
-                    &mut scratch.pbl_sources,
-                )
-            {
-                scratch.pbl_entry_count = n;
+        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
+            if let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, pbl_buf) {
+                if let Ok((_, n)) =
+                    nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                        &scratch.obj_buf[..len],
+                        false,
+                        &mut scratch.pbl_ecc_on_pages,
+                        &mut scratch.pbl_ecc_off_pages,
+                        &mut scratch.pbl_sources,
+                    )
+                {
+                    scratch.pbl_entry_count = n;
+                }
             }
         }
     }
@@ -3180,7 +3217,7 @@ pub(crate) unsafe fn activate_runtime(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             refresh_live_pcie_link_caps(f, pci);
-            populate_live_inforom(pci, &mut f.props);
+            populate_live_inforom(gpu_id, pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -3841,7 +3878,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 None
             };
             refresh_live_pcie_link_caps(facts, pci);
-            populate_live_inforom(pci, &mut facts.props);
+            populate_live_inforom(gpu_id, pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
             let [arch, imp, _] = facts.arch();
