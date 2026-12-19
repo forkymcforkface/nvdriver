@@ -594,7 +594,15 @@ collect_bdf_queue_files() {
     if is_queue_gate_file "$qfile"; then
         head_file=$(resolve_queue_head "$bdf" "$qfile" 2>/dev/null || true)
     elif [[ -f "$qfile" ]] && [[ ! -L "$qfile" ]]; then
-        files+=("$qfile")
+        local dup_primary=0
+        for pf in "${raw_pending[@]}"; do
+            [[ "$pf" == *.clearing ]] && continue
+            if records_equivalent_files "$qfile" "$pf"; then
+                dup_primary=1
+                break
+            fi
+        done
+        [[ "$dup_primary" -eq 1 ]] || files+=("$qfile")
     fi
     for pf in "${raw_pending[@]}"; do
         [[ "$pf" == *.clearing ]] || files+=("$pf")
@@ -1671,9 +1679,11 @@ finalize_ack_transition() {
         return 1
     fi
     if ! sync -f "$host_state/quarantine"; then
-        write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log" "$ack_record_id" "$next_record_id" >/dev/null 2>&1 || true
-        echo "ABORT: failed to flush quarantine directory after removing committed acknowledgement marker for $bdf" >&2
-        return 1
+        if write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log" "$ack_record_id" "$next_record_id" >/dev/null 2>&1; then
+            echo "ABORT: failed to flush quarantine directory after removing committed acknowledgement marker for $bdf" >&2
+            return 1
+        fi
+        echo "WARNING: primary quarantine clearance for $bdf is committed and marker $committed_file was unlinked, but directory flush and marker restoration failed; verify filesystem durability" >&2
     fi
     if [[ "$quiet" -ne 1 ]]; then
         if [[ -z "$next_log" ]] || is_queue_gate_file "$qfile"; then
@@ -2757,8 +2767,8 @@ stop_run_process_group() {
             fi
             if (( i >= 2 )); then
                 if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) && [[ -n "$ps_out" ]]; then
-                    live=$(printf '%s\n' "$ps_out" | awk -v g="$run_pgid" '$1 == g && $2 !~ /^Z/ { n++ } END { print n + 0 }')
-                    if [[ "$live" -eq 0 ]]; then
+                    if live=$(printf '%s\n' "$ps_out" | awk -v g="$run_pgid" '$1 == g && $2 !~ /^Z/ { n++ } END { print n + 0 }' 2>/dev/null) &&
+                        [[ "$live" =~ ^[0-9]+$ ]] && [[ "$live" -eq 0 ]]; then
                         echo "Process group -$run_pgid has only zombie members left; returning" >&2
                         return 0
                     fi
@@ -2802,10 +2812,10 @@ if (( ${#vfio[@]} )); then
     arm_device_quarantine "$bdf" "$mode" "$gen_id" "$pair_token" "$log"
     active_quarantine_bdf=$bdf
     active_quarantine_reason="interrupted or failed before teardown verification"
-    trap on_exit_quarantine EXIT
-    trap 'on_signal_quarantine INT' INT
-    trap 'on_signal_quarantine TERM' TERM
 fi
+trap on_exit_quarantine EXIT
+trap 'on_signal_quarantine INT' INT
+trap 'on_signal_quarantine TERM' TERM
 run_status=$(mktemp "$guest/log/.run-status.XXXXXX")
 set +e
 run_launching=1
