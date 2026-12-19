@@ -115,6 +115,7 @@ def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
                 os.kill(pid_target, signal.SIGKILL)
             except OSError:
                 pass
+    confirmed_stopped = False
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         try:
@@ -124,6 +125,7 @@ def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
             continue
         live = [(pg, pid) for pg, pid, st in cur_members if not st.startswith("Z")]
         if not live:
+            confirmed_stopped = True
             break
         for pg, pid in live:
             if pg > 0 and pg != own_pgid:
@@ -146,6 +148,8 @@ def cleanup_test_session(proc: subprocess.Popen[str]) -> None:
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None:
             pipe.close()
+    if not confirmed_stopped:
+        raise RuntimeError(f"cleanup_test_session could not confirm session {proc.pid} stopped before deadline")
 
 
 def serial(arm, memory):
@@ -3050,6 +3054,47 @@ class ComparisonTest(unittest.TestCase):
                 self.assertIn("P4_QUARANTINE_STATE=committed", st_dbl.stdout)
                 rcpt_file.unlink(missing_ok=True)
 
+                # If post-unlink sync fails and restoration publishes .ack-committed via mv -f but its
+                # own sync -f "$committed_file" fails, clearance must still fail and require retry.
+                restore_sync_log = str((guest / "log" / "restore-sync-comm.log").resolve())
+                Path(restore_sync_log).write_text("rs\n")
+                self.assertEqual(
+                    run_q('write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_rs "$6" "rs"', bdf, restore_sync_log).returncode,
+                    0,
+                )
+                fail_restore_sync = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync_count=0; after_flush=0\n'
+                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then sync_count=$((sync_count + 1)); if [[ "$sync_count" -eq 4 ]]; then after_flush=1; return 1; fi; elif [[ "$after_flush" -eq 1 ]] && [[ "${@: -1}" == *.ack-committed ]]; then return 1; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        restore_sync_log,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_restore_sync.returncode, 0)
+                self.assertIn("retry the same --clear-quarantine acknowledgement", fail_restore_sync.stderr)
+                self.assertTrue(comm_file.exists())
+                self.assertNotEqual(run_q('check_device_quarantine "$5"', bdf, restore_sync_log).returncode, 0)
+                st_rs = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_rs.returncode, 0)
+                self.assertIn("P4_QUARANTINE_STATE=committed_pending_flush", st_rs.stdout)
+                retry_rs = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", restore_sync_log])
+                self.assertEqual(retry_rs.returncode, 0, retry_rs.stderr)
+                self.assertFalse(comm_file.exists())
+                rcpt_file.unlink(missing_ok=True)
+
                 # collect_bdf_queue_files must skip primary $qfile when an equivalent .pending.* copy exists,
                 # so follow-up hints after completed receipt replay report a single remaining record.
                 eq_log = str((guest / "log" / "eq-dup.log").resolve())
@@ -4137,7 +4182,6 @@ class ComparisonTest(unittest.TestCase):
                 )
                 pf_pid = None
                 pf_child = None
-                pf_pgid = None
                 try:
                     deadline = time.monotonic() + 10.0
                     while not pf_pid_file.is_file() or len(pf_pid_file.read_text().split()) < 2:
@@ -4145,16 +4189,12 @@ class ComparisonTest(unittest.TestCase):
                             self.fail("preflight stubbed qemu did not start in time")
                         time.sleep(0.05)
                     pf_pid, pf_child = (int(tok) for tok in pf_pid_file.read_text().split()[:2])
-                    try:
-                        pf_pgid = os.getpgid(pf_pid)
-                    except OSError:
-                        pf_pgid = None
                     pf_proc.send_signal(signal.SIGTERM)
                     pf_proc.wait(timeout=10)
                     self.assertNotEqual(pf_proc.returncode, 0)
+                    live_pids = {pid for _, pid, st in session_members(pf_proc.pid) if not st.startswith("Z")}
                     for pid_check, label in ((pf_pid, "preflight qemu"), (pf_child, "preflight descendant")):
-                        with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after SIGTERM"):
-                            os.kill(pid_check, 0)
+                        self.assertNotIn(pid_check, live_pids, f"{label} PID {pid_check} still live after SIGTERM")
                     self.assertFalse(qfile.exists(), "GPU-free preflight must not arm quarantine")
                 finally:
                     cleanup_test_session(pf_proc)
