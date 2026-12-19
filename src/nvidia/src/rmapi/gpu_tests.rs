@@ -14638,6 +14638,59 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
+
+    // Tesla P4 (GP104) with VBIOS thermal channel table reports only channels 0/1 and 0xff for
+    // priChIdx[3] (Memory Current Temp : N/A), while channel status applies Ch1's +11 C offset.
+    static P4_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0x00, 0x01, 0xff, 0xff, 0xff];
+        ch.entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 0,
+            tgt_gpu: 0,
+            flags: 0xc1,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            temp_sim_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: -40 << 8,
+            max_temp_fxp: 135 << 8,
+            offset_hw_fxp: 0,
+            offset_sw_fxp: 0,
+        };
+        ch.entries[1] = crate::rmapi::nvml_ctrl::VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc: 1,
+            tgt_gpu: 0,
+            flags: 0x01,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 1,
+            temp_sim_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: -256 << 8,
+            max_temp_fxp: 0xfff8,
+            offset_hw_fxp: 0,
+            offset_sw_fxp: 0x0b00,
+        };
+        ch
+    };
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.temp_celsius = 37;
+        f.vbios_thermal_channel = Some(&P4_CHANNEL);
+    }
+    let mut params = std::vec![0u8; 1456];
+    assert_eq!(p4.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3);
+    assert_eq!(word(&params, 0x024), 0xffff_0100);
+    assert_eq!(params[0x027], 0xff);
+    let mut status_params = std::vec![0u8; 1832];
+    status_params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(p4.control(0x2080_853b, &mut status_params), status::OK.0);
+    assert_eq!(word(&status_params, 0x02c), 37 << 8);
+    assert_eq!(word(&status_params, 0x064), (37 << 8) + 0x0b00);
 }
 
 mod pr10_tests {

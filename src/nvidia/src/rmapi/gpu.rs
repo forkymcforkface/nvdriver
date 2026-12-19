@@ -2760,6 +2760,9 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
+    /// Decoded VBIOS Thermal Channel Table (`BIT 'P'` v2 slot `0x48`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_thermal_channel: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalChannel>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3095,6 +3098,7 @@ impl GpuFacts {
             thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
+            vbios_thermal_channel: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -12951,9 +12955,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
             }
             CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
-            CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
+            CMD_THERMAL_CHANNEL_GET_INFO => {
+                crate::rmapi::nvml_ctrl::thermal_channel_info_with_vbios(
+                    gpu.vbios_thermal_channel,
+                    params,
+                )
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_with_vbios(
+                    gpu.temp_celsius,
+                    gpu.vbios_thermal_channel,
+                    params,
+                )
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => {
