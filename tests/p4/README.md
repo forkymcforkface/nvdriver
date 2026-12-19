@@ -122,15 +122,7 @@ shared-state checkout while queued records (`*.pending.*` or
 values at `=` or cannot reconcile queued records, and all remaining quarantine records must
 be cleared with the current `--clear-quarantine` launcher first. Any interrupted run or
 failed teardown leaves a shared host-level quarantine marker at
-`/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and shares `/var/tmp/nvdriver-p4/ao-p4-guest.lock`
-across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`)
-and blocks further physical attachments across all checkouts until host health and
-`vfio-pci` binding are verified and the recorded log (plus any queued conflict records) is
-explicitly acknowledged with
-`tests/p4/run_matched_guest.sh --clear-quarantine "$P4_BDF" --ack-log <failed-log>`.
-Completed clearances persist a non-blocking `.$P4_BDF.ack-receipt` record that can be
-queried independently of the attachment gate via
-`tests/p4/run_matched_guest.sh --quarantine-status "$P4_BDF"`. That status command
+`/var/tmp/nvdriver-p4/quarantine/$P4_BDF` (and `/var/tmp/nvdriver-p4/ao-p4-guest.lock` across checkouts; override only for isolated offline tests via `P4_HOST_STATE_DIR`) and blocks further physical attachments across all checkouts until host health and `vfio-pci` binding are verified and the recorded log (plus any queued conflict records) is explicitly acknowledged with `tests/p4/run_matched_guest.sh --clear-quarantine "$P4_BDF" --ack-log <failed-log>`. If multiple queued records share the same log path (or a bare legacy basename collides with a queued full path), `--quarantine-status "$P4_BDF"` reports `P4_RECORD_ID` and `--clear-quarantine` requires `--record-id <id>` alongside the verified absolute `--ack-log`. Completed clearances persist a non-blocking `.$P4_BDF.ack-receipt` record that can be queried independently of the attachment gate via `tests/p4/run_matched_guest.sh --quarantine-status "$P4_BDF"`. That status command
 displays a completed `committed` receipt only when no blocking quarantine state takes
 precedence (for example, after clearing an earlier record promotes a queued record, status
 reports `active` for the promoted record instead of the prior receipt, and clearing the
