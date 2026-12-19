@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd && printf x)
+repo=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd && printf x)
 repo=${repo%$'\nx'}
 if [[ "$repo" == *$'\n'* ]]; then
     echo "ABORT: repository root path must not contain a newline" >&2
@@ -58,7 +58,7 @@ verify_inputs() {
         fi
     done
     (
-        cd "$gen_dir"
+        CDPATH='' cd -- "$gen_dir"
         if [[ "$quiet" = --quiet ]]; then
             sha256sum -c --strict --quiet inputs.sha256
         else
@@ -250,6 +250,60 @@ ensure_host_state_dir() {
     fi
 }
 
+validate_device_lock_file() {
+    local bdf=$1 dev_lock=$2 uid_expected lock_uid
+    uid_expected=$(id -u)
+    if [[ -L "$dev_lock" ]]; then
+        echo "ABORT: device lock $dev_lock must not be a symlink" >&2
+        return 1
+    fi
+    if [[ -e "$dev_lock" ]]; then
+        if [[ ! -f "$dev_lock" ]]; then
+            echo "ABORT: device lock $dev_lock must be a regular file" >&2
+            return 1
+        fi
+        lock_uid=$(stat -c '%u' "$dev_lock") || return 1
+        if [[ "$lock_uid" != "$uid_expected" ]]; then
+            echo "ABORT: device lock $dev_lock must be owned by uid $uid_expected (found uid=$lock_uid)" >&2
+            return 1
+        fi
+    else
+        (umask 077 && : > "$dev_lock") || return 1
+    fi
+}
+
+acquire_device_lock() {
+    local bdf=$1 dev_lock
+    if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+        echo "Invalid PCI BDF: $bdf" >&2
+        return 1
+    fi
+    dev_lock="$host_state/ao-p4-device.$bdf.lock"
+    validate_device_lock_file "$bdf" "$dev_lock" || return 1
+    exec 6<>"$dev_lock"
+    flock -n 6 || { exec 6>&-; echo "P4 device lock busy for $bdf" >&2; return 1; }
+}
+
+acquire_batch_device_lock() {
+    local bdf=$1 dev_lock dev_fd
+    if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+        echo "Invalid PCI BDF: $bdf" >&2
+        return 1
+    fi
+    if [[ -n "${locked_bdfs[$bdf]+x}" ]]; then
+        return 0
+    fi
+    dev_lock="$host_state/ao-p4-device.$bdf.lock"
+    validate_device_lock_file "$bdf" "$dev_lock" || return 1
+    exec {dev_fd}<>"$dev_lock"
+    if ! flock -n "$dev_fd"; then
+        exec {dev_fd}>&-
+        echo "P4 device lock busy for $bdf" >&2
+        return 1
+    fi
+    locked_bdfs[$bdf]=$dev_fd
+}
+
 verify_preflights_passed() {
     local token=${pair_token:-${P4_PAIR_TOKEN:-}} arm receipt preflight_log
     if [[ -z "$token" ]] || [[ ! $token =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -295,7 +349,7 @@ legacy_quarantine_path() {
 
 phys_dir_path() {
     local dir=$1 out
-    out=$(cd -P -- "$dir" && pwd -P && printf x) || return 1
+    out=$(CDPATH='' cd -P -- "$dir" && pwd -P && printf x) || return 1
     out=${out%$'\nx'}
     if [[ "$out" == *$'\n'* ]]; then
         echo "ABORT: physical path must not contain a newline" >&2
@@ -975,6 +1029,9 @@ reconcile_legacy_retire_journals() {
         if [[ -n "$filter_qdir" ]] && [[ "$r_dir" != "$filter_qdir" ]]; then
             continue
         fi
+        if [[ "$r_bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+            acquire_batch_device_lock "$r_bdf" || return 1
+        fi
         if [[ -e "$r_marker" ]] || [[ -L "$r_marker" ]]; then
             continue
         fi
@@ -995,7 +1052,7 @@ reconcile_legacy_retire_journals() {
     done
 }
 
-migrate_legacy_quarantine() {
+_migrate_legacy_quarantine_locked() {
     local -a roots=("$@")
     local src legacy_dir qdir lf bdf qfile pending_file rec_hash pf matched_pending head_pending
     local status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val transition_file committed_file receipt_file
@@ -1085,6 +1142,7 @@ migrate_legacy_quarantine() {
             if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
                 continue
             fi
+            acquire_batch_device_lock "$bdf" || return 1
             if [[ -L "$lf" ]] || [[ ! -f "$lf" ]]; then
                 echo "ABORT: legacy quarantine marker $lf must be a regular file (not a symlink)" >&2
                 err=1
@@ -1318,6 +1376,18 @@ migrate_legacy_quarantine() {
     fi
 }
 
+migrate_legacy_quarantine() {
+    local -A locked_bdfs=()
+    local rc=0 dev_fd
+    if ! _migrate_legacy_quarantine_locked "$@"; then
+        rc=1
+    fi
+    for dev_fd in "${locked_bdfs[@]}"; do
+        exec {dev_fd}>&-
+    done
+    return "$rc"
+}
+
 write_ack_transition_file() {
     local dest=$1 ack_log=$2 basename_ok=$3 new_sha=$4 old_sha=$5 final_unlink=$6 unlink_next=$7 ack_msg=$8 next_log=${9:-} staged_sha=${10:-}
     local tmp
@@ -1471,11 +1541,75 @@ ack_log_matches_record() {
     fi
 }
 
+replay_completed_ack_receipt() {
+    local bdf=$1 receipt_file=$2 qfile=$3 legacy_qfile=$4 r_ack_log=$5 r_msg=$6
+    shift 6
+    local -a pending_files=("$@")
+    local rem_file= rem_log=
+    host_health
+    verify_vfio_device "$bdf"
+    if ! sync -f "$receipt_file"; then
+        echo "ABORT: failed to flush quarantine completion receipt $receipt_file for $bdf" >&2
+        return 1
+    fi
+    if ! sync -f "$host_state/quarantine"; then
+        echo "ABORT: failed to flush quarantine directory for completion receipt $receipt_file for $bdf" >&2
+        return 1
+    fi
+    if is_queue_gate_file "$qfile"; then
+        if ! rem_file=$(resolve_queue_head "$bdf" "$qfile"); then
+            echo "ABORT: queue-gate marker $qfile has no pending quarantine records for $bdf" >&2
+            return 1
+        fi
+        rem_log=$(read_kv_field "$rem_file" P4_LOG 2>/dev/null || true)
+        if [[ -z "$rem_log" ]]; then
+            echo "ABORT: missing P4_LOG in remaining quarantine marker $rem_file" >&2
+            return 1
+        fi
+    elif [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
+        if [[ -L "$qfile" ]] || [[ ! -f "$qfile" ]] || [[ ! -r "$qfile" ]]; then
+            echo "ABORT: cannot read remaining quarantine marker $qfile" >&2
+            return 1
+        fi
+        rem_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
+        if [[ -z "$rem_log" ]]; then
+            echo "ABORT: missing P4_LOG in remaining quarantine marker $qfile" >&2
+            return 1
+        fi
+    elif [[ ${#pending_files[@]} -gt 0 ]]; then
+        if [[ -L "${pending_files[0]}" ]] || [[ ! -f "${pending_files[0]}" ]] || [[ ! -r "${pending_files[0]}" ]]; then
+            echo "ABORT: cannot read remaining quarantine marker ${pending_files[0]}" >&2
+            return 1
+        fi
+        rem_log=$(read_kv_field "${pending_files[0]}" P4_LOG 2>/dev/null || true)
+        if [[ -z "$rem_log" ]]; then
+            echo "ABORT: missing P4_LOG in remaining quarantine marker ${pending_files[0]}" >&2
+            return 1
+        fi
+    fi
+    if [[ -n "$rem_log" ]]; then
+        if [[ ${#pending_files[@]} -gt 1 ]] || is_queue_gate_file "$qfile"; then
+            printf 'Cleared quarantine for %s (acknowledged %s); %s queued records remain (next P4_LOG=%s)\n' \
+                "$bdf" "$r_ack_log" "${#pending_files[@]}" "$rem_log"
+        else
+            printf 'Cleared quarantine for %s (acknowledged %s); remaining quarantine record requires clearance (next P4_LOG=%s)\n' \
+                "$bdf" "$r_ack_log" "$rem_log"
+        fi
+        print_next_ack_hint "$bdf" "$rem_log"
+    elif [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
+        printf 'Cleared quarantine for %s (acknowledged %s); legacy quarantine marker remains at %s (run tests/p4/run_matched_guest.sh --migrate-legacy-quarantine before clearing)\n' \
+            "$bdf" "$r_ack_log" "$legacy_qfile"
+    else
+        printf '%s\n' "${r_msg:-Cleared quarantine for $bdf (acknowledged $r_ack_log)}"
+    fi
+    return 0
+}
+
 clear_device_quarantine() {
     local bdf=$1 ack=$2 qfile legacy_qfile active_file recorded_log ack_matched=0
     local next_pending next_log pf rec_log basename_count=0 basename_ok=0 stage_file active_clearing
     local transition_file committed_file receipt_file t_committed t_ack_log t_basename_ok t_new_sha t_old_sha t_staged_sha t_final_unlink t_unlink_next t_msg t_next_log current_q_sha new_sha old_q_sha staged_sha ack_msg
-    local c_committed c_ack_log c_basename_ok c_msg c_next_log r_status r_synced r_ack_log r_basename_ok r_msg r_next_log last_committed_log=
+    local c_committed c_ack_log c_basename_ok c_msg c_next_log r_status r_synced r_ack_log= r_basename_ok=0 r_msg= r_next_log last_committed_log= completed_receipt_present=0 ack_targets_queued=0 queued_log
     local -a raw_pending=() pending_files=() remaining_files=() dup_staging_files=() all_logs=() clearing_files=()
     if [[ ! "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
         echo "Invalid PCI BDF: $bdf" >&2
@@ -1572,66 +1706,7 @@ clear_device_quarantine() {
             echo "ABORT: pending quarantine clearance completion for $bdf expects --ack-log matching $r_ack_log (got $ack)" >&2
             return 1
         fi
-        if [[ -n "$r_ack_log" ]] && ack_log_matches_record "$ack" "$r_ack_log" "${r_basename_ok:-0}"; then
-            local rem_file= rem_log=
-            host_health
-            verify_vfio_device "$bdf"
-            if ! sync -f "$receipt_file"; then
-                echo "ABORT: failed to flush quarantine completion receipt $receipt_file for $bdf" >&2
-                return 1
-            fi
-            if ! sync -f "$host_state/quarantine"; then
-                echo "ABORT: failed to flush quarantine directory for completion receipt $receipt_file for $bdf" >&2
-                return 1
-            fi
-            if is_queue_gate_file "$qfile"; then
-                if ! rem_file=$(resolve_queue_head "$bdf" "$qfile"); then
-                    echo "ABORT: queue-gate marker $qfile has no pending quarantine records for $bdf" >&2
-                    return 1
-                fi
-                rem_log=$(read_kv_field "$rem_file" P4_LOG 2>/dev/null || true)
-                if [[ -z "$rem_log" ]]; then
-                    echo "ABORT: missing P4_LOG in remaining quarantine marker $rem_file" >&2
-                    return 1
-                fi
-            elif [[ -e "$qfile" ]] || [[ -L "$qfile" ]]; then
-                if [[ -L "$qfile" ]] || [[ ! -f "$qfile" ]] || [[ ! -r "$qfile" ]]; then
-                    echo "ABORT: cannot read remaining quarantine marker $qfile" >&2
-                    return 1
-                fi
-                rem_log=$(read_kv_field "$qfile" P4_LOG 2>/dev/null || true)
-                if [[ -z "$rem_log" ]]; then
-                    echo "ABORT: missing P4_LOG in remaining quarantine marker $qfile" >&2
-                    return 1
-                fi
-            elif [[ ${#pending_files[@]} -gt 0 ]]; then
-                if [[ -L "${pending_files[0]}" ]] || [[ ! -f "${pending_files[0]}" ]] || [[ ! -r "${pending_files[0]}" ]]; then
-                    echo "ABORT: cannot read remaining quarantine marker ${pending_files[0]}" >&2
-                    return 1
-                fi
-                rem_log=$(read_kv_field "${pending_files[0]}" P4_LOG 2>/dev/null || true)
-                if [[ -z "$rem_log" ]]; then
-                    echo "ABORT: missing P4_LOG in remaining quarantine marker ${pending_files[0]}" >&2
-                    return 1
-                fi
-            fi
-            if [[ -n "$rem_log" ]]; then
-                if [[ ${#pending_files[@]} -gt 1 ]] || is_queue_gate_file "$qfile"; then
-                    printf 'Cleared quarantine for %s (acknowledged %s); %s queued records remain (next P4_LOG=%s)\n' \
-                        "$bdf" "$r_ack_log" "${#pending_files[@]}" "$rem_log"
-                else
-                    printf 'Cleared quarantine for %s (acknowledged %s); remaining quarantine record requires clearance (next P4_LOG=%s)\n' \
-                        "$bdf" "$r_ack_log" "$rem_log"
-                fi
-                print_next_ack_hint "$bdf" "$rem_log"
-            elif [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
-                printf 'Cleared quarantine for %s (acknowledged %s); legacy quarantine marker remains at %s (run tests/p4/run_matched_guest.sh --migrate-legacy-quarantine before clearing)\n' \
-                    "$bdf" "$r_ack_log" "$legacy_qfile"
-            else
-                printf '%s\n' "${r_msg:-Cleared quarantine for $bdf (acknowledged $r_ack_log)}"
-            fi
-            return 0
-        fi
+        completed_receipt_present=1
         last_committed_log=$r_ack_log
     fi
     if [[ -e "$transition_file" ]]; then
@@ -1747,6 +1822,9 @@ clear_device_quarantine() {
         active_file=$qfile
     elif [[ ${#pending_files[@]} -gt 0 ]]; then
         active_file=${pending_files[0]}
+    elif [[ "$completed_receipt_present" -eq 1 ]] && [[ -n "$r_ack_log" ]] && ack_log_matches_record "$ack" "$r_ack_log" "${r_basename_ok:-0}"; then
+        replay_completed_ack_receipt "$bdf" "$receipt_file" "$qfile" "$legacy_qfile" "$r_ack_log" "$r_msg" "${pending_files[@]}"
+        return $?
     elif [[ -e "$legacy_qfile" ]] || [[ -L "$legacy_qfile" ]]; then
         echo "Legacy quarantine marker exists at $legacy_qfile; run tests/p4/run_matched_guest.sh --migrate-legacy-quarantine before clearing" >&2
         return 1
@@ -1805,6 +1883,18 @@ clear_device_quarantine() {
         ack_matched=1
     fi
     if [[ "$ack_matched" -ne 1 ]]; then
+        if [[ "$completed_receipt_present" -eq 1 ]] && [[ -n "$r_ack_log" ]] && ack_log_matches_record "$ack" "$r_ack_log" "${r_basename_ok:-0}"; then
+            for queued_log in "${all_logs[@]}"; do
+                if [[ "$queued_log" == /* ]] && ack_log_matches_record "$ack" "$queued_log" 0; then
+                    ack_targets_queued=1
+                    break
+                fi
+            done
+            if [[ "$ack_targets_queued" -eq 0 ]]; then
+                replay_completed_ack_receipt "$bdf" "$receipt_file" "$qfile" "$legacy_qfile" "$r_ack_log" "$r_msg" "${pending_files[@]}"
+                return $?
+            fi
+        fi
         echo "ABORT: --ack-log ($ack) does not match recorded P4_LOG ($recorded_log) in $active_file" >&2
         return 1
     fi
@@ -2129,8 +2219,7 @@ fi
 if [[ -n "${status_quarantine_bdf:-}" ]]; then
     test "$#" -eq 0
     ensure_host_state_dir
-    exec 9<>"$host_state/ao-p4-guest.lock"
-    flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
+    acquire_device_lock "$status_quarantine_bdf" || return 1
     quarantine_status "$status_quarantine_bdf"
     return $?
 fi
@@ -2146,6 +2235,7 @@ if [[ -n "${clear_quarantine_bdf:-}" ]]; then
     ensure_host_state_dir
     exec 9<>"$host_state/ao-p4-guest.lock"
     flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
+    acquire_device_lock "$clear_quarantine_bdf" || return 1
     clear_device_quarantine "$clear_quarantine_bdf" "$ack_log"
     return 0
 fi
@@ -2218,6 +2308,7 @@ case "$guest_mode" in
         flock -n 9 || { echo 'P4 guest lock busy' >&2; exit 1; }
         host_health
         bdf=$2
+        acquire_device_lock "$bdf" || return 1
         verify_vfio_device "$bdf"
         check_device_quarantine "$bdf"
         p=/sys/bus/pci/devices/$bdf
