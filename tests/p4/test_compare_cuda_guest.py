@@ -2832,8 +2832,9 @@ class ComparisonTest(unittest.TestCase):
                     run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", ord_a]).returncode,
                     0,
                 )
-                # Now 2->1 post-.ack-committed unlink flush failure (sync_count == 3, NO recreation of .ack-committed):
-                # .ack-committed is removed, .ack-receipt persists committed_pending_flush, check_device_quarantine prints ord_b,
+                # Now 2->1 receipt publication flush failure (sync_count == 3, BEFORE removing .ack-committed):
+                # .ack-committed remains intact as authoritative blocking + identity record,
+                # both check_device_quarantine and --quarantine-status stay blocked (committed_pending_flush),
                 # ord_c is rejected, and retry ord_b finishes cleanly.
                 fail_post_comm_2to1 = subprocess.run(
                     [
@@ -2857,11 +2858,9 @@ class ComparisonTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(fail_post_comm_2to1.returncode, 0)
-                self.assertIn("failed to flush quarantine directory after removing committed acknowledgement marker", fail_post_comm_2to1.stderr)
-                self.assertFalse(comm_file.exists())
+                self.assertIn("failed to finalize completion receipt", fail_post_comm_2to1.stderr)
+                self.assertTrue(comm_file.is_file())
                 self.assertTrue(rcpt_file.is_file())
-                self.assertIn("P4_ACK_STATUS=committed_pending_flush", rcpt_file.read_text())
-                self.assertIn("P4_ACK_DIR_SYNCED=0", rcpt_file.read_text())
                 st_2to1 = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
                 self.assertEqual(st_2to1.returncode, 0)
                 self.assertIn("P4_QUARANTINE_STATE=committed_pending_flush", st_2to1.stdout)
@@ -2876,8 +2875,8 @@ class ComparisonTest(unittest.TestCase):
                 retry_ord_b = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", ord_b])
                 self.assertEqual(retry_ord_b.returncode, 0, retry_ord_b.stderr)
                 assert_next_ack_command(retry_ord_b.stdout, ord_c)
-                # Now 1->0 post-.ack-committed unlink flush failure (sync_count == 3):
-                # attachment must stay blocked via .ack-receipt (committed_pending_flush) and retry ord_c must succeed.
+                # Now 1->0 post-.ack-committed unlink flush failure (sync_count == 4):
+                # best-effort restoration keeps .ack-committed intact, attachment & status stay blocked, and retry ord_c succeeds.
                 fail_post_comm_1to0 = subprocess.run(
                     [
                         "bash",
@@ -2886,7 +2885,7 @@ class ComparisonTest(unittest.TestCase):
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
                         'sync_count=0\n'
-                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then sync_count=$((sync_count + 1)); if [[ "$sync_count" -eq 3 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then sync_count=$((sync_count + 1)); if [[ "$sync_count" -eq 4 ]]; then return 1; fi; fi; command sync "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -2900,9 +2899,11 @@ class ComparisonTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(fail_post_comm_1to0.returncode, 0)
-                self.assertFalse(comm_file.exists())
-                self.assertTrue(rcpt_file.is_file())
-                self.assertIn("P4_ACK_STATUS=committed_pending_flush", rcpt_file.read_text())
+                self.assertIn("failed to flush quarantine directory after removing committed acknowledgement marker", fail_post_comm_1to0.stderr)
+                self.assertTrue(comm_file.is_file())
+                st_1to0_blocked = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_1to0_blocked.returncode, 0)
+                self.assertIn("P4_QUARANTINE_STATE=committed_pending_flush", st_1to0_blocked.stdout)
                 chk_1to0_blocked = run_q('check_device_quarantine "$5"', bdf, ord_c)
                 self.assertNotEqual(chk_1to0_blocked.returncode, 0)
                 self.assertIn(f"--clear-quarantine {bdf} --ack-log {bash_printf_q(ord_c)}", chk_1to0_blocked.stderr)
@@ -3080,8 +3081,7 @@ class ComparisonTest(unittest.TestCase):
                         "pipefail",
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
-                        'sync_rcpt=0\n'
-                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -ge 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then return 1; fi; command sync "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -3096,9 +3096,8 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(fail_rcpt_flush_2to1.returncode, 0)
                 self.assertIn("failed to finalize completion receipt", fail_rcpt_flush_2to1.stderr)
-                self.assertTrue(rcpt_file.is_file())
-                self.assertIn("P4_ACK_STATUS=committed_receipt_unflushed", rcpt_file.read_text())
-                self.assertIn("P4_ACK_DIR_SYNCED=0", rcpt_file.read_text())
+                self.assertTrue(comm_file.is_file())
+                self.assertIn(f"P4_ACK_LOG={trans_a}", comm_file.read_text())
                 # Add a new queued legacy record trans_c so trans_b is demoted behind queue-gate (changing current target/count),
                 # then retry trans_a: it must finish the flush without clearing trans_b/trans_c and report the current recovery command.
                 extra_co = root / "extra_co"
@@ -3124,7 +3123,7 @@ class ComparisonTest(unittest.TestCase):
                     run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", head_log]).returncode,
                     0,
                 )
-                # On 1->0 final .ack-receipt flush failure, receipt must stay committed_pending_flush and block until retry succeeds.
+                # On 1->0 final .ack-receipt flush failure, .ack-committed remains on disk and blocks until retry succeeds.
                 fail_rcpt_flush_1to0 = subprocess.run(
                     [
                         "bash",
@@ -3132,8 +3131,7 @@ class ComparisonTest(unittest.TestCase):
                         "pipefail",
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
-                        'sync_rcpt=0\n'
-                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -ge 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then return 1; fi; command sync "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -3148,16 +3146,14 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(fail_rcpt_flush_1to0.returncode, 0)
                 self.assertIn("failed to finalize completion receipt", fail_rcpt_flush_1to0.stderr)
-                self.assertTrue(rcpt_file.is_file())
-                rcpt_text_1to0 = rcpt_file.read_text()
-                self.assertIn("P4_ACK_STATUS=committed_receipt_unflushed", rcpt_text_1to0)
-                self.assertIn("P4_ACK_DIR_SYNCED=0", rcpt_text_1to0)
+                self.assertTrue(comm_file.is_file())
+                self.assertIn(f"P4_ACK_LOG={tail_log}", comm_file.read_text())
                 st_pending_1to0 = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
                 self.assertEqual(st_pending_1to0.returncode, 0, st_pending_1to0.stderr)
                 self.assertIn("P4_QUARANTINE_STATE=committed_pending_flush", st_pending_1to0.stdout)
                 guard_pending_1to0 = run_q('check_device_quarantine "$5"', bdf)
                 self.assertNotEqual(guard_pending_1to0.returncode, 0)
-                self.assertIn("un-flushed quarantine clearance receipt", guard_pending_1to0.stderr)
+                self.assertIn("un-flushed quarantine clearance transition", guard_pending_1to0.stderr)
                 retry_rcpt_tail = run_cli_with_stubs(
                     checkout_c,
                     host_state,
@@ -3598,8 +3594,7 @@ class ComparisonTest(unittest.TestCase):
                         "pipefail",
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
-                        'sync_rcpt=0\n'
-                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -eq 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then return 1; fi; command sync "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -3631,8 +3626,9 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(path_only_retry.returncode, 0)
                 self.assertIn("matches both completed receipt", path_only_retry.stderr)
+                self.assertIn("finish the pending receipt first", path_only_retry.stderr)
                 self.assertIn(f"--record-id {id_first}", path_only_retry.stderr)
-                self.assertIn(f"--record-id {id_second}", path_only_retry.stderr)
+                self.assertNotIn("Clear active record:", path_only_retry.stderr)
                 self.assertTrue(qfile.is_file())
                 retry_first_receipt = run_cli_with_stubs(
                     checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", same_abs_log, "--record-id", id_first]
@@ -3673,8 +3669,7 @@ class ComparisonTest(unittest.TestCase):
                         "pipefail",
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
-                        'sync_rcpt=0\n'
-                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -eq 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then return 1; fi; command sync "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -3689,8 +3684,9 @@ class ComparisonTest(unittest.TestCase):
                     timeout=15,
                 )
                 self.assertNotEqual(fail_abs_a.returncode, 0)
-                self.assertIn(f"P4_ACK_LOG={abs_base_a}", rcpt_file.read_text())
-                self.assertIn("P4_ACK_BASENAME_OK=0", rcpt_file.read_text())
+                self.assertTrue(comm_file.is_file())
+                self.assertIn(f"P4_ACK_LOG={abs_base_a}", comm_file.read_text())
+                self.assertIn("P4_ACK_BASENAME_OK=0", comm_file.read_text())
                 mig_abs_b = root / "mig_abs_b"
                 (mig_abs_b / "target/p4-validation/quarantine").mkdir(parents=True)
                 (mig_abs_b / "target/p4-validation/quarantine" / bdf).write_text(
@@ -3726,14 +3722,16 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertFalse(qfile.exists())
 
-                # .clearing queue head counts in check_device_quarantine ambiguity check
+                # .clearing queue head counts in both check_device_quarantine and replay_completed_ack_receipt ambiguity check
                 self.assertEqual(
                     run_q(
                         'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb.clearing" unresolved_teardown "$5" cuda-rust "$gen_id" tok_clr1 "failed.log" "clr1"\n'
                         'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_clr2 "$6" "clr2"\n'
-                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" 1',
+                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" 1\n'
+                        'write_ack_receipt_file "$host_state/quarantine/.$5.ack-receipt" committed 1 "$7" 0 "done"',
                         bdf,
                         new_same_base_log,
+                        str((root / "other_unrelated.log").resolve()),
                     ).returncode,
                     0,
                 )
@@ -3741,6 +3739,12 @@ class ComparisonTest(unittest.TestCase):
                 self.assertNotEqual(clr_guard.returncode, 0)
                 self.assertIn("collides with another queued record", clr_guard.stderr)
                 self.assertIn("--record-id", clr_guard.stderr)
+                clr_replay = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str((root / "other_unrelated.log").resolve())]
+                )
+                self.assertEqual(clr_replay.returncode, 0, clr_replay.stderr)
+                self.assertIn("collides with another queued record", clr_replay.stdout)
+                self.assertIn("--ack-log <verified-absolute-log-path> --record-id", clr_replay.stdout)
                 for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
                     fn.unlink()
                 rcpt_file.unlink(missing_ok=True)
@@ -3802,9 +3806,10 @@ class ComparisonTest(unittest.TestCase):
                     qemu_exit=0,
                     qemu_script=(
                         "#!/bin/bash\n"
+                        f"printf '%s\\n' \"$$\" > {sig_pid_quoted}\n"
                         "( trap 'sleep 0.2; exit 0' TERM; sleep 60 ) &\n"
                         "child=$!\n"
-                        f"printf '%s %s\\n' \"$$\" \"$child\" > {sig_pid_quoted}\n"
+                        f"printf '%s %s\\n' \"$$\" \"$child\" > {sig_pid_quoted}.tmp && mv -f {sig_pid_quoted}.tmp {sig_pid_quoted}\n"
                         "wait\n"
                     ),
                 )
@@ -3829,6 +3834,7 @@ class ComparisonTest(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
                 q_pid = None
                 child_pid = None
@@ -3861,14 +3867,29 @@ class ComparisonTest(unittest.TestCase):
                     rcpt_file.unlink(missing_ok=True)
                 finally:
                     if sig_proc.poll() is None:
-                        sig_proc.kill()
+                        try:
+                            os.killpg(sig_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            sig_proc.kill()
                         sig_proc.wait(timeout=5)
-                    for pgid_target in {q_pgid, q_pid, child_pid} - {None, os.getpgrp()}:
+                    file_pids = set()
+                    if sig_pid_file.is_file():
+                        for tok in sig_pid_file.read_text().split():
+                            if tok.isdigit():
+                                file_pids.add(int(tok))
+                    for pid_target in ({q_pid, child_pid} | file_pids) - {None}:
+                        try:
+                            pg = os.getpgid(pid_target)
+                            if pg != os.getpgrp():
+                                os.killpg(pg, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pgid_target in {q_pgid, q_pid, child_pid, sig_proc.pid} - {None, os.getpgrp()}:
                         try:
                             os.killpg(pgid_target, signal.SIGKILL)
                         except OSError:
                             pass
-                    for pid_target in {q_pid, child_pid} - {None}:
+                    for pid_target in ({q_pid, child_pid} | file_pids) - {None}:
                         try:
                             os.kill(pid_target, signal.SIGKILL)
                         except OSError:
@@ -3878,7 +3899,7 @@ class ComparisonTest(unittest.TestCase):
                             pipe.close()
 
                 # SIGTERM ignored -> SIGKILL escalation must wait for full process-group exit past 1 s
-                # even when kill -0 reports the group still tearing down after leader exit.
+                # even when kill -0 and ps report live group members tearing down after leader exit.
                 kill_co = root / "kill_co"
                 kill_pid_file = root / "kill_qemu.pid"
                 kill_pid_quoted = shlex.quote(str(kill_pid_file))
@@ -3891,10 +3912,11 @@ class ComparisonTest(unittest.TestCase):
                     qemu_exit=0,
                     qemu_script=(
                         "#!/bin/bash\n"
+                        f"printf '%s\\n' \"$$\" > {kill_pid_quoted}\n"
                         "trap '' TERM\n"
                         "( trap '' TERM; sleep 60 ) &\n"
                         "child=$!\n"
-                        f"printf '%s %s\\n' \"$$\" \"$child\" > {kill_pid_quoted}\n"
+                        f"printf '%s %s\\n' \"$$\" \"$child\" > {kill_pid_quoted}.tmp && mv -f {kill_pid_quoted}.tmp {kill_pid_quoted}\n"
                         "wait\n"
                     ),
                 )
@@ -3912,6 +3934,13 @@ class ComparisonTest(unittest.TestCase):
                         '  fi\n'
                         '  command kill "$@"\n'
                         '}\n'
+                        'ps() {\n'
+                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
+                        '    if (( c <= 65 )); then printf "%s S\\n" "$run_pgid"; return 0; fi\n'
+                        '  fi\n'
+                        '  command ps "$@"\n'
+                        '}\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(kill_co / "tests/p4/run_matched_guest.sh"),
@@ -3926,6 +3955,7 @@ class ComparisonTest(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=True,
                 )
                 kq_pid = None
                 kchild_pid = None
@@ -3963,19 +3993,206 @@ class ComparisonTest(unittest.TestCase):
                     rcpt_file.unlink(missing_ok=True)
                 finally:
                     if kill_proc.poll() is None:
-                        kill_proc.kill()
+                        try:
+                            os.killpg(kill_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            kill_proc.kill()
                         kill_proc.wait(timeout=5)
-                    for pgid_target in {kq_pgid, kq_pid, kchild_pid} - {None, os.getpgrp()}:
+                    kfile_pids = set()
+                    if kill_pid_file.is_file():
+                        for tok in kill_pid_file.read_text().split():
+                            if tok.isdigit():
+                                kfile_pids.add(int(tok))
+                    for pid_target in ({kq_pid, kchild_pid} | kfile_pids) - {None}:
+                        try:
+                            pg = os.getpgid(pid_target)
+                            if pg != os.getpgrp():
+                                os.killpg(pg, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pgid_target in {kq_pgid, kq_pid, kchild_pid, kill_proc.pid} - {None, os.getpgrp()}:
                         try:
                             os.killpg(pgid_target, signal.SIGKILL)
                         except OSError:
                             pass
-                    for pid_target in {kq_pid, kchild_pid} - {None}:
+                    for pid_target in ({kq_pid, kchild_pid} | kfile_pids) - {None}:
                         try:
                             os.kill(pid_target, signal.SIGKILL)
                         except OSError:
                             pass
                     for pipe in (kill_proc.stdout, kill_proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+
+                # Zombie-only process group after SIGKILL must return promptly instead of hanging,
+                # while D-state members keep waiting until cleared.
+                z_co = root / "z_co"
+                z_pid_file = root / "z_qemu.pid"
+                z_pid_quoted = shlex.quote(str(z_pid_file))
+                z_gen, _ = stage_checkout(
+                    z_co,
+                    host_state,
+                    "tok_z",
+                    qemu_exit=0,
+                    qemu_script=(
+                        "#!/bin/bash\n"
+                        f"printf '%s\\n' \"$$\" > {z_pid_quoted}\n"
+                        "sleep 60\n"
+                    ),
+                )
+                z_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'kill() {\n'
+                        '  if [[ "${1:-}" == "-0" ]] && [[ "${2:-}" == "--" ]] && [[ "${3:-}" == -* ]] && [[ -n "${run_pgid:-}" ]] && [[ "$3" == "-$run_pgid" ]]; then\n'
+                        '    return 0\n'
+                        '  fi\n'
+                        '  command kill "$@"\n'
+                        '}\n'
+                        'ps() {\n'
+                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        '    printf "%s Z\\n" "$run_pgid"; return 0\n'
+                        '  fi\n'
+                        '  command ps "$@"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(z_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        z_gen,
+                        "--pair-token",
+                        "tok_z",
+                        "cuda-rust",
+                        bdf,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                zq_pid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not z_pid_file.is_file() or not z_pid_file.read_text().split():
+                        if time.monotonic() > deadline:
+                            self.fail("zombie-test stubbed qemu did not start in time")
+                        time.sleep(0.05)
+                    zq_pid = int(z_pid_file.read_text().split()[0])
+                    z_proc.send_signal(signal.SIGTERM)
+                    _, z_stderr = z_proc.communicate(timeout=10)
+                    self.assertNotEqual(z_proc.returncode, 0)
+                    self.assertIn("has only zombie members left; returning", z_stderr)
+                    z_log = [ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")][0]
+                    self.assertEqual(
+                        run_cli_with_stubs(z_co, host_state, ["--clear-quarantine", bdf, "--ack-log", z_log]).returncode,
+                        0,
+                    )
+                    rcpt_file.unlink(missing_ok=True)
+                finally:
+                    if z_proc.poll() is None:
+                        try:
+                            os.killpg(z_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            z_proc.kill()
+                        z_proc.wait(timeout=5)
+                    for pid_t in ([zq_pid] if zq_pid is not None else []):
+                        try:
+                            os.killpg(os.getpgid(pid_t), signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pipe in (z_proc.stdout, z_proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+
+                d_co = root / "d_co"
+                d_pid_file = root / "d_qemu.pid"
+                d_pid_quoted = shlex.quote(str(d_pid_file))
+                d_cnt_file = root / "dstate.count"
+                d_cnt_quoted = shlex.quote(str(d_cnt_file))
+                d_gen, _ = stage_checkout(
+                    d_co,
+                    host_state,
+                    "tok_d",
+                    qemu_exit=0,
+                    qemu_script=(
+                        "#!/bin/bash\n"
+                        f"printf '%s\\n' \"$$\" > {d_pid_quoted}\n"
+                        "sleep 60\n"
+                    ),
+                )
+                d_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'kill() {\n'
+                        '  if [[ "${1:-}" == "-0" ]] && [[ "${2:-}" == "--" ]] && [[ "${3:-}" == -* ]] && [[ -n "${run_pgid:-}" ]] && [[ "$3" == "-$run_pgid" ]]; then\n'
+                        f'    local c=0; [[ -f {d_cnt_quoted} ]] && c=$(<{d_cnt_quoted}); if (( c < 10 )); then return 0; fi\n'
+                        '  fi\n'
+                        '  command kill "$@"\n'
+                        '}\n'
+                        'ps() {\n'
+                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        f'    local c=0; [[ -f {d_cnt_quoted} ]] && c=$(<{d_cnt_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {d_cnt_quoted}\n'
+                        '    if (( c <= 10 )); then printf "%s D\\n" "$run_pgid"; return 0; fi\n'
+                        '  fi\n'
+                        '  command ps "$@"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(d_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        d_gen,
+                        "--pair-token",
+                        "tok_d",
+                        "cuda-rust",
+                        bdf,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                dq_pid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not d_pid_file.is_file() or not d_pid_file.read_text().split():
+                        if time.monotonic() > deadline:
+                            self.fail("D-state-test stubbed qemu did not start in time")
+                        time.sleep(0.05)
+                    dq_pid = int(d_pid_file.read_text().split()[0])
+                    d_proc.send_signal(signal.SIGTERM)
+                    _, d_stderr = d_proc.communicate(timeout=15)
+                    self.assertNotEqual(d_proc.returncode, 0)
+                    self.assertNotIn("has only zombie members left", d_stderr)
+                    self.assertGreaterEqual(int(d_cnt_file.read_text().strip()), 10)
+                    d_log = [ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")][0]
+                    self.assertEqual(
+                        run_cli_with_stubs(d_co, host_state, ["--clear-quarantine", bdf, "--ack-log", d_log]).returncode,
+                        0,
+                    )
+                    rcpt_file.unlink(missing_ok=True)
+                finally:
+                    if d_proc.poll() is None:
+                        try:
+                            os.killpg(d_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            d_proc.kill()
+                        d_proc.wait(timeout=5)
+                    for pid_t in ([dq_pid] if dq_pid is not None else []):
+                        try:
+                            os.killpg(os.getpgid(pid_t), signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pipe in (d_proc.stdout, d_proc.stderr):
                         if pipe is not None:
                             pipe.close()
 
@@ -4170,8 +4387,11 @@ class ComparisonTest(unittest.TestCase):
                     0,
                 )
 
-                # Receipt finalization failure where BOTH dir sync and fallback atomic write fail:
-                # must never leave P4_ACK_STATUS=committed / P4_ACK_DIR_SYNCED=1 on disk.
+                # Receipt publication failure (both dir sync after writing committed/1 receipt AND fallback write failures):
+                # .ack-committed must stay intact as the authoritative blocking + identity record for BOTH
+                # check_device_quarantine and --quarantine-status, and retrying the exact same command without
+                # editing state files must succeed cleanly. Also verify 1->0 committed-marker recovery reports
+                # a newly migrated record B.
                 for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
                     fn.unlink()
                 rcpt_file.unlink(missing_ok=True)
@@ -4185,6 +4405,8 @@ class ComparisonTest(unittest.TestCase):
                     ).returncode,
                     0,
                 )
+                st_rd = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                rd_id = [ln.split("=", 1)[1] for ln in st_rd.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
                 rcpt_sync_cnt = root / "rcpt_sync.count"
                 rcpt_sync_quoted = shlex.quote(str(rcpt_sync_cnt))
                 fail_rcpt_both = subprocess.run(
@@ -4197,15 +4419,9 @@ class ComparisonTest(unittest.TestCase):
                         'sync() {\n'
                         '  if [[ "${@: -1}" == *"/quarantine" ]]; then\n'
                         f'    local c=0; [[ -f {rcpt_sync_quoted} ]] && c=$(<{rcpt_sync_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {rcpt_sync_quoted}\n'
-                        '    if (( c == 4 )); then return 1; fi\n'
+                        '    if (( c == 3 )); then return 1; fi\n'
                         '  fi\n'
                         '  command sync "$@"\n'
-                        '}\n'
-                        'mktemp() {\n'
-                        f'  if [[ -f {rcpt_sync_quoted} ]] && [[ "$(<{rcpt_sync_quoted})" == "4" ]] && [[ "${{1:-}}" == *".ack-rcpt."* ]]; then\n'
-                        '    return 1\n'
-                        '  fi\n'
-                        '  command mktemp "$@"\n'
                         '}\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
@@ -4214,6 +4430,8 @@ class ComparisonTest(unittest.TestCase):
                         bdf,
                         "--ack-log",
                         str(rcpt_dbl_log),
+                        "--record-id",
+                        rd_id,
                     ],
                     env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
                     capture_output=True,
@@ -4222,19 +4440,29 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(fail_rcpt_both.returncode, 0)
                 self.assertIn("failed to finalize completion receipt", fail_rcpt_both.stderr)
+                # Even though .ack-receipt now contains committed/1 on disk, .ack-committed remains authoritative
+                # so BOTH check_device_quarantine and --quarantine-status stay blocked.
                 self.assertTrue(rcpt_file.is_file())
-                rcpt_both_txt = rcpt_file.read_text()
-                self.assertIn("P4_ACK_STATUS=committed_receipt_unflushed", rcpt_both_txt)
-                self.assertIn("P4_ACK_DIR_SYNCED=0", rcpt_both_txt)
+                self.assertIn("P4_ACK_STATUS=committed", rcpt_file.read_text())
+                self.assertTrue(comm_file.is_file())
+                self.assertIn(f"P4_ACK_LOG={rcpt_dbl_log}", comm_file.read_text())
+                self.assertIn(f"P4_ACK_RECORD_ID={rd_id}", comm_file.read_text())
+                st_both = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_both.returncode, 0)
+                self.assertIn("P4_QUARANTINE_STATE=committed_pending_flush", st_both.stdout)
                 guard_both = run_q('check_device_quarantine "$5"', bdf)
                 self.assertNotEqual(guard_both.returncode, 0)
-                self.assertIn("un-flushed quarantine clearance receipt", guard_both.stderr)
+                self.assertIn("un-flushed quarantine clearance transition", guard_both.stderr)
                 retry_both = run_cli_with_stubs(
-                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(rcpt_dbl_log)]
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(rcpt_dbl_log), "--record-id", rd_id]
                 )
                 self.assertEqual(retry_both.returncode, 0, retry_both.stderr)
+                self.assertFalse(comm_file.exists())
+                self.assertEqual(run_q('check_device_quarantine "$5"', bdf).returncode, 0)
 
-                # Even if in-place formatting also fails, truncate fallback must prevent committed/1 from staying active.
+                # Simulate mktemp failure on .ack-rcpt.* AND verify .ack-committed keeps identity intact
+                # so retrying the exact same command succeeds without editing state files; also verify
+                # migrating B while A is in .ack-committed reports B on A's retry.
                 rcpt_file.unlink(missing_ok=True)
                 rcpt_trunc_log = root / "rcpt_trunc.log"
                 rcpt_trunc_log.write_text("rt\n")
@@ -4246,32 +4474,16 @@ class ComparisonTest(unittest.TestCase):
                     ).returncode,
                     0,
                 )
-                rcpt_sync_cnt.unlink(missing_ok=True)
-                fail_rcpt_trunc = subprocess.run(
+                st_rt = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                rt_id = [ln.split("=", 1)[1] for ln in st_rt.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                fail_rcpt_mktemp = subprocess.run(
                     [
                         "bash",
                         "-euo",
                         "pipefail",
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
-                        'sync() {\n'
-                        '  if [[ "${@: -1}" == *"/quarantine" ]]; then\n'
-                        f'    local c=0; [[ -f {rcpt_sync_quoted} ]] && c=$(<{rcpt_sync_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {rcpt_sync_quoted}\n'
-                        '    if (( c == 4 )); then return 1; fi\n'
-                        '  fi\n'
-                        '  command sync "$@"\n'
-                        '}\n'
-                        'mktemp() {\n'
-                        f'  if [[ -f {rcpt_sync_quoted} ]] && [[ "$(<{rcpt_sync_quoted})" == "4" ]] && [[ "${{1:-}}" == *".ack-rcpt."* ]]; then\n'
-                        '    return 1\n'
-                        '  fi\n'
-                        '  command mktemp "$@"\n'
-                        '}\n'
-                        'format_ack_receipt_fields() {\n'
-                        '  if [[ "${1:-}" == "committed_receipt_unflushed" ]]; then return 1; fi\n'
-                        '  local ack_ts; ack_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n'
-                        '  printf "P4_ACK_STATUS=%s\\nP4_ACK_DIR_SYNCED=%s\\nP4_ACK_COMMITTED=1\\nP4_ACK_LOG=%s\\nP4_ACK_BASENAME_OK=%s\\nP4_ACK_MSG=%s\\nP4_ACK_RECORDED_AT=%s\\n" "$1" "$2" "$3" "$4" "$5" "$ack_ts"\n'
-                        '}\n'
+                        'mktemp() { if [[ "${1:-}" == *".ack-rcpt."* ]]; then return 1; fi; command mktemp "$@"; }\n'
                         'shift; run_matched_guest_main "$@"',
                         "_",
                         str(checkout_c / "tests/p4/run_matched_guest.sh"),
@@ -4279,18 +4491,48 @@ class ComparisonTest(unittest.TestCase):
                         bdf,
                         "--ack-log",
                         str(rcpt_trunc_log),
+                        "--record-id",
+                        rt_id,
                     ],
                     env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
-                self.assertNotEqual(fail_rcpt_trunc.returncode, 0)
-                self.assertEqual(rcpt_file.read_text(), "")
-                guard_trunc = run_q('check_device_quarantine "$5"', bdf)
-                self.assertNotEqual(guard_trunc.returncode, 0)
-                self.assertIn("un-flushed quarantine clearance receipt", guard_trunc.stderr)
-                rcpt_file.unlink(missing_ok=True)
+                self.assertNotEqual(fail_rcpt_mktemp.returncode, 0)
+                self.assertTrue(comm_file.is_file())
+                self.assertIn(f"P4_ACK_LOG={rcpt_trunc_log}", comm_file.read_text())
+                self.assertIn(f"P4_ACK_RECORD_ID={rt_id}", comm_file.read_text())
+                guard_mktemp = run_q('check_device_quarantine "$5"', bdf)
+                self.assertNotEqual(guard_mktemp.returncode, 0)
+                self.assertIn("un-flushed quarantine clearance transition", guard_mktemp.stderr)
+                # Migrate a new record B while A's 1->0 clearance is pending in .ack-committed, then retry A:
+                # A's recovery must succeed without editing state files and report B's clearance command.
+                mig_after_comm = root / "mig_after_comm"
+                (mig_after_comm / "target/p4-validation/quarantine").mkdir(parents=True)
+                (mig_after_comm / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                after_comm_b_log = mig_after_comm / "target/p4-acceptance/guest/log/after-comm-b.log"
+                after_comm_b_log.write_text("acb\n")
+                (mig_after_comm / "target/p4-validation/quarantine" / bdf).write_text(
+                    "P4_STATUS=unresolved_teardown\nP4_LOG=after-comm-b.log\n"
+                )
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(mig_after_comm)]).returncode,
+                    0,
+                )
+                retry_rt_with_b = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(rcpt_trunc_log), "--record-id", rt_id]
+                )
+                self.assertEqual(retry_rt_with_b.returncode, 0, retry_rt_with_b.stderr)
+                self.assertFalse(comm_file.exists())
+                assert_next_ack_command(retry_rt_with_b.stdout, str(after_comm_b_log.resolve()))
+                self.assertEqual(
+                    run_cli_with_stubs(
+                        checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(after_comm_b_log.resolve())]
+                    ).returncode,
+                    0,
+                )
+                self.assertEqual(run_q('check_device_quarantine "$5"', bdf).returncode, 0)
             finally:
                 for p in root.rglob("*"):
                     try:
