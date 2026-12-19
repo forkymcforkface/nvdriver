@@ -303,10 +303,83 @@ mod tests {
         assert_eq!(map_pmu_status(NvStatus(0x1f), 0x02), I2cError::BusError);
         assert_eq!(map_pmu_status(NvStatus(0xffff), 0xff), I2cError::BusError);
 
-        struct FailTransport;
+        extern crate std;
+        use std::vec;
+
+        struct InitIo {
+            surface: vec::Vec<u8>,
+            msgq_head: u32,
+        }
+        impl pmu_fbq::Io for InitIo {
+            type Timeout = ();
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    pmu_fbq::MSGQ_HEAD => Ok(self.msgq_head),
+                    pmu_fbq::MSGQ_TAIL => Ok(0),
+                    _ => Err(NvStatus(0xffff)),
+                }
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    pmu_fbq::MSGQ_TAIL => Ok(()),
+                    _ => Err(NvStatus(0xffff)),
+                }
+            }
+            fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+                let start = offset as usize;
+                out.copy_from_slice(&self.surface[start..start + out.len()]);
+                Ok(())
+            }
+            fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                Ok(())
+            }
+            fn timeout_check(
+                &mut self,
+                _t: &mut Self::Timeout,
+                _line: u32,
+            ) -> Result<NvStatus, NvStatus> {
+                Ok(NvStatus::OK)
+            }
+            fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                Ok(false)
+            }
+            fn init_done(&mut self) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+                Ok(Some(false))
+            }
+        }
+        let mut init_io = InitIo {
+            surface: vec![0u8; 0x20_7a00],
+            msgq_head: 1,
+        };
+        let mut init_msg = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+        init_msg[0] = pmu_fbq::UNIT_INIT;
+        init_msg[0x20..0x22].copy_from_slice(&0x0400u16.to_le_bytes());
+        init_msg[0x22..0x24].copy_from_slice(&0x1000u16.to_le_bytes());
+        init_io.surface[pmu_fbq::MSGQ_OFFSET as usize
+            ..pmu_fbq::MSGQ_OFFSET as usize + pmu_fbq::INIT_MESSAGE_BYTES]
+            .copy_from_slice(&init_msg);
+        let mut transport = Transport::for_pascal();
+        assert_eq!(transport.receive_init(&mut init_io), Ok(NvStatus::OK));
+
+        struct FailTransport {
+            read_calls: usize,
+        }
         impl pmu_fbq::Io for FailTransport {
             type Timeout = ();
             fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                self.read_calls += 1;
                 Err(NvStatus(0xffff))
             }
             fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
@@ -344,11 +417,11 @@ mod tests {
                 Ok(Some(false))
             }
         }
-        let mut transport = Transport::for_pascal();
-        let mut io = FailTransport;
+        let mut io = FailTransport { read_calls: 0 };
         assert_eq!(
             pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 0x02, 100),
             Err(I2cError::BusError)
         );
+        assert!(io.read_calls > 0);
     }
 }
