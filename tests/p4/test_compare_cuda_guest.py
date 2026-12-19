@@ -3731,6 +3731,28 @@ class ComparisonTest(unittest.TestCase):
                     fn.unlink()
                 rcpt_file.unlink(missing_ok=True)
 
+                # Pending records without a queue gate must print the clearance hint under set -u.
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_p1 "$6" "p1"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_p2 "$6" "p2"',
+                        bdf,
+                        new_same_base_log,
+                    ).returncode,
+                    0,
+                )
+                pend_only = run_q('check_device_quarantine "$5"', bdf)
+                self.assertNotEqual(pend_only.returncode, 0)
+                self.assertNotIn("unbound variable", pend_only.stderr)
+                self.assertIn("has queued unresolved quarantine marker", pend_only.stderr)
+                self.assertIn(
+                    f"  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(new_same_base_log)} --record-id ",
+                    pend_only.stderr,
+                )
+                for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
+                    fn.unlink()
+                rcpt_file.unlink(missing_ok=True)
+
                 # Explicit --record-id rejected when legacy recovery file lacks P4_ACK_RECORD_ID
                 (host_state / "quarantine" / f".{bdf}.ack-committed").write_text(
                     "P4_ACK_COMMITTED=1\nP4_ACK_LOG=legacy-no-id.log\nP4_ACK_BASENAME_OK=1\nP4_ACK_MSG=cleared\n"

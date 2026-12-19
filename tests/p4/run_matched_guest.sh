@@ -706,9 +706,7 @@ check_device_quarantine() {
         head_id=$(quarantine_record_id "$pfile" "$bdf" 2>/dev/null || true)
         echo "ABORT: device $bdf has queued unresolved quarantine marker ($pfile):" >&2
         cat "$pfile" >&2 || true
-        local -a ambiguity_files=("${pending_files[@]}")
-        [[ "$head_file" != *.clearing ]] || ambiguity_files+=("$head_file")
-        print_quarantine_clear_hint "$bdf" "$qlog" "$head_id" "$receipt_file" "clear" "${ambiguity_files[@]}"
+        print_quarantine_clear_hint "$bdf" "$qlog" "$head_id" "$receipt_file" "clear" "${pending_files[@]}"
         echo "Keep $bdf out of tools/vm/run_vfio_guest.py and other VFIO launchers until clearance completes." >&2
         return 1
     fi
