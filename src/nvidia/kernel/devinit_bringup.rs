@@ -581,6 +581,7 @@ pub(crate) fn cold_post_if_needed(
         saved_mailbox: None,
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
+        descriptor_written: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {

@@ -2538,6 +2538,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp104 {
+        crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
+    }
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
