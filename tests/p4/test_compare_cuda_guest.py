@@ -3217,16 +3217,49 @@ class ComparisonTest(unittest.TestCase):
                 cdpath_decoy = root / "cdpath_decoy"
                 (cdpath_decoy / "tests/p4").mkdir(parents=True)
                 shutil.copy2(checkout_c / "tests/p4/run_matched_guest.sh", cdpath_decoy / "tests/p4/run_matched_guest.sh")
-                (cdpath_decoy / "checkout_sib").mkdir()
+                decoy_sib = cdpath_decoy / "checkout_sib"
+                (decoy_sib / "target/p4-validation/quarantine").mkdir(parents=True)
+                (decoy_sib / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                (decoy_sib / "target/p4-acceptance/guest/log/decoy-cdpath.log").write_text("decoy\n")
+                (decoy_sib / "target/p4-validation/quarantine" / bdf).write_text(
+                    "P4_STATUS=unresolved_teardown\nP4_LOG=decoy-cdpath.log\n"
+                )
+                rel_sib = checkout_c / "checkout_sib"
+                (rel_sib / "target/p4-validation/quarantine").mkdir(parents=True)
+                (rel_sib / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                rel_sib_log = rel_sib / "target/p4-acceptance/guest/log/rel-cdpath.log"
+                rel_sib_log.write_text("rel\n")
+                (rel_sib / "target/p4-validation/quarantine" / bdf).write_text(
+                    "P4_STATUS=unresolved_teardown\nP4_LOG=rel-cdpath.log\n"
+                )
+                cdpath_env = {**clean_env, "CDPATH": f"{cdpath_decoy}{os.pathsep}.", "P4_HOST_STATE_DIR": str(host_state)}
                 cdpath_rel_status = subprocess.run(
                     ["bash", "tests/p4/run_matched_guest.sh", "--quarantine-status", bdf],
                     cwd=str(checkout_c),
-                    env={**clean_env, "CDPATH": f"{cdpath_decoy}{os.pathsep}.", "P4_HOST_STATE_DIR": str(host_state)},
+                    env=cdpath_env,
                     capture_output=True,
                     text=True,
+                    timeout=15,
                 )
                 self.assertEqual(cdpath_rel_status.returncode, 0, cdpath_rel_status.stderr)
                 self.assertIn("P4_QUARANTINE_STATE=committed", cdpath_rel_status.stdout)
+                cdpath_rel_mig = subprocess.run(
+                    ["bash", "tests/p4/run_matched_guest.sh", "--migrate-legacy-quarantine", "checkout_sib"],
+                    cwd=str(checkout_c),
+                    env=cdpath_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(cdpath_rel_mig.returncode, 0, cdpath_rel_mig.stderr)
+                self.assertIn(f"P4_LOG={rel_sib_log.resolve()}", qfile.read_text())
+                self.assertNotIn("decoy-cdpath.log", qfile.read_text())
+                self.assertTrue((decoy_sib / "target/p4-validation/quarantine" / bdf).is_file())
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(rel_sib_log.resolve())]).returncode,
+                    0,
+                )
+                self.assertFalse(qfile.exists())
 
                 # 8) A completed legacy basename receipt (failed.log) must not shadow an active or queued record
                 # with a full path sharing that basename (/new/guest/log/failed.log), and an unfinished transition
@@ -3277,15 +3310,15 @@ class ComparisonTest(unittest.TestCase):
                     run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "failed.log"]).returncode,
                     0,
                 )
-                # 8b) Queued behind queue-gate where head is other-q.log and queued second is /new/guest/log/failed.log.
+                # 8b) Queued behind queue-gate where first pending filename is /new/guest/log/failed.log
+                # and the queue-gate explicitly records other-q.log (.pending.2222bbbb3333cccc) as head.
                 other_q_log = str((guest / "log" / "other-q.log").resolve())
                 Path(other_q_log).write_text("oq\n")
                 self.assertEqual(
                     run_q(
-                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q1 "$7" "q1"\n'
-                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q2 "$6" "q2"\n'
-                        'shopt -s nullglob; pfs=("$host_state/quarantine/$5.pending."*); shopt -u nullglob\n'
-                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "${pfs[0]}" "${#pfs[@]}"',
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q2 "$6" "q2"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_q1 "$7" "q1"\n'
+                        'write_queue_gate_file "$host_state/quarantine/$5" "$5" "$host_state/quarantine/$5.pending.2222bbbb3333cccc" 2',
                         bdf,
                         new_same_base_log,
                         other_q_log,
@@ -3344,7 +3377,11 @@ class ComparisonTest(unittest.TestCase):
 
                 # 8d) Completed receipt replay for an unrelated log (old.log) still succeeds when active
                 # queued records have an ambiguous legacy basename (failed.log + /new/guest/log/failed.log),
-                # while acknowledging the ambiguous basename itself still aborts.
+                # while bare --ack-log failed.log and un-disambiguated absolute logs abort, and --record-id
+                # with the verified original absolute log recovers both queued holds sequentially.
+                old_same_base_log = str((root / "old_guest" / "log" / "failed.log").resolve())
+                Path(old_same_base_log).parent.mkdir(parents=True, exist_ok=True)
+                Path(old_same_base_log).write_text("old failed log\n")
                 self.assertEqual(
                     run_q(
                         'write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_old3 "old.log" "old3"',
@@ -3367,6 +3404,9 @@ class ComparisonTest(unittest.TestCase):
                     ).returncode,
                     0,
                 )
+                st_amb = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_amb.returncode, 0, st_amb.stderr)
+                amb_head_id = [ln.split("=", 1)[1] for ln in st_amb.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
                 replay_old = run_cli_with_stubs(
                     checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", "old.log"]
                 )
@@ -3378,60 +3418,189 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(amb_res.returncode, 0)
                 self.assertIn("is ambiguous across 2 queued records", amb_res.stderr)
-                self.assertEqual(
-                    run_q(
-                        'rm -f "$host_state/quarantine/$5" "$host_state/quarantine/$5.pending."*',
-                        bdf,
-                    ).returncode,
-                    0,
+                self.assertIn(f"--record-id {amb_head_id}", amb_res.stderr)
+                amb_no_id_abs = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", old_same_base_log]
                 )
+                self.assertNotEqual(amb_no_id_abs.returncode, 0)
+                self.assertIn("is ambiguous across 2 queued records", amb_no_id_abs.stderr)
+                amb_wrong_target = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", new_same_base_log, "--record-id", amb_head_id]
+                )
+                self.assertNotEqual(amb_wrong_target.returncode, 0)
+                self.assertIn("matches another queued quarantine record", amb_wrong_target.stderr)
+                clear_amb_head = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", old_same_base_log, "--record-id", amb_head_id]
+                )
+                self.assertEqual(clear_amb_head.returncode, 0, clear_amb_head.stderr)
+                self.assertTrue(qfile.is_file())
+                self.assertIn(f"P4_LOG={new_same_base_log}", qfile.read_text())
+                clear_amb_second = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", new_same_base_log]
+                )
+                self.assertEqual(clear_amb_second.returncode, 0, clear_amb_second.stderr)
+                self.assertFalse(qfile.exists())
 
                 # 9) --quarantine-status on bdf_a uses only its per-device lock so it succeeds while
-                # ao-p4-guest.lock + ao-p4-device.<bdf_b>.lock are held, while bdf_b fails with busy.
+                # ao-p4-guest.lock + ao-p4-device.<bdf_b>.lock are held, while bdf_b fails with busy;
+                # owner-read-only device lock open failure names the lock file instead of reporting busy.
                 bdf_b = "0000:02:00.0"
-                lock_proc = subprocess.Popen(
+                guest_lock_path = host_state / "ao-p4-guest.lock"
+                dev_b_lock_path = host_state / f"ao-p4-device.{bdf_b}.lock"
+                for lp in (guest_lock_path, dev_b_lock_path):
+                    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(fd)
+                with open(guest_lock_path, "r+", encoding="utf-8") as gfh, open(dev_b_lock_path, "r+", encoding="utf-8") as dfh:
+                    fcntl.flock(gfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(dfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        status_a = subprocess.run(
+                            ["bash", str(checkout_c / "tests/p4/run_matched_guest.sh"), "--quarantine-status", bdf],
+                            env={**clean_env, "P4_HOST_STATE_DIR": str(host_state)},
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(status_a.returncode, 0, status_a.stderr)
+                        self.assertIn("P4_QUARANTINE_STATE=committed", status_a.stdout)
+                        status_b = subprocess.run(
+                            ["bash", str(checkout_c / "tests/p4/run_matched_guest.sh"), "--quarantine-status", bdf_b],
+                            env={**clean_env, "P4_HOST_STATE_DIR": str(host_state)},
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertNotEqual(status_b.returncode, 0)
+                        self.assertIn(f"P4 device lock busy for {bdf_b}", status_b.stderr)
+                    finally:
+                        fcntl.flock(dfh.fileno(), fcntl.LOCK_UN)
+                        fcntl.flock(gfh.fileno(), fcntl.LOCK_UN)
+                if os.geteuid() != 0 or shutil.which("setpriv"):
+                    unpriv_base = next(
+                        (
+                            cand
+                            for cand in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp")
+                            if cand and os.path.isdir(cand) and (os.stat(cand).st_mode & stat.S_IXOTH)
+                        ),
+                        "/tmp",
+                    )
+                    with tempfile.TemporaryDirectory(prefix="p4-ro-lock-", dir=unpriv_base) as ro_tmp:
+                        ro_root = Path(ro_tmp)
+                        ro_root.chmod(0o755)
+                        ro_co = ro_root / "co"
+                        ro_host = ro_root / "host_state"
+                        (ro_co / "tests/p4").mkdir(parents=True)
+                        (ro_co / "target/p4-validation/quarantine").mkdir(parents=True)
+                        (ro_co / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                        shutil.copy2(checkout_c / "tests/p4/run_matched_guest.sh", ro_co / "tests/p4/run_matched_guest.sh")
+                        (ro_co / "target/p4-acceptance/guest/log/ro.log").write_text("ro\n")
+                        (ro_co / "target/p4-validation/quarantine" / bdf_b).write_text(
+                            "P4_STATUS=unresolved_teardown\nP4_LOG=ro.log\n"
+                        )
+                        (ro_host / "quarantine").mkdir(parents=True)
+                        ro_host.chmod(0o700)
+                        (ro_host / "quarantine").chmod(0o700)
+                        ro_lock = ro_host / f"ao-p4-device.{bdf_b}.lock"
+                        ro_lock.write_text("")
+                        ro_lock.chmod(0o400)
+                        ro_guest_lock = ro_host / "ao-p4-guest.lock"
+                        ro_guest_lock.write_text("")
+                        ro_guest_lock.chmod(0o600)
+                        if os.geteuid() == 0:
+                            for p in ro_root.rglob("*"):
+                                os.chown(p, 65534, 65534)
+                            ro_prefix = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups"]
+                        else:
+                            ro_prefix = []
+                        ro_status_res = subprocess.run(
+                            [*ro_prefix, "bash", str(ro_co / "tests/p4/run_matched_guest.sh"), "--quarantine-status", bdf_b],
+                            env={**clean_env, "P4_HOST_STATE_DIR": str(ro_host)},
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertNotEqual(ro_status_res.returncode, 0)
+                        self.assertIn(f"cannot open device lock {ro_lock}", ro_status_res.stderr)
+                        ro_batch_res = subprocess.run(
+                            [*ro_prefix, "bash", str(ro_co / "tests/p4/run_matched_guest.sh"), "--migrate-legacy-quarantine", str(ro_co)],
+                            env={**clean_env, "P4_HOST_STATE_DIR": str(ro_host)},
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertNotEqual(ro_batch_res.returncode, 0)
+                        self.assertIn(f"cannot open device lock {ro_lock}", ro_batch_res.stderr)
+
+                # 10) Two distinct migrated records with the same absolute P4_LOG and different reasons:
+                # if clearing A promotes B and then the final .ack-receipt flush fails, retrying A with
+                # --ack-log alone must abort without clearing B, retrying with A's --record-id finishes
+                # A's receipt flush while preserving B, and clearing B with B's --record-id succeeds.
+                same_abs_log = str((root / "shared_same" / "guest.log").resolve())
+                Path(same_abs_log).parent.mkdir(parents=True, exist_ok=True)
+                Path(same_abs_log).write_text("shared same log\n")
+                mig_a = root / "mig_same_a"
+                mig_b = root / "mig_same_b"
+                for mco, reason in ((mig_a, "reason_same_A"), (mig_b, "reason_same_B")):
+                    (mco / "target/p4-validation/quarantine").mkdir(parents=True)
+                    (mco / "target/p4-validation/quarantine" / bdf).write_text(
+                        f"P4_STATUS=unresolved_teardown\nP4_LOG={same_abs_log}\nP4_REASON={reason}\n"
+                    )
+                    self.assertEqual(
+                        run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(mco)]).returncode,
+                        0,
+                    )
+                st_same_1 = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_same_1.returncode, 0, st_same_1.stderr)
+                id_first = [ln.split("=", 1)[1] for ln in st_same_1.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                fail_same_rcpt = subprocess.run(
                     [
                         "bash",
                         "-euo",
                         "pipefail",
                         "-c",
-                        'exec 9<>"$1/ao-p4-guest.lock"; flock -n 9\n'
-                        'exec 6<>"$1/ao-p4-device.$2.lock"; flock -n 6\n'
-                        'echo READY\n'
-                        'sleep 30',
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync_rcpt=0\n'
+                        'sync() { if [[ "${@: -1}" == *.ack-receipt ]]; then sync_rcpt=$((sync_rcpt + 1)); if [[ "$sync_rcpt" -eq 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
                         "_",
-                        str(host_state),
-                        bdf_b,
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        same_abs_log,
                     ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
                     text=True,
+                    timeout=15,
                 )
-                try:
-                    self.assertEqual(lock_proc.stdout.readline().strip(), "READY")
-                    status_a = subprocess.run(
-                        ["bash", str(checkout_c / "tests/p4/run_matched_guest.sh"), "--quarantine-status", bdf],
-                        env={**clean_env, "P4_HOST_STATE_DIR": str(host_state)},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(status_a.returncode, 0, status_a.stderr)
-                    self.assertIn("P4_QUARANTINE_STATE=committed", status_a.stdout)
-                    status_b = subprocess.run(
-                        ["bash", str(checkout_c / "tests/p4/run_matched_guest.sh"), "--quarantine-status", bdf_b],
-                        env={**clean_env, "P4_HOST_STATE_DIR": str(host_state)},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertNotEqual(status_b.returncode, 0)
-                    self.assertIn(f"P4 device lock busy for {bdf_b}", status_b.stderr)
-                finally:
-                    lock_proc.terminate()
-                    lock_proc.wait(timeout=5)
-                    if lock_proc.stdout is not None:
-                        lock_proc.stdout.close()
-                    if lock_proc.stderr is not None:
-                        lock_proc.stderr.close()
+                self.assertNotEqual(fail_same_rcpt.returncode, 0)
+                self.assertIn("failed to finalize completion receipt", fail_same_rcpt.stderr)
+                self.assertIn(f"--record-id {id_first}", fail_same_rcpt.stderr)
+                self.assertTrue(qfile.is_file())
+                st_same_2 = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_same_2.returncode, 0, st_same_2.stderr)
+                id_second = [ln.split("=", 1)[1] for ln in st_same_2.stdout.splitlines() if ln.startswith("P4_RECORD_ID=")][0]
+                self.assertNotEqual(id_first, id_second)
+                path_only_retry = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", same_abs_log]
+                )
+                self.assertNotEqual(path_only_retry.returncode, 0)
+                self.assertIn("matches both completed receipt", path_only_retry.stderr)
+                self.assertIn(f"--record-id {id_first}", path_only_retry.stderr)
+                self.assertIn(f"--record-id {id_second}", path_only_retry.stderr)
+                self.assertTrue(qfile.is_file())
+                retry_first_receipt = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", same_abs_log, "--record-id", id_first]
+                )
+                self.assertEqual(retry_first_receipt.returncode, 0, retry_first_receipt.stderr)
+                self.assertIn(f"--record-id {id_second}", retry_first_receipt.stdout)
+                self.assertTrue(qfile.is_file())
+                clear_second_rec = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", same_abs_log, "--record-id", id_second]
+                )
+                self.assertEqual(clear_second_rec.returncode, 0, clear_second_rec.stderr)
+                self.assertFalse(qfile.exists())
             finally:
                 for p in root.rglob("*"):
                     try:
