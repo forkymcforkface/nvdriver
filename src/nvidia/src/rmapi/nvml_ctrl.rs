@@ -2181,15 +2181,12 @@ pub fn read_prom_vbios_thermal_policy_into(
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
                 let policy_type = match cls {
-                    1 => {
-                        let d4 = prom_u32(&mut rd32, eptr + 24);
-                        match d4 & 0x7 {
-                            1 => 1,
-                            2 => 2,
-                            3 => 4,
-                            _ => continue,
-                        }
-                    }
+                    1 => match prom_u8(&mut rd32, eptr + 24) & 0x7 {
+                        1 => 1,
+                        2 => 2,
+                        3 => 4,
+                        _ => continue,
+                    },
                     2 => 7,
                     _ => continue,
                 };
@@ -7289,6 +7286,55 @@ mod tests {
             &mut tp_v2_sub
         ));
         assert_eq!(tp_v2_sub.policy_mask, 1);
+
+        // Cross-page v2.0 unsupported subtype at offset 0xfff must not fetch page 0x1000.
+        let mut cross_v2 = [0u8; 0x1000];
+        let mut cross_tbl = [0u8; 12 + 40 * 2];
+        cross_tbl[0] = 0x20;
+        cross_tbl[1] = 12;
+        cross_tbl[2] = 40;
+        cross_tbl[3] = 2;
+        cross_tbl[7..11].copy_from_slice(&[0xff; 4]);
+        cross_tbl[12] = 1;
+        cross_tbl[12 + 24] = 1; // row 0: cls=1, subtype=1
+        cross_tbl[12 + 2..12 + 4].copy_from_slice(&0x0a60u16.to_le_bytes());
+        cross_tbl[12 + 40] = 1;
+        cross_tbl[12 + 40 + 24] = 4; // row 1: cls=1, unsupported subtype=4 at 0xfff
+        let bit_off = 0x100usize;
+        let perf_off = 0x200usize;
+        let cross_off = 0xfb3usize; // 0xfb3 + 12 + 40 + 24 == 0xfff
+        bit_header_at(&mut cross_v2, bit_off, 12, 6, 1, true);
+        let tok_off = bit_off + 12;
+        cross_v2[tok_off..tok_off + 6].copy_from_slice(&[
+            0x50,
+            2,
+            0x58,
+            0x00,
+            (perf_off & 0xff) as u8,
+            (perf_off >> 8) as u8,
+        ]);
+        cross_v2[perf_off + 0x50..perf_off + 0x54]
+            .copy_from_slice(&(cross_off as u32).to_le_bytes());
+        let in_page0 = 0x1000 - cross_off;
+        cross_v2[cross_off..0x1000].copy_from_slice(&cross_tbl[..in_page0]);
+        let mut page_buf = [0u8; 4096];
+        let mut acpi_cache = CachedPromPage::new(&mut page_buf);
+        let mut tp_cross = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            |addr| {
+                acpi_cache.read32(addr, |pg, dst| {
+                    if pg == 0 {
+                        dst.copy_from_slice(&cross_v2);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            },
+            &mut tp_cross
+        ));
+        assert!(!acpi_cache.take_read_failure());
+        assert_eq!(tp_cross.policy_mask, 1);
 
         // GP107-style v1.0 table: policy 1 has `cls=2` (skipped by `_nv013046rm`), while
         // policy 2 has `w0 = 0x0a60` (83 C rated), `w1 = 0x0820` (65 C min), `w2 = 0x0c20` (97 C max)
