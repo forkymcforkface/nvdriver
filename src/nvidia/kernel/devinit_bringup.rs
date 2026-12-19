@@ -73,9 +73,9 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a> {
-    guard: &'a mut LockedGpuRegisters,
-    monotonic_timeout: bool,
+pub(crate) struct DevinitIo<'a> {
+    pub(crate) guard: &'a mut LockedGpuRegisters,
+    pub(crate) monotonic_timeout: bool,
 }
 
 impl RegisterIo for DevinitIo<'_> {
@@ -309,7 +309,7 @@ impl acr_unload::Services for DevinitIo<'_> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
