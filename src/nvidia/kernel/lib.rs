@@ -379,9 +379,9 @@ pub extern "C" fn nv_rs_software_manager_init() -> i32 {
     hypervisor::BuildProduct::current()
         .map_err(|_| -95)
         .and_then(|product| {
-            let hypervisor_type =
-                nv_rs_core::hypervisor::detect_current_x86(product.is_vgx_hyper());
-            software_manager::initialize(hypervisor_type)
+            let detection =
+                nv_rs_core::hypervisor::detect_current_with_passthru_x86(product.is_vgx_hyper());
+            software_manager::initialize_detected(detection)
         })
         .and_then(|()| runtime_threads::initialize())
         .map_or_else(|error| error, |()| 0)

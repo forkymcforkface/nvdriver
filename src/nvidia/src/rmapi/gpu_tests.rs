@@ -26053,3 +26053,51 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
 }
+
+#[test]
+fn passthru_virtualization_mode_matches_580_rm() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let props = &mut node.gpus.facts_mut(gpu_id).unwrap().props;
+    assert!(!props.derive_passthru(false));
+    assert!(props.derive_passthru(true));
+    props.simulation[4] = true;
+    assert!(!props.derive_passthru(true));
+    props.simulation[4] = false;
+    props.is_virtual = true;
+    assert!(!props.derive_passthru(true));
+    props.is_virtual = false;
+    props.passthru = props.derive_passthru(true);
+
+    let owner = caller(99, false, 1);
+    let cl = root(&mut node, &owner);
+    let (st, dev) = alloc(&mut node, &owner, cl, CLASS_DEVICE, &device_block(cl));
+    assert_eq!(st, 0);
+
+    let call = Call {
+        caller: owner,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = [0xffu8; 8];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [cl, dev],
+            CMD_VIRTUALIZATION_MODE,
+            &mut params,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
+    assert_eq!(params[4], 0); // isGridBuild = false
+    assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+}
