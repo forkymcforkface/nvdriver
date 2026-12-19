@@ -1679,8 +1679,9 @@ finalize_ack_transition() {
         return 1
     fi
     if ! sync -f "$host_state/quarantine"; then
-        if write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log" "$ack_record_id" "$next_record_id" >/dev/null 2>&1; then
-            echo "ABORT: failed to flush quarantine directory after removing committed acknowledgement marker for $bdf" >&2
+        write_committed_ack_file "$committed_file" "$ack_log" "$basename_ok" "$ack_msg" "$next_log" "$ack_record_id" "$next_record_id" >/dev/null 2>&1 || true
+        if [[ -e "$committed_file" ]] || [[ -L "$committed_file" ]]; then
+            echo "ABORT: failed to flush quarantine directory after removing committed acknowledgement marker for $bdf; retry the same --clear-quarantine acknowledgement" >&2
             return 1
         fi
         echo "WARNING: primary quarantine clearance for $bdf is committed and marker $committed_file was unlinked, but directory flush and marker restoration failed; verify filesystem durability" >&2
