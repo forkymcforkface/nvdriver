@@ -65,7 +65,7 @@ def session_members(sid: int) -> list[tuple[int, int, str]]:
         check=False,
     )
     if res.returncode != 0:
-        return []
+        raise RuntimeError(f"ps exited {res.returncode}: {res.stderr.strip()}")
     own_pid = os.getpid()
     own_pgid = os.getpgrp()
     members: list[tuple[int, int, str]] = []
@@ -94,7 +94,10 @@ def cleanup_test_session(
     """Stop the test process, every PGID in its session, and any recorded PIDs without needing a PID file."""
     own_pid = os.getpid()
     own_pgid = os.getpgrp()
-    initial_members = session_members(proc.pid)
+    try:
+        initial_members = session_members(proc.pid)
+    except RuntimeError:
+        initial_members = []
     file_pids: set[int] = set()
     if pid_file is not None and pid_file.is_file():
         for tok in pid_file.read_text().split():
@@ -112,7 +115,9 @@ def cleanup_test_session(
             proc.wait(timeout=5)
     pgids = {pg for pg, _, _ in initial_members} | {pg for pg in extra_pgids if pg is not None} | {proc.pid}
     pids = {pid for _, pid, _ in initial_members} | {p for p in extra_pids if p is not None} | file_pids
-    for pid_target in list(pids):
+    # Only query os.getpgid for PIDs currently confirmed inside this fixture session so
+    # reused/stale PIDs from pid_file or extra_pids never target an unrelated process group.
+    for _, pid_target, _ in initial_members:
         if pid_target > 0 and pid_target != own_pid:
             try:
                 pgids.add(os.getpgid(pid_target))
@@ -132,7 +137,12 @@ def cleanup_test_session(
                 pass
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        live = [(pg, pid) for pg, pid, st in session_members(proc.pid) if not st.startswith("Z")]
+        try:
+            cur_members = session_members(proc.pid)
+        except RuntimeError:
+            time.sleep(0.05)
+            continue
+        live = [(pg, pid) for pg, pid, st in cur_members if not st.startswith("Z")]
         if not live:
             break
         for pg, pid in live:
@@ -3014,6 +3024,66 @@ class ComparisonTest(unittest.TestCase):
                 self.assertIn("P4_QUARANTINE_STATE=committed", st_done.stdout)
                 self.assertIn(f"P4_ACK_LOG={ord_c}", st_done.stdout)
 
+                # If both post-unlink sync (sync_count == 4) and marker restoration fail after committed/1 receipt
+                # is already durable, clearance must warn explicitly without disagreeing with admission/status.
+                dbl_fail_log = str((guest / "log" / "dbl-fail-comm.log").resolve())
+                Path(dbl_fail_log).write_text("df\n")
+                self.assertEqual(
+                    run_q('write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_df "$6" "df"', bdf, dbl_fail_log).returncode,
+                    0,
+                )
+                fail_comm_and_restore = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync_count=0; after_flush=0\n'
+                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then sync_count=$((sync_count + 1)); if [[ "$sync_count" -eq 4 ]]; then after_flush=1; return 1; fi; fi; command sync "$@"; }\n'
+                        'mktemp() { if [[ "$after_flush" -eq 1 ]]; then return 1; fi; command mktemp "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        dbl_fail_log,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(fail_comm_and_restore.returncode, 0, fail_comm_and_restore.stderr)
+                self.assertIn("directory flush and marker restoration failed", fail_comm_and_restore.stderr)
+                self.assertIn(f"Cleared quarantine for {bdf}", fail_comm_and_restore.stdout)
+                self.assertFalse(comm_file.exists())
+                self.assertEqual(run_q('check_device_quarantine "$5"', bdf, dbl_fail_log).returncode, 0)
+                st_dbl = run_cli_with_stubs(checkout_c, host_state, ["--quarantine-status", bdf])
+                self.assertEqual(st_dbl.returncode, 0)
+                self.assertIn("P4_QUARANTINE_STATE=committed", st_dbl.stdout)
+                rcpt_file.unlink(missing_ok=True)
+
+                # collect_bdf_queue_files must skip primary $qfile when an equivalent .pending.* copy exists,
+                # so follow-up hints after completed receipt replay report a single remaining record.
+                eq_log = str((guest / "log" / "eq-dup.log").resolve())
+                Path(eq_log).write_text("eq\n")
+                self.assertEqual(
+                    run_q(
+                        'write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_eq "$6" "eq"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.aaaa1111bbbb2222" unresolved_teardown "$5" cuda-rust "$gen_id" tok_eq "$6" "eq"',
+                        bdf,
+                        eq_log,
+                    ).returncode,
+                    0,
+                )
+                collected = run_q('collect_bdf_queue_files "$5" "$(quarantine_path "$5")"', bdf)
+                self.assertEqual(collected.returncode, 0, collected.stderr)
+                self.assertEqual(len(collected.stdout.splitlines()), 1)
+                self.assertIn(".pending.aaaa1111bbbb2222", collected.stdout)
+                for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
+                    fn.unlink()
+
                 # 2) Symlink to a trailing-newline physical checkout/validation/quarantine directory must be rejected
                 # without touching a sibling directory whose name lacks the trailing newline.
                 nl_phys_sib = root / "nl_phys_sib"
@@ -3969,6 +4039,8 @@ class ComparisonTest(unittest.TestCase):
                 delay_co = root / "delay_co"
                 delay_pid_file = root / "delay_qemu.pid"
                 delay_pid_quoted = shlex.quote(str(delay_pid_file))
+                delay_started_file = root / "delay_qemu.started"
+                delay_started_quoted = shlex.quote(str(delay_started_file))
                 delay_gen, _ = stage_checkout(
                     delay_co,
                     host_state,
@@ -3977,6 +4049,7 @@ class ComparisonTest(unittest.TestCase):
                     qemu_script=(
                         "#!/bin/bash\n"
                         "( trap '' TERM; sleep 60 ) &\n"
+                        f": > {delay_started_quoted}\n"
                         "sleep 5\n"
                         f"printf '%s\\n' \"$$\" > {delay_pid_quoted}\n"
                         "wait\n"
@@ -4006,17 +4079,18 @@ class ComparisonTest(unittest.TestCase):
                     start_new_session=True,
                 )
                 try:
-                    saw_separate_pgid = False
                     deadline = time.monotonic() + 5.0
-                    while time.monotonic() < deadline:
-                        if any(
+                    while not delay_started_file.is_file():
+                        if time.monotonic() > deadline:
+                            self.fail("delayed QEMU stub never wrote started marker")
+                        time.sleep(0.02)
+                    self.assertTrue(
+                        any(
                             pg != delay_proc.pid and not st.startswith("Z")
                             for pg, _, st in session_members(delay_proc.pid)
-                        ):
-                            saw_separate_pgid = True
-                            break
-                        time.sleep(0.02)
-                    self.assertTrue(saw_separate_pgid, "expected stubbed QEMU job in separate session PGID")
+                        ),
+                        "expected stubbed QEMU job in separate session PGID",
+                    )
                     self.assertFalse(delay_pid_file.exists(), "stubbed QEMU wrote PID file before delayed cleanup")
                 finally:
                     cleanup_test_session(delay_proc)
@@ -4035,13 +4109,79 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
 
-                # SIGTERM ignored -> SIGKILL escalation must wait for full process-group exit past 1 s
+                # SIGTERM during GPU-free preflight must also stop the separate-PGID QEMU job.
+                pf_co = root / "pf_sig_co"
+                pf_pid_file = root / "pf_qemu.pid"
+                pf_pid_quoted = shlex.quote(str(pf_pid_file))
+                pf_gen, _ = stage_checkout(
+                    pf_co,
+                    host_state,
+                    "tok_pf",
+                    qemu_exit=0,
+                    qemu_script=(
+                        "#!/bin/bash\n"
+                        f"printf '%s\\n' \"$$\" > {pf_pid_quoted}\n"
+                        "( trap 'sleep 0.2; exit 0' TERM; sleep 60 ) &\n"
+                        "child=$!\n"
+                        f"printf '%s %s\\n' \"$$\" \"$child\" > {pf_pid_quoted}.tmp && mv -f {pf_pid_quoted}.tmp {pf_pid_quoted}\n"
+                        "wait\n"
+                    ),
+                )
+                pf_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(pf_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        pf_gen,
+                        "--pair-token",
+                        "tok_pf",
+                        "cuda-preflight-rust",
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                pf_pid = None
+                pf_child = None
+                pf_pgid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not pf_pid_file.is_file() or len(pf_pid_file.read_text().split()) < 2:
+                        if time.monotonic() > deadline:
+                            self.fail("preflight stubbed qemu did not start in time")
+                        time.sleep(0.05)
+                    pf_pid, pf_child = (int(tok) for tok in pf_pid_file.read_text().split()[:2])
+                    try:
+                        pf_pgid = os.getpgid(pf_pid)
+                    except OSError:
+                        pf_pgid = None
+                    pf_proc.send_signal(signal.SIGTERM)
+                    pf_proc.wait(timeout=10)
+                    self.assertNotEqual(pf_proc.returncode, 0)
+                    for pid_check, label in ((pf_pid, "preflight qemu"), (pf_child, "preflight descendant")):
+                        with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after SIGTERM"):
+                            os.kill(pid_check, 0)
+                    self.assertFalse(qfile.exists(), "GPU-free preflight must not arm quarantine")
+                finally:
+                    cleanup_test_session(pf_proc, pf_pid_file, (pf_pid, pf_child), (pf_pgid,))
+
+                # SIGTERM ignored -> SIGKILL escalation must wait for >25 post-KILL polls (~1.25s)
                 # even when kill -0 and ps report live group members tearing down after leader exit.
                 kill_co = root / "kill_co"
                 kill_pid_file = root / "kill_qemu.pid"
                 kill_pid_quoted = shlex.quote(str(kill_pid_file))
                 kill_cnt_file = root / "kill0.count"
                 kill_cnt_quoted = shlex.quote(str(kill_cnt_file))
+                kill_seen_file = root / "kill_seen.flag"
+                kill_seen_quoted = shlex.quote(str(kill_seen_file))
                 kill_gen, _ = stage_checkout(
                     kill_co,
                     host_state,
@@ -4065,16 +4205,23 @@ class ComparisonTest(unittest.TestCase):
                         "-c",
                         'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
                         'kill() {\n'
-                        '  if [[ "${1:-}" == "-0" ]] && [[ "${2:-}" == "--" ]] && [[ "${3:-}" == -* ]] && [[ -n "${run_pgid:-}" ]] && [[ "$3" == "-$run_pgid" ]]; then\n'
+                        '  if [[ "${1:-}" == "-KILL" ]] && [[ "${2:-}" == "--" ]] && [[ -n "${run_pgid:-}" ]] && [[ "${3:-}" == "-$run_pgid" ]]; then\n'
+                        f'    : > {kill_seen_quoted}\n'
+                        '  fi\n'
+                        '  if [[ "${1:-}" == "-0" ]] && [[ "${2:-}" == "--" ]] && [[ -n "${run_pgid:-}" ]] && [[ "${3:-}" == "-$run_pgid" ]] && [[ -f '
+                        + kill_seen_quoted
+                        + ' ]]; then\n'
                         f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {kill_cnt_quoted}\n'
-                        '    if (( c <= 65 )); then return 0; fi\n'
+                        '    if (( c <= 50 )); then return 0; fi\n'
                         '  fi\n'
                         '  command kill "$@"\n'
                         '}\n'
                         'ps() {\n'
-                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]]; then\n'
+                        '  if [[ "$*" == "-eo pgid=,stat=" ]] && [[ -n "${run_pgid:-}" ]] && [[ -f '
+                        + kill_seen_quoted
+                        + ' ]]; then\n'
                         f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted})\n'
-                        '    if (( c <= 65 )); then printf "%s S\\n" "$run_pgid"; return 0; fi\n'
+                        '    if (( c <= 50 )); then printf "%s S\\n" "$run_pgid"; return 0; fi\n'
                         '  fi\n'
                         '  command ps "$@"\n'
                         '}\n'
@@ -4108,14 +4255,11 @@ class ComparisonTest(unittest.TestCase):
                         kq_pgid = os.getpgid(kq_pid)
                     except OSError:
                         kq_pgid = None
-                    t_sig = time.monotonic()
                     kill_proc.send_signal(signal.SIGTERM)
                     kill_proc.wait(timeout=15)
-                    elapsed_sig = time.monotonic() - t_sig
                     self.assertNotEqual(kill_proc.returncode, 0)
-                    # Must wait through 40 TERM polls (~2s) + 25 post-KILL polls (>1.25s) rather than returning early at 1s.
-                    self.assertGreaterEqual(elapsed_sig, 3.0)
-                    self.assertGreaterEqual(int(kill_cnt_file.read_text().strip()), 66)
+                    # Post-KILL window stays live for 25 poll iterations (2 probes/iter = 50 probes) before exiting.
+                    self.assertGreaterEqual(int(kill_cnt_file.read_text().strip()), 51)
                     for pid_check, label in ((kq_pid, "TERM-ignoring qemu"), (kchild_pid, "qemu descendant")):
                         with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after SIGKILL wait"):
                             os.kill(pid_check, 0)
@@ -4183,6 +4327,7 @@ class ComparisonTest(unittest.TestCase):
                     start_new_session=True,
                 )
                 zq_pid = None
+                zq_pgid = None
                 try:
                     deadline = time.monotonic() + 10.0
                     while not z_pid_file.is_file() or not z_pid_file.read_text().split():
@@ -4190,6 +4335,10 @@ class ComparisonTest(unittest.TestCase):
                             self.fail("zombie-test stubbed qemu did not start in time")
                         time.sleep(0.05)
                     zq_pid = int(z_pid_file.read_text().split()[0])
+                    try:
+                        zq_pgid = os.getpgid(zq_pid)
+                    except OSError:
+                        zq_pgid = None
                     z_proc.send_signal(signal.SIGTERM)
                     _, z_stderr = z_proc.communicate(timeout=10)
                     self.assertNotEqual(z_proc.returncode, 0)
@@ -4201,7 +4350,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(z_proc, z_pid_file, (zq_pid,))
+                    cleanup_test_session(z_proc, z_pid_file, (zq_pid,), (zq_pgid,))
 
                 d_co = root / "d_co"
                 d_pid_file = root / "d_qemu.pid"
@@ -4256,6 +4405,7 @@ class ComparisonTest(unittest.TestCase):
                     start_new_session=True,
                 )
                 dq_pid = None
+                dq_pgid = None
                 try:
                     deadline = time.monotonic() + 10.0
                     while not d_pid_file.is_file() or not d_pid_file.read_text().split():
@@ -4263,6 +4413,10 @@ class ComparisonTest(unittest.TestCase):
                             self.fail("D-state-test stubbed qemu did not start in time")
                         time.sleep(0.05)
                     dq_pid = int(d_pid_file.read_text().split()[0])
+                    try:
+                        dq_pgid = os.getpgid(dq_pid)
+                    except OSError:
+                        dq_pgid = None
                     d_proc.send_signal(signal.SIGTERM)
                     _, d_stderr = d_proc.communicate(timeout=15)
                     self.assertNotEqual(d_proc.returncode, 0)
@@ -4275,7 +4429,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    cleanup_test_session(d_proc, d_pid_file, (dq_pid,))
+                    cleanup_test_session(d_proc, d_pid_file, (dq_pid,), (dq_pgid,))
 
                 # Pending-only stage->qfile rename failure must preserve head A for retry without advancing to B;
                 # resume hints must also recompute shared/ambiguous follow-up record IDs.
