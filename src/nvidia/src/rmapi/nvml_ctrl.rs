@@ -2160,6 +2160,29 @@ pub fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
     }
 }
 
+/// Copies a `VbiosThermalChannel` record field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn copy_vbios_thermal_channel(dst: &mut VbiosThermalChannel, src: &VbiosThermalChannel) {
+    dst.channel_mask = src.channel_mask;
+    for (d, s) in dst.pri_ch_idx.iter_mut().zip(src.pri_ch_idx.iter()) {
+        *d = *s;
+    }
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        d.ch_type = s.ch_type;
+        d.rel_loc = s.rel_loc;
+        d.tgt_gpu = s.tgt_gpu;
+        d.flags = s.flags;
+        d.therm_dev_idx = s.therm_dev_idx;
+        d.therm_dev_prov_idx = s.therm_dev_prov_idx;
+        d.temp_sim_supported = s.temp_sim_supported;
+        d.scaling = s.scaling;
+        d.min_temp_fxp = s.min_temp_fxp;
+        d.max_temp_fxp = s.max_temp_fxp;
+        d.offset_hw_fxp = s.offset_hw_fxp;
+        d.offset_sw_fxp = s.offset_sw_fxp;
+    }
+}
+
 /// Decodes the VBIOS Thermal Channel Table 1.0 from PROM (`BIT 'P'` v2 slot `0x48`) into `out`.
 ///
 /// Matches stock `_nv060093rm` / `_nv000263rm`: returns `true` when `BIT 'P'` v2 exists and either
@@ -7061,30 +7084,32 @@ mod tests {
         c_fail[0x1ea] = 12;
         c_fail[0x1eb] = 6;
         c_fail[0x1ec] = 2; // 2 tokens: 'C' v2 pointing to unreadable page 0x1000, then 'P' v2.
-        c_fail[0x1ee..0x1f4].copy_from_slice(&[b'C', 0x02, 0x0c, 0x00, 0x20, 0x03]);
+        c_fail[0x1ee..0x1f4].copy_from_slice(&[b'C', 0x02, 0x0c, 0x00, 0x00, 0x10]);
         c_fail[0x1f4..0x1fa].copy_from_slice(&[b'P', 0x02, 0x4c, 0x00, 0xee, 0x02]);
         let mut csum2 = 0u8;
         for b in &c_fail[0x1e2..0x1ee] {
             csum2 = csum2.wrapping_add(*b);
         }
         c_fail[0x1ed] = csum2.wrapping_neg();
-        c_fail[0x328..0x32c].copy_from_slice(&0x1000u32.to_le_bytes());
         c_fail[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0000_0401u32.to_le_bytes());
         c_fail[0x401..0x401 + p4_bytes.len()].copy_from_slice(&p4_bytes);
         let mut page_buf = [0u8; 4096];
         let mut acpi_cache = CachedPromPage::new(&mut page_buf);
+        let rd_c_fail = |cache: &mut CachedPromPage<'_>, addr: u64| {
+            cache.read32(addr, |pg, dst| {
+                if pg == 0 {
+                    dst.copy_from_slice(&c_fail);
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        let _ = prom_perf_tables(&mut |addr| rd_c_fail(&mut acpi_cache, addr));
+        assert!(acpi_cache.take_read_failure());
         let mut ch_c_fail = VbiosThermalChannel::EMPTY;
         assert!(read_prom_vbios_thermal_channel_into(
-            |addr| {
-                acpi_cache.read32(addr, |pg, dst| {
-                    if pg == 0 {
-                        dst.copy_from_slice(&c_fail);
-                        true
-                    } else {
-                        false
-                    }
-                })
-            },
+            |addr| rd_c_fail(&mut acpi_cache, addr),
             &mut ch_c_fail
         ));
         assert!(!acpi_cache.take_read_failure());
