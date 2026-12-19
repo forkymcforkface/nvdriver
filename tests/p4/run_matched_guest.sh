@@ -495,6 +495,16 @@ check_device_quarantine() {
         fi
         return 1
     fi
+    shopt -s nullglob
+    local -a retire_journals=("$host_state/quarantine/.$bdf.legacy-retire."*)
+    shopt -u nullglob
+    for rj in "${retire_journals[@]}"; do
+        echo "ABORT: device $bdf has an un-flushed legacy quarantine retirement ($rj):" >&2
+        cat "$rj" >&2 || true
+        echo "Finish legacy retirement before resuming physical runs:" >&2
+        echo "  tests/p4/run_matched_guest.sh --migrate-legacy-quarantine" >&2
+        return 1
+    done
 }
 
 stage_queue_gate_file() {
@@ -760,28 +770,135 @@ demote_primary_to_pending() {
     printf '%s' "$p_pending"
 }
 
+normalize_dot_slashes() {
+    local p=$1
+    local abs=0 comp joined
+    local -a parts=() out=()
+    if [[ "$p" == /* ]]; then
+        abs=1
+    fi
+    IFS='/' read -r -a parts <<< "$p"
+    for comp in "${parts[@]}"; do
+        if [[ -z "$comp" ]] || [[ "$comp" == "." ]]; then
+            continue
+        fi
+        out+=("$comp")
+    done
+    if [[ ${#out[@]} -eq 0 ]]; then
+        if [[ "$abs" -eq 1 ]]; then
+            printf '/'
+        else
+            printf '.'
+        fi
+        return 0
+    fi
+    joined=$(IFS=/; printf '%s' "${out[*]}")
+    if [[ "$abs" -eq 1 ]]; then
+        printf '/%s' "$joined"
+    else
+        printf '%s' "$joined"
+    fi
+}
+
+retire_legacy_marker() {
+    local bdf=$1 lf=$2 qdir=$3
+    local dir_hash journal tmp
+    ensure_host_state_dir || return 1
+    dir_hash=$(printf '%s' "$qdir" | sha256sum | cut -d ' ' -f1)
+    journal="$host_state/quarantine/.$bdf.legacy-retire.${dir_hash:0:16}"
+    if [[ -L "$journal" ]]; then
+        echo "ABORT: legacy retirement journal $journal must not be a symlink" >&2
+        return 1
+    fi
+    tmp=$(umask 077 && mktemp "$host_state/quarantine/.legacy-retire.XXXXXX") || return 1
+    if ! {
+        printf 'P4_LEGACY_BDF=%s\n' "$bdf" &&
+        printf 'P4_LEGACY_DIR=%s\n' "$qdir" &&
+        printf 'P4_LEGACY_MARKER=%s\n' "$lf"
+    } > "$tmp" || ! chmod 0600 "$tmp" || ! sync -f "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if ! mv -f -- "$tmp" "$journal" || ! sync -f "$journal"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    if ! rm -f -- "$lf"; then
+        echo "ABORT: cannot remove legacy quarantine marker $lf" >&2
+        rm -f -- "$journal"
+        return 1
+    fi
+    if ! sync -f "$qdir"; then
+        echo "ABORT: failed to flush legacy quarantine directory $qdir after retiring $lf" >&2
+        return 1
+    fi
+    rm -f -- "$journal"
+    if ! sync -f "$host_state/quarantine"; then
+        echo "ABORT: failed to flush quarantine directory after retiring $lf" >&2
+        return 1
+    fi
+}
+
+reconcile_legacy_retire_journals() {
+    local filter_qdir=${1:-}
+    local rj r_bdf r_dir r_marker
+    local -a journals=()
+    shopt -s nullglob
+    journals=("$host_state/quarantine/."*".legacy-retire."*)
+    shopt -u nullglob
+    for rj in "${journals[@]}"; do
+        if [[ -L "$rj" ]] || [[ ! -f "$rj" ]] || [[ ! -r "$rj" ]]; then
+            echo "ABORT: invalid legacy retirement journal $rj" >&2
+            return 1
+        fi
+        r_bdf=$(read_kv_field "$rj" P4_LEGACY_BDF 2>/dev/null || true)
+        r_dir=$(read_kv_field "$rj" P4_LEGACY_DIR 2>/dev/null || true)
+        r_marker=$(read_kv_field "$rj" P4_LEGACY_MARKER 2>/dev/null || true)
+        if [[ -z "$r_dir" ]] || [[ -z "$r_marker" ]]; then
+            echo "ABORT: malformed legacy retirement journal $rj" >&2
+            return 1
+        fi
+        if [[ -n "$filter_qdir" ]] && [[ "$r_dir" != "$filter_qdir" ]]; then
+            continue
+        fi
+        if [[ -e "$r_marker" ]] || [[ -L "$r_marker" ]]; then
+            continue
+        fi
+        if ! sync -f "$r_dir"; then
+            echo "ABORT: failed to flush legacy quarantine directory $r_dir after retiring $r_marker" >&2
+            return 1
+        fi
+        rm -f -- "$rj"
+        if ! sync -f "$host_state/quarantine"; then
+            echo "ABORT: failed to flush quarantine directory after retiring $r_marker" >&2
+            return 1
+        fi
+        printf 'Completed interrupted legacy quarantine retirement for %s in %s\n' "${r_bdf:-unknown}" "$r_dir"
+        migrated=$((migrated + 1))
+    done
+}
+
 migrate_legacy_quarantine() {
     local -a roots=("$@")
     local src legacy_dir qdir lf bdf qfile pending_file rec_hash pf matched_pending head_pending
-    local status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val
+    local status_val mode_val gen_val token_val log_ref boot_val ts_val reason_val transition_file
     local abs_src accept_root src_clean target_prefix phys_target ambiguous_dir=0 err=0 migrated=0
+    local explicit_roots=$#
     local -a pending_files=()
-    if [[ ${#roots[@]} -eq 0 ]]; then
+    if [[ "$explicit_roots" -eq 0 ]]; then
+        reconcile_legacy_retire_journals "" || err=1
         roots=("$repo")
     fi
     for src in "${roots[@]}"; do
         accept_root=
         abs_src=
         ambiguous_dir=0
-        src_clean=${src%/}
-        [[ -n "$src_clean" ]] || src_clean=/
-        while [[ "$src_clean" == */. ]]; do
-            src_clean=${src_clean%/.}
-            [[ -n "$src_clean" ]] || src_clean=/
-        done
-        if [[ "$src_clean" != /* ]]; then
-            src_clean="$(pwd -P)/$src_clean"
+        if [[ "$src" != /* ]]; then
+            src_clean="$(pwd -P)/$src"
+        else
+            src_clean=$src
         fi
+        src_clean=$(normalize_dot_slashes "$src_clean")
         if [[ -d "$src/target/p4-validation/quarantine" ]]; then
             abs_src=$(cd -P -- "$src" && pwd -P)
             legacy_dir=$(cd -P -- "$abs_src/target/p4-validation" && pwd -P)
@@ -807,7 +924,7 @@ migrate_legacy_quarantine() {
                 legacy_dir=$(cd -P -- "$src" && pwd -P)
                 qdir=$(cd -P -- "$legacy_dir/quarantine" && pwd -P)
             fi
-        elif [[ "$(basename -- "$src")" == "quarantine" ]] && [[ -d "$src" ]]; then
+        elif [[ "$(basename -- "$src_clean")" == "quarantine" ]] && [[ -d "$src" ]]; then
             if [[ "$src_clean" == */target/p4-validation/quarantine ]]; then
                 target_prefix=${src_clean%/p4-validation/quarantine}
                 phys_target=$(cd -P -- "$target_prefix" 2>/dev/null && pwd -P || true)
@@ -834,6 +951,7 @@ migrate_legacy_quarantine() {
             continue
         fi
         fence_legacy_launcher "$legacy_dir" || return 1
+        reconcile_legacy_retire_journals "$qdir" || err=1
         shopt -s nullglob
         for lf in "$qdir"/*; do
             shopt -u nullglob
@@ -888,6 +1006,12 @@ migrate_legacy_quarantine() {
                 continue
             fi
             qfile=$(quarantine_path "$bdf")
+            transition_file="$host_state/quarantine/.$bdf.ack-transition"
+            if [[ -e "$transition_file" ]] || [[ -L "$transition_file" ]]; then
+                echo "ABORT: device $bdf has an un-flushed quarantine clearance transition ($transition_file); finish --clear-quarantine before migrating" >&2
+                err=1
+                continue
+            fi
             shopt -s nullglob
             raw_pending=("$host_state/quarantine/$bdf.pending."*)
             shopt -u nullglob
@@ -905,7 +1029,10 @@ migrate_legacy_quarantine() {
                     err=1
                     continue
                 fi
-                rm -f -- "$lf"
+                if ! retire_legacy_marker "$bdf" "$lf" "$qdir"; then
+                    err=1
+                    continue
+                fi
                 printf 'Migrated legacy quarantine for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$qfile" "$log_ref"
                 migrated=$((migrated + 1))
                 continue
@@ -917,7 +1044,10 @@ migrate_legacy_quarantine() {
                     err=1
                     continue
                 fi
-                rm -f -- "$lf"
+                if ! retire_legacy_marker "$bdf" "$lf" "$qdir"; then
+                    err=1
+                    continue
+                fi
                 printf 'Completed interrupted quarantine migration for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$qfile" "$log_ref"
                 migrated=$((migrated + 1))
                 continue
@@ -968,7 +1098,10 @@ migrate_legacy_quarantine() {
                     err=1
                     continue
                 fi
-                rm -f -- "$lf"
+                if ! retire_legacy_marker "$bdf" "$lf" "$qdir"; then
+                    err=1
+                    continue
+                fi
                 printf 'Completed interrupted queued quarantine migration for %s from %s to %s (P4_LOG=%s)\n' "$bdf" "$lf" "$matched_pending" "$log_ref"
                 migrated=$((migrated + 1))
                 continue
@@ -1000,7 +1133,10 @@ migrate_legacy_quarantine() {
                 err=1
                 continue
             fi
-            rm -f -- "$lf"
+            if ! retire_legacy_marker "$bdf" "$lf" "$qdir"; then
+                err=1
+                continue
+            fi
             printf 'Queued additional legacy quarantine for %s from %s at %s (gate %s; P4_LOG=%s)\n' \
                 "$bdf" "$lf" "$pending_file" "$qfile" "$log_ref"
             migrated=$((migrated + 1))
@@ -1121,7 +1257,10 @@ clear_device_quarantine() {
                         return 1
                     fi
                     rm -f -- "$transition_file"
-                    sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+                    if ! sync -f "$host_state/quarantine"; then
+                        echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+                        return 1
+                    fi
                     printf '%s\n' "$t_msg"
                     return 0
                 elif [[ -f "$qfile" ]] && [[ -r "$qfile" ]] && [[ -n "$t_old_sha" ]]; then
@@ -1141,7 +1280,10 @@ clear_device_quarantine() {
                             return 1
                         fi
                         rm -f -- "$transition_file"
-                        sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+                        if ! sync -f "$host_state/quarantine"; then
+                            echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+                            return 1
+                        fi
                         printf '%s\n' "$t_msg"
                         return 0
                     fi
@@ -1168,7 +1310,10 @@ clear_device_quarantine() {
                         return 1
                     fi
                     rm -f -- "$transition_file"
-                    sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+                    if ! sync -f "$host_state/quarantine"; then
+                        echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+                        return 1
+                    fi
                     printf '%s\n' "$t_msg"
                     print_next_ack_hint "$bdf" "$t_next_log"
                     return 0
@@ -1301,7 +1446,10 @@ clear_device_quarantine() {
             return 1
         fi
         rm -f -- "$transition_file"
-        sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+        if ! sync -f "$host_state/quarantine"; then
+            echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+            return 1
+        fi
         printf '%s\n' "$ack_msg"
         print_next_ack_hint "$bdf" "$next_log"
         return 0
@@ -1364,7 +1512,10 @@ clear_device_quarantine() {
             return 1
         fi
         rm -f -- "$transition_file"
-        sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+        if ! sync -f "$host_state/quarantine"; then
+            echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+            return 1
+        fi
         printf '%s\n' "$ack_msg"
         print_next_ack_hint "$bdf" "$next_log"
         return 0
@@ -1394,10 +1545,10 @@ clear_device_quarantine() {
             clearing_files+=("$active_file")
         else
             if ! mv -f -- "$active_file" "${active_file}.clearing"; then
-                rm -f -- "$active_file"
-            else
-                clearing_files+=("${active_file}.clearing")
+                echo "ABORT: cannot retire pending quarantine marker $active_file" >&2
+                return 1
             fi
+            clearing_files+=("${active_file}.clearing")
         fi
         active_file=$qfile
     fi
@@ -1405,16 +1556,20 @@ clear_device_quarantine() {
         if [[ "$active_file" == *.clearing ]]; then
             clearing_files+=("$active_file")
         elif [[ -e "$active_file" ]]; then
-            if mv -f -- "$active_file" "${active_file}.clearing"; then
-                clearing_files+=("${active_file}.clearing")
+            if ! mv -f -- "$active_file" "${active_file}.clearing"; then
+                echo "ABORT: cannot retire pending quarantine marker $active_file" >&2
+                return 1
             fi
+            clearing_files+=("${active_file}.clearing")
         fi
     fi
     for pf in "${dup_staging_files[@]}"; do
         if [[ -e "$pf" ]]; then
-            if mv -f -- "$pf" "${pf}.clearing"; then
-                clearing_files+=("${pf}.clearing")
+            if ! mv -f -- "$pf" "${pf}.clearing"; then
+                echo "ABORT: cannot retire duplicate pending quarantine marker $pf" >&2
+                return 1
             fi
+            clearing_files+=("${pf}.clearing")
         fi
     done
     old_q_sha=
@@ -1436,7 +1591,10 @@ clear_device_quarantine() {
         return 1
     fi
     rm -f -- "$transition_file"
-    sync -f "$host_state/quarantine" >/dev/null 2>&1 || true
+    if ! sync -f "$host_state/quarantine"; then
+        echo "ABORT: failed to flush quarantine directory after removing transition journal for $bdf" >&2
+        return 1
+    fi
     printf '%s\n' "$ack_msg"
 }
 
