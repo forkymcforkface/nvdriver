@@ -4960,7 +4960,18 @@ class ComparisonTest(unittest.TestCase):
                 cleanup_test_session(proc)
             self.assertIsNotNone(proc.returncode)
             if child_pid is not None:
-                self.assertFalse(Path(f"/proc/{child_pid}").exists())
+                stat_path = Path(f"/proc/{child_pid}/stat")
+                try:
+                    stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+                except (FileNotFoundError, ProcessLookupError):
+                    stat_text = ""
+                if stat_text:
+                    rparen = stat_text.rfind(")")
+                    fields = stat_text[rparen + 2 :].split() if rparen >= 0 else []
+                    self.assertTrue(
+                        len(fields) > 3 and fields[0] == "Z" and int(fields[3]) == proc.pid,
+                        f"expected child {child_pid} absent or zombie in session {proc.pid}, got {stat_text!r}",
+                    )
 
         reaped = subprocess.Popen(["true"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         reaped.wait(timeout=5)
