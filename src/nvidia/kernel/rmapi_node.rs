@@ -2856,6 +2856,55 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_DEVICE: [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice;
+    GP100_INFOROM_SLOTS] =
+    [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_DEVICE_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn read_vbios_thermal_device_for_gpu(
+    gpu_id: u32,
+    mut try_rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<&'static nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice> {
+    if gpu_id == 0 {
+        return None;
+    }
+    // SAFETY: runs under the RM API lock (`activate_legacy_runtime`); a slot is owned by at most
+    // one `gpu_id`, cleared on failure, and only published after a complete read succeeds.
+    let (owners, idx, slot) = unsafe {
+        let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_DEVICE_OWNER);
+        let idx = owners
+            .iter()
+            .position(|&o| o == gpu_id)
+            .or_else(|| owners.iter().position(|&o| o == 0))?;
+        (
+            owners,
+            idx,
+            &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_DEVICE))[idx],
+        )
+    };
+    let mut read_failed = false;
+    let decoded = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_thermal_device_into(
+        |off| match try_rd(off) {
+            Some(v) => v,
+            None => {
+                read_failed = true;
+                0
+            }
+        },
+        slot,
+    );
+    if !read_failed && decoded {
+        owners[idx] = gpu_id;
+        Some(slot)
+    } else {
+        owners[idx] = 0;
+        None
+    }
+}
+
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
@@ -3026,6 +3075,19 @@ mod recovery_tests {
             assert_eq!(check_runtime_recovery(engines, gpu + 1, pci, 0), Ok(false));
         });
         assert_eq!(check_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
+    }
+
+    #[test]
+    fn vbios_thermal_device_slot_rejects_failed_reads_and_zero_gpu() {
+        use super::{
+            read_vbios_thermal_device_for_gpu, VBIOS_THERMAL_DEVICE, VBIOS_THERMAL_DEVICE_OWNER,
+        };
+        assert!(read_vbios_thermal_device_for_gpu(0, |_| Some(0)).is_none());
+        assert!(read_vbios_thermal_device_for_gpu(0x4242, |_| None).is_none());
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_DEVICE_OWNER)).contains(&0x4242));
+            let _ = &*core::ptr::addr_of!(VBIOS_THERMAL_DEVICE);
+        }
     }
 
     #[test]
@@ -3628,6 +3690,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
+            facts.vbios_thermal_device = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -3637,6 +3700,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                facts.vbios_thermal_device = read_vbios_thermal_device_for_gpu(gpu_id, try_rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -3778,6 +3842,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
                         });
+                        facts.vbios_thermal_device =
+                            read_vbios_thermal_device_for_gpu(gpu_id, |addr| {
+                                let v = acpi_cache.read32(addr, acpi_fetch);
+                                if acpi_cache.take_read_failure() {
+                                    None
+                                } else {
+                                    Some(v)
+                                }
+                            })
+                            .or_else(|| read_vbios_thermal_device_for_gpu(gpu_id, try_rd));
                     }
                 }
                 if bios.is_none() {
@@ -3785,6 +3859,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                    facts.vbios_thermal_device = read_vbios_thermal_device_for_gpu(gpu_id, try_rd);
                     facts.vbios_volt_pwm =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                     facts.vbios_volt3x_built =
