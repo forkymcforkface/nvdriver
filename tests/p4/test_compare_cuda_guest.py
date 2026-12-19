@@ -3832,6 +3832,7 @@ class ComparisonTest(unittest.TestCase):
                 )
                 q_pid = None
                 child_pid = None
+                q_pgid = None
                 try:
                     deadline = time.monotonic() + 10.0
                     while not sig_pid_file.is_file() or len(sig_pid_file.read_text().split()) < 2:
@@ -3839,6 +3840,10 @@ class ComparisonTest(unittest.TestCase):
                             self.fail("stubbed qemu did not start in time")
                         time.sleep(0.05)
                     q_pid, child_pid = (int(tok) for tok in sig_pid_file.read_text().split()[:2])
+                    try:
+                        q_pgid = os.getpgid(q_pid)
+                    except OSError:
+                        q_pgid = None
                     sig_proc.send_signal(signal.SIGTERM)
                     sig_proc.wait(timeout=10)
                     self.assertNotEqual(sig_proc.returncode, 0)
@@ -3858,17 +3863,119 @@ class ComparisonTest(unittest.TestCase):
                     if sig_proc.poll() is None:
                         sig_proc.kill()
                         sig_proc.wait(timeout=5)
-                    for pgid_target in (q_pid, child_pid):
-                        if pgid_target is not None:
-                            try:
-                                os.killpg(pgid_target, signal.SIGKILL)
-                            except OSError:
-                                pass
-                            try:
-                                os.kill(pgid_target, signal.SIGKILL)
-                            except OSError:
-                                pass
+                    for pgid_target in {q_pgid, q_pid, child_pid} - {None, os.getpgrp()}:
+                        try:
+                            os.killpg(pgid_target, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pid_target in {q_pid, child_pid} - {None}:
+                        try:
+                            os.kill(pid_target, signal.SIGKILL)
+                        except OSError:
+                            pass
                     for pipe in (sig_proc.stdout, sig_proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+
+                # SIGTERM ignored -> SIGKILL escalation must wait for full process-group exit past 1 s
+                # even when kill -0 reports the group still tearing down after leader exit.
+                kill_co = root / "kill_co"
+                kill_pid_file = root / "kill_qemu.pid"
+                kill_pid_quoted = shlex.quote(str(kill_pid_file))
+                kill_cnt_file = root / "kill0.count"
+                kill_cnt_quoted = shlex.quote(str(kill_cnt_file))
+                kill_gen, _ = stage_checkout(
+                    kill_co,
+                    host_state,
+                    "tok_kill",
+                    qemu_exit=0,
+                    qemu_script=(
+                        "#!/bin/bash\n"
+                        "trap '' TERM\n"
+                        "( trap '' TERM; sleep 60 ) &\n"
+                        "child=$!\n"
+                        f"printf '%s %s\\n' \"$$\" \"$child\" > {kill_pid_quoted}\n"
+                        "wait\n"
+                    ),
+                )
+                kill_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'kill() {\n'
+                        '  if [[ "${1:-}" == "-0" ]] && [[ "${2:-}" == "--" ]] && [[ "${3:-}" == -* ]] && [[ -n "${run_pgid:-}" ]] && [[ "$3" == "-$run_pgid" ]]; then\n'
+                        f'    local c=0; [[ -f {kill_cnt_quoted} ]] && c=$(<{kill_cnt_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {kill_cnt_quoted}\n'
+                        '    if (( c <= 65 )); then return 0; fi\n'
+                        '  fi\n'
+                        '  command kill "$@"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(kill_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        kill_gen,
+                        "--pair-token",
+                        "tok_kill",
+                        "cuda-rust",
+                        bdf,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                kq_pid = None
+                kchild_pid = None
+                kq_pgid = None
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while not kill_pid_file.is_file() or len(kill_pid_file.read_text().split()) < 2:
+                        if time.monotonic() > deadline:
+                            self.fail("TERM-ignoring stubbed qemu did not start in time")
+                        time.sleep(0.05)
+                    kq_pid, kchild_pid = (int(tok) for tok in kill_pid_file.read_text().split()[:2])
+                    try:
+                        kq_pgid = os.getpgid(kq_pid)
+                    except OSError:
+                        kq_pgid = None
+                    t_sig = time.monotonic()
+                    kill_proc.send_signal(signal.SIGTERM)
+                    kill_proc.wait(timeout=15)
+                    elapsed_sig = time.monotonic() - t_sig
+                    self.assertNotEqual(kill_proc.returncode, 0)
+                    # Must wait through 40 TERM polls (~2s) + 25 post-KILL polls (>1.25s) rather than returning early at 1s.
+                    self.assertGreaterEqual(elapsed_sig, 3.0)
+                    self.assertGreaterEqual(int(kill_cnt_file.read_text().strip()), 66)
+                    for pid_check, label in ((kq_pid, "TERM-ignoring qemu"), (kchild_pid, "qemu descendant")):
+                        with self.assertRaises(ProcessLookupError, msg=f"{label} PID {pid_check} still live after SIGKILL wait"):
+                            os.kill(pid_check, 0)
+                    self.assertTrue(qfile.is_file())
+                    kq_text = qfile.read_text()
+                    self.assertIn("P4_REASON=terminated by signal TERM", kq_text)
+                    kq_log = [ln.split("=", 1)[1] for ln in kq_text.splitlines() if ln.startswith("P4_LOG=")][0]
+                    self.assertEqual(
+                        run_cli_with_stubs(kill_co, host_state, ["--clear-quarantine", bdf, "--ack-log", kq_log]).returncode,
+                        0,
+                    )
+                    rcpt_file.unlink(missing_ok=True)
+                finally:
+                    if kill_proc.poll() is None:
+                        kill_proc.kill()
+                        kill_proc.wait(timeout=5)
+                    for pgid_target in {kq_pgid, kq_pid, kchild_pid} - {None, os.getpgrp()}:
+                        try:
+                            os.killpg(pgid_target, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pid_target in {kq_pid, kchild_pid} - {None}:
+                        try:
+                            os.kill(pid_target, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    for pipe in (kill_proc.stdout, kill_proc.stderr):
                         if pipe is not None:
                             pipe.close()
 
@@ -3989,6 +4096,201 @@ class ComparisonTest(unittest.TestCase):
                 )
                 self.assertNotEqual(empty_mig_sync.returncode, 0)
                 self.assertIn("failed to flush quarantine directory after legacy migration check", empty_mig_sync.stderr)
+
+                # Pending-only replacement mv + rollback mv double failure must keep transition journal
+                # and .clearing A so B is refused and retrying A restores A.clearing and clears A cleanly.
+                for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
+                    fn.unlink()
+                rcpt_file.unlink(missing_ok=True)
+                dbl_a = root / "dbl_a.log"
+                dbl_b = root / "dbl_b.log"
+                dbl_c = root / "dbl_c.log"
+                dbl_a.write_text("da\n")
+                dbl_b.write_text("db\n")
+                dbl_c.write_text("dc\n")
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.1111aaaa1111aaaa" unresolved_teardown "$5" cuda-rust "$gen_id" tok_da "$6" "da"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.2222bbbb2222bbbb" unresolved_teardown "$5" cuda-rust "$gen_id" tok_db "$7" "db"\n'
+                        'write_quarantine_file "$host_state/quarantine/$5.pending.3333cccc3333cccc" unresolved_teardown "$5" cuda-rust "$gen_id" tok_dc "$8" "dc"',
+                        bdf,
+                        str(dbl_a),
+                        str(dbl_b),
+                        str(dbl_c),
+                    ).returncode,
+                    0,
+                )
+                dbl_mv = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'mv() {\n'
+                        '  local src="${@: -2:1}" dst="${@: -1}"\n'
+                        '  if [[ $# -ge 2 && "$dst" == *"/0000:01:00.0" ]]; then return 1; fi\n'
+                        '  if [[ $# -ge 2 && "$src" == *.clearing && "$dst" != *.clearing ]]; then return 1; fi\n'
+                        '  command mv "$@"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        str(dbl_a),
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(dbl_mv.returncode, 0)
+                self.assertIn("preserving", dbl_mv.stderr)
+                self.assertTrue((host_state / "quarantine" / f"{bdf}.pending.1111aaaa1111aaaa.clearing").is_file())
+                self.assertTrue((host_state / "quarantine" / f".{bdf}.ack-transition").is_file())
+                self.assertFalse(qfile.exists())
+                guard_dbl = run_q('check_device_quarantine "$5"', bdf)
+                self.assertNotEqual(guard_dbl.returncode, 0)
+                self.assertIn(str(dbl_a), guard_dbl.stderr)
+                refuse_db = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(dbl_b)])
+                self.assertNotEqual(refuse_db.returncode, 0)
+                self.assertIn(f"expects --ack-log matching {dbl_a}", refuse_db.stderr)
+                retry_da = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(dbl_a)])
+                self.assertEqual(retry_da.returncode, 0, retry_da.stderr)
+                self.assertIn(f"acknowledged {dbl_a}", retry_da.stdout)
+                self.assertIn("P4_STATUS=queued_reconcile_required", qfile.read_text())
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(dbl_b)]).returncode,
+                    0,
+                )
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(dbl_c)]).returncode,
+                    0,
+                )
+
+                # Receipt finalization failure where BOTH dir sync and fallback atomic write fail:
+                # must never leave P4_ACK_STATUS=committed / P4_ACK_DIR_SYNCED=1 on disk.
+                for fn in list((host_state / "quarantine").glob(f"{bdf}*")):
+                    fn.unlink()
+                rcpt_file.unlink(missing_ok=True)
+                rcpt_dbl_log = root / "rcpt_dbl.log"
+                rcpt_dbl_log.write_text("rd\n")
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5" unresolved_teardown "$5" cuda-rust "$gen_id" tok_rd "$6" "rd"',
+                        bdf,
+                        str(rcpt_dbl_log),
+                    ).returncode,
+                    0,
+                )
+                rcpt_sync_cnt = root / "rcpt_sync.count"
+                rcpt_sync_quoted = shlex.quote(str(rcpt_sync_cnt))
+                fail_rcpt_both = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync() {\n'
+                        '  if [[ "${@: -1}" == *"/quarantine" ]]; then\n'
+                        f'    local c=0; [[ -f {rcpt_sync_quoted} ]] && c=$(<{rcpt_sync_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {rcpt_sync_quoted}\n'
+                        '    if (( c == 4 )); then return 1; fi\n'
+                        '  fi\n'
+                        '  command sync "$@"\n'
+                        '}\n'
+                        'mktemp() {\n'
+                        f'  if [[ -f {rcpt_sync_quoted} ]] && [[ "$(<{rcpt_sync_quoted})" == "4" ]] && [[ "${{1:-}}" == *".ack-rcpt."* ]]; then\n'
+                        '    return 1\n'
+                        '  fi\n'
+                        '  command mktemp "$@"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        str(rcpt_dbl_log),
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(fail_rcpt_both.returncode, 0)
+                self.assertIn("failed to finalize completion receipt", fail_rcpt_both.stderr)
+                self.assertTrue(rcpt_file.is_file())
+                rcpt_both_txt = rcpt_file.read_text()
+                self.assertIn("P4_ACK_STATUS=committed_receipt_unflushed", rcpt_both_txt)
+                self.assertIn("P4_ACK_DIR_SYNCED=0", rcpt_both_txt)
+                guard_both = run_q('check_device_quarantine "$5"', bdf)
+                self.assertNotEqual(guard_both.returncode, 0)
+                self.assertIn("un-flushed quarantine clearance receipt", guard_both.stderr)
+                retry_both = run_cli_with_stubs(
+                    checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(rcpt_dbl_log)]
+                )
+                self.assertEqual(retry_both.returncode, 0, retry_both.stderr)
+
+                # Even if in-place formatting also fails, truncate fallback must prevent committed/1 from staying active.
+                rcpt_file.unlink(missing_ok=True)
+                rcpt_trunc_log = root / "rcpt_trunc.log"
+                rcpt_trunc_log.write_text("rt\n")
+                self.assertEqual(
+                    run_q(
+                        'write_quarantine_file "$host_state/quarantine/$5" unresolved_teardown "$5" cuda-rust "$gen_id" tok_rt "$6" "rt"',
+                        bdf,
+                        str(rcpt_trunc_log),
+                    ).returncode,
+                    0,
+                )
+                rcpt_sync_cnt.unlink(missing_ok=True)
+                fail_rcpt_trunc = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync() {\n'
+                        '  if [[ "${@: -1}" == *"/quarantine" ]]; then\n'
+                        f'    local c=0; [[ -f {rcpt_sync_quoted} ]] && c=$(<{rcpt_sync_quoted}); c=$((c + 1)); printf "%s\\n" "$c" > {rcpt_sync_quoted}\n'
+                        '    if (( c == 4 )); then return 1; fi\n'
+                        '  fi\n'
+                        '  command sync "$@"\n'
+                        '}\n'
+                        'mktemp() {\n'
+                        f'  if [[ -f {rcpt_sync_quoted} ]] && [[ "$(<{rcpt_sync_quoted})" == "4" ]] && [[ "${{1:-}}" == *".ack-rcpt."* ]]; then\n'
+                        '    return 1\n'
+                        '  fi\n'
+                        '  command mktemp "$@"\n'
+                        '}\n'
+                        'format_ack_receipt_fields() {\n'
+                        '  if [[ "${1:-}" == "committed_receipt_unflushed" ]]; then return 1; fi\n'
+                        '  local ack_ts; ack_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n'
+                        '  printf "P4_ACK_STATUS=%s\\nP4_ACK_DIR_SYNCED=%s\\nP4_ACK_COMMITTED=1\\nP4_ACK_LOG=%s\\nP4_ACK_BASENAME_OK=%s\\nP4_ACK_MSG=%s\\nP4_ACK_RECORDED_AT=%s\\n" "$1" "$2" "$3" "$4" "$5" "$ack_ts"\n'
+                        '}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        str(rcpt_trunc_log),
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(fail_rcpt_trunc.returncode, 0)
+                self.assertEqual(rcpt_file.read_text(), "")
+                guard_trunc = run_q('check_device_quarantine "$5"', bdf)
+                self.assertNotEqual(guard_trunc.returncode, 0)
+                self.assertIn("un-flushed quarantine clearance receipt", guard_trunc.stderr)
+                rcpt_file.unlink(missing_ok=True)
             finally:
                 for p in root.rglob("*"):
                     try:
