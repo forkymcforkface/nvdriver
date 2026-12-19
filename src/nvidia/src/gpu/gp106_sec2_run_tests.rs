@@ -402,21 +402,7 @@ fn invalid_dma_index_never_submits_or_touches_registers() {
 #[test]
 fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
     let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
-    let mut baseline = Bus::new(CASES[0]);
-    let mut baseline_state = State::new();
-    run(
-        &mut baseline,
-        &mut baseline_state,
-        &mut control::ResetFields::default(),
-        inputs(),
-        &mapping(),
-        &descriptor(),
-        &loader,
-    )
-    .unwrap();
-    let map_fail_at = baseline.events.iter().position(|e| e.0 == "map").unwrap() + 1;
-    let mut bus = Bus::new(CASES[0]);
-    bus.fail = Some(map_fail_at);
+    let mut bus = Bus::new(CASES[3]);
     let mut state = State::new();
     let res = run(
         &mut bus,
@@ -427,15 +413,25 @@ fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
         &descriptor(),
         &loader,
     );
-    assert!(res.is_err());
+    assert_eq!(res, Err(Error::Executed(NvStatus(0x1f))));
     assert!(!state.resources.running);
     assert!(state.resources.instance && state.resources.space && state.resources.pinned);
     assert!(!state.resources.mapped);
     assert!(state.completion.is_none());
+    assert!(!state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0);
 
-    // Recovering on a fresh bus retires the pre-launch resources without polling halt.
-    bus.fail = None;
+    // Recovering on a fresh bus retires pre-launch resources and restores the IRQ mask
+    // without polling SEC2 halt or unmapping an unmapped image.
+    let before = bus.events.len();
     assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+    let retry_events = &bus.events[before..];
+    assert!(retry_events.iter().any(|e| e.0 == "unpin"));
+    assert!(retry_events.iter().any(|e| e.0 == "destroy"));
+    assert!(retry_events.iter().any(|e| e.0 == "release"));
+    assert!(retry_events.contains(&("w".into(), boot::BASE + 4, 0x200)));
+    assert!(!retry_events.iter().any(|e| e.0 == "unmap"));
+    assert!(!retry_events.iter().any(|e| e.0 == "r" && e.1 == 0x87100));
     assert!(
         !state.resources.instance
             && !state.resources.space
