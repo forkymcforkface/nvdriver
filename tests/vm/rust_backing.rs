@@ -6,6 +6,9 @@ mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
 mod adapter_start;
 #[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/devinit_bringup.rs"]
+mod devinit_bringup;
+#[cfg(not(nv_rs_edu_guest))]
 #[path = "../../src/nvidia/kernel/gp104_pmu_i2c.rs"]
 mod gp104_pmu_i2c;
 #[path = "../../src/nvidia/kernel/bar1_bringup.rs"]

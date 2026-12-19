@@ -398,3 +398,50 @@ fn invalid_dma_index_never_submits_or_touches_registers() {
     );
     assert!(bus.events.is_empty());
 }
+
+#[test]
+fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
+    let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
+    let mut baseline = Bus::new(CASES[0]);
+    let mut baseline_state = State::new();
+    run(
+        &mut baseline,
+        &mut baseline_state,
+        &mut control::ResetFields::default(),
+        inputs(),
+        &mapping(),
+        &descriptor(),
+        &loader,
+    )
+    .unwrap();
+    let map_fail_at = baseline.events.iter().position(|e| e.0 == "map").unwrap() + 1;
+    let mut bus = Bus::new(CASES[0]);
+    bus.fail = Some(map_fail_at);
+    let mut state = State::new();
+    let res = run(
+        &mut bus,
+        &mut state,
+        &mut control::ResetFields::default(),
+        inputs(),
+        &mapping(),
+        &descriptor(),
+        &loader,
+    );
+    assert!(res.is_err());
+    assert!(!state.resources.running);
+    assert!(state.resources.instance && state.resources.space && state.resources.pinned);
+    assert!(!state.resources.mapped);
+    assert!(state.completion.is_none());
+
+    // Recovering on a fresh bus retires the pre-launch resources without polling halt.
+    bus.fail = None;
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
+    assert!(
+        !state.resources.instance
+            && !state.resources.space
+            && !state.resources.pinned
+            && !state.resources.mapped
+    );
+    assert!(state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+}
