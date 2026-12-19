@@ -15925,6 +15925,72 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert!(dev_params[0x01c..].iter().all(|&b| b == 0));
 }
 
+#[test]
+fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unchanged() {
+    static P4_TP: crate::rmapi::nvml_ctrl::VbiosThermalPolicy = {
+        let mut entries = [crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry::ZERO;
+            crate::rmapi::nvml_ctrl::MAX_VBIOS_THERMAL_POLICIES];
+        entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry {
+            policy_type: 4,
+            ch_idx: 0,
+            limit_min_raw: 0x0b20,
+            limit_rated_raw: 0x0b20,
+            limit_max_raw: 0x0b20,
+            sampling_period_ms: 200,
+            pwr_flags: 1,
+            pwr_misc: 1,
+            pwr_threshold: 0x1388,
+            dtc_deltas_raw: [32, 0, -32, -96],
+        };
+        crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
+            policy_mask: 1,
+            therm_channel_mask: 1,
+            indices: [0xff; 4],
+            entries,
+        }
+    };
+
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_policy = Some(&P4_TP);
+
+    let mut info = std::vec![0u8; 1784];
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x04), 1);
+    assert_eq!(word(&info, 0x10), 0xffff_ffff);
+    assert_eq!(word(&info, 0x40), 0x5900);
+    assert_eq!(
+        crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&info),
+        None
+    );
+
+    let mut ctrl = std::vec![0u8; 1440];
+    assert_eq!(gp104.control(0x2080_852c, &mut ctrl), status::OK.0);
+    assert_eq!(word(&ctrl, 0x04), 0);
+    assert!(ctrl[0x20..].iter().all(|&b| b == 0));
+
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut vinfo = std::vec![0u8; 1784];
+    assert_eq!(v100.control(0x2080_852a, &mut vinfo), status::OK.0);
+    assert_eq!(word(&vinfo, 0x10), 0x1ffff);
+    assert_eq!(word(&vinfo, 0x40), 0x5300);
+    assert_eq!(word(&vinfo, 0xac), 0x5500);
+    assert_eq!(
+        crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&vinfo),
+        Some((0x3, 0))
+    );
+
+    let mut gp100 = Gp100Subdevice::new();
+    assert_eq!(
+        gp100.control(0x2080_852a, &mut vinfo),
+        status::NOT_SUPPORTED.0
+    );
+}
+
 mod pr10_tests {
     extern crate alloc;
     use super::*;

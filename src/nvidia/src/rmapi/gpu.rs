@@ -2777,6 +2777,7 @@ pub struct GpuFacts {
     /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
     /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
     pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
+    pub vbios_thermal_policy: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalPolicy>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3147,6 +3148,7 @@ impl GpuFacts {
             perf_test_spec: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
+            vbios_thermal_policy: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -13633,9 +13635,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
-            CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
+            CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info_with_vbios(
+                gpu.vbios_thermal_policy,
+                params,
+            ),
             CMD_THERMAL_POLICY_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::thermal_policy_control(params)
+                crate::rmapi::nvml_ctrl::thermal_policy_control_with_vbios(
+                    gpu.vbios_thermal_policy,
+                    params,
+                )
             }
             CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_device_info(params)
