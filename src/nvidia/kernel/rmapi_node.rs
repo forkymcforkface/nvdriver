@@ -3424,6 +3424,8 @@ pub(crate) unsafe fn activate_runtime(
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+            f.vbios_fan_cooler_built =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -3545,13 +3547,17 @@ pub(crate) unsafe fn update_live_telemetry(
             });
         let bar0_ok = temp_reading.is_some();
         f.temp_celsius = temp_reading.unwrap_or(0);
+        // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
+        // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
+        // even though no active fan cooler exists in VBIOS (`bFan2xEnabled == 0`).
         let mut pwm0 = 0u32;
         let mut pwm1 = 0u32;
-        f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
-            pci,
-            u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
-            &mut pwm0,
-        ) == 0
+        f.live_fan_pwm_fxp16 = if f.vbios_fan_cooler_built != Some(false)
+            && nv_rs_pci_read32(
+                pci,
+                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+                &mut pwm0,
+            ) == 0
             && nv_rs_pci_read32(
                 pci,
                 u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
@@ -3874,6 +3880,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
+            facts.vbios_fan_cooler_built = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -3888,6 +3895,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                facts.vbios_fan_cooler_built =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
@@ -4034,6 +4043,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             }
                         })
                         .or_else(|| decode_vbios_thermal_device(try_rd));
+                        let acpi_fan_coolers =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
+                                |addr| acpi_cache.read32(addr, acpi_fetch),
+                            );
+                        let acpi_fan_coolers = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_fan_coolers
+                        };
+                        facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
+                        });
                     }
                 }
                 if bios.is_none() {
@@ -4048,6 +4069,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                     facts.vbios_volt3x_built =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                    facts.vbios_fan_cooler_built =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
