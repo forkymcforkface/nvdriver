@@ -34,7 +34,7 @@ use crate::{
     devinit_bringup::{gp104_devinit_inputs, DevinitIo, HeapBuf},
     dma::LinuxDma,
     firmware_pack::LoadedPack,
-    gpu::{GpuLease, LockedGpuRegisters},
+    gpu::{DevinitProgress, GpuLease, LockedGpuRegisters},
 };
 
 unsafe extern "C" {
@@ -639,7 +639,7 @@ impl pmu_unload::Io for PmuIo<'_> {
         Ok(())
     }
     fn reset_after_failure(&mut self) -> Result<(), NvStatus> {
-        Ok(())
+        pmu_reset_hold_release(self)
     }
     fn surface_cpu_unmap(&mut self) -> Result<(), NvStatus> {
         Ok(())
@@ -652,12 +652,65 @@ impl pmu_unload::Io for PmuIo<'_> {
     }
 }
 
+fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
+    region.start == 0 && (region.end <= 0x1_ffff || region.end < region.start)
+}
+
+fn sec2_has_live_resources(res: &gp106_sec2_control::RunState) -> bool {
+    res.running || res.mapped || res.pinned || res.space || res.instance
+}
+
+fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
+    let halted = guard
+        .read(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
+        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+    let held_in_reset = guard
+        .read(pmu_unload::ENGINE_RESET)
+        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
+    halted || held_in_reset
+}
+
+fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    io.read32(pmu_unload::REG_1221FC)?;
+    let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
+    if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
+        return Err(pmu_unload::NOT_SUPPORTED);
+    }
+    io.write32(pmu_unload::ENGINE_RESET, 1)?;
+    for _ in 0..10 {
+        io.read32(pmu_unload::ENGINE_RESET)?;
+    }
+    io.write32(pmu_unload::ENGINE_RESET, 0)?;
+    for _ in 0..10 {
+        io.read32(pmu_unload::ENGINE_RESET)?;
+    }
+    if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
+        return Err(NvStatus(0xffff));
+    }
+    for _ in 0..10_000 {
+        if io.read32(pmu_ls_start::DMACTL)? & 6 == 0 {
+            return Ok(());
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(NvStatus(0x65))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// No hardware state was left owned, or rollback confirmed clean release.
+    Clean(i32),
+    /// Startup or rollback left unresolved SEC2, PMU, WPR1, or DMA state.
+    Unresolved(i32),
+}
+
 #[repr(C)]
 struct SessionInner {
     layout: CarveLayout,
     transport: pmu_fbq::Transport,
     pramin: pramin::Window,
     cmd_buf: HeapBuf,
+    sec2_state: Option<gp106_sec2_run::State>,
     pmu_started: bool,
     wpr_loaded: bool,
 }
@@ -678,48 +731,132 @@ impl Session {
         fw_pack: &Result<LoadedPack, crate::firmware_pack::Error>,
         probed_vram: Option<u64>,
         vram_bytes: u64,
-    ) -> Result<Self, i32> {
+    ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
+        let has_prior_unresolved = unsafe { lease.lock_register_io() }
+            .map(|g| {
+                let rec = g.gp104_pmu_i2c_recovery();
+                g.devinit_progress().get() == DevinitProgress::DmaRetained
+                    || rec.sec2_state.is_some()
+                    || rec.wpr_unresolved
+                    || rec.pmu_unresolved
+            })
+            .unwrap_or(false);
         let Ok(loaded) = fw_pack else {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x10) };
-            return Err(-2);
+            return Err(if has_prior_unresolved {
+                StartError::Unresolved(-2)
+            } else {
+                StartError::Clean(-2)
+            });
         };
-        let pack = loaded.pack().map_err(|_| -22)?;
+        let pack = loaded.pack().map_err(|_| {
+            if has_prior_unresolved {
+                StartError::Unresolved(-22)
+            } else {
+                StartError::Clean(-22)
+            }
+        })?;
         if !gp106_acr::records_present(&pack) {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x11) };
-            return Err(-2);
+            return Err(if has_prior_unresolved {
+                StartError::Unresolved(-2)
+            } else {
+                StartError::Clean(-2)
+            });
         }
         let Some(layout) = CarveLayout::from_vram(probed_vram, vram_bytes) else {
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
-            return Err(-28);
+            return Err(if has_prior_unresolved {
+                StartError::Unresolved(-28)
+            } else {
+                StartError::Clean(-28)
+            });
         };
 
-        let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).ok_or(-12)?;
-        let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).ok_or(-12)?;
-        let inner_ptr = NonNull::new(storage.as_mut_slice().as_mut_ptr()).ok_or(-12)?;
+        let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).ok_or(
+            if has_prior_unresolved {
+                StartError::Unresolved(-12)
+            } else {
+                StartError::Clean(-12)
+            },
+        )?;
+        let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).ok_or(
+            if has_prior_unresolved {
+                StartError::Unresolved(-12)
+            } else {
+                StartError::Clean(-12)
+            },
+        )?;
+        let inner_ptr = NonNull::new(storage.as_mut_slice().as_mut_ptr()).ok_or(
+            if has_prior_unresolved {
+                StartError::Unresolved(-12)
+            } else {
+                StartError::Clean(-12)
+            },
+        )?;
         unsafe {
             inner_ptr.cast::<SessionInner>().write(SessionInner {
                 layout,
                 transport: pmu_fbq::Transport::for_pascal(),
                 pramin: pramin::Window::new(),
                 cmd_buf,
+                sec2_state: None,
                 pmu_started: false,
                 wpr_loaded: false,
             });
         }
         let mut session = Self { storage };
-        if let Err(err) = session.start_locked(lease, &pack) {
-            session.stop(lease, Some(&pack));
-            return Err(err);
+        if let Err(start_err) = session.start_locked(lease, &pack) {
+            let had_session_state = {
+                let inner = session.inner_mut();
+                inner.sec2_state.is_some() || inner.pmu_started || inner.wpr_loaded
+            };
+            if had_session_state {
+                if let Err(stop_err) = session.stop(lease, Some(&pack)) {
+                    return Err(StartError::Unresolved(stop_err));
+                }
+            }
+            return Err(start_err);
         }
         Ok(session)
     }
 
     #[inline(never)]
-    fn start_locked(&mut self, lease: &GpuLease, pack: &Pack<'_>) -> Result<(), i32> {
+    fn start_locked(&mut self, lease: &GpuLease, pack: &Pack<'_>) -> Result<(), StartError> {
         let pci = lease.pci_token();
         let (sec2_root, stale_wpr, fuse_word) = {
-            let mut guard = unsafe { lease.lock_register_io() }?;
+            let mut guard = unsafe { lease.lock_register_io() }.map_err(StartError::Clean)?;
+            if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
+                return Err(StartError::Unresolved(-5));
+            }
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            if let Some(mut sec2_state) = rec.sec2_state {
+                let mut acr_io = AcrIo {
+                    guard: &mut guard,
+                    sec2_root: rec.sec2_root,
+                };
+                let fin = sec2_state.finish(&mut acr_io);
+                if fin.is_err() || sec2_has_live_resources(&sec2_state.resources) {
+                    rec.sec2_state = Some(sec2_state);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                    return Err(StartError::Unresolved(-16));
+                }
+                rec.sec2_state = None;
+                rec.sec2_root = 0;
+                rec.wpr_unresolved = true;
+                guard.set_gp104_pmu_i2c_recovery(rec);
+            }
+            if rec.pmu_unresolved {
+                let mut bus = Bus(&mut guard);
+                if pmu_reset_hold_release(&mut bus).is_err() || !pmu_is_halted_or_reset(&mut guard)
+                {
+                    return Err(StartError::Unresolved(-16));
+                }
+                rec.pmu_unresolved = false;
+                guard.set_gp104_pmu_i2c_recovery(rec);
+            }
+
             let sec2_root = self.inner_mut().layout.sec2_pages[1];
             let existing_wpr = {
                 let mut acr_io = AcrIo {
@@ -728,10 +865,21 @@ impl Session {
                 };
                 acr_wpr_region::read_region(&mut acr_io, 1)
             };
-            let stale = matches!(
-                existing_wpr,
-                Ok(Ok(existing)) if existing.start != 0 || existing.end != 0
-            );
+            let existing = match existing_wpr {
+                Ok(Ok(region)) => region,
+                _ => {
+                    return Err(if rec.wpr_unresolved {
+                        StartError::Unresolved(-5)
+                    } else {
+                        StartError::Clean(-5)
+                    });
+                }
+            };
+            let stale = !is_wpr_unlocked(existing);
+            if !stale && rec.wpr_unresolved {
+                rec.wpr_unresolved = false;
+                guard.set_gp104_pmu_i2c_recovery(rec);
+            }
             let fuse = if stale {
                 guard.read(flcn::REG_10AC08).unwrap_or(0)
             } else {
@@ -740,17 +888,27 @@ impl Session {
             (sec2_root, stale, fuse)
         };
         if stale_wpr {
-            let _ = run_acr_unload(lease, pci, sec2_root, pack, fuse_word);
+            let unload_ok = matches!(
+                run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+                Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
+            );
+            if let Ok(guard) = unsafe { lease.lock_register_io() } {
+                let mut rec = guard.gp104_pmu_i2c_recovery();
+                rec.wpr_unresolved = !unload_ok;
+                guard.set_gp104_pmu_i2c_recovery(rec);
+            }
+            if !unload_ok {
+                return Err(StartError::Unresolved(-5));
+            }
         }
 
-        let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+        let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(StartError::Clean(-12))?;
         let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
-        let mut guard = unsafe { lease.lock_register_io() }?;
+        let mut guard = unsafe { lease.lock_register_io() }.map_err(StartError::Clean)?;
 
         let inner = self.inner_mut();
-        boot_acr(&mut guard, &inner.layout, pack, ws, &mut inner.pramin)?;
-        inner.wpr_loaded = true;
-        boot_pmu(&mut guard, inner)
+        boot_acr(&mut guard, inner, pack, ws).map_err(StartError::Clean)?;
+        boot_pmu(&mut guard, inner).map_err(StartError::Clean)
     }
 
     /// Reads INA3221 board power in milliwatts through the active LS PMU session.
@@ -761,6 +919,12 @@ impl Session {
         let inner = self.inner_mut();
         if !inner.pmu_started || inner.transport.has_failed() {
             return None;
+        }
+        if inner.pramin.recovery_required() {
+            let mut bus = Bus(&mut guard);
+            if inner.pramin.recover(&mut bus).is_err() {
+                return None;
+            }
         }
         let SessionInner {
             layout,
@@ -787,6 +951,10 @@ impl Session {
             ],
             PMU_I2C_SPEED_KHZ,
         );
+        if inner.pramin.recovery_required() {
+            let mut bus = Bus(&mut guard);
+            let _ = inner.pramin.recover(&mut bus);
+        }
         match res {
             Ok(reading) => {
                 use nv_rs_core::gpu::pmgr_i2c::{INA3221_DIE_ID_3221, INA3221_MFG_ID_TI};
@@ -814,117 +982,192 @@ impl Session {
     /// Halts the LS PMU and runs GP104 ACR Unload (`0x11413c0`) via the PMU
     /// generic bootloader (`0x11432e0`) so WPR1 is released cleanly.
     #[inline(never)]
-    pub fn stop(mut self, lease: &GpuLease, fw_pack: Option<&Pack<'_>>) {
+    pub fn stop(mut self, lease: &GpuLease, fw_pack: Option<&Pack<'_>>) -> Result<(), i32> {
         let pci = lease.pci_token();
-        let (wpr_loaded, sec2_root, fuse_word) = {
-            let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
-                return;
-            };
+        let mut stop_err: Option<i32> = None;
+        let (wpr_loaded, pmu_unresolved, sec2_root, fuse_word) = {
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            if self.inner_mut().pramin.recovery_required() {
+                let mut bus = Bus(&mut guard);
+                if self.inner_mut().pramin.recover(&mut bus).is_err() {
+                    stop_err = Some(-5);
+                }
+            }
             let SessionInner {
                 layout,
                 transport,
                 pramin,
                 cmd_buf,
+                sec2_state,
                 pmu_started,
                 wpr_loaded,
             } = self.inner_mut();
+            if let Some(mut st) = sec2_state.take() {
+                let mut acr_io = AcrIo {
+                    guard: &mut guard,
+                    sec2_root: layout.sec2_pages[1],
+                };
+                let fin = st.finish(&mut acr_io);
+                if fin.is_err() || sec2_has_live_resources(&st.resources) {
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.sec2_state = Some(st);
+                    rec.sec2_root = layout.sec2_pages[1];
+                    rec.wpr_unresolved |= *wpr_loaded;
+                    rec.pmu_unresolved |= *pmu_started;
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                    return Err(-5);
+                }
+            }
+            let mut pmu_unresolved = false;
             if *pmu_started {
-                if transport.is_ready() {
+                let was_ready = transport.is_ready();
+                let kernel_state = if was_ready {
+                    pmu_irq_service::STATE_INIT_DONE
+                } else {
+                    pmu_irq_service::STATE_STARTED
+                };
+                let unload_res = {
                     let mut pmu_io = PmuIo {
                         guard: &mut guard,
                         win: pramin,
                         layout,
                         cmd_buf: cmd_buf.as_mut_slice(),
                     };
-                    let unload_res = pmu_unload::unload(
+                    pmu_unload::unload(
                         &mut pmu_io,
                         transport,
                         &pmu_unload::Inputs {
-                            kernel_state: pmu_irq_service::STATE_INIT_DONE,
+                            kernel_state,
                             pmu_9a2: false,
                             buffer_mapped: false,
                         },
-                    );
-                    if let Err(st) = unload_res {
+                    )
+                };
+                if let Err(st) = unload_res {
+                    unsafe {
+                        nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x8000_0000 | st.0);
+                    }
+                } else if let Ok(out) = unload_res {
+                    if !out.detached && was_ready {
                         unsafe {
-                            nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x8000_0000 | st.0);
-                        }
-                    } else if let Ok(out) = unload_res {
-                        if !out.detached {
-                            unsafe {
-                                nv_rs_bringup_note(
-                                    pci,
-                                    NOTE_PMU_I2C_DETAIL,
-                                    0x8100_0000 | out.status.0,
-                                );
-                            }
+                            nv_rs_bringup_note(
+                                pci,
+                                NOTE_PMU_I2C_DETAIL,
+                                0x8100_0000 | out.status.0,
+                            );
                         }
                     }
                 }
                 transport.shut_down();
                 let _ = guard.write(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
                 *pmu_started = false;
+
+                let confirmed = match unload_res {
+                    Ok(out)
+                        if out.status == NvStatus::OK
+                            && (out.detached || out.reset || !was_ready) =>
+                    {
+                        let reset_unlocked = guard
+                            .read(pmu_unload::ENGINE_RESET_STATUS)
+                            .is_ok_and(|w| w != u32::MAX && (w >> 4) & 1 != 0);
+                        reset_unlocked || pmu_is_halted_or_reset(&mut guard)
+                    }
+                    _ => {
+                        let mut bus = Bus(&mut guard);
+                        pmu_reset_hold_release(&mut bus).is_ok()
+                            && pmu_is_halted_or_reset(&mut guard)
+                    }
+                };
+                if !confirmed {
+                    pmu_unresolved = true;
+                    stop_err = Some(-5);
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.pmu_unresolved = true;
+                    rec.wpr_unresolved |= *wpr_loaded;
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
             } else {
                 transport.shut_down();
             }
-            let fuse = if *wpr_loaded {
+            let fuse = if *wpr_loaded && !pmu_unresolved {
                 guard.read(flcn::REG_10AC08).unwrap_or(0)
             } else {
                 0
             };
-            (*wpr_loaded, layout.sec2_pages[1], fuse)
+            (*wpr_loaded, pmu_unresolved, layout.sec2_pages[1], fuse)
         };
 
         if wpr_loaded {
-            if let Some(pack) = fw_pack {
-                match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
-                    Ok((status, mb, r1_opt)) => {
-                        let unlocked = r1_opt.is_some_and(|r1| {
-                            r1.start == 0 && (r1.end <= 0x1_ffff || r1.end < r1.start)
-                        });
-                        unsafe {
-                            if status == NvStatus::OK && mb == 0 && unlocked {
-                                nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x90);
-                            } else {
-                                nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x91);
-                                nv_rs_bringup_note(
-                                    pci,
-                                    NOTE_PMU_I2C_DETAIL,
-                                    (status.0 << 16) | (mb & 0xffff),
-                                );
-                                if let Some(r1) = r1_opt {
+            let mut wpr_released = false;
+            if !pmu_unresolved {
+                if let Some(pack) = fw_pack {
+                    match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
+                        Ok((status, mb, r1_opt)) => {
+                            let unlocked = r1_opt.is_some_and(is_wpr_unlocked);
+                            unsafe {
+                                if status == NvStatus::OK && mb == 0 && unlocked {
+                                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x90);
+                                    wpr_released = true;
+                                } else {
+                                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x91);
                                     nv_rs_bringup_note(
                                         pci,
                                         NOTE_PMU_I2C_DETAIL,
-                                        (r1.start >> 12) as u32,
+                                        (status.0 << 16) | (mb & 0xffff),
                                     );
-                                    nv_rs_bringup_note(
-                                        pci,
-                                        NOTE_PMU_I2C_DETAIL,
-                                        (r1.end >> 12) as u32,
-                                    );
-                                    nv_rs_bringup_note(
-                                        pci,
-                                        NOTE_PMU_I2C_DETAIL,
-                                        r1.fourth | (r1.third << 4),
-                                    );
+                                    if let Some(r1) = r1_opt {
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_PMU_I2C_DETAIL,
+                                            (r1.start >> 12) as u32,
+                                        );
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_PMU_I2C_DETAIL,
+                                            (r1.end >> 12) as u32,
+                                        );
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_PMU_I2C_DETAIL,
+                                            r1.fourth | (r1.third << 4),
+                                        );
+                                    }
                                 }
                             }
                         }
+                        Err(e) => unsafe {
+                            nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x92);
+                            nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, (-e) as u32);
+                        },
                     }
-                    Err(e) => unsafe {
-                        nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x92);
-                        nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, (-e) as u32);
-                    },
                 }
             }
-            self.inner_mut().wpr_loaded = false;
+            if wpr_released {
+                self.inner_mut().wpr_loaded = false;
+                if let Ok(guard) = unsafe { lease.lock_register_io() } {
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.wpr_unresolved = false;
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+            } else {
+                stop_err.get_or_insert(-5);
+                if let Ok(guard) = unsafe { lease.lock_register_io() } {
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.wpr_unresolved = true;
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+            }
         }
 
         if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
             let mut bus = Bus(&mut guard);
-            let _ = self.inner_mut().pramin.recover(&mut bus);
+            if self.inner_mut().pramin.recover(&mut bus).is_err() {
+                stop_err.get_or_insert(-5);
+            }
+        } else {
+            stop_err.get_or_insert(-5);
         }
+        stop_err.map_or(Ok(()), Err)
     }
 }
 
@@ -1068,12 +1311,13 @@ fn prepare_wpr_and_upload(
 #[inline(never)]
 fn boot_acr(
     guard: &mut LockedGpuRegisters,
-    layout: &CarveLayout,
+    inner: &mut SessionInner,
     pack: &Pack<'_>,
     ws: &mut Workspace,
-    win: &mut pramin::Window,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
+    let layout = &inner.layout;
+    let win = &mut inner.pramin;
 
     let sec2 = {
         let mut acr_io = AcrIo {
@@ -1133,7 +1377,7 @@ fn boot_acr(
         boot0,
         interrupt_managed: false,
     };
-    match gp106_sec2_run::run(
+    let run_res = gp106_sec2_run::run(
         &mut acr_io,
         &mut run_state,
         &mut reset_fields,
@@ -1141,12 +1385,36 @@ fn boot_acr(
         &mapping,
         descriptor,
         &loader,
-    ) {
-        Ok(NvStatus::OK) => {}
+    );
+    match run_res {
+        Ok(NvStatus::OK) => {
+            inner.wpr_loaded = true;
+            if sec2_has_live_resources(&run_state.resources) {
+                let _ = run_state.finish(&mut acr_io);
+                if sec2_has_live_resources(&run_state.resources) {
+                    inner.sec2_state = Some(run_state);
+                    return Err(-5);
+                }
+            }
+        }
         Ok(st) => {
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x30);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
+            }
+            if sec2_has_live_resources(&run_state.resources) {
+                let _ = run_state.finish(&mut acr_io);
+                if sec2_has_live_resources(&run_state.resources) {
+                    inner.sec2_state = Some(run_state);
+                }
+            }
+            if run_state.submitted
+                && !matches!(
+                    acr_wpr_region::read_region(&mut acr_io, 1),
+                    Ok(Ok(r1)) if is_wpr_unlocked(r1)
+                )
+            {
+                inner.wpr_loaded = true;
             }
             return Err(-5);
         }
@@ -1154,6 +1422,20 @@ fn boot_acr(
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x31);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, sec2_err_code(err));
+            }
+            if sec2_has_live_resources(&run_state.resources) {
+                let _ = run_state.finish(&mut acr_io);
+                if sec2_has_live_resources(&run_state.resources) {
+                    inner.sec2_state = Some(run_state);
+                }
+            }
+            if run_state.submitted
+                && !matches!(
+                    acr_wpr_region::read_region(&mut acr_io, 1),
+                    Ok(Ok(r1)) if is_wpr_unlocked(r1)
+                )
+            {
+                inner.wpr_loaded = true;
             }
             return Err(-5);
         }
@@ -1206,7 +1488,7 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
         ..
     } = inner;
 
-    let load_outcome = {
+    let load_outcome = match {
         let mut pmu_io = PmuIo {
             guard,
             win: pramin,
@@ -1231,13 +1513,18 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
                 second_surface: false,
             },
         )
-        .map_err(|st| {
+    } {
+        Ok(outcome) => outcome,
+        Err(st) => {
+            if !pmu_is_halted_or_reset(guard) {
+                *pmu_started = true;
+            }
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x40);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
             }
-            -5
-        })?
+            return Err(-5);
+        }
     };
     if load_outcome.status != NvStatus::OK || load_outcome.state != pmu_irq_service::STATE_STARTED
     {
@@ -1245,7 +1532,8 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x41);
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, load_outcome.status.0);
         }
-        *pmu_started = load_outcome.state != pmu_irq_service::STATE_NONE;
+        *pmu_started =
+            load_outcome.state != pmu_irq_service::STATE_NONE || !pmu_is_halted_or_reset(guard);
         return Err(-5);
     }
     *pmu_started = true;
@@ -1261,14 +1549,22 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
     let mut init_ok = false;
     for _ in 0..INIT_TIMEOUT_POLLS {
         if pmu_fbq::Io::interrupt_pass(&mut pmu_io).map_err(|_| -5)? {
-            if let Ok(pass) = pmu_irq_service::service(&mut pmu_io, transport, &gate, &mut scratch)
-            {
-                if let Some(st) = pass.init {
-                    init_ok = st == NvStatus::OK;
-                    if !init_ok {
-                        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0) };
+            match pmu_irq_service::service(&mut pmu_io, transport, &gate, &mut scratch) {
+                Ok(pass) => {
+                    if let Some(st) = pass.init {
+                        init_ok = st == NvStatus::OK;
+                        if !init_ok {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0) };
+                        }
+                        break;
                     }
-                    break;
+                }
+                Err(st) => {
+                    unsafe {
+                        nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x43);
+                        nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
+                    }
+                    return Err(-5);
                 }
             }
         }
@@ -1347,7 +1643,15 @@ fn run_acr_unload(
     let os_data_sz = rd32(&meta, 12);
     let app_code_off = rd32(&meta, 20);
     let app_code_sz = rd32(&meta, 24);
-    if (os_data_off as usize).saturating_add(os_data_sz as usize) > img_len {
+    let span_fits = |off: u32, sz: u32| -> bool {
+        (off as usize)
+            .checked_add(sz as usize)
+            .is_some_and(|end| end <= img_len)
+    };
+    if !span_fits(os_code_off, os_code_sz)
+        || !span_fits(os_data_off, os_data_sz)
+        || !span_fits(app_code_off, app_code_sz)
+    {
         return Err(-22);
     }
 
@@ -1364,7 +1668,9 @@ fn run_acr_unload(
                     .or_else(|| pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x39))
             };
             if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
+                if sig.stored.len() >= 16
+                    && patch_loc.checked_add(16).is_some_and(|end| end <= img_len)
+                {
                     for i in 0..16 {
                         img[patch_loc + i] = sig.stored[i];
                     }
@@ -1413,16 +1719,19 @@ fn run_acr_unload(
     desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
     desc[0x48..0x4c].copy_from_slice(&os_data_sz.to_le_bytes());
 
+    let mut pmu_quiescent = false;
     let exec_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
         const PCI_COMMAND: u32 = 0x8_8004;
         const PCI_BUS_MASTER: u32 = 0x4;
         let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
         if pci_cmd == u32::MAX {
+            pmu_quiescent = true;
             return Err(-5);
         }
         let master_was_on = pci_cmd & PCI_BUS_MASTER != 0;
         if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
+            pmu_quiescent = true;
             return Err(-5);
         }
 
@@ -1450,13 +1759,19 @@ fn run_acr_unload(
             &inputs,
             &desc,
         );
-        if !master_was_on {
-            let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
-        }
+        let halted_or_reset = pmu_is_halted_or_reset(&mut guard);
+        let master_restored = if !master_was_on {
+            unsafe { nv_rs_pci_bus_master(pci, false) == 0 }
+        } else {
+            true
+        };
+        pmu_quiescent = halted_or_reset
+            || (matches!(launch_res, Ok(_))
+                && !pmu_state.byte_42f
+                && pmu_state.word_f60 == acr_unload::NO_IMAGE
+                && master_restored);
         let status = launch_res.map_err(|_| -5)?;
-        let mb = pmu_state
-            .saved_mailbox
-            .unwrap_or_else(|| guard.read(pmu_ls_start::PMU_BASE + 0x040).unwrap_or(u32::MAX));
+        let mb = guard.read(pmu_ls_start::PMU_BASE + 0x040).unwrap_or(u32::MAX);
         let mut acr_io = AcrIo {
             guard: &mut guard,
             sec2_root,
@@ -1467,10 +1782,24 @@ fn run_acr_unload(
         Ok((status, mb, r1_opt))
     })();
 
-    let _ = dma.unmap(&backing, &mapping);
-    let _ = dma.release(&backing);
-    let _ = dma.close();
-    exec_res
+    if pmu_quiescent {
+        if dma.unmap(&backing, &mapping).is_ok() {
+            let _ = dma.release(&backing);
+        }
+        if dma.close_in_place().is_ok() {
+            return exec_res;
+        }
+    }
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
+            guard.retain_devinit_dma(dma);
+        } else {
+            drop(dma);
+        }
+    } else {
+        drop(dma);
+    }
+    Err(-5)
 }
 
 fn e_code(e: &gp106_sec2_inputs::Error) -> u32 {
@@ -1535,5 +1864,27 @@ mod tests {
         let pte0 = u64::from_le_bytes(slice[5 * K4 as usize..5 * K4 as usize + 8].try_into().unwrap());
         assert_eq!(pte0 & 1, 1);
         assert_eq!((pte0 >> 8) << 12, layout.pmu_surface);
+    }
+
+    #[test]
+    fn wpr_unlocked_predicate_accepts_zero_raw_fields_and_rejects_live_region() {
+        assert!(is_wpr_unlocked(acr_wpr_region::Region {
+            start: 0,
+            end: 0,
+            third: 0,
+            fourth: 0,
+        }));
+        assert!(is_wpr_unlocked(acr_wpr_region::Region {
+            start: 0,
+            end: 0x1_ffff,
+            third: 0,
+            fourth: 0,
+        }));
+        assert!(!is_wpr_unlocked(acr_wpr_region::Region {
+            start: 0x1_ffd0_0000,
+            end: 0x1_ffd9_ffff,
+            third: 0,
+            fourth: 0x5,
+        }));
     }
 }

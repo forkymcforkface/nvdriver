@@ -81,6 +81,16 @@ pub(crate) struct PendingPmuVoltRestore {
     pub target_uv: u32,
 }
 
+/// Pending GP104 LS PMU I2C runtime ownership or Falcon recovery state when
+/// startup or park exit could not confirm SEC2 retirement, PMU stop/reset, or WPR1 unlock.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Gp104PmuI2cRecovery {
+    pub sec2_state: Option<nv_rs_core::gpu::gp106_sec2_run::State>,
+    pub sec2_root: u64,
+    pub wpr_unresolved: bool,
+    pub pmu_unresolved: bool,
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -90,6 +100,7 @@ pub struct KernelGpu {
     dma: Option<LinuxDma>,
     retained_devinit_dma: Cell<Option<LinuxDma>>,
     devinit_progress: Cell<DevinitProgress>,
+    gp104_pmu_i2c_recovery: Cell<Gp104PmuI2cRecovery>,
     boot: BootRegisters,
     device: u16,
     architecture: u32,
@@ -822,6 +833,12 @@ impl LockedGpuRegisters {
             nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
         }
     }
+    pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_pmu_i2c_recovery.get() }
+    }
+    pub(crate) fn set_gp104_pmu_i2c_recovery(&self, rec: Gp104PmuI2cRecovery) {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_pmu_i2c_recovery.set(rec) };
+    }
     /// Retries claiming any waiting durable GV100 recovery record for this die if the
     /// probe-time fuse read failed transiently, without allocating a brand-new slot.
     pub(crate) fn try_claim_retained_gv100_recovery(&mut self) {
@@ -1202,6 +1219,7 @@ impl KernelGpu {
                 dma: Some(dma),
                 retained_devinit_dma: Cell::new(None),
                 devinit_progress: Cell::new(DevinitProgress::Fresh),
+                gp104_pmu_i2c_recovery: Cell::new(Gp104PmuI2cRecovery::default()),
                 boot: BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,
@@ -1329,6 +1347,10 @@ impl KernelGpu {
                 self.retained_devinit_dma,
             );
             ptr::write(ptr::addr_of_mut!((*storage).devinit_progress), self.devinit_progress);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_pmu_i2c_recovery),
+                self.gp104_pmu_i2c_recovery,
+            );
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(
