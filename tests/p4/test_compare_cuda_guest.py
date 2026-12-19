@@ -56,6 +56,102 @@ def select_unpriv_tmp_base() -> str:
     raise RuntimeError(f"No suitable temporary base directory among {candidates!r}")
 
 
+def session_members(sid: int) -> list[tuple[int, int, str]]:
+    """Return (pgid, pid, stat) for processes in session `sid` outside our own PGID."""
+    res = subprocess.run(
+        ["ps", "-eo", "sid=,pgid=,pid=,stat="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return []
+    own_pid = os.getpid()
+    own_pgid = os.getpgrp()
+    members: list[tuple[int, int, str]] = []
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            row_sid = int(parts[0])
+            row_pgid = int(parts[1])
+            row_pid = int(parts[2])
+        except ValueError:
+            continue
+        if row_sid != sid or row_pid == own_pid or row_pgid == own_pgid:
+            continue
+        members.append((row_pgid, row_pid, parts[3].strip()))
+    return members
+
+
+def cleanup_test_session(
+    proc: subprocess.Popen[str],
+    pid_file: Path | None = None,
+    extra_pids: tuple[int | None, ...] = (),
+    extra_pgids: tuple[int | None, ...] = (),
+) -> None:
+    """Stop the test process, every PGID in its session, and any recorded PIDs without needing a PID file."""
+    own_pid = os.getpid()
+    own_pgid = os.getpgrp()
+    initial_members = session_members(proc.pid)
+    file_pids: set[int] = set()
+    if pid_file is not None and pid_file.is_file():
+        for tok in pid_file.read_text().split():
+            if tok.isdigit():
+                file_pids.add(int(tok))
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    pgids = {pg for pg, _, _ in initial_members} | {pg for pg in extra_pgids if pg is not None} | {proc.pid}
+    pids = {pid for _, pid, _ in initial_members} | {p for p in extra_pids if p is not None} | file_pids
+    for pid_target in list(pids):
+        if pid_target > 0 and pid_target != own_pid:
+            try:
+                pgids.add(os.getpgid(pid_target))
+            except OSError:
+                pass
+    for pgid_target in pgids:
+        if pgid_target > 0 and pgid_target != own_pgid:
+            try:
+                os.killpg(pgid_target, signal.SIGKILL)
+            except OSError:
+                pass
+    for pid_target in pids:
+        if pid_target > 0 and pid_target != own_pid:
+            try:
+                os.kill(pid_target, signal.SIGKILL)
+            except OSError:
+                pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        live = [(pg, pid) for pg, pid, st in session_members(proc.pid) if not st.startswith("Z")]
+        if not live:
+            break
+        for pg, pid in live:
+            if pg > 0 and pg != own_pgid:
+                try:
+                    os.killpg(pg, signal.SIGKILL)
+                except OSError:
+                    pass
+            if pid > 0 and pid != own_pid:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        time.sleep(0.05)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
+
+
 def serial(arm, memory):
     lines = ["P4_HOST_BDF=0000:01:00.0", f"P4_GENERATION={'0' * 64}", f"P4_INPUTS_SHA256={'0' * 64}"]
 
@@ -3866,37 +3962,78 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    if sig_proc.poll() is None:
-                        try:
-                            os.killpg(sig_proc.pid, signal.SIGKILL)
-                        except OSError:
-                            sig_proc.kill()
-                        sig_proc.wait(timeout=5)
-                    file_pids = set()
-                    if sig_pid_file.is_file():
-                        for tok in sig_pid_file.read_text().split():
-                            if tok.isdigit():
-                                file_pids.add(int(tok))
-                    for pid_target in ({q_pid, child_pid} | file_pids) - {None}:
-                        try:
-                            pg = os.getpgid(pid_target)
-                            if pg != os.getpgrp():
-                                os.killpg(pg, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pgid_target in {q_pgid, q_pid, child_pid, sig_proc.pid} - {None, os.getpgrp()}:
-                        try:
-                            os.killpg(pgid_target, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pid_target in ({q_pid, child_pid} | file_pids) - {None}:
-                        try:
-                            os.kill(pid_target, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pipe in (sig_proc.stdout, sig_proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    cleanup_test_session(sig_proc, sig_pid_file, (q_pid, child_pid), (q_pgid,))
+
+                # Readiness timeout before stub writes any PID file: session cleanup must still stop
+                # the separate-PGID QEMU job and its descendants without relying on a PID file.
+                delay_co = root / "delay_co"
+                delay_pid_file = root / "delay_qemu.pid"
+                delay_pid_quoted = shlex.quote(str(delay_pid_file))
+                delay_gen, _ = stage_checkout(
+                    delay_co,
+                    host_state,
+                    "tok_delay",
+                    qemu_exit=0,
+                    qemu_script=(
+                        "#!/bin/bash\n"
+                        "( trap '' TERM; sleep 60 ) &\n"
+                        "sleep 5\n"
+                        f"printf '%s\\n' \"$$\" > {delay_pid_quoted}\n"
+                        "wait\n"
+                    ),
+                )
+                delay_proc = subprocess.Popen(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(delay_co / "tests/p4/run_matched_guest.sh"),
+                        "--generation",
+                        delay_gen,
+                        "--pair-token",
+                        "tok_delay",
+                        "cuda-rust",
+                        bdf,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                try:
+                    saw_separate_pgid = False
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if any(
+                            pg != delay_proc.pid and not st.startswith("Z")
+                            for pg, _, st in session_members(delay_proc.pid)
+                        ):
+                            saw_separate_pgid = True
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(saw_separate_pgid, "expected stubbed QEMU job in separate session PGID")
+                    self.assertFalse(delay_pid_file.exists(), "stubbed QEMU wrote PID file before delayed cleanup")
+                finally:
+                    cleanup_test_session(delay_proc)
+                self.assertEqual(
+                    [(pg, pid, st) for pg, pid, st in session_members(delay_proc.pid) if not st.startswith("Z")],
+                    [],
+                )
+                self.assertFalse(delay_pid_file.exists())
+                if qfile.is_file():
+                    delay_log = [ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")][0]
+                    self.assertEqual(
+                        run_cli_with_stubs(
+                            delay_co, host_state, ["--clear-quarantine", bdf, "--ack-log", delay_log]
+                        ).returncode,
+                        0,
+                    )
+                    rcpt_file.unlink(missing_ok=True)
 
                 # SIGTERM ignored -> SIGKILL escalation must wait for full process-group exit past 1 s
                 # even when kill -0 and ps report live group members tearing down after leader exit.
@@ -3992,37 +4129,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    if kill_proc.poll() is None:
-                        try:
-                            os.killpg(kill_proc.pid, signal.SIGKILL)
-                        except OSError:
-                            kill_proc.kill()
-                        kill_proc.wait(timeout=5)
-                    kfile_pids = set()
-                    if kill_pid_file.is_file():
-                        for tok in kill_pid_file.read_text().split():
-                            if tok.isdigit():
-                                kfile_pids.add(int(tok))
-                    for pid_target in ({kq_pid, kchild_pid} | kfile_pids) - {None}:
-                        try:
-                            pg = os.getpgid(pid_target)
-                            if pg != os.getpgrp():
-                                os.killpg(pg, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pgid_target in {kq_pgid, kq_pid, kchild_pid, kill_proc.pid} - {None, os.getpgrp()}:
-                        try:
-                            os.killpg(pgid_target, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pid_target in ({kq_pid, kchild_pid} | kfile_pids) - {None}:
-                        try:
-                            os.kill(pid_target, signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pipe in (kill_proc.stdout, kill_proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    cleanup_test_session(kill_proc, kill_pid_file, (kq_pid, kchild_pid), (kq_pgid,))
 
                 # Zombie-only process group after SIGKILL must return promptly instead of hanging,
                 # while D-state members keep waiting until cleared.
@@ -4094,20 +4201,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    if z_proc.poll() is None:
-                        try:
-                            os.killpg(z_proc.pid, signal.SIGKILL)
-                        except OSError:
-                            z_proc.kill()
-                        z_proc.wait(timeout=5)
-                    for pid_t in ([zq_pid] if zq_pid is not None else []):
-                        try:
-                            os.killpg(os.getpgid(pid_t), signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pipe in (z_proc.stdout, z_proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    cleanup_test_session(z_proc, z_pid_file, (zq_pid,))
 
                 d_co = root / "d_co"
                 d_pid_file = root / "d_qemu.pid"
@@ -4181,20 +4275,7 @@ class ComparisonTest(unittest.TestCase):
                     )
                     rcpt_file.unlink(missing_ok=True)
                 finally:
-                    if d_proc.poll() is None:
-                        try:
-                            os.killpg(d_proc.pid, signal.SIGKILL)
-                        except OSError:
-                            d_proc.kill()
-                        d_proc.wait(timeout=5)
-                    for pid_t in ([dq_pid] if dq_pid is not None else []):
-                        try:
-                            os.killpg(os.getpgid(pid_t), signal.SIGKILL)
-                        except OSError:
-                            pass
-                    for pipe in (d_proc.stdout, d_proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    cleanup_test_session(d_proc, d_pid_file, (dq_pid,))
 
                 # Pending-only stage->qfile rename failure must preserve head A for retry without advancing to B;
                 # resume hints must also recompute shared/ambiguous follow-up record IDs.
