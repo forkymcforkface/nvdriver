@@ -2046,12 +2046,48 @@ fn sanitize_policy_index(idx: u8, policy_mask: u32) -> u8 {
     }
 }
 
-#[inline(always)]
-fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
+/// Resets a `VbiosThermalPolicy` record to empty field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
     out.policy_mask = 0;
     out.therm_channel_mask = 0;
-    out.indices = [0xff; 4];
-    out.entries.fill(VbiosThermalPolicyEntry::ZERO);
+    out.indices.fill(0xff);
+    for e in &mut out.entries {
+        e.policy_type = 0;
+        e.ch_idx = 0xff;
+        e.limit_min_raw = 0;
+        e.limit_rated_raw = 0;
+        e.limit_max_raw = 0;
+        e.sampling_period_ms = 0;
+        e.pwr_flags = 0;
+        e.pwr_policy_type = 0;
+        e.pwr_threshold = 0;
+        e.dtc_deltas_raw = [0; 4];
+    }
+}
+
+/// Copies a `VbiosThermalPolicy` record field-by-field without emitting `memcpy`/`memset`.
+#[inline(never)]
+pub fn copy_vbios_thermal_policy(dst: &mut VbiosThermalPolicy, src: &VbiosThermalPolicy) {
+    dst.policy_mask = src.policy_mask;
+    dst.therm_channel_mask = src.therm_channel_mask;
+    for (d, s) in dst.indices.iter_mut().zip(src.indices.iter()) {
+        *d = *s;
+    }
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        d.policy_type = s.policy_type;
+        d.ch_idx = s.ch_idx;
+        d.limit_min_raw = s.limit_min_raw;
+        d.limit_rated_raw = s.limit_rated_raw;
+        d.limit_max_raw = s.limit_max_raw;
+        d.sampling_period_ms = s.sampling_period_ms;
+        d.pwr_flags = s.pwr_flags;
+        d.pwr_policy_type = s.pwr_policy_type;
+        d.pwr_threshold = s.pwr_threshold;
+        for (dd, ss) in d.dtc_deltas_raw.iter_mut().zip(s.dtc_deltas_raw.iter()) {
+            *dd = *ss;
+        }
+    }
 }
 
 /// Decode the VBIOS Thermal Policy Table from PROM into `out`.
@@ -2117,10 +2153,15 @@ pub fn read_prom_vbios_thermal_policy_into(
             for i in 0..raw_cnt {
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
-                // `_nv013046rm` (`0x2a140f..0x2a141a`): v1.0 skips `cls == 0` and `cls == 2`
-                // (only `cls == 1` is constructed in the v1.0 thermal policy table).
-                if cls != 1 {
+                // `_nv013046rm` (`0x2a140f..0x2a141a`, `0x2a16b2`): v1.0 skips `cls == 0` and
+                // `cls == 2`, parses `cls == 1`, and returns `0x40` (`NV_ERR_INVALID_DATA`) on any
+                // other class or any `cls == 1` type outside `1..=4`.
+                if cls == 0 || cls == 2 {
                     continue;
+                }
+                if cls != 1 {
+                    reset_vbios_thermal_policy(out);
+                    return false;
                 }
                 let d0 = prom_u32(&mut rd32, eptr + 8);
                 let (policy_type, is_pwr) = match (d0 >> 28) & 0x7 {
@@ -2128,7 +2169,10 @@ pub fn read_prom_vbios_thermal_policy_into(
                     2 => (2, false),
                     3 => (7, false),
                     4 => (4, true),
-                    _ => continue,
+                    _ => {
+                        reset_vbios_thermal_policy(out);
+                        return false;
+                    }
                 };
                 let ch_idx = prom_u8(&mut rd32, eptr + 1);
                 // `_nv013046rm` (`0x2a134c..0x2a1378`): v1.0 encodes w0=limit_rated, w1=limit_min, w2=limit_max.
@@ -2181,14 +2225,21 @@ pub fn read_prom_vbios_thermal_policy_into(
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
                 let policy_type = match cls {
+                    0 | 3..=5 => continue,
                     1 => match prom_u8(&mut rd32, eptr + 24) & 0x7 {
                         1 => 1,
                         2 => 2,
                         3 => 4,
-                        _ => continue,
+                        _ => {
+                            reset_vbios_thermal_policy(out);
+                            return false;
+                        }
                     },
                     2 => 7,
-                    _ => continue,
+                    _ => {
+                        reset_vbios_thermal_policy(out);
+                        return false;
+                    }
                 };
                 let ch_idx = prom_u8(&mut rd32, eptr + 1);
                 // `_nv013047rm`: v2.0 encodes w0=limit_rated, w1=limit_min, w2=limit_max.
@@ -7186,8 +7237,9 @@ mod tests {
         ));
         assert_eq!(tp, VbiosThermalPolicy::EMPTY);
 
-        // Unsupported row class (e.g. cls=3) must skip payload reads before touching trailing bytes
-        // across both v1.0 and v2.0 tables while preserving earlier valid rows.
+        // Per `_nv013046rm` (`0x2a140f..0x2a141a`, `0x2a16b2`), v1.0 rejects `cls` outside `0..=2`
+        // (`0x40`) before reading trailing payload bytes and leaves `out` empty, whereas v2.0
+        // (`_nv013047rm`) permits `cls == 3..=5` while rejecting `cls > 5` (`0x40`).
         let mut v1_cls3 = [0u8; 7 + 28 * 2];
         v1_cls3[..6].copy_from_slice(&P4_TABLE[..6]);
         v1_cls3[1] = 7;
@@ -7198,7 +7250,7 @@ mod tests {
         let rom_v1_cls3 = build_prom_with_thermal_policy(0x300, 0x300, &v1_cls3);
         let cls3_payload_off = PROM_BASE + 0x300u64 + 7 + 28 + 1;
         let mut tp_v1 = VbiosThermalPolicy::EMPTY;
-        assert!(read_prom_vbios_thermal_policy_into(
+        assert!(!read_prom_vbios_thermal_policy_into(
             |addr| {
                 assert!(
                     addr < (cls3_payload_off & !3) || addr >= (PROM_BASE + 0x300 + 7 + 56),
@@ -7208,7 +7260,7 @@ mod tests {
             },
             &mut tp_v1
         ));
-        assert_eq!(tp_v1.policy_mask, 1);
+        assert_eq!(tp_v1, VbiosThermalPolicy::EMPTY);
 
         let mut v2_cls3 = [0u8; 11 + 40 * 2];
         v2_cls3[0] = 0x20;
@@ -7233,7 +7285,24 @@ mod tests {
         ));
         assert_eq!(tp_v2.policy_mask, 1);
 
-        // Unsupported `cls == 1` subtypes in both v1.0 and v2.0 must skip remaining payload reads.
+        let mut v2_cls6 = v2_cls3;
+        v2_cls6[11 + 40] = 6;
+        let rom_v2_cls6 = build_prom_with_thermal_policy(0x300, 0x300, &v2_cls6);
+        let mut tp_v2_cls6 = VbiosThermalPolicy::EMPTY;
+        assert!(!read_prom_vbios_thermal_policy_into(
+            |addr| {
+                assert!(
+                    addr < (v2_payload_off & !3) || addr >= (PROM_BASE + 0x300 + 11 + 80),
+                    "unexpected payload read at {addr:#x} for cls=6 in v2.0"
+                );
+                prom_reader(&rom_v2_cls6)(addr)
+            },
+            &mut tp_v2_cls6
+        ));
+        assert_eq!(tp_v2_cls6, VbiosThermalPolicy::EMPTY);
+
+        // Unsupported `cls == 1` subtypes in both v1.0 (`_nv013046rm`) and v2.0 (`_nv013047rm`)
+        // must fail closed (`false`, EMPTY) without reading remaining payload fields.
         let mut v1_sub5 = [0u8; 8 + 28 * 2];
         v1_sub5[..6].copy_from_slice(&P4_TABLE[..6]);
         v1_sub5[1] = 8;
@@ -7246,7 +7315,7 @@ mod tests {
         let rom_v1_sub5 = build_prom_with_thermal_policy(0x300, 0x300, &v1_sub5);
         let v1_row_base = PROM_BASE + 0x300u64 + v1_sub_row as u64;
         let mut tp_v1_sub = VbiosThermalPolicy::EMPTY;
-        assert!(read_prom_vbios_thermal_policy_into(
+        assert!(!read_prom_vbios_thermal_policy_into(
             |addr| {
                 let in_skipped_limits = addr >= v1_row_base + 4 && addr < v1_row_base + 8;
                 let in_skipped_tail = addr >= v1_row_base + 16 && addr < v1_row_base + 28;
@@ -7258,7 +7327,7 @@ mod tests {
             },
             &mut tp_v1_sub
         ));
-        assert_eq!(tp_v1_sub.policy_mask, 1);
+        assert_eq!(tp_v1_sub, VbiosThermalPolicy::EMPTY);
 
         let mut v2_sub4 = [0u8; 12 + 40 * 2];
         v2_sub4[0] = 0x20;
@@ -7273,7 +7342,7 @@ mod tests {
         let rom_v2_sub4 = build_prom_with_thermal_policy(0x300, 0x300, &v2_sub4);
         let v2_row_base = PROM_BASE + 0x300u64 + v2_sub_row as u64;
         let mut tp_v2_sub = VbiosThermalPolicy::EMPTY;
-        assert!(read_prom_vbios_thermal_policy_into(
+        assert!(!read_prom_vbios_thermal_policy_into(
             |addr| {
                 let in_skipped_body = addr >= v2_row_base + 4 && addr < v2_row_base + 24;
                 let in_skipped_d6 = addr >= v2_row_base + 32 && addr < v2_row_base + 40;
@@ -7285,7 +7354,7 @@ mod tests {
             },
             &mut tp_v2_sub
         ));
-        assert_eq!(tp_v2_sub.policy_mask, 1);
+        assert_eq!(tp_v2_sub, VbiosThermalPolicy::EMPTY);
 
         // Cross-page v2.0 unsupported subtype at offset 0xfff must not fetch page 0x1000.
         let mut cross_v2 = [0u8; 0x1000];
@@ -7320,7 +7389,7 @@ mod tests {
         let mut page_buf = [0u8; 4096];
         let mut acpi_cache = CachedPromPage::new(&mut page_buf);
         let mut tp_cross = VbiosThermalPolicy::EMPTY;
-        assert!(read_prom_vbios_thermal_policy_into(
+        assert!(!read_prom_vbios_thermal_policy_into(
             |addr| {
                 acpi_cache.read32(addr, |pg, dst| {
                     if pg == 0 {
@@ -7334,7 +7403,7 @@ mod tests {
             &mut tp_cross
         ));
         assert!(!acpi_cache.take_read_failure());
-        assert_eq!(tp_cross.policy_mask, 1);
+        assert_eq!(tp_cross, VbiosThermalPolicy::EMPTY);
 
         // GP107-style v1.0 table: policy 1 has `cls=2` (skipped by `_nv013046rm`), while
         // policy 2 has `w0 = 0x0a60` (83 C rated), `w1 = 0x0820` (65 C min), `w2 = 0x0c20` (97 C max)
