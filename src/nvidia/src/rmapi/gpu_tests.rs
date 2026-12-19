@@ -26289,7 +26289,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         status::NOT_SUPPORTED.0
     );
 
-    // 0xc0e10109 volatile nonzero FBPA entry list + 0xc0e1010a volatile LTC list + 0106 latest addrs.
+    // 0xc0e10109 volatile nonzero FBPA entry list + 0xc0e1010a (NOT_SUPPORTED on GP104) + 0106 latest addrs.
     assert_eq!(
         ctrl(
             &mut node,
@@ -26317,10 +26317,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             ctrl_ext10::CMD_CLS_C0E1_010A,
             &mut list_ltc
         ),
-        status::OK.0
+        status::NOT_SUPPORTED.0
     );
-    assert_eq!(word(&list_ltc, 0x00), 0);
-    assert_eq!(word(&list_ltc, 0x204), 0);
     let mut latest = std::vec![0xAAu8; 1544];
     assert_eq!(
         ctrl(

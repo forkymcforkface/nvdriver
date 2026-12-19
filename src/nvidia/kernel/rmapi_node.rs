@@ -2856,22 +2856,66 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
+static mut INFOROM_ECC_V41_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
 static mut INFOROM_ECC_V41: [[[u32; 8]; 16]; GP100_INFOROM_SLOTS] =
     [[[0; 8]; 16]; GP100_INFOROM_SLOTS];
 
-/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+fn inforom_slot_for(owners: &mut [u32; GP100_INFOROM_SLOTS], gpu_id: u32) -> Option<usize> {
     if gpu_id == 0 {
         return None;
     }
-    let owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
     let slot = owners
         .iter()
         .position(|&o| o == gpu_id)
         .or_else(|| owners.iter().position(|&o| o == 0))?;
     owners[slot] = gpu_id;
     Some(slot)
+}
+
+/// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
+    inforom_slot_for(unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) }, gpu_id)
+}
+
+/// The InfoROM `ECC` v4.1 slot of `gpu_id`: its own, else a free one (claimed). Runs under the
+/// RM API lock; released by `release_inforom_slots` once `gpus.remove` drops `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn inforom_ecc_v41_slot(gpu_id: u32) -> Option<usize> {
+    inforom_slot_for(
+        unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) },
+        gpu_id,
+    )
+}
+
+/// Releases any InfoROM slots owned by `gpu_id` after `gpus.remove(gpu_id)` has removed its
+/// `GpuFacts` (so no surviving reference can observe cleared data). Runs under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn release_inforom_slots(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    let gp100_owners = unsafe { &mut *ptr::addr_of_mut!(GP100_INFOROM_OWNER) };
+    if let Some(slot) = gp100_owners.iter().position(|&o| o == gpu_id) {
+        unsafe { (*ptr::addr_of_mut!(GP100_INFOROM))[slot].clear() };
+        gp100_owners[slot] = 0;
+    }
+    let v41_owners = unsafe { &mut *ptr::addr_of_mut!(INFOROM_ECC_V41_OWNER) };
+    if let Some(slot) = v41_owners.iter().position(|&o| o == gpu_id) {
+        let dst = unsafe { &mut (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot] };
+        let mut p = 0usize;
+        while p < 16 {
+            let mut k = 0usize;
+            while k < 8 {
+                dst[p][k] = core::hint::black_box(0);
+                k += 1;
+            }
+            p += 1;
+        }
+        v41_owners[slot] = 0;
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2944,7 +2988,7 @@ unsafe fn populate_live_inforom(
         }
     }
     if scratch.ecc_v41_valid {
-        if let Some(slot) = unsafe { gp100_inforom_slot(gpu_id) } {
+        if let Some(slot) = unsafe { inforom_ecc_v41_slot(gpu_id) } {
             let dst = unsafe { &mut (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot] };
             let mut p = 0usize;
             while p < 16 {
@@ -4685,27 +4729,47 @@ pub(crate) unsafe fn service_replayable_faults(
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Updates live BAR0 GV100 FBPA DRAM ECC counts for the GPU owned by `pci`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn update_live_ecc(
-    pci: *mut core::ffi::c_void,
-    snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
-) {
+#[inline]
+unsafe fn facts_mut_for_pci(pci: *mut core::ffi::c_void) -> Option<&'static mut GpuFacts> {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return None;
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return None;
         }
-        if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
-        }
+        (&mut *node_ptr).gpus.facts_mut(gpu_id)
+    }
+}
+
+/// Returns whether BAR0 DRAM ECC is enabled in `GpuFacts` for the GPU owned by `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_ecc_enabled(pci: *mut core::ffi::c_void) -> bool {
+    unsafe { facts_mut_for_pci(pci) }.is_some_and(|f| f.ecc_enabled)
+}
+
+/// Updates live BAR0 FBPA DRAM ECC counts for the GPU owned by `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn update_live_ecc(
+    pci: *mut core::ffi::c_void,
+    snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    if let Some(f) = unsafe { facts_mut_for_pci(pci) } {
+        f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+    }
+}
+
+/// Clears live BAR0 FBPA DRAM ECC counts and baseline for the GPU owned by `pci` on teardown.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn clear_live_ecc(pci: *mut core::ffi::c_void) {
+    if let Some(f) = unsafe { facts_mut_for_pci(pci) } {
+        f.clear_live_ecc();
     }
 }
 
@@ -6337,7 +6401,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                release_inforom_slots(gpu_id);
+                0
+            }
             Err(error) => error,
         }
     }
@@ -6524,6 +6592,51 @@ fn procfs_vbios_words_come_from_native_facts_only() {
     let name = unsafe { nv_rs_device_name(0x1380, 0x10de, 0x1380, &mut len) };
     let name = unsafe { core::slice::from_raw_parts(name, len) };
     assert_eq!(name, b"NVIDIA GeForce GTX 750 Ti");
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn inforom_ecc_v41_slot_exhaustion_and_reclaim_on_gpu_remove() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let raw = node.node;
+
+    let mut gpu_ids = [0u32; GP100_INFOROM_SLOTS];
+    for (idx, dst) in gpu_ids.iter_mut().enumerate() {
+        let bus = (idx + 1) as u8;
+        let gpu_id = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
+        *dst = gpu_id;
+        let slot = unsafe { inforom_ecc_v41_slot(gpu_id) }.expect("within 32-slot pool");
+        assert_eq!(unsafe { inforom_ecc_v41_slot(gpu_id) }, Some(slot));
+        // Mutate the slot to verify reclaim clears stale ECC v4.1 data.
+        unsafe { (*ptr::addr_of_mut!(INFOROM_ECC_V41))[slot][0][0] = 0x5a5a_0000 | gpu_id };
+    }
+    assert_eq!(unsafe { inforom_ecc_v41_slot(0x0040_0000) }, None);
+
+    // Removing one GPU drops its GpuFacts and releases its InfoROM slots cleanly.
+    let freed_gpu = gpu_ids[7];
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (freed_gpu >> 8) as u8, 0) },
+        0
+    );
+    let replacement = add_test_gpu(raw, 40, 0x1bb3, 0x1340_00a1);
+    let reused_slot = unsafe { inforom_ecc_v41_slot(replacement) }.expect("reclaimed slot");
+    assert_eq!(
+        unsafe { (*ptr::addr_of!(INFOROM_ECC_V41))[reused_slot][0][0] },
+        0
+    );
+
+    // Clean up all remaining GPUs so globals return empty for other host unit tests.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 40, 0) }, 0);
+    for (idx, &gpu_id) in gpu_ids.iter().enumerate() {
+        if idx == 7 {
+            continue;
+        }
+        assert_eq!(
+            unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (gpu_id >> 8) as u8, 0) },
+            0
+        );
+    }
 }
 
 /// The activation's VBIOS publication (`publish_bios_version`) against a reader under the node

@@ -3175,6 +3175,21 @@ impl GpuFacts {
         self.live_ecc_dram_sbe = total_sbe;
         self.live_ecc_dram_dbe = total_dbe;
     }
+    /// Clears live BAR0 FBPA DRAM ECC telemetry when the producer runtime retires so no
+    /// stale counts or prior baseline leak into a subsequent session.
+    pub fn clear_live_ecc(&mut self) {
+        let mut i = 0usize;
+        while i < 16 {
+            self.live_ecc_base_sbe[i] = core::hint::black_box(0);
+            self.live_ecc_base_dbe[i] = core::hint::black_box(0);
+            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
+            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.live_ecc_dram_sbe = 0;
+        self.live_ecc_dram_dbe = 0;
+        self.live_ecc_baseline_set = false;
+    }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
     pub fn class_stage(&self) -> Option<Stage> {

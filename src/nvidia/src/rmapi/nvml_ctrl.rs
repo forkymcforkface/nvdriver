@@ -1727,7 +1727,7 @@ pub fn fb_c0e1_get_ecc_addresses(geo: C0e1EccGeometry, params: &mut [u8]) -> NvS
     status::OK
 }
 
-/// 0xc0e10105 `_nv029267rm` -> `_nv037265rm` (`NVC0E1_CTRL_CMD_FB_GET_AGGREGATE_ECC_COUNTS`,
+/// 0xc0e10105 `_nv029267rm` (`NVC0E1_CTRL_CMD_FB_GET_AGGREGATE_ECC_COUNTS`,
 /// 2112 = 0x840 B). Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) unless a valid InfoROM `ECC` v4.1
 /// object was decoded; otherwise writes 16 × 96-byte partition entries directly from `params[0..]`.
 #[inline(never)]
@@ -1858,8 +1858,14 @@ pub fn fb_c0e1_get_fbpa_ecc_counts(
     status::OK
 }
 
-/// 0xc0e1010a (`_nv045005rm`, volatile) and 0xc0e1010c (`_nv037268rm`, aggregate InfoROM v4.1)
+/// 0xc0e1010a (`_nv029285rm` -> `_nv045005rm`/`_nv045004rm`, volatile) and 0xc0e1010c
+/// (`_nv029269rm` -> `_nv037268rm`, aggregate InfoROM v4.1)
 /// LTC slice nonzero-entry ECC list (520 = 0x208 B).
+///
+/// Stock `_nv005938rm` wires `0xc0e1010a` to `_nv045004rm` (`NV_ERR_NOT_SUPPORTED`) on
+/// GP102/GP104/GP106 (which lack LTC ECC) and to `_nv045005rm` on GP100. Because no live
+/// volatile LTC counter source is currently sampled, return `NV_ERR_NOT_SUPPORTED` when
+/// `aggregate` is false rather than silently returning fake-zero `OK` replies.
 #[inline(never)]
 pub fn fb_c0e1_get_ltc_ecc_counts(
     geo: C0e1EccGeometry,
@@ -1871,7 +1877,7 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
     if params.len() < 520 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if aggregate && !inforom_ecc_v41_valid {
+    if !aggregate || !inforom_ecc_v41_valid {
         return status::NOT_SUPPORTED;
     }
     zero_slice(&mut params[..520]);
@@ -1879,32 +1885,30 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
     let slices = geo.ltc_slice_count.min(2) as usize;
     let mut count = 0usize;
     let mut overflow = 0u32;
-    if aggregate {
-        let mut p = 0usize;
-        while p < parts {
-            let mut sl = 0usize;
-            while sl < slices {
-                let (sbe, dbe) = if sl == 0 {
-                    (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+    let mut p = 0usize;
+    while p < parts {
+        let mut sl = 0usize;
+        while sl < slices {
+            let (sbe, dbe) = if sl == 0 {
+                (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+            } else {
+                (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
+            };
+            if sbe != 0 || dbe != 0 {
+                if count < 32 {
+                    let off = 0x04 + count * 16;
+                    put(params, off, p as u32);
+                    put(params, off + 4, sl as u32);
+                    put(params, off + 8, sbe);
+                    put(params, off + 12, dbe);
+                    count += 1;
                 } else {
-                    (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
-                };
-                if sbe != 0 || dbe != 0 {
-                    if count < 32 {
-                        let off = 0x04 + count * 16;
-                        put(params, off, p as u32);
-                        put(params, off + 4, sl as u32);
-                        put(params, off + 8, sbe);
-                        put(params, off + 12, dbe);
-                        count += 1;
-                    } else {
-                        overflow = 2;
-                    }
+                    overflow = 2;
                 }
-                sl += 1;
             }
-            p += 1;
+            sl += 1;
         }
+        p += 1;
     }
     put(params, 0x00, overflow);
     put(params, 0x204, count as u32);

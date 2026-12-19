@@ -489,11 +489,16 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         }
         let rel_off = u16::from_le_bytes([scratch.dir_buf[pos + 3], scratch.dir_buf[pos + 4]]);
         let obj_off = base.saturating_add(rel_off as usize);
+        let obj_buf_len = if &tag == b"PBL" {
+            scratch.obj_buf.len().min(1536)
+        } else {
+            scratch.obj_buf.len()
+        };
         parse_prom_object_with_buf(
             regs,
             obj_off,
             &tag,
-            &mut scratch.obj_buf,
+            &mut scratch.obj_buf[..obj_buf_len],
             &mut scratch.info,
             Some((
                 &mut scratch.pbl_ecc_on_pages,
@@ -723,5 +728,63 @@ mod tests {
         assert_eq!(scratch.pbl_ecc_off_pages[1], 0x0022_0002);
         assert_eq!(scratch.pbl_sources[0], 1);
         assert_eq!(scratch.pbl_sources[1], 2);
+    }
+
+    #[test]
+    fn flat_prom_pbl_exceeding_1536_is_rejected_while_ecc_v41_succeeds() {
+        struct PromMem {
+            rom: [u8; 8192],
+        }
+        impl RegisterIo for PromMem {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(0);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = PromMem { rom: [0u8; 8192] };
+        let dir_base = 256usize;
+        let mut dir = [0u8; 0x40];
+        dir[0x0e..0x11].copy_from_slice(b"PBL");
+        dir[0x11..0x13].copy_from_slice(&0x40u16.to_le_bytes());
+        dir[0x13..0x16].copy_from_slice(b"ECC");
+        dir[0x16..0x18].copy_from_slice(&0x0700u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        io.rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
+
+        // Oversized flat PROM PBL (1537 bytes > 1536 cap) must stay rejected.
+        let mut pbl = [0u8; 1537];
+        pbl[8] = 12;
+        pbl[9] = 1;
+        pbl[10] = 1;
+        pbl[11..19].copy_from_slice(&0x0012_3456u64.to_le_bytes());
+        finish_obj(&mut pbl, b"PBL", 3, 0);
+        io.rom[dir_base + 0x40..dir_base + 0x40 + pbl.len()].copy_from_slice(&pbl);
+
+        // 4032-byte InfoROM ECC v4.1 uses the full 4096-byte scratch buffer and succeeds.
+        let mut ecc = [0u8; 4032];
+        let row = 0x10;
+        ecc[row..row + 4].copy_from_slice(&7u32.to_le_bytes());
+        finish_obj(&mut ecc, b"ECC", 4, 1);
+        io.rom[dir_base + 0x0700..dir_base + 0x0700 + ecc.len()].copy_from_slice(&ecc);
+
+        let mut scratch = InfoRomScanScratch::new();
+        scan_inforom_from_prom_with_scratch(&mut io, &mut scratch);
+        assert!(scratch.info.valid);
+        assert!(scratch.info.pbl.is_none());
+        assert_eq!(scratch.pbl_entry_count, 0);
+        assert!(scratch.ecc_v41_valid);
+        assert_eq!(scratch.ecc_v41_entries[0][0], 7);
     }
 }
