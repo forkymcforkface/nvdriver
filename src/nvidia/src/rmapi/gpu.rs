@@ -2805,6 +2805,10 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// Whether the VBIOS Fan Cooler Table (`BIT 'P'` slot `0x58`) constructs at least one
+    /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
+    /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
+    pub vbios_fan_cooler_built: Option<bool>,
     /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
@@ -3116,6 +3120,7 @@ impl GpuFacts {
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
+            vbios_fan_cooler_built: None,
             live_fan_pwm_fxp16: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
