@@ -2117,12 +2117,15 @@ pub fn read_prom_vbios_thermal_policy_into(
             for i in 0..raw_cnt {
                 let eptr = ptr + hdr_sz + (i as u32) * ent_sz;
                 let cls = prom_u8(&mut rd32, eptr);
-                if cls != 1 && cls != 2 {
+                // `_nv013046rm` (`0x2a140f..0x2a141a`): v1.0 skips `cls == 0` and `cls == 2`
+                // (only `cls == 1` is constructed in the v1.0 thermal policy table).
+                if cls != 1 {
                     continue;
                 }
                 let ch_idx = prom_u8(&mut rd32, eptr + 1);
-                let limit_min_raw = prom_u16(&mut rd32, eptr + 2) as i16;
-                let limit_rated_raw = prom_u16(&mut rd32, eptr + 4) as i16;
+                // `_nv013046rm` (`0x2a134c..0x2a1378`): v1.0 encodes w0=limit_rated, w1=limit_min, w2=limit_max.
+                let limit_rated_raw = prom_u16(&mut rd32, eptr + 2) as i16;
+                let limit_min_raw = prom_u16(&mut rd32, eptr + 4) as i16;
                 let limit_max_raw = prom_u16(&mut rd32, eptr + 6) as i16;
                 let d0 = prom_u32(&mut rd32, eptr + 8);
                 let d2 = prom_u32(&mut rd32, eptr + 16);
@@ -2132,15 +2135,11 @@ pub fn read_prom_vbios_thermal_policy_into(
                 } else {
                     0
                 };
-                let (policy_type, is_pwr) = match cls {
-                    1 => match (d0 >> 28) & 0x7 {
-                        1 => (1, false),
-                        2 => (2, false),
-                        3 => (7, false),
-                        4 => (4, true),
-                        _ => continue,
-                    },
-                    2 => (7, false),
+                let (policy_type, is_pwr) = match (d0 >> 28) & 0x7 {
+                    1 => (1, false),
+                    2 => (2, false),
+                    3 => (7, false),
+                    4 => (4, true),
                     _ => continue,
                 };
                 out.policy_mask |= 1u32 << i;
@@ -7237,6 +7236,45 @@ mod tests {
             &mut tp_v2
         ));
         assert_eq!(tp_v2.policy_mask, 1);
+
+        // GP107-style v1.0 table: policy 1 has `cls=2` (skipped by `_nv013046rm`), while
+        // policy 2 has `w0 = 0x0a60` (83 C rated), `w1 = 0x0820` (65 C min), `w2 = 0x0c20` (97 C max)
+        // and `d0` bit 31 set (`+0x164 = 0x101`).
+        let mut gp107_table = [0u8; 7 + 28 * 3];
+        gp107_table[..6].copy_from_slice(&P4_TABLE[..6]);
+        gp107_table[1] = 7;
+        gp107_table[3] = 3;
+        gp107_table[6] = 0xff;
+        gp107_table[7..7 + 28].copy_from_slice(&P4_TABLE[6..6 + 28]);
+        gp107_table[7 + 28] = 2;
+        gp107_table[7 + 28 + 1] = 1;
+        let row2 = 7 + 28 * 2;
+        gp107_table[row2..row2 + 28].copy_from_slice(&P4_TABLE[6..6 + 28]);
+        gp107_table[row2 + 2..row2 + 4].copy_from_slice(&0x0a60u16.to_le_bytes());
+        gp107_table[row2 + 4..row2 + 6].copy_from_slice(&0x0820u16.to_le_bytes());
+        gp107_table[row2 + 6..row2 + 8].copy_from_slice(&0x0c20u16.to_le_bytes());
+        gp107_table[row2 + 8 + 3] |= 0x80;
+        let gp107_rom = build_prom_with_thermal_policy(0x300, 0x300, &gp107_table);
+        let mut gp107_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&gp107_rom),
+            &mut gp107_tp
+        ));
+        assert_eq!(gp107_tp.policy_mask, 0x5);
+        assert_eq!(gp107_tp.therm_channel_mask, 0x1);
+        assert_eq!(gp107_tp.entries[1], VbiosThermalPolicyEntry::ZERO);
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&gp107_tp), true, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x04), 0x5);
+        assert_eq!(get(&info, 0x14), 0x1);
+        assert_eq!(get(&info, 0x8c), 0x1);
+        assert_eq!(get(&info, 0xa4), 0x0);
+        assert_eq!(get(&info, 0x118), 0x4100);
+        assert_eq!(get(&info, 0x11c), 0x5300);
+        assert_eq!(get(&info, 0x120), 0x6100);
+        assert_eq!(get(&info, 0x164), 0x101);
 
         // CachedPromPage::read32_checked must return None when a page fetch fails.
         let mut buf = [0u8; 4096];
