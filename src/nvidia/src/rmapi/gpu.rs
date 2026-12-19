@@ -2520,6 +2520,9 @@ pub struct FbGeometry {
     pub ltc_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (`0x23`).
     pub lts_count: u32,
+    /// Active FBPA subpartition bitmask (`i * 2 + s` for non-floorswept FBPA `i`, excluding
+    /// disabled second subpartitions from `NV_FUSE_STATUS_OPT_HALF_FBPA`).
+    pub active_subp_mask: u32,
 }
 
 impl FbGeometry {
@@ -2548,6 +2551,7 @@ impl FbGeometry {
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
+            active_subp_mask: 0xffff_ffff,
         }
     }
 
@@ -2582,10 +2586,17 @@ impl FbGeometry {
         }
         let opt_half_fbpa = words[4];
         let mut active_subpartitions = 0u32;
+        let mut active_subp_mask = 0u32;
         for i in 0..num_fbpas {
             if (fbio_mask & (1u32 << i)) != 0 {
                 let is_half = ((opt_half_fbpa >> i) & 1) != 0;
                 active_subpartitions += if is_half { 1 } else { 2 };
+                if i < 16 {
+                    active_subp_mask |= 1u32 << (i * 2);
+                    if !is_half {
+                        active_subp_mask |= 1u32 << (i * 2 + 1);
+                    }
+                }
             }
         }
         let fbio_bc = if matches!(arch, 0x110 | 0x120) {
@@ -2670,6 +2681,7 @@ impl FbGeometry {
             l2_cache_bytes,
             ltc_count,
             lts_count,
+            active_subp_mask,
         })
     }
 }
@@ -2729,10 +2741,15 @@ impl LiveEccState {
 
     /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
     /// Unreadable subpartitions (bit `0` in `snap.valid_subp_mask`) never initialize or
-    /// reset their baselines; if no subpartition is valid or any previously established
-    /// subpartition failed in this poll, `self.valid` becomes `false`.
+    /// reset their baselines; if no subpartition is valid, any expected active subpartition
+    /// (from `expected_subp_mask`, accounting for floorsweeping) is missing, or any previously
+    /// established subpartition failed in this poll, `self.valid` becomes `false`.
     #[inline(never)]
-    pub fn update_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+    pub fn update_from_snapshot(
+        &mut self,
+        snap: &crate::gpu::hbm_clock::FbpaEccSnapshot,
+        expected_subp_mask: u32,
+    ) {
         let mut total_sbe = 0u64;
         let mut total_dbe = 0u64;
         let mut i = 0usize;
@@ -2780,8 +2797,11 @@ impl LiveEccState {
         self.dram_sbe = total_sbe;
         self.dram_dbe = total_dbe;
         self.valid_subp_mask = snap.valid_subp_mask;
-        self.valid =
-            snap.valid_subp_mask != 0 && (self.established_subp_mask & !snap.valid_subp_mask) == 0;
+        let missing_expected =
+            expected_subp_mask != 0 && (expected_subp_mask & !snap.valid_subp_mask) != 0;
+        self.valid = snap.valid_subp_mask != 0
+            && !missing_expected
+            && (self.established_subp_mask & !snap.valid_subp_mask) == 0;
     }
 
     /// Clears live BAR0 FBPA DRAM ECC telemetry and baselines on teardown.
@@ -2808,9 +2828,10 @@ impl LiveEccState {
         self.valid = false;
     }
 
-    /// Copies the published volatile outputs from `src` without `memcpy`.
+    /// Copies the published volatile outputs from `src` without `memcpy`, enforcing
+    /// completeness against `expected_subp_mask` (accounting for floorswept partitions).
     #[inline(never)]
-    pub fn copy_outputs_from(&mut self, src: &Self) {
+    pub fn copy_outputs_from(&mut self, src: &Self, expected_subp_mask: u32) {
         let mut i = 0usize;
         while i < 16 {
             self.per_fbpa_sbe[i] = core::hint::black_box(src.per_fbpa_sbe[i]);
@@ -2826,7 +2847,9 @@ impl LiveEccState {
         self.dram_sbe = src.dram_sbe;
         self.dram_dbe = src.dram_dbe;
         self.valid_subp_mask = src.valid_subp_mask;
-        self.valid = src.valid;
+        let missing_expected =
+            expected_subp_mask != 0 && (expected_subp_mask & !src.valid_subp_mask) != 0;
+        self.valid = src.valid && !missing_expected;
     }
 }
 
@@ -3275,6 +3298,29 @@ impl GpuFacts {
             props: GpuProps::new(),
         }
     }
+    /// Expected active FBPA subpartition mask (`i * 2 + s`), excluding floorswept partitions.
+    pub fn expected_live_ecc_subp_mask(&self) -> u32 {
+        if let Some(fb) = self.fb_geo {
+            if fb.active_subp_mask != 0 {
+                return fb.active_subp_mask;
+            }
+        }
+        let geo = self.c0e1_ecc_geometry();
+        let parts = geo.partition_count.min(16);
+        let subps = geo.subpartition_count.min(2);
+        let mut mask = 0u32;
+        let mut p = 0u32;
+        while p < parts {
+            if subps >= 1 {
+                mask |= 1u32 << (p * 2);
+            }
+            if subps >= 2 {
+                mask |= 1u32 << (p * 2 + 1);
+            }
+            p += 1;
+        }
+        mask
+    }
     /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
     /// snapshot (`per_fbpa_*` mapped onto subpartition 0 with all partitions valid).
     pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
@@ -3286,11 +3332,13 @@ impl GpuFacts {
             snap.valid_subp_mask |= 1u32 << (i * 2);
             i += 1;
         }
-        self.live_ecc.update_from_snapshot(&snap);
+        self.live_ecc.update_from_snapshot(&snap, 0);
     }
-    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a full `FbpaEccSnapshot`.
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a full `FbpaEccSnapshot`,
+    /// requiring all expected active subpartitions (excluding floorswept FBPAs) to succeed.
     pub fn update_live_ecc_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
-        self.live_ecc.update_from_snapshot(snap);
+        let expected = self.expected_live_ecc_subp_mask();
+        self.live_ecc.update_from_snapshot(snap, expected);
     }
     /// Clears live BAR0 FBPA DRAM ECC telemetry when the producer runtime retires so no
     /// stale counts or prior baseline leak into a subsequent session.

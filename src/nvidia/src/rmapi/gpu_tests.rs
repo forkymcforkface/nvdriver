@@ -26154,6 +26154,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         l2_cache_bytes: 2 * 1024 * 1024,
         ltc_count: 8,
         lts_count: 16,
+        active_subp_mask: 0xff,
     });
     facts.live_ecc.per_subp_sbe[2][0] = 9;
     facts.live_ecc.per_subp_dbe[2][0] = 1;
@@ -26369,15 +26370,74 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     );
     {
         use crate::gpu::hbm_clock::FbpaEccSnapshot;
-        let mut snap = FbpaEccSnapshot::zero();
-        for p in 0..4 {
-            snap.valid_subp_mask |= 0b11 << (p * 2);
-            snap.per_subp_sbe[p][0] = 100;
-            snap.per_subp_sbe[p][1] = 200;
+        // Partial first snapshot (missing active partition 1): must stay invalid (`NOT_SUPPORTED`
+        // from controls) until all non-floorswept partitions read cleanly, while establishing
+        // baselines for the readable partitions.
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        let mut first_partial = FbpaEccSnapshot::zero();
+        first_partial.valid_subp_mask = 0b11_11_00_11;
+        for p in [0, 2, 3] {
+            first_partial.per_subp_sbe[p][0] = 100;
+            first_partial.per_subp_sbe[p][1] = 200;
         }
-        snap.per_subp_sbe[1][0] = 100;
+        p4_facts.update_live_ecc_from_snapshot(&first_partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[0], [100, 200]);
+        assert_eq!(p4_facts.live_ecc.established_subp_mask, 0b11_11_00_11);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Full snapshot completes partition 1's baseline; delta on partition 0 (105 - 100 = 5) is visible.
+        let mut snap = FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = 0xff;
+        for slot in snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        snap.per_subp_sbe[0][0] = 105;
         let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
         p4_facts.update_live_ecc_from_snapshot(&snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1], [0, 0]);
+        // Floorswept partition mask (e.g. partition 1 floorswept -> active_subp_mask = 0b11_11_00_11):
+        // partial-hardware-only poll covering all non-floorswept partitions succeeds immediately.
+        let mut floorswept = LiveEccState::new();
+        let mut fs_snap = FbpaEccSnapshot::zero();
+        fs_snap.valid_subp_mask = 0b11_11_00_11;
+        floorswept.update_from_snapshot(&fs_snap, 0b11_11_00_11);
+        assert!(floorswept.valid);
+        let mut p4_snap = FbpaEccSnapshot::zero();
+        p4_snap.valid_subp_mask = 0xff;
+        for slot in p4_snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        p4_facts.clear_live_ecc();
+        p4_facts.update_live_ecc_from_snapshot(&p4_snap);
         assert!(p4_facts.live_ecc.valid);
         assert_eq!(p4_facts.live_ecc.dram_sbe, 0);
     }

@@ -3259,6 +3259,7 @@ pub(crate) unsafe fn activate_runtime(
                 nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_fb_geometry(f, &rd);
+            unsafe { set_live_ecc_expected_mask(gpu_id, f.expected_live_ecc_subp_mask()) };
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
@@ -3920,6 +3921,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp100_pdi = None;
             }
             refresh_live_fb_geometry(facts, &rd);
+            unsafe { set_live_ecc_expected_mask(gpu_id, facts.expected_live_ecc_subp_mask()) };
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
             } else {
@@ -4746,6 +4748,8 @@ static mut LIVE_ECC_OWNER: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ECC_STATES: [nv_rs_core::rmapi::gpu::LiveEccState; LIVE_ECC_SLOTS] =
     [nv_rs_core::rmapi::gpu::LiveEccState::EMPTY; LIVE_ECC_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_EXPECTED_MASKS: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn live_ecc_slot_for(gpu_id: u32, claim: bool) -> Option<usize> {
@@ -4807,7 +4811,25 @@ pub(crate) unsafe fn update_live_ecc(
     }
     unsafe { nv_rs_live_ecc_lock_acquire() };
     if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) } {
-        unsafe { (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(snap) };
+        let expected_mask = unsafe { (*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot] };
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                .update_from_snapshot(snap, expected_mask)
+        };
+    }
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
+/// Records the active FBPA subpartition mask for `gpu_id` (derived from `FbGeometry`)
+/// so live ECC snapshots validate completeness against non-floorswept partitions.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn set_live_ecc_expected_mask(gpu_id: u32, expected_mask: u32) {
+    if gpu_id == 0 || gpu_id == u32::MAX {
+        return;
+    }
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, true) } {
+        unsafe { (*ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = expected_mask };
     }
     unsafe { nv_rs_live_ecc_lock_release() };
 }
@@ -4843,23 +4865,27 @@ unsafe fn release_live_ecc_slot(gpu_id: u32) {
     if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
         unsafe {
             (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
             (&mut *ptr::addr_of_mut!(LIVE_ECC_OWNER))[slot] = 0;
         }
     }
     unsafe { nv_rs_live_ecc_lock_release() };
 }
 
-/// Copies the synchronized `LIVE_ECC_STATES` outputs into `GpuFacts` under `nv_rs_rmapi_lock`.
+/// Copies the synchronized `LIVE_ECC_STATES` outputs into `GpuFacts` under `nv_rs_rmapi_lock`,
+/// checking completeness against the GPU's active FBPA subpartition mask.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn sync_live_ecc_into_facts(
     gpu_id: u32,
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
 ) {
+    let expected_mask = facts.expected_live_ecc_subp_mask();
     unsafe { nv_rs_live_ecc_lock_acquire() };
     if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+        unsafe { (*ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = expected_mask };
         let src = unsafe { &(&*ptr::addr_of!(LIVE_ECC_STATES))[slot] };
-        facts.live_ecc.copy_outputs_from(src);
+        facts.live_ecc.copy_outputs_from(src, expected_mask);
     } else {
         facts.live_ecc.clear();
     }
@@ -10523,16 +10549,18 @@ mod live_ecc_tests {
             nv_rs_live_ecc_lock_acquire();
             let slot = live_ecc_slot_for(gpu_id, true).expect("live ecc slot");
             (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
             nv_rs_live_ecc_lock_release();
         }
 
         let mut base = FbpaEccSnapshot::zero();
-        base.valid_subp_mask = 0b11;
+        base.valid_subp_mask = 0xff;
         base.per_subp_sbe[0] = [10, 20];
         unsafe {
             nv_rs_live_ecc_lock_acquire();
             if let Some(slot) = live_ecc_slot_for(gpu_id, true) {
-                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(&base);
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                    .update_from_snapshot(&base, facts.expected_live_ecc_subp_mask());
             }
             nv_rs_live_ecc_lock_release();
             sync_live_ecc_into_facts(gpu_id, &mut facts);
@@ -10541,12 +10569,13 @@ mod live_ecc_tests {
         assert_eq!(facts.live_ecc.dram_sbe, 0);
 
         let mut next = FbpaEccSnapshot::zero();
-        next.valid_subp_mask = 0b11;
+        next.valid_subp_mask = 0xff;
         next.per_subp_sbe[0] = [14, 21];
         unsafe {
             nv_rs_live_ecc_lock_acquire();
             if let Some(slot) = live_ecc_slot_for(gpu_id, true) {
-                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].update_from_snapshot(&next);
+                (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                    .update_from_snapshot(&next, facts.expected_live_ecc_subp_mask());
             }
             nv_rs_live_ecc_lock_release();
             sync_live_ecc_into_facts(gpu_id, &mut facts);
