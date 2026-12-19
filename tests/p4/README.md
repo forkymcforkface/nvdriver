@@ -130,12 +130,19 @@ explicitly acknowledged with
 `tests/p4/run_matched_guest.sh --clear-quarantine "$P4_BDF" --ack-log <failed-log>`.
 Completed clearances persist a non-blocking `.$P4_BDF.ack-receipt` record that can be
 queried independently of the attachment gate via
-`tests/p4/run_matched_guest.sh --quarantine-status "$P4_BDF"`. Because
+`tests/p4/run_matched_guest.sh --quarantine-status "$P4_BDF"`. That status command
+displays a completed `committed` receipt only when no blocking quarantine state takes
+precedence (for example, after clearing an earlier record promotes a queued record, status
+reports `active` for the promoted record instead of the prior receipt, and clearing the
+promoted record later replaces the per-BDF receipt). Because
 `tools/vm/run_vfio_guest.py` (used by the standalone `tests/p4/run_guest.sh` smoke
 workflow) does not consult `/var/tmp/nvdriver-p4/quarantine` or acquire
-`/var/tmp/nvdriver-p4/ao-p4-guest.lock`, operators must keep any quarantined GPU out of
-`tools/vm/run_vfio_guest.py` and other VFIO launchers until `--quarantine-status "$P4_BDF"`
-reports `none` or `committed`.
+`/var/tmp/nvdriver-p4/ao-p4-guest.lock`, a `none` or `committed` status result is only a
+point-in-time snapshot: operators must exclude any matched-guest runs for `$P4_BDF` from
+before running `--quarantine-status "$P4_BDF"` until the standalone
+`tools/vm/run_vfio_guest.py` guest exits, and must keep `$P4_BDF` out of
+`tools/vm/run_vfio_guest.py` and other VFIO launchers unless `--quarantine-status "$P4_BDF"`
+reported `none` or `committed`.
 Stop on a timeout, bad baseline or failed teardown (to release this pair's pin on
 an abandoned sequence, run
 `tests/p4/build_matched_guest.sh --unpin "$P4_GENERATION" --pair-token "$P4_PAIR_TOKEN"`,
