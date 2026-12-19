@@ -14634,6 +14634,15 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(params[0x027], 0xff, "no memory primary channel");
     assert_eq!((word(&params, 0x030), word(&params, 0x05c)), (0x1, 0x101));
     assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    let mut p100_status = std::vec![0u8; 1832];
+    {
+        let f = p100.node.gpus.facts_mut(p100.gpu_id).unwrap();
+        f.temp_celsius = 37;
+        f.vbios_thermal_channel = Some(&crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY);
+    }
+    assert_eq!(p100.control(0x2080_853b, &mut p100_status), status::OK.0);
+    assert_eq!(word(&p100_status, 0x000), 1);
+    assert_eq!(word(&p100_status, 0x004), 0);
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);

@@ -12961,6 +12961,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_with_vbios(
                     gpu.temp_celsius,

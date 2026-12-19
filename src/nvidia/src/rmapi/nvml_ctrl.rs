@@ -2139,8 +2139,9 @@ impl VbiosThermalChannel {
     };
 }
 
+/// Resets a `VbiosThermalChannel` record to empty field-by-field without emitting `memcpy`/`memset`.
 #[inline(never)]
-fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
+pub fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
     out.channel_mask = 0;
     out.pri_ch_idx.fill(0xff);
     for e in &mut out.entries {
@@ -2172,22 +2173,24 @@ pub fn read_prom_vbios_thermal_channel_into(
 ) -> bool {
     const THERMAL_CHANNEL_TOKEN_SLOT: u32 = 0x48;
 
-    let Some(perf) = prom_perf_tables(&mut rd32) else {
+    let Some((perf_token_ptr, perf_token_size, image0_end, expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32)
+    else {
         return false;
     };
-    if perf.perf_token_ptr == 0
-        || perf.perf_token_size < THERMAL_CHANNEL_TOKEN_SLOT + 4
-        || PROM_BYTES - perf.perf_token_ptr < THERMAL_CHANNEL_TOKEN_SLOT + 4
+    if perf_token_ptr == 0
+        || perf_token_size < THERMAL_CHANNEL_TOKEN_SLOT + 4
+        || PROM_BYTES - perf_token_ptr < THERMAL_CHANNEL_TOKEN_SLOT + 4
     {
         return false;
     }
 
-    let raw = prom_u32(&mut rd32, perf.perf_token_ptr + THERMAL_CHANNEL_TOKEN_SLOT);
+    let raw = prom_u32(&mut rd32, perf_token_ptr + THERMAL_CHANNEL_TOKEN_SLOT);
     if raw == 0 {
         reset_vbios_thermal_channel(out);
         return true;
     }
-    let Some(ptr) = adjust_prom_ptr(raw, perf.image0_end, perf.expansion_delta) else {
+    let Some(ptr) = adjust_prom_ptr(raw, image0_end, expansion_delta) else {
         return false;
     };
     if PROM_BYTES - ptr < 9 {
@@ -7050,6 +7053,42 @@ mod tests {
             rd_sparse(&hdr, &uefi_hdr, &p4_table),
             &mut ch
         ));
+
+        // Unreadable BIT 'C' token data must not prevent decoding a valid thermal channel table.
+        let mut c_fail = [0u8; 0x1000];
+        c_fail[0x00..0x02].copy_from_slice(&[0x55, 0xaa]);
+        c_fail[0x1e2..0x1e8].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        c_fail[0x1ea] = 12;
+        c_fail[0x1eb] = 6;
+        c_fail[0x1ec] = 2; // 2 tokens: 'C' v2 pointing to unreadable page 0x1000, then 'P' v2.
+        c_fail[0x1ee..0x1f4].copy_from_slice(&[b'C', 0x02, 0x0c, 0x00, 0x20, 0x03]);
+        c_fail[0x1f4..0x1fa].copy_from_slice(&[b'P', 0x02, 0x4c, 0x00, 0xee, 0x02]);
+        let mut csum2 = 0u8;
+        for b in &c_fail[0x1e2..0x1ee] {
+            csum2 = csum2.wrapping_add(*b);
+        }
+        c_fail[0x1ed] = csum2.wrapping_neg();
+        c_fail[0x328..0x32c].copy_from_slice(&0x1000u32.to_le_bytes());
+        c_fail[0x2ee + 0x48..0x2ee + 0x4c].copy_from_slice(&0x0000_0401u32.to_le_bytes());
+        c_fail[0x401..0x401 + p4_bytes.len()].copy_from_slice(&p4_bytes);
+        let mut page_buf = [0u8; 4096];
+        let mut acpi_cache = CachedPromPage::new(&mut page_buf);
+        let mut ch_c_fail = VbiosThermalChannel::EMPTY;
+        assert!(read_prom_vbios_thermal_channel_into(
+            |addr| {
+                acpi_cache.read32(addr, |pg, dst| {
+                    if pg == 0 {
+                        dst.copy_from_slice(&c_fail);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            },
+            &mut ch_c_fail
+        ));
+        assert!(!acpi_cache.take_read_failure());
+        assert_eq!(ch_c_fail.channel_mask, 0x3);
 
         // Unreadable PROM -> returns `false`.
         assert!(!read_prom_vbios_thermal_channel_into(
