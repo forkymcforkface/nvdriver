@@ -1739,8 +1739,10 @@ class ComparisonTest(unittest.TestCase):
                 second_head_log = next(
                     ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_HEAD_LOG=")
                 )
-                self.assertIn(f"--clear-quarantine {bdf} --ack-log", retry_3_2.stdout)
-                self.assertIn(second_head_log, retry_3_2.stdout)
+                self.assertIn(
+                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(second_head_log)}",
+                    retry_3_2.stdout,
+                )
                 fail_mv_2_1 = subprocess.run(
                     [
                         "bash",
@@ -1797,8 +1799,10 @@ class ComparisonTest(unittest.TestCase):
                 final_log = next(
                     ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_LOG=")
                 )
-                self.assertIn(f"--clear-quarantine {bdf} --ack-log", retry_sync_2_1.stdout)
-                self.assertIn(final_log, retry_sync_2_1.stdout)
+                self.assertIn(
+                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(final_log)}",
+                    retry_sync_2_1.stdout,
+                )
                 self.assertEqual(
                     run_cli_with_stubs(
                         checkout_c,
@@ -1855,7 +1859,13 @@ class ComparisonTest(unittest.TestCase):
                 self.assertNotEqual(run_q('check_device_quarantine "$5"', bdf, ps_head_1).returncode, 0)
                 retry_ps_3_2 = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", ps_head_1])
                 self.assertEqual(retry_ps_3_2.returncode, 0, retry_ps_3_2.stderr)
-                self.assertIn(f"--clear-quarantine {bdf} --ack-log", retry_ps_3_2.stdout)
+                ps_head_2 = next(
+                    ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_HEAD_LOG=")
+                )
+                self.assertIn(
+                    f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(ps_head_2)}",
+                    retry_ps_3_2.stdout,
+                )
                 self.assertEqual(len(list((host_state / "quarantine").glob(f"{bdf}.pending.*"))), 2)
                 for _ in range(2):
                     ps_next = next(
@@ -2131,8 +2141,10 @@ class ComparisonTest(unittest.TestCase):
                             for ln in qfile.read_text().splitlines()
                             if ln.startswith("P4_HEAD_LOG=") or ln.startswith("P4_LOG=")
                         )
-                        self.assertIn(f"--clear-quarantine {bdf} --ack-log", retry_dir.stdout)
-                        self.assertIn(next_head, retry_dir.stdout)
+                        self.assertIn(
+                            f"then clear with:\n  tests/p4/run_matched_guest.sh --clear-quarantine {bdf} --ack-log {bash_printf_q(next_head)}",
+                            retry_dir.stdout,
+                        )
                 # Also verify clean 1->0 directory flush retry directly.
                 final_ds_log = str((guest / "log" / "final-dirsync.log").resolve())
                 Path(final_ds_log).write_text("fds\n")
@@ -2167,6 +2179,206 @@ class ComparisonTest(unittest.TestCase):
                 retry_1_0 = run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", final_ds_log])
                 self.assertEqual(retry_1_0.returncode, 0, retry_1_0.stderr)
                 self.assertFalse((host_state / "quarantine" / f".{bdf}.ack-transition").exists())
+
+                # Equivalent target/./p4-validation and target//p4-validation/./quarantine/. spellings must resolve cleanly.
+                for eq_name, suffix in (("eq_val", "target/./p4-validation"), ("eq_quar", "target//p4-validation/./quarantine/.")):
+                    eq_co = root / eq_name
+                    (eq_co / "target/p4-validation/quarantine").mkdir(parents=True)
+                    (eq_co / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                    (eq_co / "target/p4-acceptance/guest/log/failed.log").write_text("eq\n")
+                    (eq_co / "target/p4-validation/quarantine" / bdf).write_text(
+                        "P4_STATUS=unresolved_teardown\nP4_LOG=failed.log\n"
+                    )
+                    eq_mig = run_cli_with_stubs(
+                        checkout_c,
+                        host_state,
+                        ["--migrate-legacy-quarantine", f"{eq_co}/{suffix}"],
+                    )
+                    self.assertEqual(eq_mig.returncode, 0, eq_mig.stderr)
+                    self.assertFalse((eq_co / "target/p4-validation/quarantine" / bdf).exists())
+                    eq_log_resolved = str((eq_co / "target/p4-acceptance/guest/log/failed.log").resolve())
+                    self.assertIn(f"P4_LOG={eq_log_resolved}", qfile.read_text())
+                    self.assertEqual(
+                        run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", eq_log_resolved]).returncode,
+                        0,
+                    )
+                    self.assertFalse(qfile.exists())
+
+                # Legacy source-directory sync failure keeps .legacy-retire.* retryable and blocks attachment until retry succeeds.
+                srcsync_co = root / "srcsync_co"
+                (srcsync_co / "target/p4-validation/quarantine").mkdir(parents=True)
+                (srcsync_co / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                srcsync_log = srcsync_co / "target/p4-acceptance/guest/log/srcsync.log"
+                srcsync_log.write_text("srcsync\n")
+                (srcsync_co / "target/p4-validation/quarantine" / bdf).write_text(
+                    "P4_STATUS=unresolved_teardown\nP4_LOG=srcsync.log\n"
+                )
+                fail_src_sync = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync() { if [[ "${@: -1}" == */srcsync_co/target/p4-validation/quarantine ]]; then return 1; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--migrate-legacy-quarantine",
+                        str(srcsync_co),
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_src_sync.returncode, 0)
+                self.assertIn("failed to flush legacy quarantine directory", fail_src_sync.stderr)
+                self.assertTrue(any((host_state / "quarantine").glob(f".{bdf}.legacy-retire.*")))
+                self.assertNotEqual(run_q('check_device_quarantine "$5"', bdf, str(srcsync_log.resolve())).returncode, 0)
+                retry_src_sync = run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(srcsync_co)])
+                self.assertEqual(retry_src_sync.returncode, 0, retry_src_sync.stderr)
+                self.assertFalse(any((host_state / "quarantine").glob(f".{bdf}.legacy-retire.*")))
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", str(srcsync_log.resolve())]).returncode,
+                    0,
+                )
+                self.assertFalse(qfile.exists())
+
+                # Migration must refuse a BDF with an unfinished ack-transition until --clear-quarantine completes.
+                for idx, co_name in enumerate(("ackprot_a", "ackprot_b", "ackprot_c"), 1):
+                    co = root / co_name
+                    (co / "target/p4-validation/quarantine").mkdir(parents=True)
+                    (co / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                    (co / f"target/p4-acceptance/guest/log/ap_{idx}.log").write_text(f"{idx}\n")
+                    (co / "target/p4-validation/quarantine" / bdf).write_text(
+                        f"P4_STATUS=unresolved_teardown\nP4_LOG=ap_{idx}.log\n"
+                    )
+                self.assertEqual(
+                    run_cli_with_stubs(
+                        checkout_c,
+                        host_state,
+                        ["--migrate-legacy-quarantine", str(root / "ackprot_a"), str(root / "ackprot_b"), str(root / "ackprot_c")],
+                    ).returncode,
+                    0,
+                )
+                ap_head_1 = next(
+                    ln.split("=", 1)[1] for ln in qfile.read_text().splitlines() if ln.startswith("P4_HEAD_LOG=")
+                )
+                fail_ap_dir = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then return 1; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        ap_head_1,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_ap_dir.returncode, 0)
+                ap_fourth = root / "ackprot_d"
+                (ap_fourth / "target/p4-validation/quarantine").mkdir(parents=True)
+                (ap_fourth / "target/p4-acceptance/guest/log").mkdir(parents=True)
+                (ap_fourth / "target/p4-acceptance/guest/log/ap_4.log").write_text("4\n")
+                (ap_fourth / "target/p4-validation/quarantine" / bdf).write_text(
+                    "P4_STATUS=unresolved_teardown\nP4_LOG=ap_4.log\n"
+                )
+                blocked_mig = run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(ap_fourth)])
+                self.assertNotEqual(blocked_mig.returncode, 0)
+                self.assertIn("un-flushed quarantine clearance transition", blocked_mig.stderr)
+                self.assertTrue((ap_fourth / "target/p4-validation/quarantine" / bdf).is_file())
+                # Original retry succeeds without acknowledging B or C.
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", ap_head_1]).returncode,
+                    0,
+                )
+                # Now migration of the 4th record succeeds, and all remaining records clear cleanly.
+                self.assertEqual(
+                    run_cli_with_stubs(checkout_c, host_state, ["--migrate-legacy-quarantine", str(ap_fourth)]).returncode,
+                    0,
+                )
+                while qfile.exists():
+                    rem_log = next(
+                        ln.split("=", 1)[1]
+                        for ln in qfile.read_text().splitlines()
+                        if ln.startswith("P4_HEAD_LOG=") or ln.startswith("P4_LOG=")
+                    )
+                    self.assertEqual(
+                        run_cli_with_stubs(checkout_c, host_state, ["--clear-quarantine", bdf, "--ack-log", rem_log]).returncode,
+                        0,
+                    )
+
+                # Failing to retire a duplicate pending copy stops clearance instead of unlinking qfile, and post-journal-unlink sync failure aborts.
+                stop_dup_log = str((guest / "log" / "stop-dup.log").resolve())
+                Path(stop_dup_log).write_text("sd\n")
+                self.assertEqual(
+                    run_q(
+                        'write_device_quarantine "$5" unresolved_teardown cuda-rust "$gen_id" tok_sd "$6" "sd"\n'
+                        'demote_primary_to_pending "$host_state/quarantine/$5" "$5" > /dev/null',
+                        bdf,
+                        stop_dup_log,
+                    ).returncode,
+                    0,
+                )
+                fail_dup_mv = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        f'mv() {{ if [[ $# -ge 2 && "$(basename -- "${{@: -2:1}}")" == {bdf}.pending.* && "$(basename -- "${{@: -1}}")" == *.clearing ]]; then return 1; fi; command mv "$@"; }}\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        stop_dup_log,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_dup_mv.returncode, 0)
+                self.assertIn("cannot retire duplicate pending quarantine marker", fail_dup_mv.stderr)
+                self.assertTrue(qfile.is_file())
+                # Also verify failure on the post-journal-unlink sync (2nd */quarantine sync) aborts rather than printing success.
+                fail_post_journal_sync = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        'source "$1"; host_health() { return 0; }; verify_vfio_device() { return 0; }; ulimit() { :; }\n'
+                        'sync_count=0\n'
+                        'sync() { if [[ "${@: -1}" == */quarantine ]]; then sync_count=$((sync_count + 1)); if [[ "$sync_count" -eq 2 ]]; then return 1; fi; fi; command sync "$@"; }\n'
+                        'shift; run_matched_guest_main "$@"',
+                        "_",
+                        str(checkout_c / "tests/p4/run_matched_guest.sh"),
+                        "--clear-quarantine",
+                        bdf,
+                        "--ack-log",
+                        stop_dup_log,
+                    ],
+                    env={**clean_env, "P4_HOST_STATE_DIR": str(host_state), "P4_RUNNER_SOURCE_ONLY": "1"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(fail_post_journal_sync.returncode, 0)
+                self.assertIn("failed to flush quarantine directory after removing transition journal", fail_post_journal_sync.stderr)
+                self.assertNotIn("Cleared quarantine for", fail_post_journal_sync.stdout)
+                self.assertFalse(qfile.exists())
+                self.assertEqual(list((host_state / "quarantine").glob(f"{bdf}.pending*")), [])
             finally:
                 for p in root.rglob("*"):
                     try:
