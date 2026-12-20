@@ -3863,21 +3863,25 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 /// BAR0 offsets of the GPU PDI fuse words `(low, high)`, where nvdriver reads them.
 ///
 /// Stock 580.178.04 reads fuse ids `0xff00008e` (low) and `0xff00008f` (high) through the
-/// per-chip OBJFUSE table at `OBJFUSE+0x118` (bound in `_nv005974rm`), on the 0x21000
-/// fuse block:
-/// - GP100 (`_nv029003rm`): `0x344` and `0x358` (`0x066fef30`); the Tesla P100 PCIe 16 GB
-///   mmiotrace shows 0x21344/0x21358 [O]. Kept to that board (10de:15f8).
-/// - GP102 and GP104 (`_nv029004rm`, bound at `0x06d56e8e` for ChipHal 0x1e and 0x1f by
-///   the `0xc0000000` bit test at `0x06d56e7f`): `0x344` (`0x066ff368`) and `0x348`
-///   (`0x066ff9d0`). The PDI a Tesla P40 prints on stock, `0x59ab9b0dace3`, is consistent
-///   with a 16-bit high word and a 32-bit low word [O, #1771 comment 7823354473].
-/// - GP106..GP108: not mapped here. The other table, `_nv028996rm`, also holds
-///   `0x344`/`0x348`, but which chips bind it was not traced.
+/// per-chip `OBJFUSE+0x118` table (`fuseGetStateByCommonOption_HAL`), bound in `_nv005974rm`,
+/// with `OBJFUSE+0x168` (`_nv029047rm`) mapping offsets on top of the `0x21000` fuse block for
+/// ChipHal `0x18..=0x23`:
+/// - `GM107`, `GM108` (`ChipHal 0x18..=0x19`, `_nv029001rm`) and `GM200`, `GM204`, `GM206`
+///   (`ChipHal 0x1a..=0x1c`, `_nv029002rm`): neither fuse id is present (`0x56`), so Maxwell
+///   returns `None` and keeps the UUID-derived PDI.
+/// - `GP100` (`ChipHal 0x1d`, `_nv029003rm`): `0x344` and `0x358`; the Tesla P100 PCIe 16 GB
+///   mmiotrace shows `0x21344`/`0x21358` [O], with no PCI device ID filter in `_nv029324rm`.
+/// - `GP102`, `GP104`, `GP106` (`ChipHal 0x1e..=0x20`, `_nv029004rm` via `0xc0000000` /
+///   `%r8w == 0` at `0xbe767e` and `0xbe7c30`): `0x344` (`0x58fb68`) and `0x348` (`0x5901d0`).
+/// - `GP107`, `GP108` (`ChipHal 0x21..=0x22`, `_nv029005rm` via `bt $0x6` at `0xbe7bd0`):
+///   `0x344` (`0x590518`) and `0x348` (`0x590b80`).
+/// - `GV100` (`ChipHal 0x23`, `_nv029006rm` via `cmp $0x3` at `0xbe67af`): `0x344` (`0x591218`)
+///   and `0x348` (`0x5917c0`).
 pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
     let [architecture, implementation, _] = facts.arch();
     match (architecture, implementation) {
-        (0x130, 0) if facts.pci_device_id >> 16 == 0x15f8 => Some((0x2_1344, 0x2_1358)),
-        (0x130, 2) | (0x130, 4) => Some((0x2_1344, 0x2_1348)),
+        (0x130, 0) => Some((0x2_1344, 0x2_1358)),
+        (0x130, 2 | 4 | 6 | 7 | 8) | (0x140, 0) => Some((0x2_1344, 0x2_1348)),
         _ => None,
     }
 }
@@ -12744,7 +12748,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // Tesla P100 PCIe 16 GB, GP102 and GP104: the fuse PDI stock prints, when the words were read.
+            // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
             CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),

@@ -2487,10 +2487,11 @@ fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
     }
 }
 
-/// `0x20800102` indices 0x23/0x24 (GPU PDI): on a Tesla P100 PCIe 16 GB stock 580.178.04
-/// prints the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]; on GP102 and GP104 their fuse
-/// table gives 0x21348 and 0x21344 [D]. Without the words, and on every other board and chip, the
-/// answer stays the first six bytes of the GPU UUID.
+/// `0x20800102` indices 0x23/0x24 (GPU PDI): stock 580.178.04 `_nv005974rm` binds
+/// `OBJFUSE+0x118` + `0x21000` (`_nv029047rm`) to `0x21358`/`0x21344` for all GP100
+/// (`_nv029003rm`), `0x21348`/`0x21344` for GP102/GP104/GP106 (`_nv029004rm`),
+/// GP107/GP108 (`_nv029005rm`), and GV100 (`_nv029006rm`), and leaves Maxwell GM10x/GM20x
+/// (`_nv029001rm`/`_nv029002rm`) without `0xff00008e`/`0xff00008f`.
 #[test]
 fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     // Made-up fuse words.
@@ -2516,49 +2517,62 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     let uuid = [
         0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8,
     ];
-    let mut p100 = Gp100Subdevice::new();
-    p100.facts().uuid = uuid;
-    let before = info(&mut p100);
-    assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
-    p100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
-    let after = info(&mut p100);
-    assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
-    p100.facts().gp100_pdi = None;
-    assert_eq!(info(&mut p100), before);
+    for (boot0, pci) in [(0x1300_00a1, 0x15f8_10de), (0x1300_00a1, 0x15f7_10de)] {
+        let mut gp100 = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            super::gpu::pdi_fuse_offsets(gp100.facts()),
+            Some((0x2_1344, 0x2_1358))
+        );
+        gp100.facts().uuid = uuid;
+        let before = info(&mut gp100);
+        assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
+        gp100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        let after = info(&mut gp100);
+        assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
+        gp100.facts().gp100_pdi = None;
+        assert_eq!(info(&mut gp100), before);
+    }
     // GP102 reads the GP102 table's words (0x21344, 0x21348). The value is the PDI a
     // Tesla P40 prints on stock; the split into words is derived from it, not read.
     assert_eq!(
         gp100_pdi_from_fuses(0x9b0d_ace3, 0x0000_59ab),
         Some(0x59ab_9b0d_ace3)
     );
-    // GP104 binds the same OBJFUSE table as GP102.
+    // GP102, GP104, GP106 (_nv029004rm), GP107, GP108 (_nv029005rm), and GV100 (_nv029006rm)
+    // all read BAR0 0x21344 and 0x21348.
     for (boot0, pci) in [
         (0x1320_00a1, 0x1b38_10de),
         (0x1320_00a1, 0x1b06_10de),
         (0x1340_00a1, 0x1b80_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1360_00a1, 0x1c03_10de),
+        (0x1370_00a1, 0x1c82_10de),
+        (0x1380_00a1, 0x1d01_10de),
+        (0x1400_00a1, 0x1db5_10de),
     ] {
-        let mut gp102 = Gp100Subdevice::with_chip(boot0, pci);
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(
-            super::gpu::pdi_fuse_offsets(gp102.facts()),
-            Some((0x2_1344, 0x2_1348))
+            super::gpu::pdi_fuse_offsets(gpu.facts()),
+            Some((0x2_1344, 0x2_1348)),
+            "boot0 {boot0:#x} pci {pci:#x}"
         );
-        gp102.facts().uuid = uuid;
-        gp102.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
-        let read = info(&mut gp102);
+        gpu.facts().uuid = uuid;
+        gpu.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
+        let read = info(&mut gpu);
         assert_eq!((word(&read, 8), word(&read, 16)), (0x9b0d_ace3, 0x59ab));
     }
-    assert_eq!(
-        super::gpu::pdi_fuse_offsets(p100.facts()),
-        Some((0x2_1344, 0x2_1358))
-    );
-    // The 12 GB P100 board, GV100 and GP106 (table binding not traced) keep their bytes
-    // even with a PDI in their facts.
+    // Maxwell GM107/GM108 (_nv029001rm), GM200/GM204/GM206 (_nv029002rm), and Turing+
+    // have no 0x21000 PDI fuse table entry here and keep their UUID-derived bytes.
     for (boot0, pci) in [
-        (0x1300_00a1, 0x15f7_10de),
-        (0x1400_00a1, 0x1db5_10de),
-        (0x1360_00a1, 0x1c03_10de),
+        (0x1170_00a1, 0x139b_10de),
+        (0x1180_00a1, 0x1341_10de),
+        (0x1200_00a1, 0x17c8_10de),
+        (0x1240_00a1, 0x13c0_10de),
+        (0x1260_00a1, 0x1401_10de),
+        (0x1620_00a1, 0x1e04_10de),
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(super::gpu::pdi_fuse_offsets(other.facts()), None);
         other.facts().uuid = uuid;
         let before = info(&mut other);
         other.facts().gp100_pdi = Some(0x4567_89ab_cdef);
