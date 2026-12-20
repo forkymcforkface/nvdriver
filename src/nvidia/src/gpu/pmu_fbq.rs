@@ -882,6 +882,7 @@ impl Transport {
         let Allocation::Allocated { offset: reserved } = allocation else {
             return Err(NOT_SUPPORTED);
         };
+        self.last_sequence = sequence;
         // Until the queue-head store the PMU cannot see the command, and no
         // pending or cancelled record holds its memory: an exit before the
         // store gives the reservation back. `Io::write32` returning `Err`
