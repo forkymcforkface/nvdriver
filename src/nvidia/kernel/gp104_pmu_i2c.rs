@@ -176,7 +176,9 @@ struct AcrIo<'a> {
 impl RegisterIo for AcrIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = self.guard.read(offset).map_err(|_| NvStatus(0xffff))?;
-        if offset == acr_wpr_region::INDEXED_REGISTER && value == u32::MAX {
+        if offset == acr_wpr_region::INDEXED_REGISTER
+            && (value == u32::MAX || (value >> 20) == 0xbad)
+        {
             return Err(NvStatus(0xffff));
         }
         Ok(value)
@@ -638,6 +640,8 @@ impl pmu_level::MemoryIo for PmuIo<'_> {
 }
 
 impl pmu_unload::Io for PmuIo<'_> {
+    /// `_nv044310rm(gpu, MemorySystem, 0)`: stock `_nv052000rm` (`0x9f49cc..0x9f49d1`)
+    /// ignores its wait `NvStatus` and proceeds to `DETACH` (cf. `pmu_bringup.rs`).
     fn memory_system_quiesce(&mut self) -> Result<(), NvStatus> {
         let _ = pmu_level::memory_system_044310(self, 0, true)?;
         Ok(())
@@ -1471,9 +1475,7 @@ impl Session {
                 lease.retain_gp104_pmu_i2c_recovery(rec);
             }
         }
-        if stop_err.is_none() {
-            lease.release_gp104_recovery_if_clean();
-        }
+        lease.release_gp104_recovery_if_clean();
         stop_err.map_or(Ok(()), Err)
     }
 }
@@ -2199,6 +2201,8 @@ mod tests {
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
             fn fixture_gp104_unmaps_count() -> u32;
+            fn fixture_gp104_mmu_pdb_lo_value() -> u32;
+            fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
         }
 
@@ -2351,6 +2355,8 @@ mod tests {
                     sec2_root: 0x1_ffe0_0000,
                 };
                 assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
+                fixture_gp104_set_wpr_words(0xbadf_5040, 0xbadf_5040, 0xbadf_5040, 0xbadf_5040);
+                assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
                 drop(acr_io);
                 drop(guard);
                 assert!(matches!(
@@ -2472,6 +2478,55 @@ mod tests {
                 lease.release_gp104_recovery_if_clean();
                 drop(lease);
                 assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn stop_final_pramin_retry_releases_clean_slot_even_with_stop_err() {
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x350, true);
+                fixture_gp104_set_pramin_window(0x0000_0070, true, 1);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                assert_eq!(fixture_module_pins(), 1);
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let _ = guard.reserve_gp104_recovery_slot().unwrap();
+                }
+                assert_eq!(fixture_module_pins(), 2);
+
+                let session = make_session_for_test(layout, None, false, Some(0x0010_0000));
+                assert_eq!(session.stop(&lease, None), Err(-5));
+                assert_eq!(fixture_gp104_pramin_window(), 0x10);
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                assert_eq!(fixture_module_pins(), 1);
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
@@ -2604,6 +2659,14 @@ mod tests {
                 fixture_gp104_set_sec2_halted(true);
                 assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
                 assert_eq!(fixture_gp104_unmaps_count(), 1);
+                assert_eq!(
+                    fixture_gp104_mmu_pdb_lo_value(),
+                    ((layout.sec2_pages[1] >> 12) as u32) | 0x4
+                );
+                assert_eq!(
+                    fixture_gp104_mmu_pdb_hi_value(),
+                    (layout.sec2_pages[1] >> 44) as u32
+                );
                 assert_eq!(fixture_gp104_sec2_irq_value(), 0x200);
                 assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
 
@@ -2656,6 +2719,87 @@ mod tests {
                 fixture_pci_remove(pci_c);
                 assert_eq!(fixture_pci_close(pci_c), 0);
                 fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_cold_reset_retires_after_probe_and_open_uuid_read_failures() {
+            let info = gp104_probe_info();
+
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+
+                for (seed, fail_open_once) in [(0x450u32, false), (0x460u32, true)] {
+                    fixture_gp104_enable(info.boot0, 0x2, seed, true);
+                    let mut storage_a = core::mem::MaybeUninit::uninit();
+                    let pci_a = fixture_pci_create();
+                    let gpu_a = storage_a.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci_a,
+                            &info,
+                            gpu_a,
+                            pci_a,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu_a, 0, 1, 0, 0, 0), 0);
+                    let lease_a = GpuLease::acquire_pinned(gpu_a).unwrap();
+                    {
+                        let mut guard = lease_a.lock_register_io().unwrap();
+                        assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                        let mut rec = guard.gp104_pmu_i2c_recovery();
+                        rec.set_pramin_restore(Some(0x0010_0000));
+                        guard.set_gp104_pmu_i2c_recovery(rec);
+                    }
+                    drop(lease_a);
+                    nv_rs_gpu_release_driver(gpu_a);
+                    fixture_pci_remove(pci_a);
+                    assert_eq!(fixture_pci_close(pci_a), 0);
+                    assert_eq!(fixture_module_pins(), 1);
+
+                    // Cold-reset probe with unreadable UUID must keep reset retirement retryable.
+                    fixture_gp104_enable(info.boot0, 0x0, seed, true);
+                    fixture_gp104_set_fail_uuid(true);
+                    let mut storage_b = core::mem::MaybeUninit::uninit();
+                    let pci_b = fixture_pci_create();
+                    let gpu_b = storage_b.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci_b,
+                            &info,
+                            gpu_b,
+                            pci_b,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu_b, 0, 1, 0, 0, 0), 0);
+                    let lease_b = GpuLease::acquire_pinned(gpu_b).unwrap();
+                    if fail_open_once {
+                        assert_eq!(reconcile_recovery(&lease_b, None), Err(-5));
+                    }
+                    fixture_gp104_set_fail_uuid(false);
+                    assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
+                    assert_eq!(fixture_gp104_pramin_window(), 0);
+                    assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                    drop(lease_b);
+                    assert_eq!(fixture_module_pins(), 0);
+                    nv_rs_gpu_release_driver(gpu_b);
+                    fixture_pci_remove(pci_b);
+                    assert_eq!(fixture_pci_close(pci_b), 0);
+                    fixture_gp104_disable();
+                }
             }
         }
     }

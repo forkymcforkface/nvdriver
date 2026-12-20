@@ -180,6 +180,7 @@ static bool fixture_gp104_enabled,fixture_gp104_fail_uuid,fixture_gp104_fail_dev
 static bool fixture_gp104_fail_pramin_write;
 static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[4],fixture_gp104_sec2_irq,fixture_gp104_pramin_win;
+static u32 fixture_gp104_mmu_pdb_lo,fixture_gp104_mmu_pdb_hi,fixture_gp104_unmap_pdb_lo,fixture_gp104_unmap_pdb_hi;
 static unsigned fixture_gp104_carve_writes,fixture_gp104_unmaps,fixture_gp104_fail_pramin_at;
 void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_halted)
 {
@@ -196,6 +197,10 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  memset(fixture_gp104_wpr_words,0,sizeof(fixture_gp104_wpr_words));
  fixture_gp104_sec2_irq=0;
  fixture_gp104_pramin_win=0;
+ fixture_gp104_mmu_pdb_lo=0;
+ fixture_gp104_mmu_pdb_hi=0;
+ fixture_gp104_unmap_pdb_lo=0;
+ fixture_gp104_unmap_pdb_hi=0;
  fixture_gp104_carve_writes=0;
  fixture_gp104_unmaps=0;
 }
@@ -216,9 +221,16 @@ void fixture_gp104_set_wpr_words(u32 i0,u32 i1,u32 i2,u32 i3)
  fixture_gp104_wpr_words[0]=i0;fixture_gp104_wpr_words[1]=i1;
  fixture_gp104_wpr_words[2]=i2;fixture_gp104_wpr_words[3]=i3;
 }
-void fixture_gp104_reset_counters(void){fixture_gp104_carve_writes=0;fixture_gp104_unmaps=0;}
+void fixture_gp104_reset_counters(void)
+{
+ fixture_gp104_carve_writes=0;fixture_gp104_unmaps=0;
+ fixture_gp104_mmu_pdb_lo=0;fixture_gp104_mmu_pdb_hi=0;
+ fixture_gp104_unmap_pdb_lo=0;fixture_gp104_unmap_pdb_hi=0;
+}
 unsigned fixture_gp104_carve_writes_count(void){return fixture_gp104_carve_writes;}
 unsigned fixture_gp104_unmaps_count(void){return fixture_gp104_unmaps;}
+u32 fixture_gp104_mmu_pdb_lo_value(void){return fixture_gp104_unmap_pdb_lo;}
+u32 fixture_gp104_mmu_pdb_hi_value(void){return fixture_gp104_unmap_pdb_hi;}
 u32 fixture_gp104_sec2_irq_value(void){return fixture_gp104_sec2_irq;}
 static int fixture_gp104_read(u64 offset,u32 *value)
 {
@@ -243,8 +255,14 @@ static int fixture_gp104_read(u64 offset,u32 *value)
 static int fixture_gp104_write(u64 offset,u32 value)
 {
  if(offset==0x87004){fixture_gp104_sec2_irq=value;return 0;}
- if(offset==0x100cb8 || offset==0x100cec){return 0;}
- if(offset==0x100cbc){fixture_gp104_unmaps++;return 0;}
+ if(offset==0x100cb8){fixture_gp104_mmu_pdb_lo=value;return 0;}
+ if(offset==0x100cec){fixture_gp104_mmu_pdb_hi=value;return 0;}
+ if(offset==0x100cbc){
+  fixture_gp104_unmaps++;
+  fixture_gp104_unmap_pdb_lo=fixture_gp104_mmu_pdb_lo;
+  fixture_gp104_unmap_pdb_hi=fixture_gp104_mmu_pdb_hi;
+  return 0;
+ }
  if(offset==0x100cd4){fixture_gp104_wpr_idx=value;return 0;}
  if(offset==0x1700){
   if(fixture_gp104_fail_pramin_write){
