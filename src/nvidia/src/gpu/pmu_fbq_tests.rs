@@ -5035,3 +5035,20 @@ fn consumed_reply_head_read_failure_retires_command_memory() {
     assert_eq!(command_free(&transport), before);
     assert_eq!(transport.cancelled_mask, 0);
 }
+
+#[test]
+fn completed_commands_advance_sequence_cursor() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![
+        (1, 1, 1, 0, 0, 0, 4),
+        (2, 2, 2, 0, 0, 0, 4),
+        (3, 3, 3, 0, 0, 0, 4),
+    ];
+    for expected_seq in [1u8, 2, 3] {
+        let mut rpc = hshub_update();
+        assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+        let slot = (model.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+        assert_eq!(model.element(slot)[0xb], expected_seq);
+        assert_eq!(transport.last_sequence, expected_seq);
+    }
+}
