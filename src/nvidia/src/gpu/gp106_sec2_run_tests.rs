@@ -426,10 +426,16 @@ fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
     let before = bus.events.len();
     assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
     let retry_events = &bus.events[before..];
-    assert!(retry_events.iter().any(|e| e.0 == "unpin"));
-    assert!(retry_events.iter().any(|e| e.0 == "destroy"));
-    assert!(retry_events.iter().any(|e| e.0 == "release"));
-    assert!(retry_events.contains(&("w".into(), boot::BASE + 4, 0x200)));
+    let unpin_pos = retry_events.iter().position(|e| e.0 == "unpin").unwrap();
+    let destroy_pos = retry_events.iter().position(|e| e.0 == "destroy").unwrap();
+    let release_pos = retry_events.iter().position(|e| e.0 == "release").unwrap();
+    let irq_pos = retry_events
+        .iter()
+        .position(|e| *e == ("w".into(), boot::BASE + 4, 0x200))
+        .unwrap();
+    assert!(unpin_pos < destroy_pos);
+    assert!(destroy_pos < release_pos);
+    assert!(release_pos < irq_pos);
     assert!(!retry_events.iter().any(|e| e.0 == "unmap"));
     assert!(!retry_events.iter().any(|e| e.0 == "r" && e.1 == 0x87100));
     assert!(

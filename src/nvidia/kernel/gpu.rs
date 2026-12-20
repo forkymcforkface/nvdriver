@@ -1177,12 +1177,12 @@ impl LockedGpuRegisters {
             if !read_ok || devinit_word == u32::MAX || (devinit_word >> 20) == 0xbad {
                 return Err(-5);
             }
-            unsafe { (*gpu).gp104_reset_checked.set(true) };
             if is_verified_cold_reset_word(devinit_word) {
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                     return Err(-5);
                 };
                 retire_waiting_gp104_recovery_after_verified_reset(Some(uuid), boot0, owner_gen);
+                unsafe { (*gpu).gp104_reset_checked.set(true) };
                 let need_put = {
                     let _guard = Gp104RetentionGuard::lock();
                     unsafe {
@@ -1199,6 +1199,7 @@ impl LockedGpuRegisters {
                 }
                 return Ok(());
             }
+            unsafe { (*gpu).gp104_reset_checked.set(true) };
         }
         if !owned && waiting {
             let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
@@ -1880,23 +1881,28 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 &mut devinit_word,
             ) == 0;
             if read_ok && devinit_word != u32::MAX && (devinit_word >> 20) != 0xbad {
-                (*storage).gp104_reset_checked.set(true);
                 if is_verified_cold_reset_word(devinit_word) {
-                    retire_waiting_gp104_recovery_after_verified_reset(
+                    if let Some(uuid) = silicon_uuid {
+                        retire_waiting_gp104_recovery_after_verified_reset(
+                            Some(uuid),
+                            boot0,
+                            (*storage).gp104_owner_gen,
+                        );
+                        (*storage).gp104_reset_checked.set(true);
+                    }
+                } else {
+                    (*storage).gp104_reset_checked.set(true);
+                    if let Some(retained_gp104) = claim_retained_gp104_recovery_on_probe(
                         silicon_uuid,
                         boot0,
                         (*storage).gp104_owner_gen,
-                    );
-                } else if let Some(retained_gp104) = claim_retained_gp104_recovery_on_probe(
-                    silicon_uuid,
-                    boot0,
-                    (*storage).gp104_owner_gen,
-                ) {
-                    let _guard = Gp104RetentionGuard::lock();
-                    (*storage).gp104_slot_owned.set(true);
-                    let mut cur = (*storage).gp104_pmu_i2c_recovery.get();
-                    cur.merge_from(retained_gp104);
-                    (*storage).gp104_pmu_i2c_recovery.set(cur);
+                    ) {
+                        let _guard = Gp104RetentionGuard::lock();
+                        (*storage).gp104_slot_owned.set(true);
+                        let mut cur = (*storage).gp104_pmu_i2c_recovery.get();
+                        cur.merge_from(retained_gp104);
+                        (*storage).gp104_pmu_i2c_recovery.set(cur);
+                    }
                 }
             }
         }
