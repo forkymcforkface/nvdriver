@@ -1,11 +1,13 @@
-//! GP104 (Tesla P4) Light-Secure PMU I2C session (`RM_PMU_UNIT_I2C`) for
-//! board power (`INA3221`) telemetry.
+//! GP104 (Tesla P4) / GP106 (P106-090) Light-Secure PMU I2C session
+//! (`RM_PMU_UNIT_I2C`) for board power (`INA3221`) telemetry.
 //!
-//! On Tesla P4 (`GP104`), PMGR I2C port 2 control/timing/override registers are
-//! hardware privilege-protected at Level 2 and silently ignore Level-0 CPU
-//! writes. Booting the signed LS PMU via GP104 ACR (`gp104-runtime.fw`) runs
-//! `RM_PMU_UNIT_I2C` (`RX_QUEUE`) at Level 2 on the PMU Falcon and cleanly
-//! tears down the WPR region on runtime park exit.
+//! On Pascal GP104 and GP106, PMGR I2C port 2 control/timing/override registers
+//! are hardware privilege-protected at Level 2 and silently ignore Level-0 CPU
+//! writes (#1760: P106-090 `NV_PMGR_I2C2_PRIV_LEVEL_MASK` `0xd7a8` reads `0xcf`,
+//! host bit-bang returns NoAck). Booting the signed LS PMU via the GP10x ACR
+//! (`gp104-runtime.fw`, shared bundles on both chips) runs `RM_PMU_UNIT_I2C`
+//! (`RX_QUEUE`) at Level 2 on the PMU Falcon and cleanly tears down the WPR
+//! region on runtime park exit.
 use core::{
     ffi::c_void,
     hint::black_box,
@@ -2284,6 +2286,19 @@ mod tests {
             }
         }
 
+        /// P106-090 (GP106, `10de:1c09`): chip HAL 0x20, PMC_BOOT_0 `0x1360_00a1`.
+        fn gp106_probe_info() -> ProbeInfo {
+            ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1c09,
+                subvendor: 0x0000,
+                subdevice: 0x0000,
+                boot0: 0x1360_00a1,
+                boot1: 0,
+                boot42: 0x1360_0000,
+            }
+        }
+
         fn make_session_for_test(
             layout: CarveLayout,
             sec2_state: Option<gp106_sec2_run::State>,
@@ -2366,6 +2381,55 @@ mod tests {
                     Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30),
                     Err(StartError::Clean(-5))
                 ));
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp106_start_rejects_unreadable_wpr_the_same_way_as_gp104() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp106_probe_info();
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x100, true);
+                fixture_gp104_set_wpr_words(u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let mut acr_io = AcrIo {
+                        guard: &mut guard,
+                        sec2_root: 0x1_ffe0_0000,
+                    };
+                    assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
+                }
+                assert_eq!(
+                    Session::start_with_pack(&lease, &pack, Some(6u64 << 30), 6u64 << 30).err(),
+                    Some(StartError::Clean(-5))
+                );
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);

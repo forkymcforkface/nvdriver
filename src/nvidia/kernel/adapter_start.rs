@@ -2482,6 +2482,23 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
+///
+/// GP104 and GP106 share the GP10x ACR/SEC2/PMU HAL: the GP106 getter slots
+/// (`tools/gp106/pmu_i2c_bundles.py`, chip HAL 0x20) return the same bundles
+/// the `gp104-runtime.fw` container carries - ACR HS `0x1143150`, ACR unload
+/// image `0x11413c0` with signatures `0x11410e8`, PMU LS `0x1143768`, PMU boot
+/// loader `0x11432e0` and SEC2 boot loader `0x11401d8`. The PMU super-surface
+/// size for chip word 0x20 is `0x20_7a00`, as for GP104.
+#[cfg(not(nv_rs_edu_guest))]
+const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    match id {
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => true,
+        _ => false,
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2513,7 +2530,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
     #[cfg(not(nv_rs_edu_guest))]
-    let gp104_runtime_fw = if runtime && profile.id == ChipId::Gp104 {
+    let gp104_runtime_fw = if runtime && pascal_pmu_i2c_chip(profile.id) {
         Some(unsafe { LoadedPack::request_gp104_runtime(pci) })
     } else {
         None
@@ -2539,7 +2556,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    if profile.id == ChipId::Gp104 {
+    if pascal_pmu_i2c_chip(profile.id) {
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
@@ -3605,5 +3622,27 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn pmu_i2c_session_admits_only_the_two_gp10x_chips_with_shared_bundles() {
+        use super::pascal_pmu_i2c_chip;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        assert!(pascal_pmu_i2c_chip(ChipId::Gp104));
+        assert!(pascal_pmu_i2c_chip(ChipId::Gp106));
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(!pascal_pmu_i2c_chip(chip), "{chip:?}");
+        }
     }
 }

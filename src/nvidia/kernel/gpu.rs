@@ -910,7 +910,7 @@ impl GpuLease {
     }
     pub(crate) fn has_gp104_recovery_or_waiting(&self) -> bool {
         let boot0 = unsafe { (*self.raw.as_ptr()).boot.boot0 };
-        if !is_gp104_boot0(boot0) {
+        if !is_gp10x_pmu_i2c_boot0(boot0) {
             return false;
         }
         let local_pending = {
@@ -1148,7 +1148,7 @@ impl LockedGpuRegisters {
     pub(crate) fn check_or_claim_gp104_recovery(&mut self) -> Result<(), i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
         let boot0 = unsafe { (*gpu).boot.boot0 };
-        if !is_gp104_boot0(boot0) {
+        if !is_gp10x_pmu_i2c_boot0(boot0) {
             return Ok(());
         }
         let waiting = has_any_waiting_gp104_recovery();
@@ -1872,7 +1872,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 }
             }
         }
-        if is_gp104_boot0(boot0) && has_any_waiting_gp104_recovery() {
+        if is_gp10x_pmu_i2c_boot0(boot0) && has_any_waiting_gp104_recovery() {
             let silicon_uuid = read_or_cached_gp104_silicon_uuid(storage);
             let mut devinit_word = 0u32;
             let read_ok = nv_rs_pci_read32(
@@ -2800,8 +2800,10 @@ impl Drop for Gp104RetentionGuard {
     }
 }
 
-const fn is_gp104_boot0(boot0: u32) -> bool {
-    boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x134
+/// PMC_BOOT_0 chip field (bits 20..28) of the two GP10x parts that run the
+/// shared LS PMU board-power session: GP104 (0x134) and GP106 (0x136).
+const fn is_gp10x_pmu_i2c_boot0(boot0: u32) -> bool {
+    boot0 != u32::MAX && matches!((boot0 >> 20) & 0x1ff, 0x134 | 0x136)
 }
 
 unsafe fn read_or_cached_gp104_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
@@ -2852,7 +2854,7 @@ fn reserve_gp104_recovery_slot_with_hooks(
     module_get: fn() -> bool,
     module_put: fn(),
 ) -> (bool, Option<Gp104PmuI2cRecovery>) {
-    if silicon_uuid == [0u8; 16] || owner_gen == 0 || !is_gp104_boot0(boot0) {
+    if silicon_uuid == [0u8; 16] || owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
         return (false, None);
     }
     if !module_get() {
@@ -2919,7 +2921,7 @@ fn claim_retained_gp104_recovery_on_probe(
     boot0: u32,
     owner_gen: u64,
 ) -> Option<Gp104PmuI2cRecovery> {
-    if owner_gen == 0 || !is_gp104_boot0(boot0) {
+    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
         return None;
     }
     let uuid = silicon_uuid.filter(|u| *u != [0u8; 16])?;
@@ -3000,7 +3002,7 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
     owner_gen: u64,
     module_put: fn(),
 ) -> bool {
-    if owner_gen == 0 || !is_gp104_boot0(boot0) {
+    if owner_gen == 0 || !is_gp10x_pmu_i2c_boot0(boot0) {
         return false;
     }
     let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
@@ -4477,5 +4479,34 @@ mod pm_tests {
         ));
         assert_eq!(TEST_GP104_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gp104_recovery());
+    }
+
+    #[test]
+    fn pmu_i2c_recovery_slot_accepts_gp104_and_gp106_boot0_only() {
+        static PINS: AtomicU32 = AtomicU32::new(0);
+        fn pin_get() -> bool {
+            PINS.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn pin_put() {
+            let prev = PINS.fetch_sub(1, Ordering::AcqRel);
+            assert!(prev > 0, "unbalanced PMU I2C module pin put");
+        }
+
+        // GP104 (0x134) and GP106 (0x136) share the LS PMU I2C recovery slots.
+        for boot0 in [0x1340_00a1u32, 0x1360_00a1] {
+            let (ok, prev) =
+                reserve_gp104_recovery_slot_with_hooks([0x5a; 16], boot0, 1, pin_get, pin_put);
+            assert!(ok && prev.is_none(), "{boot0:#x}");
+            handoff_gp104_recovery_at_removal_with_hooks(1, Gp104PmuI2cRecovery::default(), pin_put);
+            assert_eq!(PINS.load(Ordering::Acquire), 0);
+        }
+        // Every other Pascal/Maxwell chip field keeps the slot closed.
+        for boot0 in [0x1300_00a1u32, 0x1320_00a1, 0x1370_00a1, 0x1280_00a1, u32::MAX] {
+            let (ok, prev) =
+                reserve_gp104_recovery_slot_with_hooks([0x5a; 16], boot0, 2, pin_get, pin_put);
+            assert!(!ok && prev.is_none(), "{boot0:#x}");
+        }
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 }

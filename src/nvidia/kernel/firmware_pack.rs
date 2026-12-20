@@ -137,7 +137,7 @@ impl LoadedPack {
         unsafe { Self::request_named(pci, path) }
     }
 
-    /// Load and validate the GP104 runtime container (`gp104-runtime.fw`), if installed.
+    /// Load and validate the GP104/GP106 runtime container (`gp104-runtime.fw`), if installed.
     /// # Safety
     /// Same requirements as [`Self::request_gv100`].
     pub unsafe fn request_gp104_runtime(pci: *mut c_void) -> Result<Self, Error> {
