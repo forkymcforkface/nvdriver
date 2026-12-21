@@ -872,13 +872,54 @@ fn decode_acr_unload_image(
     })
 }
 
+/// Validate the GP104 ACR unload signature patch metadata (`0x3b` patch offset,
+/// `0x3d` prod / `0x39` dbg 16-byte signature) and return `(patch_loc, sig_bytes)`.
+fn acr_unload_sig_patch<'a>(
+    pack: &'a Pack<'a>,
+    img_len: usize,
+    debug_fused: Option<bool>,
+) -> Result<(usize, &'a [u8]), i32> {
+    let loc_rec = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3b).ok_or(-22)?;
+    if loc_rec.stored.len() < 4 {
+        return Err(-22);
+    }
+    let patch_loc = u32::from_le_bytes([
+        loc_rec.stored[0],
+        loc_rec.stored[1],
+        loc_rec.stored[2],
+        loc_rec.stored[3],
+    ]) as usize;
+    if !patch_loc.checked_add(16).is_some_and(|end| end <= img_len) {
+        return Err(-22);
+    }
+    let prod = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3d);
+    let dbg = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x39);
+    let sig = match debug_fused {
+        Some(true) => dbg.or(prod),
+        Some(false) => prod.or(dbg),
+        None => {
+            if prod.is_some_and(|r| r.stored.len() < 16) || dbg.is_some_and(|r| r.stored.len() < 16)
+            {
+                return Err(-22);
+            }
+            prod.or(dbg)
+        }
+    }
+    .ok_or(-22)?;
+    if sig.stored.len() < 16 {
+        return Err(-22);
+    }
+    Ok((patch_loc, &sig.stored[..16]))
+}
+
 fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
     let workspace = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
     let mut image = HeapBuf::alloc(UNLOAD_SCRATCH_MAX).ok_or(-12)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
-    let _meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
+    let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
+    let _ = acr_unload_sig_patch(pack, meta.img_len, None)?;
     let inputs = gp104_devinit_inputs();
     match acr_unload::validate_loader(
         pack,
@@ -1933,31 +1974,11 @@ fn run_acr_unload(
     let mut image = HeapBuf::alloc(UNLOAD_SCRATCH_MAX).ok_or(-12)?;
     let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
 
-    let rd32 = |buf: &[u8], off: usize| -> u32 {
-        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-    };
     let img = image.as_mut_slice();
-    if let Some(loc_rec) = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3b) {
-        if loc_rec.stored.len() >= 4 {
-            let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let is_debug = (fuse_word >> 20) & 1 != 0;
-            let sig_rec = if is_debug {
-                pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x39)
-                    .or_else(|| pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3d))
-            } else {
-                pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3d)
-                    .or_else(|| pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x39))
-            };
-            if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16
-                    && patch_loc.checked_add(16).is_some_and(|end| end <= meta.img_len)
-                {
-                    for i in 0..16 {
-                        img[patch_loc + i] = sig.stored[i];
-                    }
-                }
-            }
-        }
+    let (patch_loc, sig_bytes) =
+        acr_unload_sig_patch(pack, meta.img_len, Some((fuse_word >> 20) & 1 != 0))?;
+    for (i, b) in sig_bytes.iter().enumerate() {
+        img[patch_loc + i] = *b;
     }
 
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -22)?;
@@ -2241,7 +2262,12 @@ mod tests {
             std::process::abort();
         }
 
-        fn make_test_gp104_pack(loader_transfer_bytes: u32) -> Vec<u8> {
+        fn make_test_gp104_pack_with_sig(
+            loader_transfer_bytes: u32,
+            patch_loc: Option<&[u8]>,
+            prod_sig: Option<&[u8]>,
+            dbg_sig: Option<&[u8]>,
+        ) -> Vec<u8> {
             let mut rows: Vec<(u32, u32, u32, Vec<u8>)> = Vec::new();
             let mut desc = 0x9000_0000u32;
             for tag in [0x23u32, 0x18, 0x3d, 0x39, 0x3b, 0x3a] {
@@ -2251,6 +2277,18 @@ mod tests {
             rows.push((desc, ACR_UNLOAD_BUNDLE, 0x23, std::vec![0u8; 256]));
             desc += 1;
             rows.push((desc, ACR_UNLOAD_BUNDLE, 0x18, std::vec![0u8; 28]));
+            desc += 1;
+            if let Some(bytes) = patch_loc {
+                rows.push((desc, ACR_UNLOAD_SIG_BUNDLE, 0x3b, bytes.to_vec()));
+                desc += 1;
+            }
+            if let Some(bytes) = prod_sig {
+                rows.push((desc, ACR_UNLOAD_SIG_BUNDLE, 0x3d, bytes.to_vec()));
+                desc += 1;
+            }
+            if let Some(bytes) = dbg_sig {
+                rows.push((desc, ACR_UNLOAD_SIG_BUNDLE, 0x39, bytes.to_vec()));
+            }
             let mut hdr = std::vec![0u8; 16];
             hdr[12..16].copy_from_slice(&loader_transfer_bytes.to_le_bytes());
             rows.push((acr_unload::LOADER_HEADER, 0, 0, hdr));
@@ -2272,6 +2310,15 @@ mod tests {
             }
             out.extend_from_slice(&payload);
             out
+        }
+
+        fn make_test_gp104_pack(loader_transfer_bytes: u32) -> Vec<u8> {
+            make_test_gp104_pack_with_sig(
+                loader_transfer_bytes,
+                Some(&0u32.to_le_bytes()),
+                Some(&[0xaa; 16]),
+                Some(&[0x55; 16]),
+            )
         }
 
         fn gp104_probe_info() -> ProbeInfo {
@@ -2320,6 +2367,28 @@ mod tests {
             let nonzero_bytes = make_test_gp104_pack(0x100);
             let nonzero_pack = Pack::parse(&nonzero_bytes).unwrap();
             assert_eq!(preflight_acr_unload(&nonzero_pack), Ok(()));
+
+            for bad in [
+                make_test_gp104_pack_with_sig(0x100, None, Some(&[0xaa; 16]), Some(&[0x55; 16])),
+                make_test_gp104_pack_with_sig(0x100, Some(&[0, 1]), Some(&[0xaa; 16]), None),
+                make_test_gp104_pack_with_sig(
+                    0x100,
+                    Some(&241u32.to_le_bytes()),
+                    Some(&[0xaa; 16]),
+                    None,
+                ),
+                make_test_gp104_pack_with_sig(0x100, Some(&0u32.to_le_bytes()), None, None),
+                make_test_gp104_pack_with_sig(
+                    0x100,
+                    Some(&0u32.to_le_bytes()),
+                    Some(&[0xaa; 15]),
+                    Some(&[0x55; 16]),
+                ),
+            ] {
+                let p = Pack::parse(&bad).unwrap();
+                assert_eq!(preflight_acr_unload(&p), Err(-22));
+                assert_eq!(acr_unload_sig_patch(&p, 256, Some(false)), Err(-22));
+            }
         }
 
         #[test]
