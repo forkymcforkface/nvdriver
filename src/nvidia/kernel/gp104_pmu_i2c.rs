@@ -675,6 +675,9 @@ pub(crate) fn reconcile_recovery(
     let (need_wpr_unload, sec2_root, fuse_word) = {
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
+        // If ACR unload failed to halt SEC2 and retained its DMA context (`DmaRetained`), warm
+        // reopen must fail closed until PCI removal/cold reset drains `retained_unload_dma`,
+        // because SEC2 may still access those pages.
         if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
             return Err(-5);
         }
@@ -1092,6 +1095,8 @@ impl Session {
             guard
                 .check_or_claim_gp104_recovery()
                 .map_err(StartError::Unresolved)?;
+            // Fail closed across warm reopen while `retained_unload_dma` keeps SEC2 unload pages
+            // pinned until PCI removal/cold reset drains them.
             if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
                 return Err(StartError::Unresolved(-5));
             }
@@ -1099,10 +1104,10 @@ impl Session {
             let sec2_root = self.inner_mut().layout.sec2_pages[1];
             let mut rec = guard.gp104_pmu_i2c_recovery();
             let imported = guard.reserve_gp104_recovery_slot().map_err(|e| {
-                if rec.is_clean() {
-                    StartError::Clean(e)
-                } else {
+                if !rec.is_clean() || (e == -16 && guard.gp104_slot_busy_for_same_die()) {
                     StartError::Unresolved(e)
+                } else {
+                    StartError::Clean(e)
                 }
             })?;
             if imported {
@@ -2800,6 +2805,101 @@ mod tests {
                     assert_eq!(fixture_pci_close(pci_b), 0);
                     fixture_gp104_disable();
                 }
+            }
+        }
+
+        #[test]
+        fn gp104_successor_blocked_until_removed_owner_releases_dirty_slot() {
+            let pack_bytes = make_test_gp104_pack(0x100);
+            let pack = Pack::parse(&pack_bytes).unwrap();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x470, false);
+
+                // Owner A leaves dirty recovery and is PCI-removed while an open lease/fd still
+                // defers `nv_rs_gpu_release_driver` (slot remains `reserved` under Owner A).
+                let mut storage_a = core::mem::MaybeUninit::uninit();
+                let pci_a = fixture_pci_create();
+                let gpu_a = storage_a.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_a,
+                        &info,
+                        gpu_a,
+                        pci_a,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_a, 0, 1, 0, 0, 0), 0);
+                let lease_a = GpuLease::acquire_pinned(gpu_a).unwrap();
+                {
+                    let mut guard = lease_a.lock_register_io().unwrap();
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                }
+                assert_eq!(fixture_module_pins(), 2);
+                let mut timed_out_sec2 = gp106_sec2_run::State::new();
+                timed_out_sec2.submitted = true;
+                timed_out_sec2.resources.running = true;
+                timed_out_sec2.resources.mapped = true;
+                timed_out_sec2.resources.pinned = true;
+                timed_out_sec2.resources.space = true;
+                timed_out_sec2.resources.instance = true;
+                timed_out_sec2.saved_irq = Some(0x200);
+                let session = make_session_for_test(layout, Some(timed_out_sec2), true, None);
+                assert_eq!(session.stop(&lease_a, Some(&pack)), Err(-5));
+                drop(lease_a);
+                fixture_pci_remove(pci_a);
+                assert_eq!(fixture_module_pins(), 1);
+
+                // Successor Owner B on the same die (even across a cold reset) must be gated
+                // before legacy programming and never fall back cleanly while Owner A owns it.
+                fixture_gp104_enable(info.boot0, 0x0, 0x470, false);
+                let mut storage_b = core::mem::MaybeUninit::uninit();
+                let pci_b = fixture_pci_create();
+                let gpu_b = storage_b.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci_b,
+                        &info,
+                        gpu_b,
+                        pci_b,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu_b, 0, 1, 0, 0, 0), 0);
+                let lease_b = GpuLease::acquire_pinned(gpu_b).unwrap();
+                assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
+                assert_eq!(
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Some(StartError::Unresolved(-16))
+                );
+
+                // Once Owner A's final close runs and hands off the waiting slot, Owner B
+                // observes the cold reset (`gp104_reset_checked` stayed false) and retires it.
+                nv_rs_gpu_release_driver(gpu_a);
+                assert_eq!(fixture_pci_close(pci_a), 0);
+                assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                drop(lease_b);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu_b);
+                fixture_pci_remove(pci_b);
+                assert_eq!(fixture_pci_close(pci_b), 0);
+                fixture_gp104_disable();
             }
         }
     }
