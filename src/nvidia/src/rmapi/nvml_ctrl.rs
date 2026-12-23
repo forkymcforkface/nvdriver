@@ -2578,12 +2578,11 @@ pub fn read_prom_vbios_thermal_policy_into(
 ) -> bool {
     const THERMAL_POLICY_TOKEN_SLOT: u32 = 0x50;
 
-    let Some((dptr, size, image0_end, expansion_delta)) = prom_bit_perf_v2_token(&mut rd32) else {
+    let Some((dptr, image0_end, expansion_delta)) =
+        prom_bit_perf_v2_token(&mut rd32, THERMAL_POLICY_TOKEN_SLOT + 4)
+    else {
         return false;
     };
-    if size < THERMAL_POLICY_TOKEN_SLOT + 4 || PROM_BYTES - dptr < THERMAL_POLICY_TOKEN_SLOT + 4 {
-        return false;
-    }
 
     let raw = prom_u32(&mut rd32, dptr + THERMAL_POLICY_TOKEN_SLOT);
     if raw == 0 {
