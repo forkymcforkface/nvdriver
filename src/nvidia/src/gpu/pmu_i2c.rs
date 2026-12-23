@@ -27,8 +27,8 @@ pub fn encode_rx_reg16(port: u32, addr_7bit: u8, reg: u8, speed_khz: u16) -> [u8
     rpc[1] = UNIT_I2C;
     rpc[2] = FUNC_I2C_RX_QUEUE;
     let addr_8bit = u16::from(addr_7bit) << 1;
-    rpc[0x10..0x12].copy_from_slice(&addr_8bit.to_le_bytes());
-    rpc[0x12..0x14].copy_from_slice(&2u16.to_le_bytes());
+    crate::le::idx::put_u16(&mut rpc, 0x10, addr_8bit);
+    crate::le::idx::put_u16(&mut rpc, 0x12, 2);
     let speed_bits = if speed_khz <= 100 {
         FLAGS_SPEED_100KHZ
     } else if speed_khz <= 200 {
@@ -43,7 +43,7 @@ pub fn encode_rx_reg16(port: u32, addr_7bit: u8, reg: u8, speed_khz: u16) -> [u8
         | FLAGS_FLAVOR_HW
         | speed_bits
         | ((port & 0x1f) << FLAGS_PORT_SHIFT);
-    rpc[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+    crate::le::idx::put_u32(&mut rpc, 0x14, flags);
     rpc[0x18] = reg;
     rpc
 }

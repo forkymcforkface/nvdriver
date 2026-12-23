@@ -163,6 +163,7 @@ fn invalidate_mmu_space(guard: &mut LockedGpuRegisters, root_pdb: u64, trigger: 
         if guard.read(MMU_INVALIDATE).map_err(|_| NvStatus(0xffff))? & 0x8000_0000 == 0 {
             return Ok(());
         }
+        // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(1) };
     }
     Err(NvStatus(0x65))
@@ -200,11 +201,13 @@ impl gp106_sec2_control::Io for AcrIo<'_> {
         if *timer > TIMEOUT_POLLS {
             Ok(gp106_sec2_control::TIMEOUT)
         } else {
+            // SAFETY: thread-safe busy-wait delay helper.
             unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
             Ok(NvStatus::OK)
         }
     }
     fn delay_us(&mut self, us: u32) -> Result<(), NvStatus> {
+        // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(us) };
         Ok(())
     }
@@ -265,7 +268,7 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
 
     let put64 = |buf: &mut [u8], page_idx: usize, offset: usize, val: u64| {
         let base = page_idx * page_bytes + offset;
-        buf[base..base + 8].copy_from_slice(&val.to_le_bytes());
+        nv_rs_core::le::idx::put_u64(buf, base, val);
     };
 
     // Level 0..2 directories covering VA `PMU_VA_START` (`0x400_0000`).
@@ -376,6 +379,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         if *timeout > TIMEOUT_POLLS {
             Ok(pmu_ls_start::TIMEOUT)
         } else {
+            // SAFETY: thread-safe busy-wait delay helper.
             unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
             Ok(NvStatus::OK)
         }
@@ -426,7 +430,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
     }
     fn surface_store_address(&mut self, address: u64) -> Result<bool, NvStatus> {
         let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&address.to_le_bytes());
+        nv_rs_core::le::idx::put_u64(&mut bytes, 0, address);
         let mut bus = Bus(self.guard);
         self.win
             .write(
@@ -567,6 +571,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
         if *timeout > TIMEOUT_POLLS {
             Ok(pmu_fbq::TIMEOUT)
         } else {
+            // SAFETY: thread-safe busy-wait delay helper.
             unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
             Ok(NvStatus::OK)
         }
@@ -626,11 +631,13 @@ impl pmu_level::MemoryIo for PmuIo<'_> {
         if *timeout > TIMEOUT_POLLS {
             Ok(pmu_level::TIMEOUT)
         } else {
+            // SAFETY: thread-safe busy-wait delay helper.
             unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
             Ok(NvStatus::OK)
         }
     }
     fn yield_now(&mut self) -> Result<(), NvStatus> {
+        // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
         Ok(())
     }
@@ -673,6 +680,7 @@ pub(crate) fn reconcile_recovery(
     }
     let pci = lease.pci_token();
     let (need_wpr_unload, sec2_root, fuse_word) = {
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
         // If ACR unload failed to halt SEC2 and retained its DMA context (`DmaRetained`), warm
@@ -715,6 +723,7 @@ pub(crate) fn reconcile_recovery(
         let fw_ref = match preloaded_fw {
             Some(fw) => fw,
             None => {
+                // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
                 on_demand_fw = unsafe { LoadedPack::request_gp104_runtime(pci) };
                 &on_demand_fw
             }
@@ -728,6 +737,7 @@ pub(crate) fn reconcile_recovery(
             run_acr_unload(lease, pci, sec2_root, &pack, fuse_word),
             Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
         );
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
             rec.set_wpr_unresolved(!unload_ok);
@@ -841,15 +851,12 @@ fn decode_acr_unload_image(
     if hdr_len < 28 {
         return Err(-22);
     }
-    let rd32 = |buf: &[u8], off: usize| -> u32 {
-        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-    };
-    let os_code_off = rd32(&meta, 0);
-    let os_code_sz = rd32(&meta, 4);
-    let os_data_off = rd32(&meta, 8);
-    let os_data_sz = rd32(&meta, 12);
-    let app_code_off = rd32(&meta, 20);
-    let app_code_sz = rd32(&meta, 24);
+    let os_code_off = nv_rs_core::le::idx::u32(&meta, 0);
+    let os_code_sz = nv_rs_core::le::idx::u32(&meta, 4);
+    let os_data_off = nv_rs_core::le::idx::u32(&meta, 8);
+    let os_data_sz = nv_rs_core::le::idx::u32(&meta, 12);
+    let app_code_off = nv_rs_core::le::idx::u32(&meta, 20);
+    let app_code_sz = nv_rs_core::le::idx::u32(&meta, 24);
     let span_fits = |off: u32, sz: u32| -> bool {
         (off as usize)
             .checked_add(sz as usize)
@@ -883,12 +890,7 @@ fn acr_unload_sig_patch<'a>(
     if loc_rec.stored.len() < 4 {
         return Err(-22);
     }
-    let patch_loc = u32::from_le_bytes([
-        loc_rec.stored[0],
-        loc_rec.stored[1],
-        loc_rec.stored[2],
-        loc_rec.stored[3],
-    ]) as usize;
+    let patch_loc = nv_rs_core::le::idx::u32(loc_rec.stored, 0) as usize;
     if !patch_loc.checked_add(16).is_some_and(|end| end <= img_len) {
         return Err(-22);
     }
@@ -915,6 +917,7 @@ fn acr_unload_sig_patch<'a>(
 fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+    // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
     let workspace = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
     let mut image = HeapBuf::alloc(UNLOAD_SCRATCH_MAX).ok_or(-12)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
@@ -963,6 +966,7 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         if io.read32(pmu_ls_start::DMACTL)? & 6 == 0 {
             return Ok(());
         }
+        // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(1) };
     }
     Err(NvStatus(0x65))
@@ -993,6 +997,7 @@ pub struct Session {
 
 fn has_prior_unresolved(lease: &GpuLease) -> bool {
     !lease.gp104_pmu_i2c_recovery().is_clean()
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         || unsafe { lease.lock_register_io() }
             .map(|g| g.devinit_progress().get() == DevinitProgress::DmaRetained)
             .unwrap_or(false)
@@ -1000,6 +1005,7 @@ fn has_prior_unresolved(lease: &GpuLease) -> bool {
 
 impl Session {
     fn inner_mut(&mut self) -> &mut SessionInner {
+        // SAFETY: `Session::storage` is exclusively owned, aligned via `HeapBuf`, and initialized to a valid `SessionInner`.
         unsafe { &mut *(self.storage.as_mut_slice().as_mut_ptr() as *mut SessionInner) }
     }
 
@@ -1014,6 +1020,7 @@ impl Session {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
         let Ok(loaded) = fw_pack else {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x10) };
             return Err(if prior_unresolved {
                 StartError::Unresolved(-2)
@@ -1041,6 +1048,7 @@ impl Session {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
         if !gp106_acr::records_present(pack) {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x11) };
             return Err(if prior_unresolved {
                 StartError::Unresolved(-2)
@@ -1049,6 +1057,7 @@ impl Session {
             });
         }
         if let Err(err) = preflight_acr_unload(pack) {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x13) };
             return Err(if prior_unresolved {
                 StartError::Unresolved(err)
@@ -1057,6 +1066,7 @@ impl Session {
             });
         }
         let Some(layout) = CarveLayout::from_vram(probed_vram, vram_bytes) else {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
             return Err(if prior_unresolved {
                 StartError::Unresolved(-28)
@@ -1086,6 +1096,7 @@ impl Session {
                 StartError::Clean(-12)
             },
         )?;
+        // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes; writing `SessionInner` initializes it in place.
         unsafe {
             inner_ptr.cast::<SessionInner>().write(SessionInner {
                 layout,
@@ -1126,6 +1137,7 @@ impl Session {
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
         let (sec2_root, stale_wpr, fuse_word) = {
+            // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
                     StartError::Unresolved(e)
@@ -1190,6 +1202,7 @@ impl Session {
                 run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
                 Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
             );
+            // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
                 rec.set_wpr_unresolved(!unload_ok);
@@ -1213,6 +1226,7 @@ impl Session {
         };
         let mut ws_buf =
             HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or_else(|| late_err(-12))?;
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
         let mut guard = unsafe { lease.lock_register_io() }.map_err(late_err)?;
 
@@ -1224,6 +1238,7 @@ impl Session {
     /// Reads INA3221 board power in milliwatts through the active LS PMU session.
     #[inline(never)]
     pub fn poll_power_mw(&mut self, lease: &GpuLease, cfg: VbiosIna3221) -> Option<u32> {
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }.ok()?;
         let pci = lease.pci_token();
         let inner = self.inner_mut();
@@ -1269,6 +1284,7 @@ impl Session {
             Ok(reading) => {
                 use nv_rs_core::gpu::pmgr_i2c::{INA3221_DIE_ID_3221, INA3221_MFG_ID_TI};
                 if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+                    // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                     unsafe {
                         nv_rs_bringup_note(
                             pci,
@@ -1283,6 +1299,7 @@ impl Session {
                     .then_some(reading.total_mw)
             }
             Err(err) => {
+                // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                 unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, i2c_err_code(err)) };
                 None
             }
@@ -1295,6 +1312,7 @@ impl Session {
     pub fn stop(mut self, lease: &GpuLease, fw_pack: Option<&Pack<'_>>) -> Result<(), i32> {
         let pci = lease.pci_token();
         let mut stop_err: Option<i32> = None;
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = match unsafe { lease.lock_register_io() } {
             Ok(g) => g,
             Err(err) => {
@@ -1376,11 +1394,13 @@ impl Session {
                     )
                 };
                 if let Err(st) = unload_res {
+                    // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x8000_0000 | st.0);
                     }
                 } else if let Ok(out) = unload_res {
                     if !out.detached && was_ready {
+                        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                         unsafe {
                             nv_rs_bringup_note(
                                 pci,
@@ -1437,6 +1457,7 @@ impl Session {
                     match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
                         Ok((status, mb, r1_opt)) => {
                             let unlocked = r1_opt.is_some_and(is_wpr_unlocked);
+                            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                             unsafe {
                                 if status == NvStatus::OK && mb == 0 && unlocked {
                                     nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x90);
@@ -1468,6 +1489,7 @@ impl Session {
                                 }
                             }
                         }
+                        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                         Err(e) => unsafe {
                             nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x92);
                             nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, (-e) as u32);
@@ -1477,6 +1499,7 @@ impl Session {
             }
             if wpr_released {
                 self.inner_mut().wpr_loaded = false;
+                // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_wpr_unresolved(false);
@@ -1484,6 +1507,7 @@ impl Session {
                 }
             } else {
                 stop_err.get_or_insert(-5);
+                // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
                 if let Ok(guard) = unsafe { lease.lock_register_io() } {
                     let mut rec = guard.gp104_pmu_i2c_recovery();
                     rec.set_wpr_unresolved(true);
@@ -1497,6 +1521,7 @@ impl Session {
         }
 
         if self.inner_mut().pramin.recovery_required() {
+            // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
                 let target = self.inner_mut().pramin.pending_restore();
                 let mut bus = Bus(&mut guard);
@@ -1554,6 +1579,7 @@ fn prepare_wpr_and_upload(
     let sec2_hwcfg = guard.read(gp106_sec2_boot::BASE + 0x108)?;
 
     let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>()).ok_or(-12)?;
+    // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; every field is initialized before forming `&mut *ptr`.
     let composed = unsafe {
         let ptr = composed_buf.as_mut_slice().as_mut_ptr() as *mut wpr_blob::Composed;
         (&raw mut (*ptr).total_bytes).write(0);
@@ -1581,6 +1607,7 @@ fn prepare_wpr_and_upload(
         composed,
     )
     .map_err(|_| {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x20) };
         -22
     })?;
@@ -1593,6 +1620,7 @@ fn prepare_wpr_and_upload(
         match gp106_acr::prepare(&mut acr_io, pack, ws, acr_scratch.as_mut_slice()) {
             Ok(Ok(img)) => img,
             Ok(Err(st)) => {
+                // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                 unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0) };
                 return Err(-5);
             }
@@ -1657,6 +1685,7 @@ fn prepare_wpr_and_upload(
     );
     if upload_res.is_err() {
         let _ = gp106_upload::recover(guard, win);
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x25) };
         return Err(-5);
     }
@@ -1680,6 +1709,7 @@ fn boot_acr(
             sec2_root: layout.sec2_pages[1],
         };
         gp106_sec2_inputs::read(&mut acr_io).map_err(|e| {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, e_code(&e)) };
             -5
         })?
@@ -1753,6 +1783,7 @@ fn boot_acr(
             }
         }
         Ok(st) => {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x30);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
@@ -1774,6 +1805,7 @@ fn boot_acr(
             return Err(-5);
         }
         Err(err) => {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x31);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, sec2_err_code(err));
@@ -1800,6 +1832,7 @@ fn boot_acr(
         return Err(-5);
     };
     if mb_status != NvStatus::OK {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe {
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x32);
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, mb.first);
@@ -1820,11 +1853,13 @@ fn boot_acr(
                 && r1.end == layout.wpr_primary + u64::from(wpr_bytes) - 1
                 && r1.fourth == wpr_attr1;
             if !r1_ok {
+                // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                 unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x33) };
                 return Err(-5);
             }
         }
     } else {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x34) };
         return Err(-5);
     }
@@ -1874,6 +1909,7 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
             if !pmu_is_halted_or_reset(guard) {
                 *pmu_started = true;
             }
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x40);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
@@ -1883,6 +1919,7 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
     };
     if load_outcome.status != NvStatus::OK || load_outcome.state != pmu_irq_service::STATE_STARTED
     {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe {
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x41);
             nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, load_outcome.status.0);
@@ -1909,12 +1946,14 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
                     if let Some(st) = pass.init {
                         init_ok = st == NvStatus::OK;
                         if !init_ok {
+                            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0) };
                         }
                         break;
                     }
                 }
                 Err(st) => {
+                    // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x43);
                         nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
@@ -1923,15 +1962,18 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
                 }
             }
         }
+        // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
     }
     if !init_ok {
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
         unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x42) };
         return Err(-110);
     }
     transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
         pmu_irq_service::STATE_INIT_DONE,
     ));
+    // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
     unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x01) };
     Ok(())
 }
@@ -1939,6 +1981,7 @@ fn boot_pmu(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<
 impl Drop for Session {
     fn drop(&mut self) {
         // Drop inner HeapBuf (`cmd_buf`) before freeing `storage`.
+        // SAFETY: `Session::storage` is exclusively owned, aligned via `HeapBuf`, and initialized to a valid `SessionInner`.
         unsafe {
             core::ptr::drop_in_place(self.storage.as_mut_slice().as_mut_ptr() as *mut SessionInner);
         }
@@ -1953,6 +1996,7 @@ fn run_acr_unload(
     pack: &Pack<'_>,
     fuse_word: u32,
 ) -> Result<(NvStatus, u32, Option<acr_wpr_region::Region>), i32> {
+    // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
     let mut guard = unsafe { lease.lock_register_io() }?;
     // Match OBJACR Unload (_nv016972rm -> _nv016925rm / acr_unload::unlock): never
     // launch the HS unload image when WPR1 is already unlocked or unreadable.
@@ -1970,6 +2014,7 @@ fn run_acr_unload(
     }
 
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+    // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
     let workspace = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
     let mut image = HeapBuf::alloc(UNLOAD_SCRATCH_MAX).ok_or(-12)?;
     let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
@@ -1985,6 +2030,7 @@ fn run_acr_unload(
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
 
     let dma_bytes = meta.img_len.next_multiple_of(4096) as u64;
+    // SAFETY: `pci` is a live bus-master-capable PCI device token owned by `lease` for the duration of `guard`.
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
     let backing = match dma.allocate(dma_bytes, 0x1000) {
         Ok(b) => b,
@@ -2001,6 +2047,7 @@ fn run_acr_unload(
             return Err(e.0);
         }
     };
+    // SAFETY: `backing` is a newly allocated coherent DMA buffer of at least `meta.img_len` bytes.
     let staged = unsafe { dma.write_backing(&backing, 0, &img[..meta.img_len]) }.is_ok()
         && dma.sync_for_device(&backing, &mapping, 0, dma_bytes).is_ok();
     if !staged {
@@ -2012,14 +2059,14 @@ fn run_acr_unload(
 
     let mut desc = [0u8; 0x54];
     let data_dma = mapping.address.saturating_add(u64::from(meta.os_data_off));
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&mapping.address.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&meta.os_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&meta.os_code_sz.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&meta.app_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&meta.app_code_sz.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&meta.os_data_sz.to_le_bytes());
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x20, 4);
+    nv_rs_core::le::idx::put_u64(&mut desc, 0x24, mapping.address);
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x2c, meta.os_code_off);
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x30, meta.os_code_sz);
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x34, meta.app_code_off);
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x38, meta.app_code_sz);
+    nv_rs_core::le::idx::put_u64(&mut desc, 0x40, data_dma);
+    nv_rs_core::le::idx::put_u32(&mut desc, 0x48, meta.os_data_sz);
 
     let mut pmu_state = acr_unload::PmuState {
         word_f60: acr_unload::NO_IMAGE,
@@ -2033,6 +2080,7 @@ fn run_acr_unload(
             return Err(-5);
         }
         let master_was_on = pci_cmd & PCI_BUS_MASTER != 0;
+        // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
         if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
             return Err(-5);
         }
@@ -2055,6 +2103,7 @@ fn run_acr_unload(
             &desc,
         );
         let master_restored = if !master_was_on {
+            // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
             unsafe { nv_rs_pci_bus_master(pci, false) == 0 }
         } else {
             true
@@ -2344,6 +2393,7 @@ mod tests {
             let mut pramin = pramin::Window::new();
             pramin.set_pending_restore(pramin_pending);
             let inner_ptr = NonNull::new(storage.as_mut_slice().as_mut_ptr()).unwrap();
+            // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes; writing `SessionInner` initializes it in place.
             unsafe {
                 inner_ptr.cast::<SessionInner>().write(SessionInner {
                     layout,
@@ -2397,6 +2447,7 @@ mod tests {
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2451,6 +2502,7 @@ mod tests {
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2505,6 +2557,7 @@ mod tests {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2564,6 +2617,7 @@ mod tests {
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2615,6 +2669,7 @@ mod tests {
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
 
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2800,6 +2855,7 @@ mod tests {
         fn gp104_cold_reset_retires_after_probe_and_open_uuid_read_failures() {
             let info = gp104_probe_info();
 
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -2884,6 +2940,7 @@ mod tests {
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
 
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
                 LOCK_HELD.store(false, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);

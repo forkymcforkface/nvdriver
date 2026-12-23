@@ -144,6 +144,7 @@ impl LoadedPack {
     /// # Safety
     /// Same requirements as [`Self::request_gv100`].
     pub unsafe fn request_gp104_runtime(pci: *mut c_void) -> Result<Self, Error> {
+        // SAFETY: caller upholds the sleepable process-context and `pci` pointer contract of `request_named`.
         unsafe { Self::request_named(pci, GP104_RUNTIME) }
     }
 

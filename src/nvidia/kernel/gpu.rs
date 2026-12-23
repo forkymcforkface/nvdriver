@@ -902,6 +902,7 @@ impl GpuLease {
         Ok(unsafe { (*self.raw.as_ptr()).device })
     }
     fn removed(&self) -> bool {
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe {
             (&*ptr::addr_of!((*self.raw.as_ptr()).lifetime)).load(Ordering::Acquire)
                 & (REMOVED | CLOSED)
@@ -910,15 +911,18 @@ impl GpuLease {
     }
     pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe { (*self.raw.as_ptr()).gp104_pmu_i2c_recovery.get() }
     }
     pub(crate) fn has_gp104_recovery_or_waiting(&self) -> bool {
+        // SAFETY: `self.raw` points to a valid live `KernelGpu` whose `boot` fields are immutable after prepare.
         let boot0 = unsafe { (*self.raw.as_ptr()).boot.boot0 };
         if !is_gp104_boot0(boot0) {
             return false;
         }
         let (local_pending, owner_gen) = {
             let _guard = Gp104RetentionGuard::lock();
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
             unsafe {
                 let gpu = &*self.raw.as_ptr();
                 (
@@ -936,33 +940,44 @@ impl GpuLease {
         let gpu = self.raw.as_ptr();
         let need_reserve = {
             let _guard = Gp104RetentionGuard::lock();
-            let mut rec = unsafe { (*gpu).gp104_pmu_i2c_recovery.get() };
+            // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
+            let (slot_owned, owner_gen, mut rec) = unsafe {
+                (
+                    (*gpu).gp104_slot_owned.get(),
+                    (*gpu).gp104_owner_gen,
+                    (*gpu).gp104_pmu_i2c_recovery.get(),
+                )
+            };
             rec.merge_from(extra);
+            // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
             unsafe { (*gpu).gp104_pmu_i2c_recovery.set(rec) };
-            if unsafe { (*gpu).gp104_slot_owned.get() } {
-                update_gp104_recovery_for_owner_locked(unsafe { (*gpu).gp104_owner_gen }, rec);
+            if slot_owned {
+                update_gp104_recovery_for_owner_locked(owner_gen, rec);
                 false
             } else {
                 true
             }
         };
         if need_reserve {
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
             let uuid = unsafe { read_or_cached_gp104_silicon_uuid(gpu) };
             if let Some(u) = uuid {
-                let (ok, waiting) = reserve_gp104_recovery_slot_for_owner(
-                    u,
-                    unsafe { (*gpu).boot.boot0 },
-                    unsafe { (*gpu).gp104_owner_gen },
-                );
+                // SAFETY: `gpu.boot.boot0` and `gpu.gp104_owner_gen` are immutable for the live lease.
+                let (boot0, owner_gen) = unsafe { ((*gpu).boot.boot0, (*gpu).gp104_owner_gen) };
+                let (ok, waiting) = reserve_gp104_recovery_slot_for_owner(u, boot0, owner_gen);
                 if ok {
                     let _guard = Gp104RetentionGuard::lock();
-                    unsafe { (*gpu).gp104_slot_owned.set(true) };
-                    let mut rec = unsafe { (*gpu).gp104_pmu_i2c_recovery.get() };
+                    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
+                    let mut rec = unsafe {
+                        (*gpu).gp104_slot_owned.set(true);
+                        (*gpu).gp104_pmu_i2c_recovery.get()
+                    };
                     if let Some(prev) = waiting {
                         rec.merge_from(prev);
+                        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
                         unsafe { (*gpu).gp104_pmu_i2c_recovery.set(rec) };
                     }
-                    update_gp104_recovery_for_owner_locked(unsafe { (*gpu).gp104_owner_gen }, rec);
+                    update_gp104_recovery_for_owner_locked(owner_gen, rec);
                 }
             }
         }
@@ -971,15 +986,23 @@ impl GpuLease {
         let gpu = self.raw.as_ptr();
         let need_put = {
             let _guard = Gp104RetentionGuard::lock();
-            if unsafe { !(*gpu).gp104_pmu_i2c_recovery.get().is_clean() } {
+            // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
+            let (is_clean, was_owned, owner_gen) = unsafe {
+                (
+                    (*gpu).gp104_pmu_i2c_recovery.get().is_clean(),
+                    (*gpu).gp104_slot_owned.get(),
+                    (*gpu).gp104_owner_gen,
+                )
+            };
+            if !is_clean || !was_owned {
                 return;
             }
-            if !unsafe { (*gpu).gp104_slot_owned.replace(false) } {
-                return;
-            }
-            release_clean_gp104_slot_locked(unsafe { (*gpu).gp104_owner_gen })
+            // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&self`.
+            unsafe { (*gpu).gp104_slot_owned.set(false) };
+            release_clean_gp104_slot_locked(owner_gen)
         };
         if need_put {
+            // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
             unsafe { nv_rs_gpu_module_put() };
         }
     }
@@ -1109,10 +1132,12 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_pmu_i2c_recovery.get() }
     }
     pub(crate) fn set_gp104_pmu_i2c_recovery(&self, rec: Gp104PmuI2cRecovery) {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
             (*gpu).gp104_pmu_i2c_recovery.set(rec);
@@ -1125,10 +1150,12 @@ impl LockedGpuRegisters {
         let gpu = self.registers.gpu.raw.as_ptr();
         {
             let _guard = Gp104RetentionGuard::lock();
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
             if unsafe { (*gpu).gp104_slot_owned.get() } {
                 return Ok(false);
             }
         }
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
         let boot0 = unsafe { (*gpu).boot.boot0 };
         let owner_gen = unsafe { (*gpu).gp104_owner_gen };
         let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
@@ -1139,6 +1166,7 @@ impl LockedGpuRegisters {
             return Err(-16);
         }
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         let imported = unsafe {
             (*gpu).gp104_slot_owned.set(true);
             let mut rec = (*gpu).gp104_pmu_i2c_recovery.get();
@@ -1154,6 +1182,7 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn gp104_slot_busy_for_same_die(&self) -> bool {
         let gpu = self.registers.gpu.raw.as_ptr();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
         let boot0 = unsafe { (*gpu).boot.boot0 };
         let owner_gen = unsafe { (*gpu).gp104_owner_gen };
         let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
@@ -1168,15 +1197,18 @@ impl LockedGpuRegisters {
     /// a confirmed non-match (`Ok(())`).
     pub(crate) fn check_or_claim_gp104_recovery(&mut self) -> Result<(), i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         let boot0 = unsafe { (*gpu).boot.boot0 };
         if !is_gp104_boot0(boot0) {
             return Ok(());
         }
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         let owner_gen = unsafe { (*gpu).gp104_owner_gen };
         let waiting = has_any_waiting_gp104_recovery();
         let any_other_or_waiting = has_any_other_or_waiting_gp104_recovery(owner_gen);
         let (owned, local_pending) = {
             let _guard = Gp104RetentionGuard::lock();
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
             unsafe {
                 (
                     (*gpu).gp104_slot_owned.get(),
@@ -1188,6 +1220,7 @@ impl LockedGpuRegisters {
             return Ok(());
         }
         if !owned && any_other_or_waiting {
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
             let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                 return Err(-5);
             };
@@ -1195,6 +1228,7 @@ impl LockedGpuRegisters {
                 return Err(-16);
             }
         }
+        // SAFETY: `pci` is valid for this active `LockedGpuRegisters` and `devinit_word` is a stack local.
         if unsafe { !(*gpu).gp104_reset_checked.get() } {
             let mut devinit_word = 0u32;
             let read_ok = unsafe {
@@ -1208,13 +1242,16 @@ impl LockedGpuRegisters {
                 return Err(-5);
             }
             if is_verified_cold_reset_word(devinit_word) {
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                     return Err(-5);
                 };
                 retire_waiting_gp104_recovery_after_verified_reset(Some(uuid), boot0, owner_gen);
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe { (*gpu).gp104_reset_checked.set(true) };
                 let need_put = {
                     let _guard = Gp104RetentionGuard::lock();
+                    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&mut self`.
                     unsafe {
                         (*gpu).gp104_pmu_i2c_recovery.set(Gp104PmuI2cRecovery::default());
                         if (*gpu).gp104_slot_owned.replace(false) {
@@ -1225,19 +1262,23 @@ impl LockedGpuRegisters {
                     }
                 };
                 if need_put {
+                    // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
                     unsafe { nv_rs_gpu_module_put() };
                 }
                 return Ok(());
             }
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
             unsafe { (*gpu).gp104_reset_checked.set(true) };
         }
         if !owned && waiting {
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
             let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
                 return Err(-5);
             };
             if let Some(rec) = claim_retained_gp104_recovery_on_probe(Some(uuid), boot0, owner_gen)
             {
                 let _guard = Gp104RetentionGuard::lock();
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe {
                     (*gpu).gp104_slot_owned.set(true);
                     let mut cur = (*gpu).gp104_pmu_i2c_recovery.get();
@@ -1497,6 +1538,7 @@ impl GpuRegisters {
         if self.gpu.removed() {
             return Err(-19);
         }
+        // SAFETY: `pci` is valid for this active `LockedGpuRegisters` and `devinit_word` is a stack local.
         let pci = unsafe { (*self.gpu.raw.as_ptr()).pci.as_ptr() };
         let mut value = 0;
         let status = unsafe { nv_rs_pci_read32(pci, u64::from(offset), &mut value) };
@@ -1540,6 +1582,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for GpuRegisters {
 }
 impl Drop for GpuLease {
     fn drop(&mut self) {
+        // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
         unsafe {
             release(self.raw.as_ptr());
             if self.pinned_module {
@@ -1709,6 +1752,7 @@ impl KernelGpu {
             let _guard = Gp104RetentionGuard::lock();
             if self.gp104_slot_owned.replace(false) {
                 let pending_gp104 = self.gp104_pmu_i2c_recovery.get();
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe { (*self.gp104_pmu_i2c_recovery.as_ptr()).clear() };
                 drop(_guard);
                 handoff_gp104_recovery_at_removal(self.gp104_owner_gen, pending_gp104);
@@ -1730,10 +1774,12 @@ impl KernelGpu {
             self.retained_unload_dma.get_mut(),
         ] {
             if let Some(dma) = slot.as_mut() {
+                // SAFETY: `self` owns the removed `KernelGpu` DMA context exclusively after quiesce/teardown.
                 let status = unsafe { nv_rs_pci_drain_removed_dma(self.pci.as_ptr()) };
                 if status != 0 {
                     return Err(status);
                 }
+                // SAFETY: `self` owns the removed `KernelGpu` DMA context exclusively after quiesce/teardown.
                 unsafe { dma.force_close() }.map_err(|error| error.0)?;
                 *slot = None;
             }
@@ -2161,6 +2207,7 @@ pub(crate) struct DirectPciRegIo(*mut c_void);
 impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut value = 0u32;
+        // SAFETY: `pci` is valid for this active `LockedGpuRegisters` and `devinit_word` is a stack local.
         if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
@@ -2350,10 +2397,12 @@ static RETAINED_GV100_RECOVERY: RetainedGv100Table =
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
     // final fallible step so an init-error unwind cannot discard an unrestored baseline.
+    // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
     unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
 }
 
 fn real_gv100_module_put() {
+    // SAFETY: balances the module refcount taken when the GP104 recovery slot was pinned.
     unsafe { nv_rs_gpu_module_put() }
 }
 
@@ -2376,6 +2425,7 @@ impl Drop for Gv100RetentionGuard {
 }
 
 unsafe fn read_or_cached_gv100_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
+    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
     unsafe {
         if let Some(u) = (*gpu).gv100_silicon_uuid.get() {
             return Some(u);
@@ -2905,6 +2955,7 @@ impl RetainedGp104Slot {
 }
 
 struct RetainedGp104Table(UnsafeCell<[RetainedGp104Slot; 32]>);
+// SAFETY: all reads and writes to `RETAINED_GP104_RECOVERY` are serialized by `RETAINED_GP104_LOCK` (`Gp104RetentionGuard`).
 unsafe impl Sync for RetainedGp104Table {}
 
 static NEXT_GP104_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
@@ -2934,7 +2985,10 @@ const fn is_gp104_boot0(boot0: u32) -> bool {
     boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x134
 }
 
+/// # Safety
+/// `gpu` must point to a valid `KernelGpu` for the active lease/probe call.
 unsafe fn read_or_cached_gp104_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
+    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
     unsafe {
         if let Some(u) = (*gpu).gp104_silicon_uuid.get() {
             return Some(u);
@@ -2954,12 +3008,14 @@ unsafe fn read_or_cached_gp104_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 
 
 fn has_any_waiting_gp104_recovery() -> bool {
     let _guard = Gp104RetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
     slots.iter().any(|slot| slot.occupied && !slot.reserved)
 }
 
 fn has_any_other_or_waiting_gp104_recovery(owner_gen: u64) -> bool {
     let _guard = Gp104RetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
     slots
         .iter()
@@ -2975,6 +3031,7 @@ fn has_other_reserved_gp104_recovery(
         return false;
     }
     let _guard = Gp104RetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &*RETAINED_GP104_RECOVERY.0.get() };
     slots.iter().any(|slot| {
         slot.occupied
@@ -2989,6 +3046,7 @@ fn update_gp104_recovery_for_owner_locked(owner_gen: u64, rec: Gp104PmuI2cRecove
     if owner_gen == 0 {
         return false;
     }
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.occupied && slot.owner_gen == owner_gen {
@@ -3017,6 +3075,7 @@ fn reserve_gp104_recovery_slot_with_hooks(
     }
     let (result, need_put) = {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
         let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
         let mut outcome = None;
         for slot in slots.iter_mut() {
@@ -3081,6 +3140,7 @@ fn claim_retained_gp104_recovery_on_probe(
     }
     let uuid = silicon_uuid.filter(|u| *u != [0u8; 16])?;
     let _guard = Gp104RetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.occupied && !slot.reserved && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
@@ -3099,6 +3159,7 @@ fn release_clean_gp104_slot_locked(owner_gen: u64) -> bool {
     if owner_gen == 0 {
         return false;
     }
+    // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
     let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.occupied && slot.owner_gen == owner_gen {
@@ -3123,6 +3184,7 @@ fn handoff_gp104_recovery_at_removal_with_hooks(
     }
     let need_put = {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
         let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
         let mut put = false;
         for slot in slots.iter_mut() {
@@ -3165,6 +3227,7 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
     };
     let (retired, need_put) = {
         let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP104_LOCK` via `Gp104RetentionGuard`.
         let slots = unsafe { &mut *RETAINED_GP104_RECOVERY.0.get() };
         let mut outcome = (false, false);
         for slot in slots.iter_mut() {

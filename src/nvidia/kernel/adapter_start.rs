@@ -2743,6 +2743,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
     #[cfg(not(nv_rs_edu_guest))]
     let gp104_runtime_fw = if runtime && profile.id == ChipId::Gp104 {
+        // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
         Some(unsafe { LoadedPack::request_gp104_runtime(pci) })
     } else {
         None
