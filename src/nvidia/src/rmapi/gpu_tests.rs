@@ -15956,7 +15956,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         .gpus
         .facts_mut(Gp100Subdevice::GPU_ID)
         .unwrap()
-        .vbios_thermal_policy = Some(&P4_TP);
+        .vbios_thermal_policy = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_TP));
 
     let mut info = std::vec![0u8; 1784];
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
