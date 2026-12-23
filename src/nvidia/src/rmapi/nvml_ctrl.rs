@@ -2457,8 +2457,7 @@ impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
                     with_table: fb,
                 },
             ) => a == b && core::ptr::fn_addr_eq(*fa, *fb),
-            (live @ Self::Live { .. }, Self::Static(s))
-            | (Self::Static(s), live @ Self::Live { .. }) => live.with_table(|t| t == Some(*s)),
+            _ => false,
         }
     }
 }
@@ -10699,5 +10698,26 @@ mod tests {
         let mut cache = CachedPromPage::new(&mut buf);
         assert_eq!(cache.read32_checked(PROM_BASE, |_, _| false), None);
         assert!(cache.take_read_failure());
+
+        // Mixed Static/Live VbiosTableRef comparisons stay consistently non-equal for Eq transitivity.
+        fn live_provider_a(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+            cb(Some(&VbiosThermalPolicy::EMPTY));
+        }
+        fn live_provider_b(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+            cb(Some(&VbiosThermalPolicy::EMPTY));
+        }
+        let static_ref = VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY);
+        let live_a = VbiosTableRef::Live {
+            gpu_id: 0,
+            with_table: live_provider_a,
+        };
+        let live_b = VbiosTableRef::Live {
+            gpu_id: 1,
+            with_table: live_provider_b,
+        };
+        assert_ne!(live_a, static_ref);
+        assert_ne!(static_ref, live_b);
+        assert_ne!(live_a, live_b);
+        assert_eq!(live_a, live_a);
     }
 }
