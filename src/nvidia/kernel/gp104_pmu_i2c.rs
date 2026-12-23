@@ -256,9 +256,7 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
     if pages.len() < PMU_PT_PAGES * page_bytes {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    for b in pages.iter_mut() {
-        *b = black_box(0);
-    }
+    nv_rs_core::le::idx::zero(&mut pages[..PMU_PT_PAGES * page_bytes]);
     let inst_root = layout.pmu_pages[1];
     let pd2 = layout.pmu_pages[2];
     let pd1 = layout.pmu_pages[3];
@@ -348,6 +346,17 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
     pdb.apply_unpublished(&mut pages[..page_bytes])
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     Ok(())
+}
+
+fn step_poll_timeout(timeout: &mut u32, expired: NvStatus) -> NvStatus {
+    *timeout = timeout.saturating_add(1);
+    if *timeout > TIMEOUT_POLLS {
+        expired
+    } else {
+        // SAFETY: thread-safe busy-wait delay helper.
+        unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
+        NvStatus::OK
+    }
 }
 
 struct PmuIo<'a> {
@@ -536,15 +545,9 @@ impl pmu_fbq::Io for PmuIo<'_> {
         if used > elem {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        for i in 0..elem {
-            self.cmd_buf[i] = if i < header.len() {
-                black_box(header[i])
-            } else if i < used {
-                black_box(request[i - header.len()])
-            } else {
-                black_box(0)
-            };
-        }
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[..header.len()], header);
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[header.len()..used], request);
+        nv_rs_core::le::idx::zero(&mut self.cmd_buf[used..elem]);
         let mut bus = Bus(self.guard);
         self.win
             .write(
@@ -567,14 +570,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
         timeout: &mut Self::Timeout,
         _line: u32,
     ) -> Result<NvStatus, NvStatus> {
-        *timeout = timeout.saturating_add(1);
-        if *timeout > TIMEOUT_POLLS {
-            Ok(pmu_fbq::TIMEOUT)
-        } else {
-            // SAFETY: thread-safe busy-wait delay helper.
-            unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
-            Ok(NvStatus::OK)
-        }
+        Ok(step_poll_timeout(timeout, pmu_fbq::TIMEOUT))
     }
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         let stat = pmu_fbq::Io::read32(self, pmu_irq_service::IRQSTAT)?;
@@ -627,14 +623,7 @@ impl pmu_level::MemoryIo for PmuIo<'_> {
         timeout: &mut Self::Timeout,
         _line: u32,
     ) -> Result<NvStatus, NvStatus> {
-        *timeout = timeout.saturating_add(1);
-        if *timeout > TIMEOUT_POLLS {
-            Ok(pmu_level::TIMEOUT)
-        } else {
-            // SAFETY: thread-safe busy-wait delay helper.
-            unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
-            Ok(NvStatus::OK)
-        }
+        Ok(step_poll_timeout(timeout, pmu_level::TIMEOUT))
     }
     fn yield_now(&mut self) -> Result<(), NvStatus> {
         // SAFETY: thread-safe busy-wait delay helper.
@@ -848,7 +837,7 @@ fn decode_acr_unload_image(
     )
     .map_err(|_| -22)?
     .bytes();
-    if hdr_len < 28 {
+    if hdr_len < 36 {
         return Err(-22);
     }
     let os_code_off = nv_rs_core::le::idx::u32(&meta, 0);
@@ -857,14 +846,20 @@ fn decode_acr_unload_image(
     let os_data_sz = nv_rs_core::le::idx::u32(&meta, 12);
     let app_code_off = nv_rs_core::le::idx::u32(&meta, 20);
     let app_code_sz = nv_rs_core::le::idx::u32(&meta, 24);
-    let span_fits = |off: u32, sz: u32| -> bool {
-        (off as usize)
-            .checked_add(sz as usize)
-            .is_some_and(|end| end <= img_len)
+    let inputs = gp104_devinit_inputs();
+    let span_valid = |off: u32, sz: u32| -> bool {
+        sz > 0
+            && (off & 3) == 0
+            && (sz & 3) == 0
+            && (off as usize)
+                .checked_add(sz as usize)
+                .is_some_and(|end| end <= img_len)
     };
-    if !span_fits(os_code_off, os_code_sz)
-        || !span_fits(os_data_off, os_data_sz)
-        || !span_fits(app_code_off, app_code_sz)
+    if !span_valid(os_code_off, os_code_sz)
+        || !span_valid(os_data_off, os_data_sz)
+        || !span_valid(app_code_off, app_code_sz)
+        || (os_code_sz >> 2) > inputs.max_imem_words
+        || (app_code_sz >> 2) > inputs.max_imem_words
     {
         return Err(-22);
     }
@@ -897,8 +892,8 @@ fn acr_unload_sig_patch<'a>(
     let prod = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x3d);
     let dbg = pack.tagged(ACR_UNLOAD_SIG_BUNDLE, 0x39);
     let sig = match debug_fused {
-        Some(true) => dbg.or(prod),
-        Some(false) => prod.or(dbg),
+        Some(true) => dbg,
+        Some(false) => prod,
         None => {
             if prod.is_some_and(|r| r.stored.len() < 16) || dbg.is_some_and(|r| r.stored.len() < 16)
             {
@@ -914,7 +909,7 @@ fn acr_unload_sig_patch<'a>(
     Ok((patch_loc, &sig.stored[..16]))
 }
 
-fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
+fn preflight_acr_unload(pack: &Pack<'_>, debug_fused: Option<bool>) -> Result<(), i32> {
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
     // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
@@ -922,7 +917,7 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     let mut image = HeapBuf::alloc(UNLOAD_SCRATCH_MAX).ok_or(-12)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
     let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
-    let _ = acr_unload_sig_patch(pack, meta.img_len, None)?;
+    let _ = acr_unload_sig_patch(pack, meta.img_len, debug_fused)?;
     let inputs = gp104_devinit_inputs();
     match acr_unload::validate_loader(
         pack,
@@ -935,12 +930,36 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     }
 }
 
+fn confirm_pmu_stopped_io(
+    io: &mut impl RegisterIo,
+    unload_res: Result<pmu_unload::Outcome, NvStatus>,
+) -> bool {
+    let clean_unload = matches!(
+        unload_res,
+        Ok(out) if out.status == NvStatus::OK && (out.detached || out.reset)
+    );
+    let halted_or_reset = |reg_io: &mut dyn RegisterIo| {
+        let halted = reg_io
+            .read32(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
+            .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+        let held_in_reset = reg_io
+            .read32(pmu_unload::ENGINE_RESET)
+            .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
+        halted || held_in_reset
+    };
+    if clean_unload && halted_or_reset(io) {
+        return true;
+    }
+    pmu_reset_hold_release(io).is_ok() && halted_or_reset(io)
+}
+
 fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
-    let halted = guard
-        .read(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
+    let mut bus = Bus(guard);
+    let halted = bus
+        .read32(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
         .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
-    let held_in_reset = guard
-        .read(pmu_unload::ENGINE_RESET)
+    let held_in_reset = bus
+        .read32(pmu_unload::ENGINE_RESET)
         .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
     halted || held_in_reset
 }
@@ -1045,6 +1064,17 @@ impl Session {
         probed_vram: Option<u64>,
         vram_bytes: u64,
     ) -> Result<Self, StartError> {
+        Self::start_with_pack_and_fuse_override(lease, pack, probed_vram, vram_bytes, None)
+    }
+
+    #[inline(never)]
+    fn start_with_pack_and_fuse_override(
+        lease: &GpuLease,
+        pack: &Pack<'_>,
+        probed_vram: Option<u64>,
+        vram_bytes: u64,
+        debug_fused_override: Option<bool>,
+    ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
         if !gp106_acr::records_present(pack) {
@@ -1056,7 +1086,7 @@ impl Session {
                 StartError::Clean(-2)
             });
         }
-        if let Err(err) = preflight_acr_unload(pack) {
+        if let Err(err) = preflight_acr_unload(pack, debug_fused_override) {
             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x13) };
             return Err(if prior_unresolved {
@@ -1110,7 +1140,9 @@ impl Session {
             (&raw mut (*inner).wpr_loaded).write(false);
         }
         let mut session = Self { storage };
-        if let Err(start_err) = session.start_locked(lease, pack, prior_unresolved) {
+        if let Err(start_err) =
+            session.start_locked(lease, pack, prior_unresolved, debug_fused_override)
+        {
             let had_session_state = {
                 let inner = session.inner_mut();
                 inner.sec2_state.is_some()
@@ -1135,6 +1167,7 @@ impl Session {
         lease: &GpuLease,
         pack: &Pack<'_>,
         prior_unresolved: bool,
+        debug_fused_override: Option<bool>,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
         let (sec2_root, stale_wpr, fuse_word) = {
@@ -1155,6 +1188,28 @@ impl Session {
                 return Err(StartError::Unresolved(-5));
             }
             reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
+            let debug_fused = match debug_fused_override {
+                Some(dbg) => dbg,
+                None => match guard.read(flcn::REG_10AC08) {
+                    Ok(w) if w != u32::MAX && (w >> 20) != 0xbad => (w >> 20) & 1 != 0,
+                    _ => {
+                        return Err(if !guard.gp104_pmu_i2c_recovery().is_clean() {
+                            StartError::Unresolved(-5)
+                        } else {
+                            StartError::Clean(-5)
+                        });
+                    }
+                },
+            };
+            if let Err(err) = preflight_acr_unload(pack, Some(debug_fused)) {
+                // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+                unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x13) };
+                return Err(if !guard.gp104_pmu_i2c_recovery().is_clean() {
+                    StartError::Unresolved(err)
+                } else {
+                    StartError::Clean(err)
+                });
+            }
             let sec2_root = self.inner_mut().layout.sec2_pages[1];
             let mut rec = guard.gp104_pmu_i2c_recovery();
             let imported = guard.reserve_gp104_recovery_slot().map_err(|e| {
@@ -1418,21 +1473,9 @@ impl Session {
                 let _ = guard.write(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
                 *pmu_started = false;
 
-                let confirmed = match unload_res {
-                    Ok(out)
-                        if out.status == NvStatus::OK
-                            && (out.detached || out.reset || !was_ready) =>
-                    {
-                        let reset_unlocked = guard
-                            .read(pmu_unload::ENGINE_RESET_STATUS)
-                            .is_ok_and(|w| w != u32::MAX && (w >> 4) & 1 != 0);
-                        reset_unlocked || pmu_is_halted_or_reset(&mut guard)
-                    }
-                    _ => {
-                        let mut bus = Bus(&mut guard);
-                        pmu_reset_hold_release(&mut bus).is_ok()
-                            && pmu_is_halted_or_reset(&mut guard)
-                    }
+                let confirmed = {
+                    let mut bus = Bus(&mut guard);
+                    confirm_pmu_stopped_io(&mut bus, unload_res)
                 };
                 if !confirmed {
                     pmu_unresolved = true;
@@ -1792,20 +1835,7 @@ fn boot_acr(
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x30);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, st.0);
             }
-            if sec2_recovery_pending(&run_state) {
-                let _ = run_state.finish(&mut acr_io);
-                if sec2_recovery_pending(&run_state) {
-                    inner.sec2_state = Some(run_state);
-                }
-            }
-            if run_state.submitted
-                && !matches!(
-                    acr_wpr_region::read_region(&mut acr_io, 1),
-                    Ok(Ok(r1)) if is_wpr_unlocked(r1)
-                )
-            {
-                inner.wpr_loaded = true;
-            }
+            record_sec2_failure_state(&mut acr_io, inner, run_state);
             return Err(-5);
         }
         Err(err) => {
@@ -1814,20 +1844,7 @@ fn boot_acr(
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x31);
                 nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, sec2_err_code(err));
             }
-            if sec2_recovery_pending(&run_state) {
-                let _ = run_state.finish(&mut acr_io);
-                if sec2_recovery_pending(&run_state) {
-                    inner.sec2_state = Some(run_state);
-                }
-            }
-            if run_state.submitted
-                && !matches!(
-                    acr_wpr_region::read_region(&mut acr_io, 1),
-                    Ok(Ok(r1)) if is_wpr_unlocked(r1)
-                )
-            {
-                inner.wpr_loaded = true;
-            }
+            record_sec2_failure_state(&mut acr_io, inner, run_state);
             return Err(-5);
         }
     }
@@ -1868,6 +1885,28 @@ fn boot_acr(
         return Err(-5);
     }
     Ok(())
+}
+
+#[inline(never)]
+fn record_sec2_failure_state(
+    acr_io: &mut AcrIo<'_>,
+    inner: &mut SessionInner,
+    mut run_state: gp106_sec2_run::State,
+) {
+    if sec2_recovery_pending(&run_state) {
+        let _ = run_state.finish(acr_io);
+        if sec2_recovery_pending(&run_state) {
+            inner.sec2_state = Some(run_state);
+        }
+    }
+    if run_state.submitted
+        && !matches!(
+            acr_wpr_region::read_region(acr_io, 1),
+            Ok(Ok(r1)) if is_wpr_unlocked(r1)
+        )
+    {
+        inner.wpr_loaded = true;
+    }
 }
 
 #[inline(never)]
@@ -2026,9 +2065,7 @@ fn run_acr_unload(
     let img = image.as_mut_slice();
     let (patch_loc, sig_bytes) =
         acr_unload_sig_patch(pack, meta.img_len, Some((fuse_word >> 20) & 1 != 0))?;
-    for (i, b) in sig_bytes.iter().enumerate() {
-        img[patch_loc + i] = *b;
-    }
+    nv_rs_core::le::idx::copy(&mut img[patch_loc..patch_loc + 16], sig_bytes);
 
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
@@ -2315,8 +2352,9 @@ mod tests {
             std::process::abort();
         }
 
-        fn make_test_gp104_pack_with_sig(
+        fn make_test_gp104_pack_with_header_and_sig(
             loader_transfer_bytes: u32,
+            hdr_bytes: &[u8],
             patch_loc: Option<&[u8]>,
             prod_sig: Option<&[u8]>,
             dbg_sig: Option<&[u8]>,
@@ -2329,7 +2367,7 @@ mod tests {
             }
             rows.push((desc, ACR_UNLOAD_BUNDLE, 0x23, std::vec![0u8; 256]));
             desc += 1;
-            rows.push((desc, ACR_UNLOAD_BUNDLE, 0x18, std::vec![0u8; 28]));
+            rows.push((desc, ACR_UNLOAD_BUNDLE, 0x18, hdr_bytes.to_vec()));
             desc += 1;
             if let Some(bytes) = patch_loc {
                 rows.push((desc, ACR_UNLOAD_SIG_BUNDLE, 0x3b, bytes.to_vec()));
@@ -2363,6 +2401,33 @@ mod tests {
             }
             out.extend_from_slice(&payload);
             out
+        }
+
+        fn make_valid_unload_hdr_36() -> Vec<u8> {
+            let mut hdr = std::vec![0u8; 36];
+            hdr[0..4].copy_from_slice(&0x0u32.to_le_bytes());
+            hdr[4..8].copy_from_slice(&0x40u32.to_le_bytes());
+            hdr[8..12].copy_from_slice(&0x80u32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+            hdr[16..20].copy_from_slice(&1u32.to_le_bytes());
+            hdr[20..24].copy_from_slice(&0x40u32.to_le_bytes());
+            hdr[24..28].copy_from_slice(&0x40u32.to_le_bytes());
+            hdr
+        }
+
+        fn make_test_gp104_pack_with_sig(
+            loader_transfer_bytes: u32,
+            patch_loc: Option<&[u8]>,
+            prod_sig: Option<&[u8]>,
+            dbg_sig: Option<&[u8]>,
+        ) -> Vec<u8> {
+            make_test_gp104_pack_with_header_and_sig(
+                loader_transfer_bytes,
+                &make_valid_unload_hdr_36(),
+                patch_loc,
+                prod_sig,
+                dbg_sig,
+            )
         }
 
         fn make_test_gp104_pack(loader_transfer_bytes: u32) -> Vec<u8> {
@@ -2416,11 +2481,12 @@ mod tests {
         fn preflight_rejects_zero_byte_unload_loader() {
             let zero_bytes = make_test_gp104_pack(0);
             let zero_pack = Pack::parse(&zero_bytes).unwrap();
-            assert_eq!(preflight_acr_unload(&zero_pack), Err(-22));
+            assert_eq!(preflight_acr_unload(&zero_pack, Some(false)), Err(-22));
 
             let nonzero_bytes = make_test_gp104_pack(0x100);
             let nonzero_pack = Pack::parse(&nonzero_bytes).unwrap();
-            assert_eq!(preflight_acr_unload(&nonzero_pack), Ok(()));
+            assert_eq!(preflight_acr_unload(&nonzero_pack, Some(false)), Ok(()));
+            assert_eq!(preflight_acr_unload(&nonzero_pack, Some(true)), Ok(()));
 
             for bad in [
                 make_test_gp104_pack_with_sig(0x100, None, Some(&[0xaa; 16]), Some(&[0x55; 16])),
@@ -2440,9 +2506,232 @@ mod tests {
                 ),
             ] {
                 let p = Pack::parse(&bad).unwrap();
-                assert_eq!(preflight_acr_unload(&p), Err(-22));
+                assert_eq!(preflight_acr_unload(&p, Some(false)), Err(-22));
                 assert_eq!(acr_unload_sig_patch(&p, 256, Some(false)), Err(-22));
             }
+
+            // Malformed ACR unload headers (short < 36, all-zero, zero os/app/data spans, unaligned, overflow).
+            let mut zero_os = make_valid_unload_hdr_36();
+            zero_os[4..8].copy_from_slice(&0u32.to_le_bytes());
+            let mut zero_app = make_valid_unload_hdr_36();
+            zero_app[24..28].copy_from_slice(&0u32.to_le_bytes());
+            let mut zero_data = make_valid_unload_hdr_36();
+            zero_data[12..16].copy_from_slice(&0u32.to_le_bytes());
+            let mut unaligned = make_valid_unload_hdr_36();
+            unaligned[4..8].copy_from_slice(&0x41u32.to_le_bytes());
+            let mut too_big = make_valid_unload_hdr_36();
+            too_big[20..24].copy_from_slice(&0xf0u32.to_le_bytes());
+            for bad_hdr in [
+                std::vec![0u8; 28],
+                std::vec![0u8; 36],
+                zero_os,
+                zero_app,
+                zero_data,
+                unaligned,
+                too_big,
+            ] {
+                let bytes = make_test_gp104_pack_with_header_and_sig(
+                    0x100,
+                    &bad_hdr,
+                    Some(&0u32.to_le_bytes()),
+                    Some(&[0xaa; 16]),
+                    Some(&[0x55; 16]),
+                );
+                let p = Pack::parse(&bytes).unwrap();
+                assert_eq!(preflight_acr_unload(&p, Some(false)), Err(-22));
+            }
+
+            // Opposite fuse-mode signatures must be rejected in BOTH directions before WPR activation.
+            let dbg_only_bytes = make_test_gp104_pack_with_sig(
+                0x100,
+                Some(&0u32.to_le_bytes()),
+                None,
+                Some(&[0x55; 16]),
+            );
+            let dbg_only_pack = Pack::parse(&dbg_only_bytes).unwrap();
+            assert_eq!(preflight_acr_unload(&dbg_only_pack, Some(false)), Err(-22));
+            assert_eq!(preflight_acr_unload(&dbg_only_pack, Some(true)), Ok(()));
+            assert_eq!(
+                acr_unload_sig_patch(&dbg_only_pack, 256, Some(false)),
+                Err(-22)
+            );
+
+            let prod_only_bytes = make_test_gp104_pack_with_sig(
+                0x100,
+                Some(&0u32.to_le_bytes()),
+                Some(&[0xaa; 16]),
+                None,
+            );
+            let prod_only_pack = Pack::parse(&prod_only_bytes).unwrap();
+            assert_eq!(preflight_acr_unload(&prod_only_pack, Some(true)), Err(-22));
+            assert_eq!(preflight_acr_unload(&prod_only_pack, Some(false)), Ok(()));
+            assert_eq!(
+                acr_unload_sig_patch(&prod_only_pack, 256, Some(true)),
+                Err(-22)
+            );
+        }
+
+        #[test]
+        fn start_rejects_opposite_fuse_signature_before_activating_wpr() {
+            let dbg_only_bytes = make_test_gp104_pack_with_sig(
+                0x100,
+                Some(&0u32.to_le_bytes()),
+                None,
+                Some(&[0x55; 16]),
+            );
+            let dbg_only_pack = Pack::parse(&dbg_only_bytes).unwrap();
+            let prod_only_bytes = make_test_gp104_pack_with_sig(
+                0x100,
+                Some(&0u32.to_le_bytes()),
+                Some(&[0xaa; 16]),
+                None,
+            );
+            let prod_only_pack = Pack::parse(&prod_only_bytes).unwrap();
+            let info = gp104_probe_info();
+
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x510, true);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                // Production fuse (`0x10ac08 == 0` in fixture) rejects dbg-only pack before carving/WPR.
+                fixture_gp104_reset_counters();
+                assert_eq!(
+                    Session::start_with_pack(&lease, &dbg_only_pack, Some(8u64 << 30), 8u64 << 30)
+                        .err(),
+                    Some(StartError::Clean(-22))
+                );
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+
+                // Debug fuse mode rejects prod-only pack before carving/WPR.
+                fixture_gp104_reset_counters();
+                assert_eq!(
+                    Session::start_with_pack_and_fuse_override(
+                        &lease,
+                        &prod_only_pack,
+                        Some(8u64 << 30),
+                        8u64 << 30,
+                        Some(true),
+                    )
+                    .err(),
+                    Some(StartError::Clean(-22))
+                );
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn pmu_stop_confirmation_requires_verified_halt_or_reset() {
+            struct MockPmuStopIo {
+                cpuctl: u32,
+                reset: u32,
+                reset_status: u32,
+                allow_reset_hold: bool,
+                reset_writes: u32,
+            }
+            impl RegisterIo for MockPmuStopIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    Ok(match offset {
+                        x if x == nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL => self.cpuctl,
+                        x if x == pmu_unload::ENGINE_RESET => self.reset,
+                        x if x == pmu_unload::ENGINE_RESET_STATUS => self.reset_status,
+                        x if x == pmu_ls_start::DMACTL => 0,
+                        _ => 0,
+                    })
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == pmu_unload::ENGINE_RESET {
+                        self.reset_writes += 1;
+                        self.reset = value;
+                        if value == 0 && self.allow_reset_hold {
+                            self.cpuctl |= flcn::CPUCTL_HALTED;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+
+            // 1. reset_unlocked bit alone without HALTED/RESET and failing reset permission -> false.
+            let mut running = MockPmuStopIo {
+                cpuctl: 0,
+                reset: 0,
+                reset_status: 0, // ENGINE_RESET_STATUS bit 4 clear
+                allow_reset_hold: false,
+                reset_writes: 0,
+            };
+            assert!(!confirm_pmu_stopped_io(
+                &mut running,
+                Ok(pmu_unload::Outcome {
+                    status: NvStatus::OK,
+                    kernel_state: 0,
+                    detached: true,
+                    reset: false,
+                }),
+            ));
+
+            // 2. Detached=false, reset=false (!was_ready) with reset_unlocked=true (bit 4 set) but still running
+            //    without halting unless reset executes & halts -> blocked if reset fails, passes only once halted.
+            let mut unlocked_but_not_halted = MockPmuStopIo {
+                cpuctl: 0,
+                reset: 0,
+                reset_status: 1 << 4,
+                allow_reset_hold: false,
+                reset_writes: 0,
+            };
+            assert!(!confirm_pmu_stopped_io(
+                &mut unlocked_but_not_halted,
+                Ok(pmu_unload::Outcome {
+                    status: NvStatus::OK,
+                    kernel_state: 0,
+                    detached: false,
+                    reset: false,
+                }),
+            ));
+            assert_eq!(unlocked_but_not_halted.reset_writes, 2);
+
+            let mut resets_cleanly = MockPmuStopIo {
+                cpuctl: 0,
+                reset: 0,
+                reset_status: 1 << 4,
+                allow_reset_hold: true,
+                reset_writes: 0,
+            };
+            assert!(confirm_pmu_stopped_io(
+                &mut resets_cleanly,
+                Ok(pmu_unload::Outcome {
+                    status: NvStatus::OK,
+                    kernel_state: 0,
+                    detached: false,
+                    reset: false,
+                }),
+            ));
+            assert_eq!(resets_cleanly.reset_writes, 2);
         }
 
         #[test]

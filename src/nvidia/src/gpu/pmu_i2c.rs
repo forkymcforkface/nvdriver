@@ -290,7 +290,152 @@ mod tests {
         .unwrap();
         assert_eq!(reading.mfg_id, super::super::pmgr_i2c::INA3221_MFG_ID_TI);
         assert_eq!(reading.die_id, super::super::pmgr_i2c::INA3221_DIE_ID_3221);
-        assert!(reading.total_mw > 0);
+        assert_eq!(reading.ch_mw, [992, 992, 992]);
+        assert_eq!(reading.total_mw, 2976);
+
+        // Independent stock-derived asymmetric GP104 INA3221 vector (`12.016 V`, Ch1=10mOhm, Ch2=5mOhm, Ch3 disabled).
+        struct AsymmetricVectorIo {
+            base: MockPmuI2c,
+            seen_regs: vec::Vec<u8>,
+            last_lpq_hdr: [u8; pmu_fbq::REQUEST_OFFSET as usize],
+            last_lpq_req: [u8; RPC_RX_BYTES],
+        }
+        impl AsymmetricVectorIo {
+            fn handle_lpq(&mut self, value: u32) {
+                let prev = (value + pmu_fbq::ELEMENTS - 1) % pmu_fbq::ELEMENTS;
+                let cmd_off = pmu_fbq::LPQ_OFFSET as usize
+                    + (prev as usize) * (pmu_fbq::COMMAND_ELEMENT as usize);
+                self.last_lpq_hdr.copy_from_slice(
+                    &self.base.surface[cmd_off..cmd_off + pmu_fbq::REQUEST_OFFSET as usize],
+                );
+                let req_off = cmd_off + pmu_fbq::REQUEST_OFFSET as usize;
+                self.last_lpq_req
+                    .copy_from_slice(&self.base.surface[req_off..req_off + RPC_RX_BYTES]);
+                let reg = self.last_lpq_req[0x18];
+                self.seen_regs.push(reg);
+                let seq = self.last_lpq_hdr[0x0b];
+                let ret_val = match reg {
+                    0xfe => super::super::pmgr_i2c::INA3221_MFG_ID_TI,
+                    0xff => super::super::pmgr_i2c::INA3221_DIE_ID_3221,
+                    0x01 => 0x0fa0, // 20,000 uV @ 10 mOhm -> 2,000 mA
+                    0x02 => 0x2ef0, // 12,016 mV -> 24,032 mW
+                    0x03 => 0x0100, // 1,280 uV @ 5 mOhm -> 256 mA
+                    0x04 => 0x0ce0, // 3,296 mV -> 843 mW
+                    other => panic!("unexpected INA3221 register read: 0x{other:02x}"),
+                };
+                self.base.hpq_head = value;
+                self.base.surface[req_off + 5] = 0;
+                self.base.queue_reply(seq, ret_val);
+            }
+        }
+        impl pmu_fbq::Io for AsymmetricVectorIo {
+            type Timeout = u32;
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == pmu_fbq::GP10X_LPQ_HEAD {
+                    self.handle_lpq(value);
+                    Ok(())
+                } else {
+                    self.base.write32(offset, value)
+                }
+            }
+            fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+                self.base.surface_read(offset, out)
+            }
+            fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+                self.base.surface_write(offset, bytes)
+            }
+            fn surface_write_command(
+                &mut self,
+                offset: u32,
+                header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+                request: &[u8],
+            ) -> Result<(), NvStatus> {
+                self.base.surface_write_command(offset, header, request)
+            }
+            fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                self.base.bus_flush()
+            }
+            fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                self.base.timeout_start()
+            }
+            fn timeout_check(
+                &mut self,
+                t: &mut Self::Timeout,
+                line: u32,
+            ) -> Result<NvStatus, NvStatus> {
+                self.base.timeout_check(t, line)
+            }
+            fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                self.base.interrupt_pass()
+            }
+            fn init_done(&mut self) -> Result<(), NvStatus> {
+                self.base.init_done()
+            }
+            fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+                self.base.gpu_section(begin)
+            }
+            fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+                self.base.falcon_lookup(falcon)
+            }
+            fn event_time(&mut self) -> Result<u32, NvStatus> {
+                self.base.event_time()
+            }
+            fn event(
+                &mut self,
+                handler: Option<&'static crate::gpu::pmu_events::Handler>,
+                message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+            ) -> Result<NvStatus, NvStatus> {
+                self.base.event(handler, message)
+            }
+        }
+
+        let mut asym_io = AsymmetricVectorIo {
+            base: MockPmuI2c::new(),
+            seen_regs: vec::Vec::new(),
+            last_lpq_hdr: [0; pmu_fbq::REQUEST_OFFSET as usize],
+            last_lpq_req: [0; RPC_RX_BYTES],
+        };
+        let mut init_msg2 = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+        init_msg2[0] = pmu_fbq::UNIT_INIT;
+        init_msg2[0x20..0x22].copy_from_slice(&0x0400u16.to_le_bytes());
+        init_msg2[0x22..0x24].copy_from_slice(&0x1000u16.to_le_bytes());
+        asym_io.base.surface[pmu_fbq::MSGQ_OFFSET as usize
+            ..pmu_fbq::MSGQ_OFFSET as usize + pmu_fbq::INIT_MESSAGE_BYTES]
+            .copy_from_slice(&init_msg2);
+        asym_io.base.msgq_head = 1;
+        let mut asym_transport = Transport::for_pascal();
+        assert_eq!(asym_transport.receive_init(&mut asym_io), Ok(NvStatus::OK));
+
+        let asym_reading = ina3221_read_board_power_fxp8_8(
+            &mut asym_io,
+            &mut asym_transport,
+            2,
+            0x40,
+            [0x0a00, 0x0500, 0],
+            100,
+        )
+        .unwrap();
+        assert_eq!(asym_reading.ch_mw, [24_032, 843, 0]);
+        assert_eq!(asym_reading.total_mw, 24_875);
+        assert_eq!(asym_io.seen_regs, vec![0xfe, 0xff, 0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(asym_io.last_lpq_req[1], UNIT_I2C);
+        assert_eq!(asym_io.last_lpq_req[2], FUNC_I2C_RX_QUEUE);
+        assert_eq!(
+            u16::from_le_bytes(asym_io.last_lpq_req[0x10..0x12].try_into().unwrap()),
+            0x0080
+        );
+        assert_eq!(
+            u16::from_le_bytes(asym_io.last_lpq_req[0x12..0x14].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(asym_io.last_lpq_req[0x14..0x18].try_into().unwrap()),
+            0x0000_272f
+        );
+        assert_eq!(asym_io.last_lpq_req[0x18], 0x04);
     }
 
     #[test]

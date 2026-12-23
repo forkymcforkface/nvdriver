@@ -158,3 +158,27 @@ fn compare_original_unload() {
     }
     assert_eq!(rows.len(), 11);
 }
+
+#[test]
+fn pascal_detach_timeout_reads_gp10x_hpq_head() {
+    let (mut m, mut t) = Model::started(1, 1);
+    t.set_pascal_command_heads();
+    m.reads
+        .insert(crate::gpu::pmu_fbq::GP10X_HPQ_HEAD, std::vec![0]);
+    m.checks = std::vec![0, 0x65];
+    let inp = Inputs {
+        kernel_state: STATE_INIT_DONE,
+        pmu_9a2: false,
+        buffer_mapped: false,
+    };
+    let out = unload(&mut m, &mut t, &inp).unwrap();
+    assert!(!out.detached && out.reset);
+    assert!(m
+        .trace
+        .iter()
+        .any(|e| e == &format!("r:{:x}:0", crate::gpu::pmu_fbq::GP10X_HPQ_HEAD)));
+    assert!(!m
+        .trace
+        .iter()
+        .any(|e| e.contains(&format!("{:x}", crate::gpu::pmu_fbq::HPQ_HEAD))));
+}
