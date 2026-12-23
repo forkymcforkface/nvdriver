@@ -651,13 +651,9 @@ pub struct Transport {
     /// when that exact sequence retires cleanly in `receive` or on `shut_down`.
     cancelled_volt_set_mask: u64,
     /// Command-heap offset of each cancelled sequence, indexed by sequence
-    /// id like stock's 64 slots: every id that can be cancelled has a place
-    /// for its offset, so a late reply always returns the memory. An entry
-    /// means something only while its bit in `cancelled_mask` is set.
-    cancelled_off: [u16; SEQUENCES as usize],
-    /// The queue element of the same sequence (`Slot::element_byte`). Not a
-    /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
-    cancelled_element: [u8; SEQUENCES as usize],
+    /// id like stock's 64 slots (`0..32` in `lo`, `32..64` in `hi`, separated by non-zero
+    /// `fixed_surface_owners` so LLVM never lowers initialization to `memcpy`/`memset`).
+    cancelled_off_lo: [u16; 32],
     /// Cancelled sequence that still owns each [`FixedSurface`] super-surface
     /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
     /// `0xff` = unowned). The scalar keeps `Transport::default()` free of
@@ -669,6 +665,10 @@ pub struct Transport {
     /// `receive_init`; does not mark generic `failed` and does not prove
     /// cross-session retirement on a newly constructed `Transport`.
     voltage_authority_lost: bool,
+    cancelled_off_hi: [u16; 32],
+    /// The queue element of the same sequence (`Slot::element_byte`). Not a
+    /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
+    cancelled_element: [u8; SEQUENCES as usize],
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -706,21 +706,11 @@ pub struct Transport {
 }
 
 impl Default for Transport {
+    #[inline(always)]
     fn default() -> Self {
-        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
-    }
-}
-
-impl Transport {
-    /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
-    pub fn for_pascal() -> Self {
-        Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
-    }
-
-    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
-            command_heads,
+            command_heads: [HPQ_HEAD, LPQ_HEAD],
             memory: None,
             ready: false,
             failed: false,
@@ -735,10 +725,11 @@ impl Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
-            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
-            cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_off_lo: [core::hint::black_box(0); 32],
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
+            cancelled_off_hi: [core::hint::black_box(0); 32],
+            cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -752,6 +743,22 @@ impl Transport {
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
         }
+    }
+}
+
+impl Transport {
+    /// Sets Pascal (`GP10x`) framebuffer queue command head registers in place.
+    #[inline(always)]
+    pub fn set_pascal_command_heads(&mut self) {
+        self.command_heads = [GP10X_HPQ_HEAD, GP10X_LPQ_HEAD];
+    }
+
+    /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
+    #[inline(always)]
+    pub fn for_pascal() -> Self {
+        let mut t = Self::default();
+        t.set_pascal_command_heads();
+        t
     }
 }
 
@@ -954,6 +961,24 @@ impl Transport {
         }
     }
 
+    fn cancelled_off_at(&self, sequence: u8) -> Option<u16> {
+        let idx = usize::from(sequence);
+        if idx < 32 {
+            self.cancelled_off_lo.get(idx).copied()
+        } else {
+            self.cancelled_off_hi.get(idx - 32).copied()
+        }
+    }
+
+    fn cancelled_off_slot_mut(&mut self, sequence: u8) -> Option<&mut u16> {
+        let idx = usize::from(sequence);
+        if idx < 32 {
+            self.cancelled_off_lo.get_mut(idx)
+        } else {
+            self.cancelled_off_hi.get_mut(idx - 32)
+        }
+    }
+
     /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
     #[cfg(test)]
     fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
@@ -961,7 +986,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        self.cancelled_off.get(usize::from(sequence)).copied()
+        self.cancelled_off_at(sequence)
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -1707,7 +1732,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
+        let offset = self.cancelled_off_at(sequence)?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_BEFORE_RETIRE);
@@ -1727,15 +1752,19 @@ impl Transport {
     /// memory and queue element. The mask bit and the two entries are stored
     /// together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
-        let (Some(bit), Some(offset), Some(element)) = (
+        let (Some(bit), Some(offset)) = (
             Self::cancelled_bit(pending.sequence),
-            self.cancelled_off.get_mut(usize::from(pending.sequence)),
-            self.cancelled_element
-                .get_mut(usize::from(pending.sequence)),
+            self.cancelled_off_slot_mut(pending.sequence),
         ) else {
             return;
         };
         *offset = pending.slot.heap_offset;
+        let Some(element) = self
+            .cancelled_element
+            .get_mut(usize::from(pending.sequence))
+        else {
+            return;
+        };
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
         if pending.live_voltage_set {

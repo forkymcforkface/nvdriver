@@ -1096,17 +1096,18 @@ impl Session {
                 StartError::Clean(-12)
             },
         )?;
-        // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes; writing `SessionInner` initializes it in place.
+        // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes;
+        // writing every field individually initializes `SessionInner` in place without stack-copy `memcpy`.
+        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         unsafe {
-            inner_ptr.cast::<SessionInner>().write(SessionInner {
-                layout,
-                transport: pmu_fbq::Transport::for_pascal(),
-                pramin: pramin::Window::new(),
-                cmd_buf,
-                sec2_state: None,
-                pmu_started: false,
-                wpr_loaded: false,
-            });
+            (&raw mut (*inner).layout).write(layout);
+            (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
+            (*inner).transport.set_pascal_command_heads();
+            (&raw mut (*inner).pramin).write(pramin::Window::new());
+            (&raw mut (*inner).cmd_buf).write(cmd_buf);
+            (&raw mut (*inner).sec2_state).write(None);
+            (&raw mut (*inner).pmu_started).write(false);
+            (&raw mut (*inner).wpr_loaded).write(false);
         }
         let mut session = Self { storage };
         if let Err(start_err) = session.start_locked(lease, pack, prior_unresolved) {
