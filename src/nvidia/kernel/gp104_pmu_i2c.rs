@@ -1368,6 +1368,9 @@ impl Session {
                     guard.set_gp104_pmu_i2c_recovery(rec);
                     return Err(-5);
                 }
+                if st.submitted {
+                    *wpr_loaded = true;
+                }
             }
             let mut pmu_unresolved = false;
             if *pmu_started {
@@ -2657,6 +2660,64 @@ mod tests {
                 assert_eq!(fixture_module_pins(), 0);
 
                 nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn stop_submitted_sec2_finish_retains_wpr_cleanup_obligation() {
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x350, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let _ = guard.reserve_gp104_recovery_slot().unwrap();
+                }
+                assert_eq!(fixture_module_pins(), 2);
+
+                let mut sec2_state = gp106_sec2_run::State::new();
+                sec2_state.submitted = true;
+                sec2_state.resources.running = true;
+                let session = make_session_for_test(layout, Some(sec2_state), false, None);
+                assert_eq!(session.stop(&lease, None), Err(-5));
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert!(!lease.gp104_pmu_i2c_recovery().has_sec2_state());
+                assert_eq!(fixture_module_pins(), 2);
+
+                let guard = lease.lock_register_io().unwrap();
+                let mut clean = guard.gp104_pmu_i2c_recovery();
+                clean.set_wpr_unresolved(false);
+                guard.set_gp104_pmu_i2c_recovery(clean);
+                drop(guard);
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+
+                nv_rs_gpu_release_driver(gpu);
+                assert_eq!(fixture_module_pins(), 0);
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
                 fixture_gp104_disable();
