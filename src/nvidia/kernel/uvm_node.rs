@@ -20790,10 +20790,14 @@ mod tests {
         assert_eq!(err, Err(nv_rs_core::rmapi::status::TIMEOUT));
         assert_eq!(evicted, 2);
 
-        // Missing pre-GSP engine fails closed with INVALID_STATE (only GSP-RM GPUs bypass L2 evict).
+        // Missing pre-GSP engine fails closed with INVALID_STATE (only GSP-RM GPUs bypass L2 evict);
+        // under `nv_rs_edu_guest`, `evict_sysmem_from_l2` is a no-op stub returning `Ok(())`.
         // SAFETY: host unit test synchronized under the simulated RM API lock.
         let missing = unsafe { with_rmapi_lock(|| rmapi_node::evict_sysmem_from_l2(0)) };
+        #[cfg(not(nv_rs_edu_guest))]
         assert_eq!(missing, Err(status::INVALID_STATE));
+        #[cfg(nv_rs_edu_guest)]
+        assert_eq!(missing, Ok(()));
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -20826,8 +20830,8 @@ mod tests {
             flags: 0,
         };
         let mut noop = NoOpObjects;
-        // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
         assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
             unsafe {
                 (&mut *rm_node.node)
                     .server
@@ -20837,8 +20841,8 @@ mod tests {
         );
         let client = alloc.new;
         let mut device = 0x2000u32;
-        // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
         assert!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
             unsafe {
                 (&mut *rm_node.node).server.import_resource(
                     &caller,
@@ -20852,8 +20856,8 @@ mod tests {
             }
             .is_ok()
         );
-        // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
         assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
             unsafe {
                 (&mut *rm_node.node).register_external_user_pages(
                     client,
@@ -20892,8 +20896,8 @@ mod tests {
             Ok(nv_rs_core::rmapi::status::TIMEOUT)
         );
         assert_eq!(backend.diagnostic.mapped_bytes, 0);
-        // SAFETY: `stage` is set to a static NUL-terminated C literal (`c"l2-evict"`).
         assert_eq!(
+            // SAFETY: `stage` is set to a static NUL-terminated C literal (`c"l2-evict"`).
             unsafe { core::ffi::CStr::from_ptr(backend.diagnostic.stage) },
             c"l2-evict"
         );
