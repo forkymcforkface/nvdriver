@@ -333,6 +333,27 @@ fn update_cleanup_err(first_err: &mut Option<NvStatus>, status: NvStatus) {
     }
 }
 
+/// Waits for `NV_XP_PL_LINK_CONFIG_0` directives (`[4:0]`) to go idle, refreshes the
+/// current register value, applies `(cur & !clear_mask) | set_bits`, and writes it
+/// (unless `skip_if_unchanged` is true and the value is already equal).
+///
+/// Every production write to `NV_XP_PL_LINK_CONFIG_0` routes through this helper so no
+/// call site can clobber an active directive or overwrite unrelated bits with a stale snapshot.
+fn write_xp_cfg0_rmw_idle<R: RegisterIo>(
+    io: &mut R,
+    clear_mask: u32,
+    set_bits: u32,
+    skip_if_unchanged: bool,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(u32, u32), NvStatus> {
+    let cur = poll_xp_link_config_idle(io, delay_us)?;
+    let desired = (cur & !clear_mask) | set_bits;
+    if !skip_if_unchanged || desired != cur {
+        io.write32(NV_XP_PL_LINK_CONFIG_0, desired)?;
+    }
+    Ok((cur, desired))
+}
+
 /// Restores rate bits `[19:18]` and original lane-width bits `[22:20]` once `NV_XP_PL_LINK_CONFIG_0`
 /// is idle (`[4:0] == 0`), returning timeout if another directive remains active.
 fn restore_xp_cfg0_rate_idle<R: RegisterIo>(
@@ -341,12 +362,13 @@ fn restore_xp_cfg0_rate_idle<R: RegisterIo>(
     orig_width_bits: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let cur = poll_xp_link_config_idle(io, delay_us)?;
-    let desired =
-        (cur & !0x007c_0000) | pascal_link_rate_bits(rate) | (orig_width_bits & 0x0070_0000);
-    if desired != cur {
-        io.write32(NV_XP_PL_LINK_CONFIG_0, desired)?;
-    }
+    let _ = write_xp_cfg0_rmw_idle(
+        io,
+        0x007c_0000,
+        pascal_link_rate_bits(rate) | (orig_width_bits & 0x0070_0000),
+        true,
+        delay_us,
+    )?;
     Ok(())
 }
 
@@ -527,12 +549,13 @@ fn poll_consistent_speed_and_idle_cfg0<R: RegisterIo>(
 
 fn latch_xp_link_config_0<R: RegisterIo>(
     io: &mut R,
-    value: u32,
+    clear_mask: u32,
+    set_bits: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     for _ in 0..20 {
-        io.write32(NV_XP_PL_LINK_CONFIG_0, value)?;
-        if io.read32(NV_XP_PL_LINK_CONFIG_0)? == value {
+        let (_, expected) = write_xp_cfg0_rmw_idle(io, clear_mask, set_bits, false, delay_us)?;
+        if read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)? == expected {
             return Ok(());
         }
         delay_us(50);
@@ -555,21 +578,18 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
     if let Some(slot) = programmed_cfg0_width {
         *slot = Some(cfg0_base & 0x0070_0000);
     }
-    let cfg0_target = (cfg0_base & !0x007c_0000) | pascal_link_rate_bits(target) | width_bits;
-    latch_xp_link_config_0(io, cfg0_target, delay_us)?;
+    let rate_and_width = pascal_link_rate_bits(target) | (width_bits & 0x0070_0000);
+    latch_xp_link_config_0(io, 0x007c_0000, rate_and_width, delay_us)?;
 
-    let mut trigger = (cfg0_target & !0xf) | 0x1;
     let mut last_after = target;
     for attempt in 0..attempts {
         if attempt > 0 {
-            let (settled, cfg0_now) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
+            let (settled, _) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
             if settled == target {
                 return Ok(target);
             }
-            let cfg0_retry = (cfg0_now & !0x007c_0000) | pascal_link_rate_bits(target) | width_bits;
-            trigger = (cfg0_retry & !0xf) | 0x1;
         }
-        io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
+        let _ = write_xp_cfg0_rmw_idle(io, 0x007c_000f, rate_and_width | 0x1, false, delay_us)?;
         poll_xp_link_config_idle(io, delay_us)?;
         last_after = poll_settled_link_speed(io, delay_us)?;
         if last_after == target {
@@ -817,10 +837,13 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         // `before` and `cfg0_old` are mutually consistent.
         let (settled_before, cfg0_old) = poll_consistent_speed_and_idle_cfg0(io, &mut delay_us)?;
         before = settled_before;
-        let cfg0_new = (cfg0_old & !0x000c_0000) | pascal_link_rate_bits(before);
-        if cfg0_new != cfg0_old {
-            io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_new)?;
-            s_cfg0 = Some(cfg0_old);
+        let before_rate_bits = pascal_link_rate_bits(before);
+        if (cfg0_old & 0x000c_0000) != before_rate_bits {
+            let (cur_before_write, desired) =
+                write_xp_cfg0_rmw_idle(io, 0x000c_0000, before_rate_bits, true, &mut delay_us)?;
+            if desired != cur_before_write {
+                s_cfg0 = Some(cur_before_write);
+            }
         }
         // Remainder of stock `_nv017632rm` (`bifStateLoad`) ahead of `_nv017756rm` -> `_nv017105rm`:
         //   * `+0x4f0` (`_nv017590rm` on `GM107–GM206` & `GP100–GP104`, no-op on `GP106–GP108`):
@@ -857,7 +880,17 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
             restore_if_modified($io, NV_XP_CYA_8C384, s_8c384, $cleanup_err);
             restore_if_modified($io, NV_XP_CYA_8B940, s_8b940, $cleanup_err);
             if $restore_cfg0 {
-                restore_if_modified($io, NV_XP_PL_LINK_CONFIG_0, s_cfg0, $cleanup_err);
+                if let Some(orig_cfg0) = s_cfg0 {
+                    if let Err(err) = write_xp_cfg0_rmw_idle(
+                        $io,
+                        0x000c_0000,
+                        orig_cfg0 & 0x000c_0000,
+                        true,
+                        &mut delay_us,
+                    ) {
+                        update_cleanup_err($cleanup_err, err);
+                    }
+                }
             }
             restore_if_modified($io, NV_XP_PL_CYA_1, s_cya1, $cleanup_err);
             restore_if_modified($io, NV_XP_PL_CYA_0, s_cya0, $cleanup_err);
@@ -4608,11 +4641,7 @@ mod tests {
         }
         impl RegisterIo for ZeroSettledSpeedMock {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                Ok(match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
-                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
-                    _ => 0,
-                })
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
@@ -4651,6 +4680,166 @@ mod tests {
         assert_eq!(
             mock.lcs2, 0x0001,
             "rollback must restore original LCS2 target"
+        );
+    }
+
+    #[test]
+    fn latch_xp_link_config_0_rechecks_idle_and_refreshes_unrelated_bits_on_retry() {
+        struct BusyRetryLatchMock {
+            cfg0: u32,
+            reads: usize,
+            writes: [u32; 4],
+            write_count: usize,
+            wrote_while_busy: bool,
+        }
+        impl RegisterIo for BusyRetryLatchMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset != NV_XP_PL_LINK_CONFIG_0 {
+                    return Ok(0);
+                }
+                self.reads += 1;
+                match self.reads {
+                    // Attempt 1 idle poll: idle with rate=Gen1 (0x0008_0000), unrelated bit 0x200.
+                    1 => Ok(0x0038_0200),
+                    // Attempt 1 readback mismatch: hardware latched stale rate and started another
+                    // directive (bit 0) while setting unrelated bit 0x0000_0400.
+                    2 => Ok(0x0038_0601),
+                    // Attempt 2 idle poll 1: still busy.
+                    3 => Ok(0x0038_0601),
+                    // Attempt 2 idle poll 2: now idle with unrelated bit 0x0000_0400 preserved.
+                    4 => {
+                        self.cfg0 = 0x0038_0600;
+                        Ok(self.cfg0)
+                    }
+                    // Attempt 2 readback: matches the refreshed write.
+                    _ => Ok(self.cfg0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    if self.reads == 2 || self.reads == 3 {
+                        self.wrote_while_busy = true;
+                    }
+                    self.writes[self.write_count] = value;
+                    self.write_count += 1;
+                    self.cfg0 = value;
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = BusyRetryLatchMock {
+            cfg0: 0x0038_0200,
+            reads: 0,
+            writes: [0; 4],
+            write_count: 0,
+            wrote_while_busy: false,
+        };
+        let res = latch_xp_link_config_0(&mut mock, 0x007c_0000, 0x0030_0000, &mut |_| {});
+        assert_eq!(res, Ok(()));
+        assert!(
+            !mock.wrote_while_busy,
+            "latch retry must wait for idle before writing CFG0"
+        );
+        assert_eq!(
+            &mock.writes[..mock.write_count],
+            &[0x0030_0200, 0x0030_0600],
+            "retry must refresh unrelated CFG0 bits instead of rewriting stale snapshot"
+        );
+    }
+
+    #[test]
+    fn rollback_prereqs_restores_cfg0_rate_idle_preserving_unrelated_bits_and_propagates_timeout() {
+        struct PrereqRollbackCfg0Mock {
+            cfg0: u32,
+            stay_busy_on_rollback: bool,
+            cfg0_writes: [u32; 4],
+            cfg0_write_count: usize,
+            saw_prereq_write: bool,
+        }
+        impl RegisterIo for PrereqRollbackCfg0Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => Ok(0x0000_1001),
+                    NV_XVE_LINK_CONTROL_STATUS => Ok((16 << 20) | (1 << 16)),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(0x0001),
+                    NV_XVE_DEVICE_CAPABILITY => Ok(0),
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if self.saw_prereq_write {
+                            if self.stay_busy_on_rollback {
+                                Ok(self.cfg0 | 0x2)
+                            } else {
+                                // Unrelated bit 0x0000_0800 changed before rollback.
+                                Ok(self.cfg0 | 0x0000_0800)
+                            }
+                        } else {
+                            Ok(self.cfg0)
+                        }
+                    }
+                    // Fail on NV_XVE_PRIV_MISC_2 (`0x88484`) right after CFG0 rate adjustment.
+                    NV_XVE_PRIV_MISC_2 => Err(NvStatus(0x56)),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    self.cfg0_writes[self.cfg0_write_count] = value;
+                    self.cfg0_write_count += 1;
+                    self.cfg0 = value;
+                    self.saw_prereq_write = true;
+                }
+                Ok(())
+            }
+        }
+
+        // Case 1: CFG0 stays busy during rollback -> must not clobber CFG0, propagates timeout.
+        let mut busy_mock = PrereqRollbackCfg0Mock {
+            cfg0: 0x0030_0000, // Gen3 rate over Gen1 settled link -> prereq writes Gen1 (0x0038_0000)
+            stay_busy_on_rollback: true,
+            cfg0_writes: [0; 4],
+            cfg0_write_count: 0,
+            saw_prereq_write: false,
+        };
+        let err = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 3,
+            |_| 0,
+            &mut busy_mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status, NvStatus(0x56));
+        assert_eq!(err.cleanup_status, Some(NvStatus(0x65)));
+        assert_eq!(
+            &busy_mock.cfg0_writes[..busy_mock.cfg0_write_count],
+            &[0x0038_0000],
+            "busy CFG0 must not be written during prereq rollback"
+        );
+
+        // Case 2: CFG0 goes idle with unrelated bit 0x800 set -> rollback restores only rate bits.
+        let mut idle_mock = PrereqRollbackCfg0Mock {
+            cfg0: 0x0030_0000,
+            stay_busy_on_rollback: false,
+            cfg0_writes: [0; 4],
+            cfg0_write_count: 0,
+            saw_prereq_write: false,
+        };
+        let err = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 3,
+            |_| 0,
+            &mut idle_mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status, NvStatus(0x56));
+        assert_eq!(err.cleanup_status, None);
+        assert_eq!(
+            &idle_mock.cfg0_writes[..idle_mock.cfg0_write_count],
+            &[0x0038_0000, 0x0030_0800],
+            "prereq rollback must restore only CFG0 rate bits [19:18] and preserve unrelated bits"
         );
     }
 }
