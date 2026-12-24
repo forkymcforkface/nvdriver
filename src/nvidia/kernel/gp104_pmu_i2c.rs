@@ -454,7 +454,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
     }
     fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus> {
         let mut regs = Bus(self.guard);
-        pmu_level::clock_domain_13_khz(&mut regs, false, false)
+        gp104_clock_domain_13_khz(&mut regs)
     }
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
         Ok((NvStatus::OK, false))
@@ -462,6 +462,37 @@ impl pmu_ls_start::Io for PmuIo<'_> {
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
+}
+
+const NV_PEXTDEV_BOOT_0: u32 = 0x10_1000;
+const NV_PEXTDEV_BOOT_0_XTAL_25MHZ: u32 = 1 << 6;
+const PWRCLK_MUX_INPUT_XTAL16X: usize = 3;
+const PWRCLK_MUX_INPUT_XTAL4X: usize = 11;
+
+fn gp104_crystal_khz(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    let strap = io.read32(NV_PEXTDEV_BOOT_0)?;
+    Ok(if (strap & NV_PEXTDEV_BOOT_0_XTAL_25MHZ) == 0 {
+        27_000
+    } else {
+        25_000
+    })
+}
+
+/// Evaluates clock domain `0x13` (`PWRCLK`) for Pascal `GP104` matching 580.178.04
+/// `nv-kernel.o_binary` (`_nv020152rm` + `_nv020712rm` + `_nv021051rm` + `_nv021004rm`):
+/// handles the cold-POST/bypass XTAL multipliers (input `3` = `16x`, input `0xb` = `4x`)
+/// before delegating direct XTAL / `SPPLL0` divider paths to `pmu_level::clock_domain_13_khz`.
+fn gp104_clock_domain_13_khz(io: &mut impl RegisterIo) -> Result<Result<u32, NvStatus>, NvStatus> {
+    let mux = io.read32(pmu_level::CLOCK_MUX)?;
+    let mult = match pmu_level::CLOCK_MUX_TABLE
+        .iter()
+        .position(|&(mask, value)| mux & mask == value)
+    {
+        Some(PWRCLK_MUX_INPUT_XTAL16X) => 16,
+        Some(PWRCLK_MUX_INPUT_XTAL4X) => 4,
+        _ => return pmu_level::clock_domain_13_khz(io, false, false),
+    };
+    Ok(Ok(gp104_crystal_khz(io)?.saturating_mul(mult)))
 }
 
 impl RegisterIo for Bus<'_> {
@@ -3410,6 +3441,76 @@ mod tests {
                 assert_eq!(fixture_pci_close(pci_b), 0);
                 fixture_gp104_disable();
             }
+        }
+
+        #[test]
+        fn gp104_pwrclk_decodes_xtal_bypass_multipliers_and_delegates_sppll0() {
+            struct FakeClkIo {
+                mux: u32,
+                boot0: u32,
+                div: u32,
+                cfg: u32,
+                coeff: u32,
+            }
+            impl RegisterIo for FakeClkIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    Ok(match offset {
+                        pmu_level::CLOCK_MUX => self.mux,
+                        NV_PEXTDEV_BOOT_0 => self.boot0,
+                        pmu_level::CLOCK_DIVIDER => self.div,
+                        pmu_level::CLOCK_PLL_CONFIG => self.cfg,
+                        pmu_level::CLOCK_PLL_COEFFICIENT => self.coeff,
+                        _ => 0,
+                    })
+                }
+                fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+            }
+
+            // Cold-POST GP104 mux `0x0300_0002` (input 3 = 16x XTAL) and `0x0003_0000` (0xb = 4x XTAL).
+            for (mux, expected_27m, expected_25m) in [
+                (0x0300_0002, 432_000, 400_000),
+                (0x0003_0000, 108_000, 100_000),
+            ] {
+                let mut io27 = FakeClkIo {
+                    mux,
+                    boot0: 0x0040_0000,
+                    div: 0,
+                    cfg: 0,
+                    coeff: 0,
+                };
+                assert_eq!(gp104_clock_domain_13_khz(&mut io27), Ok(Ok(expected_27m)));
+                let mut io25 = FakeClkIo {
+                    mux,
+                    boot0: 0x0040_0040,
+                    div: 0,
+                    cfg: 0,
+                    coeff: 0,
+                };
+                assert_eq!(gp104_clock_domain_13_khz(&mut io25), Ok(Ok(expected_25m)));
+            }
+
+            // Stock-initialized SPPLL0 divider (`0x0000_0003`) -> 540 MHz; unmodeled input 0xd -> NOT_SUPPORTED.
+            let mut io_sppll = FakeClkIo {
+                mux: 0x0000_0003,
+                boot0: 0,
+                div: 0x8710_0004,
+                cfg: 0x0202_0015,
+                coeff: 0x0006_3c01,
+            };
+            assert_eq!(gp104_clock_domain_13_khz(&mut io_sppll), Ok(Ok(540_000)));
+            let mut io_sppll1 = FakeClkIo {
+                mux: 0x0000_0103,
+                boot0: 0,
+                div: 0,
+                cfg: 0,
+                coeff: 0,
+            };
+            assert_eq!(
+                gp104_clock_domain_13_khz(&mut io_sppll1),
+                Err(NvStatus::NOT_SUPPORTED)
+            );
         }
     }
 }
