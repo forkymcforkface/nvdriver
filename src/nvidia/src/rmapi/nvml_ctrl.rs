@@ -62,6 +62,13 @@ impl<'a> CachedPromPage<'a> {
         core::mem::replace(&mut self.read_failed, false)
     }
 
+    /// Clears both the sticky `read_failed` flag and any negative `failed_page` memo so an
+    /// independent subsequent parse can refetch a previously failing 4 KiB ACPI `_ROM` page.
+    pub fn clear_failed_page(&mut self) {
+        self.failed_page = u32::MAX;
+        self.read_failed = false;
+    }
+
     /// [`Self::read32`] that returns `None` when the page fetch failed, and clears the sticky flag.
     pub fn try_read32(
         &mut self,

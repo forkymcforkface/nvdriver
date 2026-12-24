@@ -4585,13 +4585,14 @@ mod recovery_tests {
         });
         assert!(decoded_after_stale_err.is_some());
         assert!(acpi_cache.take_read_failure());
-        // Draining `take_read_failure` after a failed checked decode isolates subsequent readers.
+        // Draining `clear_failed_page` after a failed checked decode isolates subsequent readers
+        // (such as Factory OC) even if they access the same 4 KiB ACPI `_ROM` page.
         assert!(!acpi_cache.take_read_failure());
         assert!(acpi_cache.read32_checked(PROM_BASE + 0x1000, |_, _| false).is_none());
-        let _ = acpi_cache.take_read_failure();
+        acpi_cache.clear_failed_page();
         assert_eq!(
-            acpi_cache.read32(PROM_BASE + 0x2000, |pg, dst| {
-                if pg == 0x2000 {
+            acpi_cache.read32(PROM_BASE + 0x1000, |pg, dst| {
+                if pg == 0x1000 {
                     dst[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
                     true
                 } else {
@@ -5384,13 +5385,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_ina3221 = acpi_ina.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
                         });
-                        decoded_thermal_policy = decode_vbios_thermal_policy(|addr| {
-                            acpi_cache.read32_checked(addr, acpi_fetch)
-                        })
-                        .or_else(|| decode_vbios_thermal_policy(try_rd));
-                        // Drain any sticky read failure from thermal-policy ACPI probing so an
-                        // independent Factory OC read on this shared cache is not discarded.
-                        let _ = acpi_cache.take_read_failure();
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -5420,6 +5414,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
                         });
+                        decoded_thermal_policy = decode_vbios_thermal_policy(|addr| {
+                            acpi_cache.read32_checked(addr, acpi_fetch)
+                        })
+                        .or_else(|| decode_vbios_thermal_policy(try_rd));
+                        acpi_cache.clear_failed_page();
                         decoded_thermal_device = decode_vbios_thermal_device(|addr| {
                             acpi_cache.try_read32(addr, acpi_fetch)
                         })
