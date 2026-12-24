@@ -17,6 +17,8 @@ void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
 
 static bool fixture_bus_master_fail_enable,fixture_bus_master_enable_leaves_on;
 static unsigned fixture_bus_master_fail_disable_count;
+static u32 fixture_pci_cmd_override;
+void fixture_pci_cmd_set_override(u32 value){fixture_pci_cmd_override=value;}
 void fixture_bus_master_set_failures(bool fail_enable_leave_on,unsigned fail_disable_count)
 {
     fixture_bus_master_fail_enable=fail_enable_leave_on;
@@ -226,6 +228,7 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_bus_master_fail_enable=false;
  fixture_bus_master_enable_leaves_on=false;
  fixture_bus_master_fail_disable_count=0;
+ fixture_pci_cmd_override=0;
 }
 void fixture_gp104_disable(void){fixture_gp104_enabled=false;}
 void fixture_gp104_set_fail_uuid(bool fail){fixture_gp104_fail_uuid=fail;}
@@ -274,9 +277,11 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  if(offset==0x100cd4){*value=fixture_gp104_wpr_words[fixture_gp104_wpr_idx&3];return 0;}
  if(offset==0x1700){*value=fixture_gp104_pramin_win;return 0;}
  if(offset>=0x700000 && offset<0x800000){*value=0;return 0;}
- if(offset==0x10a4a0 || offset==0x10a4a4){*value=0;return 0;}
+ if(offset==0x12006c || offset==0x1221fc || offset==0x10a3c0){*value=0;return 0;}
+ if(offset==0x10a3c4){*value=0x10;return 0;}
+ if(offset==0x10a480 || offset==0x10a484 || offset==0x10a4a0 || offset==0x10a4a4){*value=0;return 0;}
  if(offset==0x10ac08){*value=0;return 0;}
- if(offset==0x88004){*value=(mock_pci&&mock_pci->bus_master)?0x4u:0u;return 0;}
+ if(offset==0x88004){*value=fixture_pci_cmd_override?fixture_pci_cmd_override:((mock_pci&&mock_pci->bus_master)?0x4u:0u);return 0;}
  return -EINVAL;
 }
 static int fixture_gp104_write(u64 offset,u32 value)
@@ -324,7 +329,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;
  if(p->removed)return -ENODEV;
- if(offset==0x88004){*value=p->bus_master ? 4 : 0;return 0;}
+ if(offset==0x88004){*value=fixture_pci_cmd_override?fixture_pci_cmd_override:(p->bus_master ? 4 : 0);return 0;}
  if(fixture_mmio_enabled) {
   if(fixture_mmio_fail_after_write_enabled&&fixture_mmio_fail_after_write_armed&&offset==fixture_mmio_fail_after_write_offset){fixture_mmio_fail_after_write_enabled=false;fixture_mmio_fail_after_write_armed=false;return -EIO;}
   if(fixture_mmio_after_reads_enabled&&offset==fixture_mmio_after_reads_offset&&++fixture_mmio_after_reads_seen>=fixture_mmio_after_reads_count){fixture_mmio_set(offset,fixture_mmio_after_reads_value);fixture_mmio_after_reads_enabled=false;}

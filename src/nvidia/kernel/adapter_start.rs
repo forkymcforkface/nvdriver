@@ -2777,17 +2777,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // reconciled so outgoing MASTER disable cannot clear the incoming runtime's enable.
     // On GP104, apply the same MASTER rollback/recovery discipline as ACR unload if enable fails.
     #[cfg(not(nv_rs_edu_guest))]
-    if profile.id == ChipId::Gp104 {
+    let gp104_bm_handled = if profile.id == ChipId::Gp104 {
         crate::gp104_pmu_i2c::enable_pci_bus_master_with_recovery(&mut guard, pci, false)?;
+        true
     } else {
-        // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
-        let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
-        if bm_err != 0 {
-            return Err(bm_err);
-        }
-    }
+        false
+    };
     #[cfg(nv_rs_edu_guest)]
-    {
+    let gp104_bm_handled = false;
+    if !gp104_bm_handled {
         // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
         let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
         if bm_err != 0 {

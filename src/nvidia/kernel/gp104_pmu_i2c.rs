@@ -90,8 +90,9 @@ impl CarveLayout {
         if probed < vram_bytes || vram_bytes < 512 * 1024 * 1024 {
             return None;
         }
-        // Place inside the upper [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the
-        // RM `legacy_vram_window` cursor and below `probed`, aligned to 2 MiB (128 KiB WPR safe).
+        // stock divergence SD-145: fixed 2 MiB-aligned top-of-VRAM carve inside the upper
+        // [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the RM `legacy_vram_window`
+        // cursor and below `probed` (128 KiB WPR safe).
         let aligned_top = vram_bytes & !0x1f_ffff;
         let base = aligned_top.checked_sub(CARVE_BYTES)?;
         if base < vram_bytes.saturating_sub(48 * 1024 * 1024) {
@@ -118,7 +119,16 @@ impl CarveLayout {
 }
 
 fn is_pri_fault(word: u32) -> bool {
-    word == u32::MAX || (word >> 20) == 0xbad
+    nv_rs_core::gpu::bar0_poll::is_pri_fault_word(word)
+}
+
+fn refresh_pramin_window(
+    guard: &mut LockedGpuRegisters,
+    win: &mut pramin::Window,
+) -> Result<(), ()> {
+    const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
+    let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).map_err(|_| ())?;
+    win.observe_window(raw_win).map_err(|_| ())
 }
 
 struct Bus<'a>(&'a mut LockedGpuRegisters);
@@ -247,14 +257,14 @@ impl gp106_sec2_run::Services for AcrIo<'_> {
 
 impl acr_wpr_region::Services for AcrIo<'_> {
     fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
-        // Intentional no-op: stock `_nv031156rm` checks optional ACR region-policy overrides;
-        // GP104 single-WPR1 bring-up validates the carved WPR1 geometry upfront in
+        // stock divergence SD-145: stock `_nv031156rm` checks optional ACR region-policy
+        // overrides; GP104 single-WPR1 bring-up validates the carved WPR1 geometry upfront in
         // `verify_acr_wpr_regions`, so returning `OK` proceeds directly to WPR1 programming.
         Ok(NvStatus::OK)
     }
     fn log_region(&mut self, _module: u32, _location: u32, _region: u32) -> Result<(), NvStatus> {
-        // Intentional no-op: stock diagnostic trace hook for WPR region bounds; non-functional
-        // logging is omitted in kernel-object code.
+        // stock divergence SD-145: stock diagnostic trace hook for WPR region bounds;
+        // non-functional logging is omitted in kernel-object code.
         Ok(())
     }
 }
@@ -787,7 +797,7 @@ pub(crate) fn enable_pci_bus_master_with_recovery(
     const ENODEV: i32 = -19;
     const EACCES: i32 = -13;
     let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
-    if pci_cmd == u32::MAX {
+    if is_pri_fault(pci_cmd) {
         return Err(-5);
     }
     let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -1386,11 +1396,7 @@ impl Session {
         }
         // Refresh cached 0x1700 PRAMIN window from hardware after acquiring the register lock
         // in case another register owner moved the window between polls.
-        const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
-        let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).ok()?;
-        if inner.pramin.observe_window(raw_win).is_err() {
-            return None;
-        }
+        refresh_pramin_window(&mut guard, &mut inner.pramin).ok()?;
         let SessionInner {
             layout,
             transport,
@@ -1478,6 +1484,27 @@ impl Session {
                     guard.set_gp104_pmu_i2c_recovery(rec);
                 }
             }
+        }
+        // Refresh cached 0x1700 PRAMIN window from hardware after reacquiring the register lock
+        // in case another register owner moved the window since the last poll (skip when a prior
+        // PRAMIN restore is still pending so `stop` proceeds to its final recovery retry).
+        if !self.inner_mut().pramin.recovery_required()
+            && refresh_pramin_window(&mut guard, &mut self.inner_mut().pramin).is_err()
+        {
+            let inner = self.inner_mut();
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            let sec2 = inner.sec2_state.take();
+            if sec2.is_some() {
+                rec.set_sec2_state(sec2.as_ref());
+                rec.sec2_root = inner.layout.sec2_pages[1];
+            }
+            rec.set_wpr_unresolved(rec.wpr_unresolved() || inner.wpr_loaded);
+            rec.set_pmu_unresolved(rec.pmu_unresolved() || inner.pmu_started);
+            if rec.pramin_restore().is_none() {
+                rec.set_pramin_restore(inner.pramin.pending_restore());
+            }
+            guard.set_gp104_pmu_i2c_recovery(rec);
+            return Err(-5);
         }
         let (wpr_loaded, pmu_unresolved, sec2_root) = {
             let SessionInner {
@@ -2445,9 +2472,9 @@ mod tests {
             fn fixture_dma_unmap_count() -> u32;
             fn fixture_dma_release_count() -> u32;
             fn fixture_dma_close_count() -> u32;
+            fn fixture_pci_cmd_set_override(value: u32);
         }
 
-        static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
         static FAIL_NEXT_LOCK: AtomicBool = AtomicBool::new(false);
         static FAIL_SECOND_LOCK: AtomicBool = AtomicBool::new(false);
@@ -2605,7 +2632,7 @@ mod tests {
 
         #[test]
         fn preflight_rejects_zero_byte_unload_loader() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let zero_bytes = make_test_gp104_pack(0);
             let zero_pack = Pack::parse(&zero_bytes).unwrap();
             assert_eq!(preflight_acr_unload(&zero_pack, Some(false)), Err(-22));
@@ -2700,7 +2727,7 @@ mod tests {
 
         #[test]
         fn start_rejects_opposite_fuse_signature_before_activating_wpr() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let dbg_only_bytes = make_test_gp104_pack_with_sig(
                 0x100,
                 Some(&0u32.to_le_bytes()),
@@ -2776,7 +2803,7 @@ mod tests {
 
         #[test]
         fn pmu_stop_confirmation_requires_verified_halt_or_reset() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             struct MockPmuStopIo {
                 cpuctl: u32,
                 reset: u32,
@@ -2889,7 +2916,7 @@ mod tests {
 
         #[test]
         fn wpr1_indexed_register_rejects_all_ones_fault_word() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
@@ -2945,7 +2972,7 @@ mod tests {
 
         #[test]
         fn start_returns_unresolved_on_lock_failure_when_recovery_pending() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
@@ -3002,7 +3029,7 @@ mod tests {
 
         #[test]
         fn stop_final_pramin_retry_clears_retained_pramin_target_only() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3063,7 +3090,7 @@ mod tests {
 
         #[test]
         fn stop_final_pramin_retry_releases_clean_slot_even_with_stop_err() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3114,7 +3141,7 @@ mod tests {
 
         #[test]
         fn stop_submitted_sec2_finish_retains_wpr_cleanup_obligation() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3173,7 +3200,7 @@ mod tests {
 
         #[test]
         fn gp104_halt_timeout_stop_close_rebind_blocks_carve_reuse() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
@@ -3363,7 +3390,7 @@ mod tests {
 
         #[test]
         fn gp104_cold_reset_retires_after_probe_and_open_uuid_read_failures() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let info = gp104_probe_info();
 
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
@@ -3446,7 +3473,7 @@ mod tests {
 
         #[test]
         fn gp104_successor_blocked_until_removed_owner_releases_dirty_slot() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
@@ -3630,7 +3657,7 @@ mod tests {
 
         #[test]
         fn gp104_pwrclk_decodes_xtal_bypass_multipliers_and_delegates_sppll0() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             struct FakeClkIo {
                 mux: u32,
                 boot0: u32,
@@ -3701,7 +3728,7 @@ mod tests {
 
         #[test]
         fn gp104_failed_dma_drain_keeps_recovery_slot_reserved_across_rebind() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             static RETRY_SCHEDULED: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
             unsafe extern "C" fn record_retry(_: *mut c_void) {
@@ -3809,7 +3836,7 @@ mod tests {
 
         #[test]
         fn gp104_same_owner_warm_reopen_keeps_own_recovery_obligations() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let info = gp104_probe_info();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -3867,7 +3894,7 @@ mod tests {
 
         #[test]
         fn verify_acr_wpr_regions_checks_wpr1_and_propagates_errors() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             struct MockWpr1Io {
                 cmd: u32,
                 expect: gp106_acr_verify::WprExpectation,
@@ -3949,7 +3976,7 @@ mod tests {
 
         #[test]
         fn gp104_reconcile_recovery_fails_closed_on_same_owner_dma_retained() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let info = gp104_probe_info();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -4058,7 +4085,7 @@ mod tests {
                 t
             };
 
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let info = gp104_probe_info();
             // SAFETY: serialized under `FIXTURE_LOCK` against shared C mock globals.
             unsafe {
@@ -4129,9 +4156,42 @@ mod tests {
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
                 assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
 
-                // Clear started state before drop so test teardown stays local.
-                session.inner_mut().pmu_started = false;
-                drop(session);
+                // Move `0x1700` to a new VID window (`0x0003_0000`) between poll and `Session::stop`:
+                // `stop` must refresh from hardware, touch FBQ during unload, and restore `0x0003_0000`
+                // rather than clobbering `0x1700` with stale `0x0002_0000`.
+                session.inner_mut().transport = make_ready_transport();
+                fixture_gp104_set_pramin_window(0x0003_0000, false, 0);
+                fixture_gp104_reset_counters();
+                let _ = session.stop(&lease, None);
+                assert!(fixture_gp104_pramin_writes_count() >= 2);
+                assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0003_0000);
+
+                // Also verify `Session::stop` fails closed when another owner left a non-VID
+                // window in `0x1700` without clobbering `0x1700`, retaining `pmu_unresolved`.
+                let mut storage_sess2 = HeapBuf::alloc(mem::size_of::<SessionInner>()).unwrap();
+                let cmd_buf2 = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).unwrap();
+                let inner_ptr2 = storage_sess2.as_mut_slice().as_mut_ptr() as *mut SessionInner;
+                (&raw mut (*inner_ptr2).layout).write(layout);
+                (&raw mut (*inner_ptr2).transport).write(make_ready_transport());
+                (&raw mut (*inner_ptr2).pramin).write(pramin::Window::new());
+                (&raw mut (*inner_ptr2).cmd_buf).write(cmd_buf2);
+                (&raw mut (*inner_ptr2).sec2_state).write(None);
+                (&raw mut (*inner_ptr2).pmu_started).write(true);
+                (&raw mut (*inner_ptr2).wpr_loaded).write(false);
+                let session2 = Session {
+                    storage: storage_sess2,
+                };
+                fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(session2.stop(&lease, None), Err(-5));
+                assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
+                assert!(lease.gp104_pmu_i2c_recovery().pmu_unresolved());
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
@@ -4142,7 +4202,7 @@ mod tests {
 
         #[test]
         fn gp104_startup_bus_master_enable_failure_restores_or_records_recovery() {
-            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _fixture_guard = crate::gpu::pm_tests::lock_gp104_test_table();
             let info = gp104_probe_info();
             // SAFETY: serialized under `FIXTURE_LOCK` against shared C mock globals.
             unsafe {
@@ -4270,6 +4330,25 @@ mod tests {
                 assert!(!lease2.gp104_pmu_i2c_recovery().pci_master_restore());
 
                 fixture_bus_master_set_failures(false, 0);
+
+                // Case 3: PRI fault word (`0xbadf_5004`, which has PCI_BUS_MASTER bit 2 set)
+                // returned from `0x88004` must be rejected with `-EIO` without toggling MASTER
+                // or treating MASTER as already enabled.
+                fixture_pci_cmd_set_override(0xbadf_5004);
+                {
+                    let mut guard = lease2.lock_register_io().unwrap();
+                    assert_eq!(
+                        enable_pci_bus_master_with_recovery(&mut guard, pci2, true),
+                        Err(-5)
+                    );
+                    assert_eq!(
+                        enable_pci_bus_master_with_recovery(&mut guard, pci2, false),
+                        Err(-5)
+                    );
+                }
+                assert!(!fixture_pci_bus_master(pci2));
+                fixture_pci_cmd_set_override(0);
+
                 drop(lease2);
                 nv_rs_gpu_release_driver(gpu2);
                 fixture_pci_remove(pci2);

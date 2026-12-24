@@ -96,6 +96,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`i2c_pmu_port`, `pwr_sensor_gpio_event`, `pwr_sensor`) and `src/nvidia/kernel/pmu_bringup.rs` (`pmu_upload_groups_sequence`).
 - **Status**: Open.
 
+### SD-145 — GP104 LS PMU telemetry single-WPR1 `acr_wpr_region::Services` and static top-of-VRAM carve
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv031156rm`, `_nv016974rm`, `_nv016992rm`). During Pascal ACR bring-up, stock calls `_nv031156rm` to evaluate optional per-region ACR policy overrides, emits diagnostic region-bounds trace callbacks (`log_region`), and allocates WPR1 + SEC2/PMU Falcon backing surfaces through the general FB heap allocator rather than a fixed top-of-VRAM carve.
+- **nvdriver**: For GP104 LS PMU I2C power telemetry (`src/nvidia/kernel/gp104_pmu_i2c.rs`), `AcrIo`'s `acr_wpr_region::Services::nv031156` returns `Ok(NvStatus::OK)` after upfront single-WPR1 geometry validation in `verify_acr_wpr_regions`, `log_region` is a no-op, and `CarveLayout::from_vram` carves a fixed 2 MiB-aligned region at the top of VRAM (with host-side retired-page avoidance handled by the runtime's VRAM allocator).
+- **Why**: GP104 telemetry runs a single-WPR1 LS PMU session (`noOfRegions == 1`) with no optional multi-region ACR overrides; validating WPR1 geometry upfront and carving a fixed top-of-VRAM window keeps the kernel-object bring-up deterministic and self-contained without needing the full RM ACR policy engine or trace logging.
+- **Stock's likely reason**: Guess: stock shares the same ACR WPR setup path across desktop, Quadro, Tegra, and multi-WPR configurations (such as VPR/shadow regions) that need dynamic policy overrides and heap-backed allocations.
+- **Suspect it when**: A GP104 board with non-standard ACR region policies or top-of-VRAM reserved apertures (outside standard WPR1) fails ACR verification or collides with the 2 MiB top-of-VRAM carve during LS PMU I2C bring-up.
+- **Code**: `src/nvidia/kernel/gp104_pmu_i2c.rs` (`CarveLayout::from_vram`, `AcrIo` impl of `acr_wpr_region::Services::nv031156` and `log_region`, comment `stock divergence SD-145`).
+- **Status**: Open.
+
 ---
 
 ### SD-67: the GV100 memory idle counter also counts PCIe activity

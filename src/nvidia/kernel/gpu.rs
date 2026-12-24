@@ -3782,7 +3782,7 @@ pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu)
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
 #[cfg(test)]
-mod pm_tests {
+pub(crate) mod pm_tests {
     use super::*;
 
     #[test]
@@ -4897,7 +4897,7 @@ mod pm_tests {
         );
     }
 
-    fn lock_gp104_test_table() -> impl Drop {
+    pub(crate) fn lock_gp104_test_table() -> impl Drop {
         extern crate std;
         static TEST_GP104_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TEST_GP104_TABLE_LOCK
