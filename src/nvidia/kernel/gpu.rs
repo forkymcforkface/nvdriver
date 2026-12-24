@@ -110,6 +110,7 @@ impl Gp104PmuI2cRecovery {
     const SEC2_IRQ_RESTORED: u16 = 1 << 10;
     const SEC2_HAS_SAVED_IRQ: u16 = 1 << 11;
     const SEC2_HAS_COMPLETION: u16 = 1 << 12;
+    const PCI_MASTER_RESTORE: u16 = 1 << 13;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -127,7 +128,11 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) const fn is_clean(self) -> bool {
         self.flags
-            & (Self::WPR_UNRESOLVED | Self::PMU_UNRESOLVED | Self::PRAMIN_VALID | Self::SEC2_PRESENT)
+            & (Self::WPR_UNRESOLVED
+                | Self::PMU_UNRESOLVED
+                | Self::PRAMIN_VALID
+                | Self::SEC2_PRESENT
+                | Self::PCI_MASTER_RESTORE)
             == 0
     }
 
@@ -145,6 +150,14 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_pmu_unresolved(&mut self, value: bool) {
         self.set_flag(Self::PMU_UNRESOLVED, value);
+    }
+
+    pub(crate) const fn pci_master_restore(self) -> bool {
+        self.flag(Self::PCI_MASTER_RESTORE)
+    }
+
+    pub(crate) fn set_pci_master_restore(&mut self, value: bool) {
+        self.set_flag(Self::PCI_MASTER_RESTORE, value);
     }
 
     pub(crate) const fn pramin_restore(self) -> Option<u64> {
@@ -245,7 +258,8 @@ impl Gp104PmuI2cRecovery {
             self.sec2_completion = extra.sec2_completion;
             self.sec2_root = extra.sec2_root;
         }
-        self.flags |= extra.flags & (Self::WPR_UNRESOLVED | Self::PMU_UNRESOLVED);
+        self.flags |= extra.flags
+            & (Self::WPR_UNRESOLVED | Self::PMU_UNRESOLVED | Self::PCI_MASTER_RESTORE);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);

@@ -101,7 +101,151 @@ pub fn ina3221_read_board_power_fxp8_8<S: pmu_fbq::Io>(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use super::super::pmu_irq_service;
     use super::*;
+    use std::vec;
+
+    struct MockPmuI2c {
+        surface: vec::Vec<u8>,
+        hpq_head: u32,
+        msgq_head: u32,
+        msgq_tail: u32,
+        intr: u32,
+    }
+
+    impl MockPmuI2c {
+        fn new() -> Self {
+            Self {
+                surface: vec![0u8; 0x20_7a00],
+                hpq_head: 0,
+                msgq_head: 0,
+                msgq_tail: 0,
+                intr: 0,
+            }
+        }
+        fn queue_reply(&mut self, seq: u8, mfg_be: u16) {
+            let val_be = mfg_be.to_be_bytes();
+            self.surface[SURFACE_I2C_OFFSET as usize..SURFACE_I2C_OFFSET as usize + 2]
+                .copy_from_slice(&val_be);
+            let mut msg = [0u8; pmu_fbq::MESSAGE_ELEMENT as usize];
+            msg[0] = pmu_fbq::UNIT_INIT;
+            msg[1] = 0x18;
+            msg[5] = 0x0f;
+            msg[6] = 0x04;
+            msg[0x0a..0x0c].copy_from_slice(&0x14u16.to_le_bytes());
+            msg[0x14] = seq;
+            msg[0x15] = 2;
+            let off = pmu_fbq::MSGQ_OFFSET as usize
+                + (self.msgq_head as usize) * (pmu_fbq::MESSAGE_ELEMENT as usize);
+            self.surface[off..off + msg.len()].copy_from_slice(&msg);
+            self.msgq_head = (self.msgq_head + 1) % pmu_fbq::ELEMENTS;
+            self.intr = 0x40;
+        }
+    }
+
+    impl pmu_fbq::Io for MockPmuI2c {
+        type Timeout = u32;
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                pmu_fbq::GP10X_LPQ_HEAD => self.hpq_head,
+                pmu_fbq::MSGQ_HEAD => self.msgq_head,
+                pmu_fbq::MSGQ_TAIL => self.msgq_tail,
+                pmu_irq_service::IRQSTAT => self.intr,
+                pmu_irq_service::IRQMASK | pmu_irq_service::IRQDEST => 0x40,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                pmu_fbq::GP10X_LPQ_HEAD => {
+                    let prev = (value + pmu_fbq::ELEMENTS - 1) % pmu_fbq::ELEMENTS;
+                    let cmd_off = pmu_fbq::LPQ_OFFSET as usize
+                        + (prev as usize) * (pmu_fbq::COMMAND_ELEMENT as usize);
+                    let reg = self.surface[cmd_off + pmu_fbq::REQUEST_OFFSET as usize + 0x18];
+                    let seq = self.surface[cmd_off + 0x0b];
+                    let ret_val = match reg {
+                        0xfe => super::super::pmgr_i2c::INA3221_MFG_ID_TI,
+                        0xff => super::super::pmgr_i2c::INA3221_DIE_ID_3221,
+                        // Ch1/2/3 shunt (LSB = 40 uV) and bus (LSB = 8 mV):
+                        0x01 | 0x03 | 0x05 => 0x0fa0, // 4000 -> 160,000 uV (with 10 mOhm -> 16 A)
+                        0x02 | 0x04 | 0x06 => 0x01f4, // 500 -> 4,000 mV -> wait: *10 mOhm
+                        _ => 0,
+                    };
+                    self.hpq_head = value;
+                    let req_off = cmd_off + pmu_fbq::REQUEST_OFFSET as usize;
+                    self.surface[req_off + 5] = 0;
+                    self.queue_reply(seq, ret_val);
+                }
+                pmu_fbq::MSGQ_TAIL => self.msgq_tail = value,
+                pmu_irq_service::IRQSCLR => self.intr &= !value,
+                _ => {}
+            }
+            Ok(())
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            let a = offset as usize;
+            out.copy_from_slice(&self.surface[a..a + out.len()]);
+            Ok(())
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            let a = offset as usize;
+            self.surface[a..a + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+        fn surface_write_command(
+            &mut self,
+            offset: u32,
+            header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+            request: &[u8],
+        ) -> Result<(), NvStatus> {
+            let a = offset as usize;
+            self.surface[a..a + header.len()].copy_from_slice(header);
+            self.surface[a + header.len()..a + header.len() + request.len()]
+                .copy_from_slice(request);
+            Ok(())
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+            Ok(0)
+        }
+        fn timeout_check(
+            &mut self,
+            t: &mut Self::Timeout,
+            _line: u32,
+        ) -> Result<NvStatus, NvStatus> {
+            *t += 1;
+            if *t > 100 {
+                Ok(pmu_fbq::TIMEOUT)
+            } else {
+                Ok(NvStatus::OK)
+            }
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            Ok(self.intr != 0)
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+            Ok(Some(false))
+        }
+        fn event_time(&mut self) -> Result<u32, NvStatus> {
+            Ok(0)
+        }
+        fn event(
+            &mut self,
+            _handler: Option<&'static crate::gpu::pmu_events::Handler>,
+            _message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+        ) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+    }
 
     #[test]
     fn encodes_pmu_i2c_rx_reg16_matching_580_layout() {
@@ -121,151 +265,6 @@ mod tests {
 
     #[test]
     fn reads_ina3221_power_over_pascal_pmu_fbq() {
-        extern crate std;
-        use super::super::pmu_irq_service;
-        use std::vec;
-
-        struct MockPmuI2c {
-            surface: vec::Vec<u8>,
-            hpq_head: u32,
-            msgq_head: u32,
-            msgq_tail: u32,
-            intr: u32,
-        }
-
-        impl MockPmuI2c {
-            fn new() -> Self {
-                Self {
-                    surface: vec![0u8; 0x20_7a00],
-                    hpq_head: 0,
-                    msgq_head: 0,
-                    msgq_tail: 0,
-                    intr: 0,
-                }
-            }
-            fn queue_reply(&mut self, seq: u8, mfg_be: u16) {
-                let val_be = mfg_be.to_be_bytes();
-                self.surface[SURFACE_I2C_OFFSET as usize..SURFACE_I2C_OFFSET as usize + 2]
-                    .copy_from_slice(&val_be);
-                let mut msg = [0u8; pmu_fbq::MESSAGE_ELEMENT as usize];
-                msg[0] = pmu_fbq::UNIT_INIT;
-                msg[1] = 0x18;
-                msg[5] = 0x0f;
-                msg[6] = 0x04;
-                msg[0x0a..0x0c].copy_from_slice(&0x14u16.to_le_bytes());
-                msg[0x14] = seq;
-                msg[0x15] = 2;
-                let off = pmu_fbq::MSGQ_OFFSET as usize
-                    + (self.msgq_head as usize) * (pmu_fbq::MESSAGE_ELEMENT as usize);
-                self.surface[off..off + msg.len()].copy_from_slice(&msg);
-                self.msgq_head = (self.msgq_head + 1) % pmu_fbq::ELEMENTS;
-                self.intr = 0x40;
-            }
-        }
-
-        impl pmu_fbq::Io for MockPmuI2c {
-            type Timeout = u32;
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                Ok(match offset {
-                    pmu_fbq::GP10X_LPQ_HEAD => self.hpq_head,
-                    pmu_fbq::MSGQ_HEAD => self.msgq_head,
-                    pmu_fbq::MSGQ_TAIL => self.msgq_tail,
-                    pmu_irq_service::IRQSTAT => self.intr,
-                    pmu_irq_service::IRQMASK | pmu_irq_service::IRQDEST => 0x40,
-                    _ => 0,
-                })
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                match offset {
-                    pmu_fbq::GP10X_LPQ_HEAD => {
-                        let prev = (value + pmu_fbq::ELEMENTS - 1) % pmu_fbq::ELEMENTS;
-                        let cmd_off = pmu_fbq::LPQ_OFFSET as usize
-                            + (prev as usize) * (pmu_fbq::COMMAND_ELEMENT as usize);
-                        let reg = self.surface[cmd_off + pmu_fbq::REQUEST_OFFSET as usize + 0x18];
-                        let seq = self.surface[cmd_off + 0x0b];
-                        let ret_val = match reg {
-                            0xfe => super::super::pmgr_i2c::INA3221_MFG_ID_TI,
-                            0xff => super::super::pmgr_i2c::INA3221_DIE_ID_3221,
-                            // Ch1/2/3 shunt (LSB = 40 uV) and bus (LSB = 8 mV):
-                            0x01 | 0x03 | 0x05 => 0x0fa0, // 4000 -> 160,000 uV (with 10 mOhm -> 16 A)
-                            0x02 | 0x04 | 0x06 => 0x01f4, // 500 -> 4,000 mV -> wait: *10 mOhm
-                            _ => 0,
-                        };
-                        self.hpq_head = value;
-                        let req_off = cmd_off + pmu_fbq::REQUEST_OFFSET as usize;
-                        self.surface[req_off + 5] = 0;
-                        self.queue_reply(seq, ret_val);
-                    }
-                    pmu_fbq::MSGQ_TAIL => self.msgq_tail = value,
-                    pmu_irq_service::IRQSCLR => self.intr &= !value,
-                    _ => {}
-                }
-                Ok(())
-            }
-            fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
-                let a = offset as usize;
-                out.copy_from_slice(&self.surface[a..a + out.len()]);
-                Ok(())
-            }
-            fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
-                let a = offset as usize;
-                self.surface[a..a + bytes.len()].copy_from_slice(bytes);
-                Ok(())
-            }
-            fn surface_write_command(
-                &mut self,
-                offset: u32,
-                header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
-                request: &[u8],
-            ) -> Result<(), NvStatus> {
-                let a = offset as usize;
-                self.surface[a..a + header.len()].copy_from_slice(header);
-                self.surface[a + header.len()..a + header.len() + request.len()]
-                    .copy_from_slice(request);
-                Ok(())
-            }
-            fn bus_flush(&mut self) -> Result<(), NvStatus> {
-                Ok(())
-            }
-            fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
-                Ok(0)
-            }
-            fn timeout_check(
-                &mut self,
-                t: &mut Self::Timeout,
-                _line: u32,
-            ) -> Result<NvStatus, NvStatus> {
-                *t += 1;
-                if *t > 100 {
-                    Ok(pmu_fbq::TIMEOUT)
-                } else {
-                    Ok(NvStatus::OK)
-                }
-            }
-            fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
-                Ok(self.intr != 0)
-            }
-            fn init_done(&mut self) -> Result<(), NvStatus> {
-                Ok(())
-            }
-            fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
-                Ok(())
-            }
-            fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
-                Ok(Some(false))
-            }
-            fn event_time(&mut self) -> Result<u32, NvStatus> {
-                Ok(0)
-            }
-            fn event(
-                &mut self,
-                _handler: Option<&'static crate::gpu::pmu_events::Handler>,
-                _message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
-            ) -> Result<NvStatus, NvStatus> {
-                Ok(NvStatus::OK)
-            }
-        }
-
         let mut io = MockPmuI2c::new();
         let mut init_msg = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
         init_msg[0] = pmu_fbq::UNIT_INIT;
@@ -568,5 +567,135 @@ mod tests {
             Err(I2cError::BusError)
         );
         assert!(io.read_calls > 0);
+    }
+
+    #[test]
+    fn ina3221_pmu_i2c_rejects_ffff_on_enabled_shunt_and_bus_and_skips_disabled() {
+        struct FfffRegIo {
+            base: MockPmuI2c,
+            bad_reg: Option<u8>,
+            seen_regs: vec::Vec<u8>,
+        }
+        impl FfffRegIo {
+            fn handle_lpq(&mut self, value: u32) {
+                let prev = (value + pmu_fbq::ELEMENTS - 1) % pmu_fbq::ELEMENTS;
+                let cmd_off = pmu_fbq::LPQ_OFFSET as usize
+                    + (prev as usize) * (pmu_fbq::COMMAND_ELEMENT as usize);
+                let seq = self.base.surface[cmd_off + 0x0b];
+                let req_off = cmd_off + pmu_fbq::REQUEST_OFFSET as usize;
+                let reg = self.base.surface[req_off + 0x18];
+                self.seen_regs.push(reg);
+                let ret_val = if self.bad_reg == Some(reg) {
+                    0xffff
+                } else {
+                    match reg {
+                        0xfe => super::super::pmgr_i2c::INA3221_MFG_ID_TI,
+                        0xff => super::super::pmgr_i2c::INA3221_DIE_ID_3221,
+                        0x01 | 0x03 | 0x05 => 0x07d0, // 20 mV / 2 across 5 mOhm = 2000 mA
+                        0x02 | 0x04 | 0x06 => 0x2ee0, // 12,000 mV -> 24,000 mW
+                        other => panic!("unexpected reg 0x{other:02x}"),
+                    }
+                };
+                self.base.hpq_head = value;
+                self.base.surface[req_off + 5] = 0;
+                self.base.queue_reply(seq, ret_val);
+            }
+        }
+        impl pmu_fbq::Io for FfffRegIo {
+            type Timeout = u32;
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == pmu_fbq::GP10X_LPQ_HEAD {
+                    self.handle_lpq(value);
+                    Ok(())
+                } else {
+                    self.base.write32(offset, value)
+                }
+            }
+            fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+                self.base.surface_read(offset, out)
+            }
+            fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+                self.base.surface_write(offset, bytes)
+            }
+            fn surface_write_command(
+                &mut self,
+                offset: u32,
+                header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+                request: &[u8],
+            ) -> Result<(), NvStatus> {
+                self.base.surface_write_command(offset, header, request)
+            }
+            fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                self.base.bus_flush()
+            }
+            fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                self.base.timeout_start()
+            }
+            fn timeout_check(
+                &mut self,
+                t: &mut Self::Timeout,
+                line: u32,
+            ) -> Result<NvStatus, NvStatus> {
+                self.base.timeout_check(t, line)
+            }
+            fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                self.base.interrupt_pass()
+            }
+            fn init_done(&mut self) -> Result<(), NvStatus> {
+                self.base.init_done()
+            }
+            fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+                self.base.gpu_section(begin)
+            }
+            fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+                self.base.falcon_lookup(falcon)
+            }
+            fn event_time(&mut self) -> Result<u32, NvStatus> {
+                self.base.event_time()
+            }
+            fn event(
+                &mut self,
+                handler: Option<&'static crate::gpu::pmu_events::Handler>,
+                message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+            ) -> Result<NvStatus, NvStatus> {
+                self.base.event(handler, message)
+            }
+        }
+
+        let cases = [
+            ([0x0500, 0x0500, 0], 0x01u8, &[0x05u8, 0x06u8]),
+            ([0x0500, 0x0500, 0], 0x02u8, &[0x05u8, 0x06u8]),
+            ([0x0500, 0x0500, 0], 0x03u8, &[0x05u8, 0x06u8]),
+            ([0x0500, 0x0500, 0], 0x04u8, &[0x05u8, 0x06u8]),
+            ([0x0500, 0, 0x0500], 0x05u8, &[0x03u8, 0x04u8]),
+            ([0x0500, 0, 0x0500], 0x06u8, &[0x03u8, 0x04u8]),
+        ];
+        for (shunts, bad_reg, skipped) in cases {
+            let mut io = FfffRegIo {
+                base: MockPmuI2c::new(),
+                bad_reg: Some(bad_reg),
+                seen_regs: vec::Vec::new(),
+            };
+            let mut init_msg = [0u8; pmu_fbq::INIT_MESSAGE_BYTES];
+            init_msg[0] = pmu_fbq::UNIT_INIT;
+            init_msg[0x20..0x22].copy_from_slice(&0x0400u16.to_le_bytes());
+            init_msg[0x22..0x24].copy_from_slice(&0x1000u16.to_le_bytes());
+            io.base.surface[pmu_fbq::MSGQ_OFFSET as usize
+                ..pmu_fbq::MSGQ_OFFSET as usize + pmu_fbq::INIT_MESSAGE_BYTES]
+                .copy_from_slice(&init_msg);
+            io.base.msgq_head = 1;
+            let mut transport = Transport::for_pascal();
+            assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+
+            let err =
+                ina3221_read_board_power_fxp8_8(&mut io, &mut transport, 2, 0x40, shunts, 100);
+            assert_eq!(err, Err(I2cError::BusError));
+            for dis in skipped {
+                assert!(!io.seen_regs.contains(dis));
+            }
+        }
     }
 }

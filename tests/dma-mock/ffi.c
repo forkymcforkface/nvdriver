@@ -15,10 +15,29 @@
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
 
+static bool fixture_bus_master_fail_enable,fixture_bus_master_enable_leaves_on;
+static unsigned fixture_bus_master_fail_disable_count;
+void fixture_bus_master_set_failures(bool fail_enable_leave_on,unsigned fail_disable_count)
+{
+    fixture_bus_master_fail_enable=fail_enable_leave_on;
+    fixture_bus_master_enable_leaves_on=fail_enable_leave_on;
+    fixture_bus_master_fail_disable_count=fail_disable_count;
+}
+bool fixture_pci_bus_master(struct nv_rs_pci *pci){return pci&&pci->bus_master;}
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
 {
     if (nv_rs_pci_is_removed(pci))
         return -ENODEV;
+    if (enabled && fixture_bus_master_fail_enable) {
+        fixture_bus_master_fail_enable=false;
+        if (fixture_bus_master_enable_leaves_on)
+            pci->bus_master = true;
+        return -EIO;
+    }
+    if (!enabled && fixture_bus_master_fail_disable_count) {
+        fixture_bus_master_fail_disable_count--;
+        return -EIO;
+    }
     pci->bus_master = enabled;
     return 0;
 }
@@ -203,6 +222,9 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_unmap_pdb_hi=0;
  fixture_gp104_carve_writes=0;
  fixture_gp104_unmaps=0;
+ fixture_bus_master_fail_enable=false;
+ fixture_bus_master_enable_leaves_on=false;
+ fixture_bus_master_fail_disable_count=0;
 }
 void fixture_gp104_disable(void){fixture_gp104_enabled=false;}
 void fixture_gp104_set_fail_uuid(bool fail){fixture_gp104_fail_uuid=fail;}

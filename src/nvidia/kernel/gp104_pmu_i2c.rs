@@ -770,6 +770,15 @@ pub(crate) fn reconcile_recovery(
 
 fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let mut rec = guard.gp104_pmu_i2c_recovery();
+    if rec.pci_master_restore() {
+        let pci = guard.pci_token();
+        // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
+        if unsafe { nv_rs_pci_bus_master(pci, false) } != 0 {
+            return Err(-5);
+        }
+        rec.set_pci_master_restore(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
     if let Some(base) = rec.pramin_restore() {
         let mut win = pramin::Window::new();
         win.set_pending_restore(Some(base));
@@ -1240,7 +1249,7 @@ impl Session {
                     StartError::Clean(e)
                 }
             })?;
-            if imported {
+            if imported || !rec.is_clean() {
                 reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
                 rec = guard.gp104_pmu_i2c_recovery();
             }
@@ -2155,14 +2164,25 @@ fn run_acr_unload_with_fuse(
     let exec_res = (|| {
         const PCI_COMMAND: u32 = 0x8_8004;
         const PCI_BUS_MASTER: u32 = 0x4;
+        const ENODEV: i32 = -19;
+        const EACCES: i32 = -13;
         let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
         if pci_cmd == u32::MAX {
             return Err(-5);
         }
-        let master_was_on = pci_cmd & PCI_BUS_MASTER != 0;
-        // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
-        if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
-            return Err(-5);
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        let master_was_on = (pci_cmd & PCI_BUS_MASTER != 0) && !rec.pci_master_restore();
+        if !master_was_on && (pci_cmd & PCI_BUS_MASTER == 0) {
+            // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
+            let enable_err = unsafe { nv_rs_pci_bus_master(pci, true) };
+            if enable_err != 0 {
+                if enable_err != ENODEV && enable_err != EACCES {
+                    let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
+                    rec.set_pci_master_restore(!restored);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                return Err(-5);
+            }
         }
 
         let mut io = DevinitIo { guard: &mut guard };
@@ -2184,7 +2204,10 @@ fn run_acr_unload_with_fuse(
         );
         let master_restored = if !master_was_on {
             // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
-            unsafe { nv_rs_pci_bus_master(pci, false) == 0 }
+            let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
+            rec.set_pci_master_restore(!restored);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+            restored
         } else {
             true
         };
@@ -2203,22 +2226,34 @@ fn run_acr_unload_with_fuse(
         Ok((status, mb, r1_opt))
     })();
 
+    let pending_master_rec = {
+        let rec = guard.gp104_pmu_i2c_recovery();
+        rec.pci_master_restore().then_some(rec)
+    };
     let halted_or_reset = pmu_is_halted_or_reset(&mut guard);
     let dma_can_release = !pmu_state.dma_addresses_published
         || halted_or_reset
         || (exec_res.is_ok()
             && !pmu_state.byte_42f
             && pmu_state.word_f60 == acr_unload::NO_IMAGE);
-    if dma_can_release {
+    let dma_closed = if dma_can_release {
         if dma.unmap(&backing, &mapping).is_ok() {
             let _ = dma.release(&backing);
         }
-        if dma.close_in_place().is_ok() {
-            return exec_res;
-        }
+        dma.close_in_place().is_ok()
+    } else {
+        guard.retain_devinit_dma(dma);
+        false
+    };
+    drop(guard);
+    if let Some(master_rec) = pending_master_rec {
+        lease.retain_gp104_pmu_i2c_recovery(master_rec);
     }
-    guard.retain_devinit_dma(dma);
-    Err(-5)
+    if dma_closed {
+        exec_res
+    } else {
+        Err(-5)
+    }
 }
 
 fn e_code(e: &gp106_sec2_inputs::Error) -> u32 {
@@ -2359,6 +2394,11 @@ mod tests {
             fn fixture_gp104_mmu_pdb_lo_value() -> u32;
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
+            fn fixture_bus_master_set_failures(
+                fail_enable_leave_on: bool,
+                fail_disable_count: u32,
+            );
+            fn fixture_pci_bus_master(pci: *mut c_void) -> bool;
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -3432,6 +3472,33 @@ mod tests {
                     Err(-5)
                 );
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
+
+                // Interrupted bus-master enable (`enable` leaves MASTER=1 and fails) restores
+                // MASTER immediately when disable succeeds, or retains pending restore until warm
+                // retry reconciles it.
+                fixture_bus_master_set_failures(true, 0);
+                assert!(!fixture_pci_bus_master(pci_b));
+                assert_eq!(
+                    run_acr_unload_with_fuse(&lease_b, pci_b, 0, &pack, |_| Ok(false)),
+                    Err(-5)
+                );
+                assert!(!fixture_pci_bus_master(pci_b));
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                fixture_bus_master_set_failures(true, 1);
+                assert_eq!(
+                    run_acr_unload_with_fuse(&lease_b, pci_b, 0, &pack, |_| Ok(false)),
+                    Err(-5)
+                );
+                assert!(fixture_pci_bus_master(pci_b));
+                let rec = lease_b.gp104_pmu_i2c_recovery();
+                assert!(rec.pci_master_restore());
+                assert!(!rec.is_clean());
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
+                assert!(!fixture_pci_bus_master(pci_b));
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
                 fixture_gp104_set_wpr_words(0, 0, 0, 0);
 
                 drop(lease_b);
