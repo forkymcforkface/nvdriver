@@ -1640,6 +1640,7 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        // SAFETY: Caller guarantees `pci` is an owning Linux `nv_rs_pci` lease for `info` with probe/remove serialized.
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -1811,6 +1812,7 @@ impl KernelGpu {
     /// Writes `self` field-by-field into uninitialized `storage` so LLVM never
     /// synthesizes a bulk `memcpy` call (forbidden by the kernel module gate).
     unsafe fn write_into(self, storage: *mut Self) {
+        // SAFETY: Caller guarantees `storage` points to valid, aligned, exclusively-owned uninitialized `KernelGpu` storage.
         unsafe {
             ptr::write(ptr::addr_of_mut!((*storage).lifetime), self.lifetime);
             ptr::write(ptr::addr_of_mut!((*storage).pm), self.pm);
@@ -1911,6 +1913,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
     function: u32,
     flags: u32,
 ) -> i32 {
+    // SAFETY: Caller guarantees `storage` is exclusively owned, initialized `KernelGpu` storage before publication.
     unsafe {
         if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
             return -22;

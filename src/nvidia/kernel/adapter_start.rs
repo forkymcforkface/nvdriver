@@ -2722,6 +2722,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    // SAFETY: `pci` is valid for this GPU lease; bringup notes copy immediate diagnostic words.
     unsafe {
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);

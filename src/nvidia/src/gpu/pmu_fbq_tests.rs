@@ -5052,3 +5052,23 @@ fn completed_commands_advance_sequence_cursor() {
         assert_eq!(transport.last_sequence, expected_seq);
     }
 }
+
+#[test]
+fn cancelled_offset_split_storage_handles_boundary_sequences() {
+    let (_model, mut transport) = ready();
+    for (seq, off) in [(0u8, 0x100u16), (31, 0x1f0), (32, 0x200), (63, 0x3f0)] {
+        let slot = transport
+            .cancelled_off_slot_mut(seq)
+            .expect("valid sequence slot");
+        *slot = off;
+        transport.cancelled_mask |= 1u64 << seq;
+    }
+    assert_eq!(transport.cancelled_offset(0), Some(0x100));
+    assert_eq!(transport.cancelled_offset(31), Some(0x1f0));
+    assert_eq!(transport.cancelled_offset(32), Some(0x200));
+    assert_eq!(transport.cancelled_offset(63), Some(0x3f0));
+    assert_eq!(transport.cancelled_offset(30), None);
+    assert_eq!(transport.cancelled_offset(64), None);
+    assert_eq!(transport.cancelled_off_at(64), None);
+    assert!(transport.cancelled_off_slot_mut(64).is_none());
+}

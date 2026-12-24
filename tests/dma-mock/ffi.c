@@ -272,6 +272,7 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  if(offset==0x100cd4){*value=fixture_gp104_wpr_words[fixture_gp104_wpr_idx&3];return 0;}
  if(offset==0x1700){*value=fixture_gp104_pramin_win;return 0;}
  if(offset==0x10ac08){*value=0;return 0;}
+ if(offset==0x88004){*value=(mock_pci&&mock_pci->bus_master)?0x4u:0u;return 0;}
  return -EINVAL;
 }
 static int fixture_gp104_write(u64 offset,u32 value)

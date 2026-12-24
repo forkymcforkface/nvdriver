@@ -725,10 +725,13 @@ impl Default for Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
             cancelled_off_lo: [core::hint::black_box(0); 32],
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
             cancelled_off_hi: [core::hint::black_box(0); 32],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             elements: [Elements::default(); 2],
             region_sent: false,

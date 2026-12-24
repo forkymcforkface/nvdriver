@@ -8,7 +8,6 @@
 //! tears down the WPR region on runtime park exit.
 use core::{
     ffi::c_void,
-    hint::black_box,
     mem,
     ptr::NonNull,
     sync::atomic::{fence, Ordering},
@@ -493,12 +492,10 @@ impl RegisterIo for Bus<'_> {
 impl pmu_fbq::Io for PmuIo<'_> {
     type Timeout = u32;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).read32(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
-            .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).write32(offset, value)
     }
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         if out.is_empty() {
@@ -526,9 +523,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
                 .read(&mut bus, aligned, &mut scratch)
                 .map_err(|_| NvStatus(0xffff))?;
             let take = (4 - skip).min(out.len() - pos);
-            for i in 0..take {
-                out[pos + i] = black_box(scratch[skip + i]);
-            }
+            nv_rs_core::le::idx::copy(&mut out[pos..pos + take], &scratch[skip..skip + take]);
             pos += take;
         }
         Ok(())
@@ -617,12 +612,10 @@ impl pmu_fbq::Io for PmuIo<'_> {
 
 impl RegisterIo for PmuIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).read32(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
-            .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).write32(offset, value)
     }
 }
 
@@ -928,6 +921,18 @@ fn acr_unload_sig_patch<'a>(
     Ok((patch_loc, &sig.stored[..16]))
 }
 
+fn validate_acr_unload_loader(
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    bl_scratch: &mut [u8],
+) -> Result<(), i32> {
+    let inputs = gp104_devinit_inputs();
+    match acr_unload::validate_loader(pack, workspace, bl_scratch, inputs.max_imem_words) {
+        Ok(Ok((_, _, bytes))) if bytes > 0 => Ok(()),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => Err(-22),
+    }
+}
+
 fn preflight_acr_unload(pack: &Pack<'_>, debug_fused: Option<bool>) -> Result<(), i32> {
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
@@ -937,16 +942,7 @@ fn preflight_acr_unload(pack: &Pack<'_>, debug_fused: Option<bool>) -> Result<()
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
     let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
     let _ = acr_unload_sig_patch(pack, meta.img_len, debug_fused)?;
-    let inputs = gp104_devinit_inputs();
-    match acr_unload::validate_loader(
-        pack,
-        workspace,
-        bl_scratch.as_mut_slice(),
-        inputs.max_imem_words,
-    ) {
-        Ok(Ok((_, _, bytes))) if bytes > 0 => Ok(()),
-        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => Err(-22),
-    }
+    validate_acr_unload_loader(pack, workspace, bl_scratch.as_mut_slice())
 }
 
 fn pmu_is_halted_or_reset_io(io: &mut impl RegisterIo) -> bool {
@@ -1140,9 +1136,9 @@ impl Session {
                 StartError::Clean(-12)
             },
         )?;
+        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes;
         // writing every field individually initializes `SessionInner` in place without stack-copy `memcpy`.
-        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         unsafe {
             (&raw mut (*inner).layout).write(layout);
             (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
@@ -1256,6 +1252,11 @@ impl Session {
             if !stale && rec.wpr_unresolved() {
                 rec.set_wpr_unresolved(false);
                 guard.set_gp104_pmu_i2c_recovery(rec);
+            }
+            if stale && !rec.wpr_unresolved() {
+                // WPR1 is locked without an inherited recovery record from this driver's
+                // telemetry session; refuse rather than tearing down another session's WPR1.
+                return Err(StartError::Clean(-16));
             }
             (sec2_root, stale)
         };
@@ -1643,7 +1644,7 @@ fn prepare_wpr_and_upload(
         (&raw mut (*ptr).request.alignment).write(0);
         (&raw mut (*ptr).request.attributes).write([0, 0]);
         for i in 0..wpr_blob::MAX_CLIENTS {
-            (&raw mut (*ptr).clients[i]).write(black_box(None));
+            core::ptr::write_volatile(&raw mut (*ptr).clients[i], None);
         }
         &mut *ptr
     };
@@ -1690,19 +1691,8 @@ fn prepare_wpr_and_upload(
     gp106_acr::patch_wpr(hs.bytes, hs.layout, wpr_region).map_err(|_| -22)?;
 
     let hs_len = hs.bytes.len() as u32;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_pages[0]),
-            black_box(layout.sec2_pages[1]),
-            black_box(layout.sec2_pages[2]),
-            black_box(layout.sec2_pages[3]),
-            black_box(layout.sec2_pages[4]),
-            black_box(layout.sec2_pages[5]),
-        ],
-        layout.sec2_hs,
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = gp106_sec2::Mapping::new(layout.sec2_pages, layout.sec2_hs, hs_len)
+        .map_err(|_| -22)?;
     mapping
         .prepare(sec2_pages.as_mut_slice())
         .map_err(|_| -22)?;
@@ -1777,19 +1767,8 @@ fn boot_acr(
         .map_err(|_| -22)?;
     let (hs_len, wpr_bytes, wpr_attr1) =
         prepare_wpr_and_upload(guard, layout, pack, ws, win, descriptor)?;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_pages[0]),
-            black_box(layout.sec2_pages[1]),
-            black_box(layout.sec2_pages[2]),
-            black_box(layout.sec2_pages[3]),
-            black_box(layout.sec2_pages[4]),
-            black_box(layout.sec2_pages[5]),
-        ],
-        layout.sec2_hs,
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = gp106_sec2::Mapping::new(layout.sec2_pages, layout.sec2_hs, hs_len)
+        .map_err(|_| -22)?;
 
     let loader_scratch_sz = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut loader_scratch = HeapBuf::alloc(loader_scratch_sz).ok_or(-12)?;
@@ -2117,6 +2096,7 @@ fn run_acr_unload_with_fuse(
 
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
+    validate_acr_unload_loader(pack, workspace, bl_scratch.as_mut_slice())?;
 
     if !guard.has_retained_dma_capacity() {
         return Err(-16);
@@ -2404,6 +2384,10 @@ mod tests {
                 fail_disable_count: u32,
             );
             fn fixture_pci_bus_master(pci: *mut c_void) -> bool;
+            fn fixture_dma_counts_reset();
+            fn fixture_dma_unmap_count() -> u32;
+            fn fixture_dma_release_count() -> u32;
+            fn fixture_dma_close_count() -> u32;
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -3513,6 +3497,33 @@ mod tests {
                 assert!(fixture_pci_bus_master(pci_b));
                 assert_eq!(nv_rs_pci_bus_master(pci_b, false), 0);
 
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+
+                // Unowned locked WPR1 (no inherited `wpr_unresolved` record) must be refused
+                // cleanly with `-EBUSY` (`StartError::Clean(-16)`) without running ACR unload.
+                fixture_gp104_reset_counters();
+                fixture_gp104_set_wpr_words(0x11, 0, 0x100, 0x200);
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+                assert!(matches!(
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30),
+                    Err(StartError::Clean(-16))
+                ));
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                // Recovery unload must also reject a 0-byte loader before allocating DMA or
+                // touching PCI bus mastering.
+                let zero_loader_pack_bytes = make_test_gp104_pack(0);
+                let zero_loader_pack = Pack::parse(&zero_loader_pack_bytes).unwrap();
+                fixture_dma_counts_reset();
+                assert_eq!(
+                    run_acr_unload_with_fuse(&lease_b, pci_b, 0, &zero_loader_pack, |_| Ok(false)),
+                    Err(-22)
+                );
+                assert_eq!(fixture_dma_unmap_count(), 0);
+                assert_eq!(fixture_dma_release_count(), 0);
+                assert_eq!(fixture_dma_close_count(), 0);
+                assert!(!fixture_pci_bus_master(pci_b));
                 fixture_gp104_set_wpr_words(0, 0, 0, 0);
 
                 drop(lease_b);
