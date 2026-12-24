@@ -1187,6 +1187,14 @@ impl LockedGpuRegisters {
             }
         }
     }
+    pub(crate) fn gp104_slot_owned(&self) -> bool {
+        let _guard = Gp104RetentionGuard::lock();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+        unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_slot_owned.get() }
+    }
+    pub(crate) fn release_gp104_recovery_if_clean(&self) {
+        self.registers.gpu.release_gp104_recovery_if_clean();
+    }
     pub(crate) fn reserve_gp104_recovery_slot(&mut self) -> Result<bool, i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
         {

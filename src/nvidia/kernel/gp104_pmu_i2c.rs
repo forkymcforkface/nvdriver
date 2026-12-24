@@ -795,22 +795,30 @@ pub(crate) fn enable_pci_bus_master_with_recovery(
     if skip_if_already_on && (pci_cmd & PCI_BUS_MASTER != 0) {
         return Ok(master_was_on);
     }
+    // Secure a retained GP104 recovery slot before enabling MASTER when MASTER was observed off,
+    // so an enable + rollback failure can never strand MASTER enabled without durable recovery.
+    let mut reserved_here = false;
+    if !master_was_on && !guard.gp104_slot_owned() {
+        let _ = guard.reserve_gp104_recovery_slot()?;
+        reserved_here = true;
+        rec = guard.gp104_pmu_i2c_recovery();
+    }
     // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
     let enable_err = unsafe { nv_rs_pci_bus_master(pci, true) };
     if enable_err != 0 {
         if !master_was_on && enable_err != ENODEV && enable_err != EACCES {
             // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
             let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
-            if !restored {
-                // Ensure a retained GP104 recovery slot is owned so the pending MASTER restore
-                // survives removal/rebind even when startup failed before any slot was claimed.
-                let _ = guard.reserve_gp104_recovery_slot();
-                rec = guard.gp104_pmu_i2c_recovery();
-            }
             rec.set_pci_master_restore(!restored);
             guard.set_gp104_pmu_i2c_recovery(rec);
         }
+        if reserved_here {
+            guard.release_gp104_recovery_if_clean();
+        }
         return Err(enable_err);
+    }
+    if reserved_here {
+        guard.release_gp104_recovery_if_clean();
     }
     Ok(master_was_on)
 }
@@ -4163,7 +4171,8 @@ mod tests {
                 let lease = GpuLease::acquire_pinned(gpu).unwrap();
 
                 // Case 1: startup `nv_rs_pci_bus_master(pci, true)` sets MASTER and returns -EIO,
-                // while immediate rollback disable succeeds -> MASTER cleared, recovery stays clean.
+                // while immediate rollback disable succeeds -> MASTER cleared, recovery stays clean,
+                // and the pre-reserved slot is released.
                 fixture_bus_master_set_failures(true, 0);
                 {
                     let mut guard = lease.lock_register_io().unwrap();
@@ -4171,9 +4180,49 @@ mod tests {
                         enable_pci_bus_master_with_recovery(&mut guard, pci, false),
                         Err(-5)
                     );
+                    assert!(!guard.gp104_slot_owned());
                 }
                 assert!(!fixture_pci_bus_master(pci));
                 assert!(!lease.gp104_pmu_i2c_recovery().pci_master_restore());
+
+                // Case 1b: if recovery-slot reservation fails (e.g., unreadable silicon UUID ->
+                // -EIO), `enable_pci_bus_master_with_recovery` returns before enabling MASTER.
+                fixture_bus_master_set_failures(false, 0);
+                fixture_gp104_disable();
+                {
+                    let mut storage_bad = core::mem::MaybeUninit::uninit();
+                    let pci_bad = fixture_pci_create();
+                    let gpu_bad = storage_bad.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci_bad,
+                            &info,
+                            gpu_bad,
+                            pci_bad,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu_bad, 0, 2, 0, 0, 0), 0);
+                    let lease_bad = GpuLease::acquire_pinned(gpu_bad).unwrap();
+                    {
+                        let mut guard_bad = lease_bad.lock_register_io().unwrap();
+                        assert_eq!(
+                            enable_pci_bus_master_with_recovery(&mut guard_bad, pci_bad, false),
+                            Err(-5)
+                        );
+                        assert!(!guard_bad.gp104_slot_owned());
+                    }
+                    assert!(!fixture_pci_bus_master(pci_bad));
+                    drop(lease_bad);
+                    nv_rs_gpu_release_driver(gpu_bad);
+                    fixture_pci_remove(pci_bad);
+                    assert_eq!(fixture_pci_close(pci_bad), 0);
+                }
+                fixture_gp104_enable(info.boot0, 0x2, 0x471, false);
 
                 // Case 2: startup `nv_rs_pci_bus_master(pci, true)` sets MASTER and returns -EIO,
                 // and immediate rollback disable also fails once while no slot was previously
