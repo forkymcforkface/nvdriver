@@ -90,7 +90,7 @@ impl CarveLayout {
         if probed < vram_bytes || vram_bytes < 512 * 1024 * 1024 {
             return None;
         }
-        // stock divergence SD-145: fixed 2 MiB-aligned top-of-VRAM carve inside the upper
+        // stock divergence SD-153: fixed 4 MiB carve (aligned to 2 MiB) inside the upper
         // [vram_bytes - 48 MiB .. vram_bytes) tail reserved above the RM `legacy_vram_window`
         // cursor and below `probed` (128 KiB WPR safe).
         let aligned_top = vram_bytes & !0x1f_ffff;
@@ -257,13 +257,13 @@ impl gp106_sec2_run::Services for AcrIo<'_> {
 
 impl acr_wpr_region::Services for AcrIo<'_> {
     fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
-        // stock divergence SD-145: stock `_nv031156rm` checks optional ACR region-policy
+        // stock divergence SD-153: stock `_nv031156rm` checks optional ACR region-policy
         // overrides; GP104 single-WPR1 bring-up validates the carved WPR1 geometry upfront in
         // `verify_acr_wpr_regions`, so returning `OK` proceeds directly to WPR1 programming.
         Ok(NvStatus::OK)
     }
     fn log_region(&mut self, _module: u32, _location: u32, _region: u32) -> Result<(), NvStatus> {
-        // stock divergence SD-145: stock diagnostic trace hook for WPR region bounds;
+        // stock divergence SD-153: stock diagnostic trace hook for WPR region bounds;
         // non-functional logging is omitted in kernel-object code.
         Ok(())
     }
@@ -4165,6 +4165,14 @@ mod tests {
                 let _ = session.stop(&lease, None);
                 assert!(fixture_gp104_pramin_writes_count() >= 2);
                 assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0003_0000);
+
+                // Clear prior recovery state from `session.stop` above so the non-VID stop-path
+                // assertion below proves `session2.stop` itself sets `pmu_unresolved`.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                assert!(!lease.gp104_pmu_i2c_recovery().pmu_unresolved());
 
                 // Also verify `Session::stop` fails closed when another owner left a non-VID
                 // window in `0x1700` without clobbering `0x1700`, retaining `pmu_unresolved`.
