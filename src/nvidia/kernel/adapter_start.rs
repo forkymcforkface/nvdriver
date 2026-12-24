@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
+    fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -2722,10 +2723,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let pci = lease.pci_token();
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
-        }
-        let _ = nv_rs_pci_bus_master(pci, true);
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
@@ -2771,6 +2768,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if profile.id == ChipId::Gp104 {
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
+    }
+
+    // Enable PCI bus mastering only after any pending GP104 recovery restore has been
+    // reconciled so outgoing MASTER disable cannot clear the incoming runtime's enable.
+    // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
+    unsafe {
+        let _ = nv_rs_pci_bus_master(pci, true);
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;

@@ -3495,9 +3495,18 @@ mod tests {
                 assert!(rec.pci_master_restore());
                 assert!(!rec.is_clean());
                 fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                // If MASTER disable fails during warm reopen, preserve the pending flag and fail closed.
+                fixture_bus_master_set_failures(false, 1);
+                assert_eq!(reconcile_recovery(&lease_b, None), Err(-5));
+                assert!(fixture_pci_bus_master(pci_b));
+                assert!(lease_b.gp104_pmu_i2c_recovery().pci_master_restore());
+                // Once MASTER disable succeeds, reconciliation discharges the flag before startup enables MASTER.
                 assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
                 assert!(!fixture_pci_bus_master(pci_b));
                 assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+                assert_eq!(nv_rs_pci_bus_master(pci_b, true), 0);
+                assert!(fixture_pci_bus_master(pci_b));
+                assert_eq!(nv_rs_pci_bus_master(pci_b, false), 0);
 
                 fixture_gp104_set_wpr_words(0, 0, 0, 0);
 
