@@ -2774,8 +2774,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Enable PCI bus mastering only after any pending GP104 recovery restore has been
     // reconciled so outgoing MASTER disable cannot clear the incoming runtime's enable.
     // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
-    unsafe {
-        let _ = nv_rs_pci_bus_master(pci, true);
+    let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
+    if bm_err != 0 {
+        return Err(bm_err);
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;

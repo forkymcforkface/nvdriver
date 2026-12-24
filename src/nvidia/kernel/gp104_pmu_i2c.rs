@@ -117,14 +117,27 @@ impl CarveLayout {
     }
 }
 
+fn is_pri_fault(word: u32) -> bool {
+    word == u32::MAX || (word >> 20) == 0xbad
+}
+
 struct Bus<'a>(&'a mut LockedGpuRegisters);
 
-impl pramin::Registers for Bus<'_> {
+impl Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.0.read(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
+    }
+}
+
+impl pramin::Registers for Bus<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Bus::read32(self, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        Bus::write32(self, offset, value)
     }
 }
 
@@ -147,19 +160,14 @@ fn pramin_zero_range(
 }
 
 fn invalidate_mmu_space(guard: &mut LockedGpuRegisters, root_pdb: u64, trigger: u32) -> Result<(), NvStatus> {
+    let mut bus = Bus(guard);
     let pdb_val = ((root_pdb >> 12) as u32) | 0x4;
     let pdb_hi = (root_pdb >> 44) as u32;
-    guard
-        .write(MMU_INVALIDATE_PDB, pdb_val)
-        .map_err(|_| NvStatus(0xffff))?;
-    guard
-        .write(MMU_INVALIDATE_PDB_HIGH, pdb_hi)
-        .map_err(|_| NvStatus(0xffff))?;
-    guard
-        .write(MMU_INVALIDATE, trigger)
-        .map_err(|_| NvStatus(0xffff))?;
+    bus.write32(MMU_INVALIDATE_PDB, pdb_val)?;
+    bus.write32(MMU_INVALIDATE_PDB_HIGH, pdb_hi)?;
+    bus.write32(MMU_INVALIDATE, trigger)?;
     for _ in 0..50_000 {
-        if guard.read(MMU_INVALIDATE).map_err(|_| NvStatus(0xffff))? & 0x8000_0000 == 0 {
+        if bus.read32(MMU_INVALIDATE)? & 0x8000_0000 == 0 {
             return Ok(());
         }
         // SAFETY: thread-safe busy-wait delay helper.
@@ -175,18 +183,14 @@ struct AcrIo<'a> {
 
 impl RegisterIo for AcrIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let value = self.guard.read(offset).map_err(|_| NvStatus(0xffff))?;
-        if offset == acr_wpr_region::INDEXED_REGISTER
-            && (value == u32::MAX || (value >> 20) == 0xbad)
-        {
+        let value = Bus(self.guard).read32(offset)?;
+        if offset == acr_wpr_region::INDEXED_REGISTER && is_pri_fault(value) {
             return Err(NvStatus(0xffff));
         }
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
-            .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).write32(offset, value)
     }
 }
 
@@ -361,12 +365,10 @@ struct PmuIo<'a> {
 impl pmu_ls_start::Io for PmuIo<'_> {
     type Timeout = u32;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).read32(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
-            .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+        Bus(self.guard).write32(offset, value)
     }
     fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
         Ok(0)
@@ -482,10 +484,10 @@ fn gp104_clock_domain_13_khz(io: &mut impl RegisterIo) -> Result<Result<u32, NvS
 
 impl RegisterIo for Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.0.read(offset).map_err(|_| NvStatus(0xffff))
+        Bus::read32(self, offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
+        Bus::write32(self, offset, value)
     }
 }
 
@@ -670,7 +672,8 @@ pub(crate) fn reconcile_recovery(
     lease: &GpuLease,
     preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
 ) -> Result<(), i32> {
-    if !lease.has_gp104_recovery_or_waiting() {
+    // SAFETY: called in sleepable first-open/worker context with no register lock held.
+    if !unsafe { lease.has_gp104_recovery_or_waiting() } {
         return Ok(());
     }
     let pci = lease.pci_token();
@@ -948,10 +951,10 @@ fn preflight_acr_unload(pack: &Pack<'_>, debug_fused: Option<bool>) -> Result<()
 fn pmu_is_halted_or_reset_io(io: &mut impl RegisterIo) -> bool {
     let halted = io
         .read32(nv_rs_core::gpu::acr_load::PMU_BASE + flcn::CPUCTL)
-        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+        .is_ok_and(|w| !is_pri_fault(w) && w & flcn::CPUCTL_HALTED != 0);
     let held_in_reset = io
         .read32(pmu_unload::ENGINE_RESET)
-        .is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
+        .is_ok_and(|w| !is_pri_fault(w) && w & 1 != 0);
     halted || held_in_reset
 }
 
@@ -977,7 +980,7 @@ fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.read32(pmu_unload::REG_1221FC)?;
     let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
-    if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
+    if is_pri_fault(allowed) || (allowed >> 4) & 1 == 0 {
         return Err(pmu_unload::NOT_SUPPORTED);
     }
     io.write32(pmu_unload::ENGINE_RESET, 1)?;
@@ -988,11 +991,13 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     for _ in 0..10 {
         io.read32(pmu_unload::ENGINE_RESET)?;
     }
-    if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
+    let reset_word = io.read32(pmu_unload::ENGINE_RESET)?;
+    if is_pri_fault(reset_word) || reset_word & 1 != 0 {
         return Err(NvStatus(0xffff));
     }
     for _ in 0..10_000 {
-        if io.read32(pmu_ls_start::DMACTL)? & 6 == 0 {
+        let dmactl = io.read32(pmu_ls_start::DMACTL)?;
+        if !is_pri_fault(dmactl) && dmactl & 6 == 0 {
             return Ok(());
         }
         // SAFETY: thread-safe busy-wait delay helper.
@@ -2805,6 +2810,30 @@ mod tests {
                 }),
             ));
             assert_eq!(resets_cleanly.reset_writes, 2);
+
+            // 3. PRI-fault word `0xbadf_5010` with bit 4 set must be rejected without writing ENGINE_RESET.
+            let mut pri_fault_status = MockPmuStopIo {
+                cpuctl: 0,
+                reset: 0,
+                reset_status: 0xbadf_5010,
+                allow_reset_hold: true,
+                reset_writes: 0,
+            };
+            assert_eq!(
+                pmu_reset_hold_release(&mut pri_fault_status),
+                Err(pmu_unload::NOT_SUPPORTED)
+            );
+            assert_eq!(pri_fault_status.reset_writes, 0);
+            assert!(!confirm_pmu_stopped_io(
+                &mut pri_fault_status,
+                Ok(pmu_unload::Outcome {
+                    status: NvStatus::OK,
+                    kernel_state: 0,
+                    detached: false,
+                    reset: false,
+                }),
+            ));
+            assert_eq!(pri_fault_status.reset_writes, 0);
         }
 
         #[test]
@@ -3853,6 +3882,54 @@ mod tests {
                 verify_acr_wpr_regions(&mut bad_status_io, expect),
                 Err(0x33)
             );
+        }
+
+        #[test]
+        fn gp104_reconcile_recovery_fails_closed_on_same_owner_dma_retained() {
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_set_dma_pending(false);
+                fixture_gp104_enable(info.boot0, 0x0, 0x471, false);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                // Same owner with clean GP104 recovery flags and no waiting slots,
+                // but `DevinitProgress::DmaRetained`: both `has_gp104_recovery_or_waiting`
+                // and `reconcile_recovery` must fail closed (`true` / `Err(-5)`).
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.devinit_progress().set(DevinitProgress::DmaRetained);
+                }
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                assert!(lease.has_gp104_recovery_or_waiting());
+                assert_eq!(reconcile_recovery(&lease, None), Err(-5));
+
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
         }
     }
 }
