@@ -209,6 +209,18 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
         0
     }
 }
+/// True when `generation` is currently published in the live PCI GPU registry.
+pub(crate) fn is_generation_live(generation: u64) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    let mut lock = Locked::acquire();
+    lock.state()
+        .slots
+        .iter()
+        .any(|s| !s.gpu.is_null() && s.generation == generation)
+}
+
 /// # Safety
 /// Caller retains the managed driver base. Hardware/IRQ/deferred users must be
 /// quiesced before base release, as for owner_remove. This makes the GPU removed
