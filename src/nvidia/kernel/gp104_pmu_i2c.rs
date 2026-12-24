@@ -801,6 +801,12 @@ pub(crate) fn enable_pci_bus_master_with_recovery(
         if !master_was_on && enable_err != ENODEV && enable_err != EACCES {
             // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
             let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
+            if !restored {
+                // Ensure a retained GP104 recovery slot is owned so the pending MASTER restore
+                // survives removal/rebind even when startup failed before any slot was claimed.
+                let _ = guard.reserve_gp104_recovery_slot();
+                rec = guard.gp104_pmu_i2c_recovery();
+            }
             rec.set_pci_master_restore(!restored);
             guard.set_gp104_pmu_i2c_recovery(rec);
         }
@@ -1372,7 +1378,8 @@ impl Session {
         }
         // Refresh cached 0x1700 PRAMIN window from hardware after acquiring the register lock
         // in case another register owner moved the window between polls.
-        let raw_win = guard.read(pmu_level::PRAMIN).ok()?;
+        const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
+        let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).ok()?;
         if inner.pramin.observe_window(raw_win).is_err() {
             return None;
         }
@@ -2416,6 +2423,7 @@ mod tests {
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
+            fn fixture_gp104_pramin_writes_count() -> u32;
             fn fixture_gp104_unmaps_count() -> u32;
             fn fixture_gp104_mmu_pdb_lo_value() -> u32;
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
@@ -3982,6 +3990,66 @@ mod tests {
 
         #[test]
         fn gp104_poll_power_mw_refreshes_moved_pramin_window_between_polls() {
+            struct InitMockIo;
+            impl pmu_fbq::Io for InitMockIo {
+                type Timeout = u64;
+                fn read32(&mut self, _register: u32) -> Result<u32, NvStatus> {
+                    Ok(0)
+                }
+                fn write32(&mut self, _register: u32, _value: u32) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn surface_read(
+                    &mut self,
+                    offset: u32,
+                    bytes: &mut [u8],
+                ) -> Result<(), NvStatus> {
+                    bytes.fill(0);
+                    if offset == pmu_fbq::MSGQ_OFFSET && bytes.len() >= pmu_fbq::INIT_MESSAGE_BYTES
+                    {
+                        bytes[0] = pmu_fbq::UNIT_INIT;
+                        bytes[0x20..0x22].copy_from_slice(&0x0100u16.to_le_bytes());
+                        bytes[0x22..0x24].copy_from_slice(&0x0400u16.to_le_bytes());
+                    }
+                    Ok(())
+                }
+                fn surface_write(&mut self, _offset: u32, _bytes: &[u8]) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn bus_flush(&mut self) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+                    Ok(0)
+                }
+                fn timeout_check(
+                    &mut self,
+                    _timeout: &mut Self::Timeout,
+                    _line: u32,
+                ) -> Result<NvStatus, NvStatus> {
+                    Ok(NvStatus::OK)
+                }
+                fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+                    Ok(false)
+                }
+                fn init_done(&mut self) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+                fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+                    Ok(Some(false))
+                }
+            }
+            let make_ready_transport = || {
+                let mut t = pmu_fbq::Transport::for_pascal();
+                let mut mock_io = InitMockIo;
+                assert_eq!(t.receive_init(&mut mock_io), Ok(NvStatus::OK));
+                assert!(t.is_ready());
+                t
+            };
+
             let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let info = gp104_probe_info();
             // SAFETY: serialized under `FIXTURE_LOCK` against shared C mock globals.
@@ -4015,8 +4083,7 @@ mod tests {
                 let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).unwrap();
                 let inner_ptr = storage_sess.as_mut_slice().as_mut_ptr() as *mut SessionInner;
                 (&raw mut (*inner_ptr).layout).write(layout);
-                (&raw mut (*inner_ptr).transport).write(pmu_fbq::Transport::default());
-                (*inner_ptr).transport.set_pascal_command_heads();
+                (&raw mut (*inner_ptr).transport).write(make_ready_transport());
                 (&raw mut (*inner_ptr).pramin).write(pramin::Window::new());
                 (&raw mut (*inner_ptr).cmd_buf).write(cmd_buf);
                 (&raw mut (*inner_ptr).sec2_state).write(None);
@@ -4030,23 +4097,28 @@ mod tests {
 
                 // Simulate another register owner moving hardware `0x1700` to `0x2_0000_0000`
                 // between polls. `poll_power_mw` must refresh from `0x1700` after acquiring the
-                // register lock and restore the NEW `0x0002_0000` window rather than overwriting
-                // hardware `0x1700` with the stale cached `0x0001_0000`.
+                // register lock, move `0x1700` to access the FBQ surface, and restore the NEW
+                // `0x0002_0000` window rather than overwriting `0x1700` with stale `0x0001_0000`.
                 fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
+                fixture_gp104_reset_counters();
                 let cfg = VbiosIna3221 {
                     port: 1,
                     addr_7bit: 0x40,
                     shunts_fxp8_8: [0x0500, 0, 0],
                 };
                 let _ = session.poll_power_mw(&lease, cfg);
+                assert!(fixture_gp104_pramin_writes_count() >= 2);
+                assert!(fixture_gp104_carve_writes_count() > 0);
                 assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0002_0000);
 
                 // If another owner left a non-VID window (target bits 25:24 != 0) in `0x1700`,
-                // `poll_power_mw` must fail closed without clobbering `0x1700`.
-                session.inner_mut().transport = pmu_fbq::Transport::default();
-                session.inner_mut().transport.set_pascal_command_heads();
+                // `poll_power_mw` must fail closed without moving or clobbering `0x1700`.
+                session.inner_mut().transport = make_ready_transport();
                 fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                fixture_gp104_reset_counters();
                 assert_eq!(session.poll_power_mw(&lease, cfg), None);
+                assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
                 assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
 
                 // Clear started state before drop so test teardown stays local.
@@ -4070,7 +4142,7 @@ mod tests {
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
                 FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
                 fixture_set_dma_pending(false);
-                fixture_gp104_enable(info.boot0, 0x0, 0x471, false);
+                fixture_gp104_enable(info.boot0, 0x2, 0x471, false);
                 let mut storage = core::mem::MaybeUninit::uninit();
                 let pci = fixture_pci_create();
                 let gpu = storage.as_mut_ptr();
@@ -4104,8 +4176,9 @@ mod tests {
                 assert!(!lease.gp104_pmu_i2c_recovery().pci_master_restore());
 
                 // Case 2: startup `nv_rs_pci_bus_master(pci, true)` sets MASTER and returns -EIO,
-                // and immediate rollback disable also fails once -> recovery records obligation
-                // and subsequent `reconcile_recovery` clears MASTER and the flag.
+                // and immediate rollback disable also fails once while no slot was previously
+                // owned -> recovery reserves a retained slot so the pending MASTER restore
+                // survives removal/rebind and a fresh bind's `reconcile_recovery` clears MASTER.
                 fixture_bus_master_set_failures(true, 1);
                 {
                     let mut guard = lease.lock_register_io().unwrap();
@@ -4116,15 +4189,42 @@ mod tests {
                 }
                 assert!(fixture_pci_bus_master(pci));
                 assert!(lease.gp104_pmu_i2c_recovery().pci_master_restore());
-                assert_eq!(reconcile_recovery(&lease, None), Ok(()));
-                assert!(!fixture_pci_bus_master(pci));
-                assert!(!lease.gp104_pmu_i2c_recovery().pci_master_restore());
-
-                fixture_bus_master_set_failures(false, 0);
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
+
+                let mut storage2 = core::mem::MaybeUninit::uninit();
+                let pci2 = fixture_pci_create();
+                let gpu2 = storage2.as_mut_ptr();
+                // Simulate PCI MASTER still set across rebind.
+                fixture_bus_master_set_failures(false, 0);
+                assert_eq!(nv_rs_pci_bus_master(pci2, true), 0);
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci2,
+                        &info,
+                        gpu2,
+                        pci2,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu2, 0, 1, 0, 0, 0), 0);
+                let lease2 = GpuLease::acquire_pinned(gpu2).unwrap();
+                assert!(fixture_pci_bus_master(pci2));
+                assert_eq!(reconcile_recovery(&lease2, None), Ok(()));
+                assert!(!fixture_pci_bus_master(pci2));
+                assert!(!lease2.gp104_pmu_i2c_recovery().pci_master_restore());
+
+                fixture_bus_master_set_failures(false, 0);
+                drop(lease2);
+                nv_rs_gpu_release_driver(gpu2);
+                fixture_pci_remove(pci2);
+                assert_eq!(fixture_pci_close(pci2), 0);
                 fixture_gp104_disable();
             }
         }
