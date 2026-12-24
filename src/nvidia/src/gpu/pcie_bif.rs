@@ -19,7 +19,8 @@ pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
 /// `NV_XVE_PRIV_MISC_1` (Gen2/Gen3 ASPM/clock gating bits).
 pub const NV_XVE_PRIV_MISC_1: u32 = 0x0008_841c;
-/// `NV_XVE_PRIV_MISC_2` (`_nv017286rm` on `GM107–GP108`/`GV100`: `0x13`).
+/// `NV_XVE_PRIV_MISC_2` (`_nv017286rm` on `GM107–GM108`: `0x13`; `_nv017287rm` on
+/// `GM200–GP106`/`GV100`: `0x11b`; `_nv017284rm` no-op + `_nv017302rm` `|= 0x2` on `GP107–GP108`).
 pub const NV_XVE_PRIV_MISC_2: u32 = 0x0008_8484;
 /// `NV_XVE_PRIV_XV_BLKCG2` (Gen2 bit 0 and Gen3 bit 12 hardware fuse/strap enables).
 pub const NV_XVE_PRIV_XV_BLKCG2_PCIE: u32 = 0x0008_8610;
@@ -46,7 +47,17 @@ pub const NV_FUSE_OPT_PCIE_GEN3_DISABLE: u32 = 0x0002_1250;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
+/// RW1C Link Status bits in `NV_XVE_LINK_CONTROL_STATUS` (bit 30 Link Bandwidth Management Status,
+/// bit 31 Link Autonomous Bandwidth Status); must be masked to 0 on every write to avoid clearing
+/// pending status notifications.
+pub const LINK_STATUS_RW1C_MASK: u32 = 0xc000_0000;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
+
+/// Writes `NV_XVE_LINK_CONTROL_STATUS` with upper Link Status RW1C bits (`[31:30]`) masked off.
+#[inline]
+fn write_link_control_status_masked<R: RegisterIo>(io: &mut R, value: u32) -> Result<(), NvStatus> {
+    io.write32(NV_XVE_LINK_CONTROL_STATUS, value & !LINK_STATUS_RW1C_MASK)
+}
 
 /// Standard PCIe link generations (encoded 1..=5 in `LINK_STATUS[19:16]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -399,14 +410,24 @@ const fn pascal_lane_width_bits(lanes: u8) -> u32 {
 /// Pre-GSP Maxwell/Pascal `OBJBIF` HAL chip profile (`_nv005948rm` / `_nv005949rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyBifChip {
-    /// `GM107–GM206`: `+0x2b8 = _nv017281rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017584rm` -> `0x4`).
-    Maxwell,
-    /// `GP100`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017585rm` -> `0x8`).
+    /// `GM107–GM108`: `+0x2b8 = _nv017281rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017584rm` -> `0x4`),
+    /// `+0x330 = _nv017286rm` (`0x88484 = 0x13`).
+    Gm10x,
+    /// `GM200–GM206`: `+0x2b8 = _nv017281rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017584rm` -> `0x4`),
+    /// `+0x330 = _nv017287rm` (`0x88484 = 0x11b`).
+    Gm20x,
+    /// `GP100`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017585rm` -> `0x8`),
+    /// `+0x330 = _nv017287rm` (`0x88484 = 0x11b`).
     Gp100,
-    /// `GP102–GP104`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017586rm` -> `0x2`).
+    /// `GP102–GP104`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017590rm` (`+0x500 = _nv017586rm` -> `0x2`),
+    /// `+0x330 = _nv017287rm` (`0x88484 = 0x11b`).
     Gp102ToGp104,
-    /// `GP106–GP108`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017589rm` (no-op).
-    Gp106ToGp108,
+    /// `GP106`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017589rm` (no-op),
+    /// `+0x330 = _nv017287rm` (`0x88484 = 0x11b`).
+    Gp106,
+    /// `GP107–GP108`: `+0x2b8 = _nv017282rm`, `+0x4f0 = _nv017589rm` (no-op),
+    /// `+0x330 = _nv017284rm` (no-op) + `+0x600 = _nv017302rm` (`0x88484 |= 0x2`).
+    Gp107ToGp108,
 }
 
 impl LegacyBifChip {
@@ -415,25 +436,35 @@ impl LegacyBifChip {
         use crate::gpu::legacy_hal::chip::ChipId;
         match chip {
             ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 => None,
-            ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => {
-                Some(Self::Maxwell)
-            }
+            ChipId::Gm107 | ChipId::Gm108 => Some(Self::Gm10x),
+            ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => Some(Self::Gm20x),
             ChipId::Gp100 => Some(Self::Gp100),
             ChipId::Gp102 | ChipId::Gp104 => Some(Self::Gp102ToGp104),
-            ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => Some(Self::Gp106ToGp108),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 | ChipId::Gp108 => Some(Self::Gp107ToGp108),
         }
     }
 
     const fn clears_8c300_bit4(self) -> bool {
-        !matches!(self, Self::Maxwell)
+        !matches!(self, Self::Gm10x | Self::Gm20x)
     }
 
     const fn r8b940_cya_bits(self) -> Option<u32> {
         match self {
-            Self::Maxwell => Some(0x4),
+            Self::Gm10x | Self::Gm20x => Some(0x4),
             Self::Gp100 => Some(0x8),
             Self::Gp102ToGp104 => Some(0x2),
-            Self::Gp106ToGp108 => None,
+            Self::Gp106 | Self::Gp107ToGp108 => None,
+        }
+    }
+
+    /// Returns `(clear_mask, set_bits)` for `NV_XVE_PRIV_MISC_2` (`0x88484`) matching stock
+    /// 580.178.04 `_nv005948rm` (`+0x330`) + `_nv005949rm` (`+0x600 = _nv017302rm`).
+    const fn priv_misc_2_rmw(self) -> (u32, u32) {
+        match self {
+            Self::Gm10x => (u32::MAX, 0x13),
+            Self::Gm20x | Self::Gp100 | Self::Gp102ToGp104 | Self::Gp106 => (u32::MAX, 0x11b),
+            Self::Gp107ToGp108 => (0, 0x2),
         }
     }
 }
@@ -583,11 +614,9 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
 
     let mut last_after = target;
     for attempt in 0..attempts {
-        if attempt > 0 {
-            let (settled, _) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
-            if settled == target {
-                return Ok(target);
-            }
+        let (settled, _) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
+        if settled == target {
+            return Ok(target);
         }
         let _ = write_xp_cfg0_rmw_idle(io, 0x007c_000f, rate_and_width | 0x1, false, delay_us)?;
         poll_xp_link_config_idle(io, delay_us)?;
@@ -632,8 +661,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
     let mut wrote_aspm = false;
     if orig_aspm != 0 {
-        io.write32(NV_XVE_LINK_CONTROL_STATUS, lcs & !LINK_CTRL_ASPM_MASK)
-            .map_err(fail_primary)?;
+        write_link_control_status_masked(io, lcs & !LINK_CTRL_ASPM_MASK).map_err(fail_primary)?;
         wrote_aspm = true;
     }
 
@@ -748,8 +776,8 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     if wrote_aspm {
         match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
             Ok(cur_lcs) => {
-                if let Err(err) = io.write32(
-                    NV_XVE_LINK_CONTROL_STATUS,
+                if let Err(err) = write_link_control_status_masked(
+                    io,
                     (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm,
                 ) {
                     update_cleanup_err(&mut cleanup_err, err);
@@ -848,7 +876,8 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         // Remainder of stock `_nv017632rm` (`bifStateLoad`) ahead of `_nv017756rm` -> `_nv017105rm`:
         //   * `+0x4f0` (`_nv017590rm` on `GM107–GM206` & `GP100–GP104`, no-op on `GP106–GP108`):
         //     `0x8b940[4:0] = chip_bits`, `0x8c384 |= 0xc000_0004`, `0x88708 |= 1`
-        //   * `+0x330` (`_nv017286rm` on `GM107–GP108`): `0x88484 = 0x13`
+        //   * `+0x330` (`_nv017286rm` on `GM107–GM108`: `0x13`; `_nv017287rm` on `GM200–GP106`:
+        //     `0x11b`; `_nv017284rm` no-op + `+0x600` `_nv017302rm` `|= 0x2` on `GP107–GP108`)
         //   * `0x8807c & 0x20`: `0x88080 |= 0x100` (Extended Tag Field Enable; mask out RW1C
         //     PCIe Device Status bits `[19:16]` on both enable write and rollback restore)
         //   * `+0x4a0` (`_nv017290rm` `0x88150 |= 0x80`) + `+0x4a8` (`_nv017297rm` `0x88150 |= 0x100`)
@@ -857,7 +886,8 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
             update_reg_saved(io, NV_XP_CYA_8C384, 0, 0xc000_0004, &mut s_8c384)?;
             update_reg_saved(io, NV_XVE_PRIV_XV_708, 0, 0x1, &mut s_88708)?;
         }
-        update_reg_saved(io, NV_XVE_PRIV_MISC_2, u32::MAX, 0x13, &mut s_88484)?;
+        let (misc2_clear, misc2_set) = chip.priv_misc_2_rmw();
+        update_reg_saved(io, NV_XVE_PRIV_MISC_2, misc2_clear, misc2_set, &mut s_88484)?;
         let devcap = read_valid_bar0(io, NV_XVE_DEVICE_CAPABILITY)?;
         if (devcap & 0x20) != 0 {
             const XVE_DEV_CTRL_STATUS_RW1C_MASK: u32 = 0x000f_0000;
@@ -1022,7 +1052,7 @@ impl PcieBifState {
         let next2 = (cur2 & !0xf) | (target as u32);
         io.write32(NV_XVE_LINK_CONTROL_STATUS_2, next2)?;
         let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-        io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
+        write_link_control_status_masked(io, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
     fn wait_for_link_training_clear(
@@ -1038,7 +1068,7 @@ impl PcieBifState {
         retrain_triggered: Option<&mut bool>,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<Option<PcieSpeed>, NvStatus> {
-        io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+        write_link_control_status_masked(io, cur1 | LINK_CTRL_RETRAIN_BIT)?;
         if let Some(flag) = retrain_triggered {
             *flag = true;
         }
@@ -1082,7 +1112,7 @@ impl PcieBifState {
                     return Err(NvStatus(0x65));
                 }
             } else {
-                io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+                write_link_control_status_masked(io, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             }
         }
         Ok(())
@@ -1231,10 +1261,7 @@ impl PcieBifState {
             bits &= !0x1; // mask L0s
         }
         let cur = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-        io.write32(
-            NV_XVE_LINK_CONTROL_STATUS,
-            (cur & !LINK_CTRL_ASPM_MASK) | bits,
-        )?;
+        write_link_control_status_masked(io, (cur & !LINK_CTRL_ASPM_MASK) | bits)?;
         Ok(match bits {
             1 => AspmMode::L0s,
             2 => AspmMode::L1,
@@ -2044,7 +2071,7 @@ mod tests {
         assert_eq!(p4.r8b940 & 0x1f, 0x2);
         assert_eq!(p4.r8c384 & 0xc000_0004, 0xc000_0004);
         assert_eq!(p4.r88708 & 0x1, 0x1);
-        assert_eq!(p4.r88484, 0x13);
+        assert_eq!(p4.r88484, 0x11b);
         assert_eq!(p4.r88080 & 0x100, 0x100);
         assert_eq!(p4.r88150 & 0x180, 0x180);
         assert_eq!((p4.cfg0 >> 18) & 0x3, 0); // Pascal Gen3 rate encoding = 0x00000
@@ -2053,11 +2080,28 @@ mod tests {
         assert_eq!(p4.lcs & LINK_CTRL_ASPM_MASK, 0x3);
         assert!(p4.saw_dl_mgr_safe_mode);
 
-        // 2b. Chip-specific HAL matrix (`Maxwell`, `Gp100`, `Gp106ToGp108`).
+        // 2b. Chip-specific HAL matrix (`Gm10x`, `Gm20x`, `Gp100`, `Gp106`, `Gp107ToGp108`),
+        //     including stock 580.178.04 `NV_XVE_PRIV_MISC_2` (`0x88484`) values.
+        let mut gm107 = LegacyBifMock::pascal_p4_gen1();
+        assert_eq!(
+            apply_legacy_bif_link_speed_with_upstream(
+                LegacyBifChip::Gm10x,
+                4,
+                || 4,
+                |_| 0,
+                &mut gm107,
+                |_| {}
+            ),
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(gm107.r8c300, 0x10); // Maxwell binds `_nv017281rm` directly
+        assert_eq!(gm107.r8b940 & 0x1f, 0x4); // `_nv017584rm`
+        assert_eq!(gm107.r88484, 0x13); // `_nv017286rm`
+
         let mut gm200 = LegacyBifMock::pascal_p4_gen1();
         assert_eq!(
             apply_legacy_bif_link_speed_with_upstream(
-                LegacyBifChip::Maxwell,
+                LegacyBifChip::Gm20x,
                 4,
                 || 4,
                 |_| 0,
@@ -2066,8 +2110,9 @@ mod tests {
             ),
             Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
         );
-        assert_eq!(gm200.r8c300, 0x10); // Maxwell binds `_nv017281rm` directly
-        assert_eq!(gm200.r8b940 & 0x1f, 0x4); // `_nv017584rm`
+        assert_eq!(gm200.r8c300, 0x10);
+        assert_eq!(gm200.r8b940 & 0x1f, 0x4);
+        assert_eq!(gm200.r88484, 0x11b); // `_nv017287rm`
 
         let mut gp100 = LegacyBifMock::pascal_p4_gen1();
         assert_eq!(
@@ -2083,11 +2128,12 @@ mod tests {
         );
         assert_eq!(gp100.r8c300 & 0x10, 0);
         assert_eq!(gp100.r8b940 & 0x1f, 0x8); // `_nv017585rm`
+        assert_eq!(gp100.r88484, 0x11b); // `_nv017287rm`
 
         let mut gp106 = LegacyBifMock::pascal_p4_gen1();
         assert_eq!(
             apply_legacy_bif_link_speed_with_upstream(
-                LegacyBifChip::Gp106ToGp108,
+                LegacyBifChip::Gp106,
                 4,
                 || 4,
                 |_| 0,
@@ -2100,6 +2146,24 @@ mod tests {
         assert_eq!(gp106.r8b940, 0); // `_nv017589rm` no-op
         assert_eq!(gp106.r8c384, 0);
         assert_eq!(gp106.r88708, 0);
+        assert_eq!(gp106.r88484, 0x11b); // `_nv017287rm`
+
+        let mut gp107 = LegacyBifMock::pascal_p4_gen1();
+        gp107.r88484 = 0x0;
+        assert_eq!(
+            apply_legacy_bif_link_speed_with_upstream(
+                LegacyBifChip::Gp107ToGp108,
+                4,
+                || 4,
+                |_| 0,
+                &mut gp107,
+                |_| {}
+            ),
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(gp107.r8c300 & 0x10, 0);
+        assert_eq!(gp107.r8b940, 0);
+        assert_eq!(gp107.r88484, 0x2); // `_nv017284rm` no-op + `_nv017302rm` (`|= 0x2`)
 
         // 3. Gen2 slot with x8 lanes + Gen1 upstream TLS raises bridge to Gen2 and trains 0x880a8=2,
         //    0x8c040 rate=1 (0x40000) & width=x8 (0x400000).
@@ -2835,7 +2899,7 @@ mod tests {
         assert_eq!(res_post_promo, Err(LegacyBifError::primary(NvStatus(0x56))));
         assert!(post_promo.promoted_once);
         assert_eq!(post_promo_tls, 3);
-        assert_eq!(post_promo.inner.r88484, 0x13);
+        assert_eq!(post_promo.inner.r88484, 0x11b);
         assert_eq!(post_promo.inner.lcs2 & 0xf, 3);
 
         //   (b) Entry training / CFG0-wait speed fallback from transient Gen3 to settled Gen1 must
@@ -4841,5 +4905,178 @@ mod tests {
             &[0x0038_0000, 0x0030_0800],
             "prereq rollback must restore only CFG0 rate bits [19:18] and preserve unrelated bits"
         );
+    }
+
+    #[test]
+    fn xp_attempt0_waits_for_link_training_before_first_trigger() {
+        struct Attempt0TrainingMock {
+            cfg0: u32,
+            latched: bool,
+            training_polls_left: u32,
+            triggered_while_training: bool,
+            triggers: u32,
+            speed: u32,
+        }
+        impl RegisterIo for Attempt0TrainingMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XP_PL_LINK_CONFIG_0 => Ok(self.cfg0),
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        let train = if self.latched && self.training_polls_left > 0 {
+                            self.training_polls_left -= 1;
+                            LINK_STATUS_TRAINING_BIT
+                        } else {
+                            0
+                        };
+                        Ok((16 << 20) | (self.speed << 16) | train)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    self.cfg0 = value & !0x1f;
+                    if (value & 0x1) == 0 {
+                        self.latched = true;
+                    } else {
+                        if self.training_polls_left > 0 {
+                            self.triggered_while_training = true;
+                        }
+                        self.triggers += 1;
+                        self.speed = 3;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut mock = Attempt0TrainingMock {
+            cfg0: 0x0008_0000,
+            latched: false,
+            training_polls_left: 2,
+            triggered_while_training: false,
+            triggers: 0,
+            speed: 1,
+        };
+        let mut width_slot = None;
+        let res = run_pascal_xp_link_change_attempts(
+            &mut mock,
+            PcieSpeed::Gen3,
+            0,
+            1,
+            Some(&mut width_slot),
+            &mut |_| {},
+        );
+        assert_eq!(res, Ok(PcieSpeed::Gen3));
+        assert!(
+            !mock.triggered_while_training,
+            "attempt 0 must wait for LINK_STATUS_TRAINING_BIT to clear before firing XP trigger"
+        );
+        assert_eq!(mock.training_polls_left, 0);
+        assert_eq!(mock.triggers, 1);
+    }
+
+    #[test]
+    fn link_control_status_writes_mask_rw1c_bits() {
+        struct Rw1cLcsMock {
+            lcs: u32,
+            lcs2: u32,
+            cfg0: u32,
+            r88150: u32,
+            r8b8c0: u32,
+            writes: [u32; 8],
+            write_count: usize,
+        }
+        impl RegisterIo for Rw1cLcsMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XP_PL_LINK_CONFIG_0 => Ok(self.cfg0),
+                    NV_XVE_PRIV_XV_0 => Ok(self.r88150),
+                    NV_XP_DL_MGR_0 => Ok(self.r8b8c0),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.write_count < self.writes.len() {
+                            self.writes[self.write_count] = value;
+                            self.write_count += 1;
+                        }
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.lcs = LINK_STATUS_RW1C_MASK
+                                | (16 << 20)
+                                | ((self.lcs2 & 0xf) << 16)
+                                | (value & 0x3);
+                        } else {
+                            self.lcs =
+                                LINK_STATUS_RW1C_MASK | (self.lcs & 0x3fff_fffc) | (value & 0x3);
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0 = value & !0x1f;
+                        if (value & 0x1) != 0 {
+                            self.lcs = LINK_STATUS_RW1C_MASK | (16 << 20) | (3 << 16);
+                        }
+                    }
+                    NV_XVE_PRIV_XV_0 => self.r88150 = value,
+                    NV_XP_DL_MGR_0 => self.r8b8c0 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut mock = Rw1cLcsMock {
+            lcs: LINK_STATUS_RW1C_MASK | (16 << 20) | (1 << 16) | 0x3,
+            lcs2: 0x1,
+            cfg0: 0x0008_0000,
+            r88150: 0,
+            r8b8c0: 0x10,
+            writes: [0; 8],
+            write_count: 0,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        assert_eq!(bif.set_target_speed(&mut mock, PcieSpeed::Gen3), Ok(()));
+        assert_eq!(
+            bif.configure_aspm(&mut mock, AspmMode::L1),
+            Ok(AspmMode::L1)
+        );
+        mock.lcs = LINK_STATUS_RW1C_MASK | (16 << 20) | (1 << 16) | 0x2;
+        mock.lcs2 = 0x1;
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                3,
+                || 3,
+                |_| 0,
+                &mut mock,
+                |_| {}
+            ),
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        // Also cover ASPM disable & restore in `trigger_pascal_xp_link_change`.
+        mock.lcs = LINK_STATUS_RW1C_MASK | (16 << 20) | (1 << 16) | 0x3;
+        let mut upstream = UpstreamTlsState { prev_tls: None };
+        assert!(trigger_pascal_xp_link_change(
+            &mut mock,
+            PcieSpeed::Gen1,
+            PcieSpeed::Gen3,
+            &mut upstream,
+            &mut |_| 0,
+            None,
+            &mut |_| {},
+        )
+        .is_ok());
+        assert!(mock.write_count >= 5);
+        for &w in &mock.writes[..mock.write_count] {
+            assert_eq!(
+                w & LINK_STATUS_RW1C_MASK,
+                0,
+                "NV_XVE_LINK_CONTROL_STATUS write {w:#x} must mask RW1C bits [31:30]"
+            );
+        }
     }
 }

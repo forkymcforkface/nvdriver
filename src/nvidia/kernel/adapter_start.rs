@@ -2042,14 +2042,15 @@ pub(crate) fn record_legacy_pcie_gen_outcome(
         )>,
         nv_rs_core::gpu::pcie_bif::LegacyBifError,
     >,
-) {
+) -> Result<(), i32> {
     match outcome {
         Ok(Some((before, target, after))) => {
             let note = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
             // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
+            Ok(())
         }
-        Ok(None) => {}
+        Ok(None) => Ok(()),
         Err(err) => {
             // SAFETY: `pci` is valid and `nv_rs_bringup_note` records immediate status diagnostics.
             unsafe {
@@ -2065,6 +2066,14 @@ pub(crate) fn record_legacy_pcie_gen_outcome(
                         0x8100_0000 | (cleanup_status.0 & 0x00ff_ffff),
                     );
                 }
+            }
+            // Fail closed when cleanup failed (e.g. `cleanup_status: Some(0x65)` leaving an
+            // active XP directive or unrecovered PCIe register state) so later init stages do not
+            // execute on a dirty link.
+            if err.cleanup_status.is_some() {
+                Err(-5)
+            } else {
+                Ok(())
             }
         }
     }
@@ -2132,7 +2141,7 @@ fn run_first_open_stages(
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
-            record_legacy_pcie_gen_outcome(pci, outcome);
+            record_legacy_pcie_gen_outcome(pci, outcome)?;
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
@@ -2999,7 +3008,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let outcome = apply_legacy_bif_pcie_gen(pci, profile.id, &mut guard, |us| unsafe {
                 nv_rs_os_busy_us(us)
             });
-            record_legacy_pcie_gen_outcome(pci, outcome);
+            record_legacy_pcie_gen_outcome(pci, outcome)?;
         }
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(req_gen) => {
             let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
@@ -3010,7 +3019,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
-            record_legacy_pcie_gen_outcome(pci, outcome);
+            record_legacy_pcie_gen_outcome(pci, outcome)?;
         }
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => {}
     }
@@ -4281,5 +4290,43 @@ mod pm_verify_tests {
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn legacy_pcie_gen_unrecovered_cleanup_failure_aborts_before_later_init() {
+        let mut later_stage_ran = false;
+        let run_step = |outcome, later: &mut bool| -> Result<(), i32> {
+            super::record_legacy_pcie_gen_outcome(core::ptr::null_mut(), outcome)?;
+            *later = true;
+            Ok(())
+        };
+        // Unrecovered cleanup timeout (`cleanup_status: Some(0x65)`) fails closed with `-EIO`
+        // and prevents subsequent bring-up stages from executing.
+        assert_eq!(
+            run_step(
+                Err(nv_rs_core::gpu::pcie_bif::LegacyBifError {
+                    status: nv_rs_abi::NvStatus(0x65),
+                    cleanup_status: Some(nv_rs_abi::NvStatus(0x65)),
+                }),
+                &mut later_stage_ran,
+            ),
+            Err(-5)
+        );
+        assert!(
+            !later_stage_ran,
+            "later init stages must not execute after an unrecovered PCIe BIF cleanup failure"
+        );
+        // Cleanly rolled-back failure (`cleanup_status: None`) still allows subsequent init.
+        assert_eq!(
+            run_step(
+                Err(nv_rs_core::gpu::pcie_bif::LegacyBifError {
+                    status: nv_rs_abi::NvStatus(0x56),
+                    cleanup_status: None,
+                }),
+                &mut later_stage_ran,
+            ),
+            Ok(())
+        );
+        assert!(later_stage_ran);
     }
 }
