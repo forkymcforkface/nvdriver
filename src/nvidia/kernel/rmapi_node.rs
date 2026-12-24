@@ -4602,6 +4602,26 @@ mod recovery_tests {
             0x1234_5678
         );
         assert!(!acpi_cache.take_read_failure());
+
+        // 3) Clearing failed-page state before `decode_vbios_thermal_policy` also allows a
+        //    thermal-policy table placed on the previously failed 4 KiB page (0x2000) to decode.
+        let mut rom_page2 = [0u8; 4096];
+        rom_page2[..rom.len()].copy_from_slice(&rom);
+        assert!(acpi_cache.read32_checked(PROM_BASE + 0x2000, |_, _| false).is_none());
+        assert!(acpi_cache.take_read_failure());
+        acpi_cache.clear_failed_page();
+        let decoded_same_failed_page = decode_vbios_thermal_policy(|addr| {
+            acpi_cache.read32_checked(addr + 0x2000, |pg, dst| {
+                if pg == 0x2000 {
+                    dst.copy_from_slice(&rom_page2);
+                    true
+                } else {
+                    false
+                }
+            })
+        });
+        assert!(decoded_same_failed_page.is_some());
+        assert!(!acpi_cache.take_read_failure());
     }
 }
 
@@ -5414,11 +5434,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
                         });
-                        decoded_thermal_policy = decode_vbios_thermal_policy(|addr| {
-                            acpi_cache.read32_checked(addr, acpi_fetch)
-                        })
-                        .or_else(|| decode_vbios_thermal_policy(try_rd));
-                        acpi_cache.clear_failed_page();
                         decoded_thermal_device = decode_vbios_thermal_device(|addr| {
                             acpi_cache.try_read32(addr, acpi_fetch)
                         })
@@ -5439,6 +5454,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                                     try_rd,
                                 );
                         }
+                        // Last on `acpi_cache`: clear any earlier page failure before decoding,
+                        // and clear any policy-page failure afterward so subsequent cache users stay isolated.
+                        acpi_cache.clear_failed_page();
+                        decoded_thermal_policy = decode_vbios_thermal_policy(|addr| {
+                            acpi_cache.read32_checked(addr, acpi_fetch)
+                        })
+                        .or_else(|| decode_vbios_thermal_policy(try_rd));
+                        acpi_cache.clear_failed_page();
                     }
                 }
                 if bios.is_none() {
