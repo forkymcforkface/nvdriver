@@ -454,11 +454,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
     }
     fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus> {
         let mut regs = Bus(self.guard);
-        match pmu_level::clock_domain_13_khz(&mut regs, false, false)? {
-            Ok(val) if val != 0 => Ok(Ok(val)),
-            // Fallback PWRCLK if PLL mux is in an alternate strap state.
-            _ => Ok(Ok(pmu_level::CLOCK_SOURCE_KHZ)),
-        }
+        pmu_level::clock_domain_13_khz(&mut regs, false, false)
     }
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
         Ok((NvStatus::OK, false))
@@ -668,7 +664,7 @@ pub(crate) fn reconcile_recovery(
         return Ok(());
     }
     let pci = lease.pci_token();
-    let (need_wpr_unload, sec2_root, fuse_word) = {
+    let (need_wpr_unload, sec2_root) = {
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
@@ -700,10 +696,7 @@ pub(crate) fn reconcile_recovery(
                 lease.release_gp104_recovery_if_clean();
                 return Ok(());
             }
-            Ok(Ok(_)) => {
-                let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                (true, rec.sec2_root, fuse)
-            }
+            Ok(Ok(_)) => (true, rec.sec2_root),
             _ => return Err(-5),
         }
     };
@@ -723,7 +716,7 @@ pub(crate) fn reconcile_recovery(
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
         let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word),
+            run_acr_unload(lease, pci, sec2_root, &pack, None),
             Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
         );
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
@@ -1170,7 +1163,7 @@ impl Session {
         debug_fused_override: Option<bool>,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
-        let (sec2_root, stale_wpr, fuse_word) = {
+        let (sec2_root, stale_wpr) = {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
@@ -1190,16 +1183,13 @@ impl Session {
             reconcile_non_wpr_under_guard(&mut guard).map_err(StartError::Unresolved)?;
             let debug_fused = match debug_fused_override {
                 Some(dbg) => dbg,
-                None => match guard.read(flcn::REG_10AC08) {
-                    Ok(w) if w != u32::MAX && (w >> 20) != 0xbad => (w >> 20) & 1 != 0,
-                    _ => {
-                        return Err(if !guard.gp104_pmu_i2c_recovery().is_clean() {
-                            StartError::Unresolved(-5)
-                        } else {
-                            StartError::Clean(-5)
-                        });
+                None => read_debug_fused(&mut guard).map_err(|e| {
+                    if !guard.gp104_pmu_i2c_recovery().is_clean() {
+                        StartError::Unresolved(e)
+                    } else {
+                        StartError::Clean(e)
                     }
-                },
+                })?,
             };
             if let Err(err) = preflight_acr_unload(pack, Some(debug_fused)) {
                 // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -1246,16 +1236,11 @@ impl Session {
                 rec.set_wpr_unresolved(false);
                 guard.set_gp104_pmu_i2c_recovery(rec);
             }
-            let fuse = if stale {
-                guard.read(flcn::REG_10AC08).unwrap_or(0)
-            } else {
-                0
-            };
-            (sec2_root, stale, fuse)
+            (sec2_root, stale)
         };
         if stale_wpr {
             let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+                run_acr_unload(lease, pci, sec2_root, pack, debug_fused_override),
                 Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
             );
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
@@ -1395,7 +1380,7 @@ impl Session {
                 }
             }
         }
-        let (wpr_loaded, pmu_unresolved, sec2_root, fuse_word) = {
+        let (wpr_loaded, pmu_unresolved, sec2_root) = {
             let SessionInner {
                 layout,
                 transport,
@@ -1488,12 +1473,7 @@ impl Session {
             } else {
                 transport.shut_down();
             }
-            let fuse = if *wpr_loaded && !pmu_unresolved {
-                guard.read(flcn::REG_10AC08).unwrap_or(0)
-            } else {
-                0
-            };
-            (*wpr_loaded, pmu_unresolved, layout.sec2_pages[1], fuse)
+            (*wpr_loaded, pmu_unresolved, layout.sec2_pages[1])
         };
         drop(guard);
 
@@ -1501,7 +1481,7 @@ impl Session {
             let mut wpr_released = false;
             if !pmu_unresolved {
                 if let Some(pack) = fw_pack {
-                    match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
+                    match run_acr_unload(lease, pci, sec2_root, pack, None) {
                         Ok((status, mb, r1_opt)) => {
                             let unlocked = r1_opt.is_some_and(is_wpr_unlocked);
                             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -2031,13 +2011,41 @@ impl Drop for Session {
     }
 }
 
+const fn classify_debug_fused_word(w: u32) -> Result<bool, i32> {
+    if w == u32::MAX || (w >> 20) == 0xbad {
+        Err(-5)
+    } else {
+        Ok(((w >> 20) & 1) != 0)
+    }
+}
+
+fn read_debug_fused(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    let word = guard.read(flcn::REG_10AC08)?;
+    classify_debug_fused_word(word)
+}
+
 #[inline(never)]
 fn run_acr_unload(
     lease: &GpuLease,
     pci: *mut c_void,
     sec2_root: u64,
     pack: &Pack<'_>,
-    fuse_word: u32,
+    debug_fused_override: Option<bool>,
+) -> Result<(NvStatus, u32, Option<acr_wpr_region::Region>), i32> {
+    run_acr_unload_with_fuse(lease, pci, sec2_root, pack, |guard| {
+        match debug_fused_override {
+            Some(dbg) => Ok(dbg),
+            None => read_debug_fused(guard),
+        }
+    })
+}
+
+fn run_acr_unload_with_fuse(
+    lease: &GpuLease,
+    pci: *mut c_void,
+    sec2_root: u64,
+    pack: &Pack<'_>,
+    read_fuse: impl FnOnce(&mut LockedGpuRegisters) -> Result<bool, i32>,
 ) -> Result<(NvStatus, u32, Option<acr_wpr_region::Region>), i32> {
     // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -2055,6 +2063,7 @@ fn run_acr_unload(
         Ok(Ok(_)) => {}
         _ => return Err(-5),
     }
+    let debug_fused = read_fuse(&mut guard)?;
 
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
     // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
@@ -2063,8 +2072,7 @@ fn run_acr_unload(
     let meta = decode_acr_unload_image(pack, workspace, image.as_mut_slice())?;
 
     let img = image.as_mut_slice();
-    let (patch_loc, sig_bytes) =
-        acr_unload_sig_patch(pack, meta.img_len, Some((fuse_word >> 20) & 1 != 0))?;
+    let (patch_loc, sig_bytes) = acr_unload_sig_patch(pack, meta.img_len, Some(debug_fused))?;
     nv_rs_core::le::idx::copy(&mut img[patch_loc..patch_loc + 16], sig_bytes);
 
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -22)?;
@@ -3370,6 +3378,30 @@ mod tests {
                 assert_eq!(fixture_pci_close(pci_a), 0);
                 assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
                 assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
+
+                // Invalid fuse reads (`u32::MAX`, `0xbadxxxxx`) must fail closed rather than defaulting
+                // to prod (`0`) or dbg (`1`) when WPR1 is locked in an unload path.
+                assert_eq!(classify_debug_fused_word(0), Ok(false));
+                assert_eq!(classify_debug_fused_word(0x0010_0000), Ok(true));
+                assert_eq!(classify_debug_fused_word(u32::MAX), Err(-5));
+                assert_eq!(classify_debug_fused_word(0xbad0_0000), Err(-5));
+                assert_eq!(classify_debug_fused_word(0xbadf_0001), Err(-5));
+                fixture_gp104_reset_counters();
+                fixture_gp104_set_wpr_words(0x11, 0, 0x100, 0x200);
+                assert_eq!(
+                    run_acr_unload_with_fuse(&lease_b, pci_b, 0, &pack, |_| {
+                        classify_debug_fused_word(u32::MAX)
+                    }),
+                    Err(-5)
+                );
+                assert_eq!(
+                    run_acr_unload_with_fuse(&lease_b, pci_b, 0, &pack, |_| {
+                        classify_debug_fused_word(0xbad0_0000)
+                    }),
+                    Err(-5)
+                );
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
 
                 drop(lease_b);
                 assert_eq!(fixture_module_pins(), 0);
