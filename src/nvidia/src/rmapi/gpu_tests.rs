@@ -18756,6 +18756,17 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
             &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
         ));
     }
+    let mut p100_info_after = std::vec![0u8; 1456];
+    assert_eq!(
+        p100.control(0x2080_853a, &mut p100_info_after),
+        status::OK.0
+    );
+    assert_eq!(
+        word(&p100_info_after, 0x004),
+        0x3,
+        "GP100 GET_INFO survives empty table publication"
+    );
+    assert_eq!(p100_info_after[0x027], 0xff);
     assert_eq!(p100.control(0x2080_853b, &mut p100_status), status::OK.0);
     assert_eq!(word(&p100_status, 0x000), 1);
     assert_eq!(word(&p100_status, 0x004), 0x3);

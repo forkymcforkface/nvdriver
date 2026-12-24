@@ -3844,10 +3844,24 @@ fn with_live_vbios_thermal_channel(
     VBIOS_THERMAL_CHANNEL.with_gpu(gpu_id, generation, cb);
 }
 
+/// Returns `true` when `storage` holds a decoded `VbiosThermalChannel` with at least one channel.
+#[cfg(not(nv_rs_edu_guest))]
+fn storage_has_thermal_channels(storage: &crate::nvdec_bringup::Storage) -> bool {
+    use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel;
+    if !storage.aligned_for::<VbiosThermalChannel>() {
+        return false;
+    }
+    // SAFETY: `storage` was allocated and initialized by `decode_vbios_thermal_channel`
+    // with `size_of::<VbiosThermalChannel>()` bytes and verified alignment above.
+    unsafe { storage.pointer.cast::<VbiosThermalChannel>().as_ref().channel_mask != 0 }
+}
+
 /// Selects a coherent VBIOS Thermal Device + Thermal Channel pair across a primary ROM source
 /// (e.g. ACPI `_ROM`) and a fallback ROM source (BAR0 PROM):
-/// - Prefer a complete `(Some(dev), Some(ch))` pair from primary, then from fallback.
-/// - If neither source yields a complete pair, preserve a device-only reply from primary then
+/// - Prefer a complete `(Some(dev), Some(ch))` pair with a populated channel table from primary,
+///   then from fallback (so a primary image with BIT perf slot `0x48 == 0` does not suppress a
+///   populated fallback channel table).
+/// - If neither source yields a populated pair, preserve a device-only reply from primary then
 ///   fallback and return `None` for the channel table so the caller publishes an empty
 ///   fail-closed channel table instead of falling back to static GV100 channels.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3859,14 +3873,29 @@ fn select_vbios_thermal_pair(
     Option<crate::nvdec_bringup::Storage>,
 ) {
     let (p_dev, p_ch) = decode_vbios_thermal_pair(primary);
-    if p_dev.is_some() && p_ch.is_some() {
+    if p_dev.is_some() && p_ch.as_ref().is_some_and(storage_has_thermal_channels) {
         return (p_dev, p_ch);
     }
     let (f_dev, f_ch) = decode_vbios_thermal_pair(fallback);
-    if f_dev.is_some() && f_ch.is_some() {
+    if f_dev.is_some() && f_ch.as_ref().is_some_and(storage_has_thermal_channels) {
         return (f_dev, f_ch);
     }
     (p_dev.or(f_dev), None)
+}
+
+/// Decodes the thermal device table and, when requested, the coherent thermal channel table
+/// from the same ROM reader into the caller's output slots.
+#[cfg(not(nv_rs_edu_guest))]
+fn decode_vbios_thermal_slots(
+    dev_slot: &mut Option<crate::nvdec_bringup::Storage>,
+    thermal_channel: &mut Option<&mut Option<crate::nvdec_bringup::Storage>>,
+    try_rd: impl FnMut(u64) -> Option<u32>,
+) {
+    if let Some(ch_slot) = thermal_channel.as_deref_mut() {
+        (*dev_slot, *ch_slot) = decode_vbios_thermal_pair(try_rd);
+    } else {
+        *dev_slot = decode_vbios_thermal_device(try_rd);
+    }
 }
 
 /// Decodes a coherent VBIOS Thermal Device + Thermal Channel pair from the same ROM source.
@@ -5290,6 +5319,25 @@ mod recovery_tests {
             |_| None,
         );
         assert!(only_dev.is_some() && only_ch.is_none());
+
+        // Primary with valid device table and BIT perf slot 0x48 == 0 (empty channel table)
+        // must not suppress a populated fallback channel table.
+        let mut zero_ch_rom = dev_only_rom;
+        nv_rs_core::le::idx::put_u32(&mut zero_ch_rom, 0x180 + 0x48, 0);
+        let (fb_dev, fb_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&zero_ch_rom),
+            rd_bytes(&complete_rom),
+        );
+        assert!(fb_dev.is_some());
+        assert!(
+            fb_ch.as_ref().is_some_and(super::storage_has_thermal_channels),
+            "raw == 0 primary channel slot must fall back to populated BAR0 PROM channel table"
+        );
+        let (zero_dev, zero_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&zero_ch_rom),
+            |_| None,
+        );
+        assert!(zero_dev.is_some() && zero_ch.is_none());
     }
 
     #[test]
@@ -5946,11 +5994,7 @@ unsafe fn read_vbios_facts(
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if let Some(dev_slot) = thermal_device.as_deref_mut() {
-                if let Some(ch_slot) = thermal_channel.as_deref_mut() {
-                    (*dev_slot, *ch_slot) = decode_vbios_thermal_pair(try_rd);
-                } else {
-                    *dev_slot = decode_vbios_thermal_device(try_rd);
-                }
+                decode_vbios_thermal_slots(dev_slot, &mut thermal_channel, try_rd);
             }
             if let Some(slot) = thermal_policy.as_deref_mut() {
                 *slot = decode_vbios_thermal_policy(try_rd);
@@ -6186,11 +6230,7 @@ unsafe fn read_vbios_facts(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 if let Some(dev_slot) = thermal_device.as_deref_mut() {
                     if dev_slot.is_none() {
-                        if let Some(ch_slot) = thermal_channel.as_deref_mut() {
-                            (*dev_slot, *ch_slot) = decode_vbios_thermal_pair(try_rd);
-                        } else {
-                            *dev_slot = decode_vbios_thermal_device(try_rd);
-                        }
+                        decode_vbios_thermal_slots(dev_slot, &mut thermal_channel, try_rd);
                     }
                 }
                 facts.vbios_volt_pwm =
