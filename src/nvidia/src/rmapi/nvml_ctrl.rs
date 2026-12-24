@@ -3954,27 +3954,6 @@ pub fn thermal_channel_info_with_tables(
     status::OK
 }
 
-/// 0x2080853a (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO`, 1456 bytes) driven by the decoded
-/// VBIOS Thermal Channel Table and optional live `ThermalEventRegs` BAR0 offset registers.
-#[inline(never)]
-pub fn thermal_channel_info_with_regs(
-    vbios_channel: Option<&VbiosThermalChannel>,
-    thermal_event_regs: Option<&ThermalEventRegs>,
-    params: &mut [u8],
-) -> NvStatus {
-    thermal_channel_info_with_tables(vbios_channel, None, thermal_event_regs, params)
-}
-
-/// 0x2080853a (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_INFO`, 1456 bytes) driven by the decoded
-/// VBIOS Thermal Channel Table when present; falls back to `thermal_channel_info` when `None`.
-#[inline(never)]
-pub fn thermal_channel_info_with_vbios(
-    vbios_channel: Option<&VbiosThermalChannel>,
-    params: &mut [u8],
-) -> NvStatus {
-    thermal_channel_info_with_regs(vbios_channel, None, params)
-}
-
 fn with_gpu_vbios_thermal_channel<R>(
     gpu: &crate::rmapi::gpu::GpuFacts,
     f: impl FnOnce(Option<&VbiosThermalChannel>) -> R,
@@ -4180,33 +4159,18 @@ pub fn thermal_channel_status_with_tables(
     )
 }
 
-/// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
-/// VBIOS Thermal Channel Table and optional live `ThermalEventRegs` BAR0 offset registers.
+/// 0x2080853b on GP100 (Tesla P100): masks requested `objMask` to the two GPU channels (`0x3`)
+/// advertised by `thermal_channel_info_gp100` so unsupported bits (such as channel 28 memory)
+/// never report a fabricated GPU die temperature.
 #[inline(never)]
-pub fn thermal_channel_status_with_regs(
-    temp_celsius: i32,
-    vbios_channel: Option<&VbiosThermalChannel>,
-    thermal_event_regs: Option<&ThermalEventRegs>,
-    params: &mut [u8],
-) -> NvStatus {
-    thermal_channel_status_with_tables(
+pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    thermal_channel_status_inner(
         temp_celsius,
-        vbios_channel,
-        None,
-        thermal_event_regs,
+        true,
+        |req_mask| req_mask & 0x0000_0003,
+        |_| 0,
         params,
     )
-}
-
-/// 0x2080853b (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes) driven by the decoded
-/// VBIOS Thermal Channel Table when present; falls back to `thermal_channel_status` when `None`.
-#[inline(never)]
-pub fn thermal_channel_status_with_vbios(
-    temp_celsius: i32,
-    vbios_channel: Option<&VbiosThermalChannel>,
-    params: &mut [u8],
-) -> NvStatus {
-    thermal_channel_status_with_regs(temp_celsius, vbios_channel, None, params)
 }
 
 /// 0x2080853b for an attached GPU, supplying decoded VBIOS channel/device tables and live
@@ -12956,9 +12920,9 @@ mod tests {
         for skipped in 2..=5 {
             assert_eq!(word(&info, 0x030 + skipped * 0x2c + 0x1c), 0);
         }
-        // Without device metadata (`thermal_channel_info_with_regs`), provider 1 also stays 0.
+        // Without device metadata (`vbios_device: None`), provider 1 also stays 0.
         assert_eq!(
-            thermal_channel_info_with_regs(Some(&mixed_ch), Some(&p4_regs), &mut info),
+            thermal_channel_info_with_tables(Some(&mixed_ch), None, Some(&p4_regs), &mut info),
             status::OK
         );
         assert_eq!(word(&info, 0x030 + 0x2c + 0x1c), 0);
@@ -12968,10 +12932,39 @@ mod tests {
         let mut missing_dev_stat = [0xaa; 1832];
         missing_dev_stat[4..8].copy_from_slice(&0x3u32.to_le_bytes());
         assert_eq!(
-            thermal_channel_status_with_regs(37, Some(&ch), Some(&p4_regs), &mut missing_dev_stat),
+            thermal_channel_status_with_tables(
+                37,
+                Some(&ch),
+                None,
+                Some(&p4_regs),
+                &mut missing_dev_stat,
+            ),
             status::OK
         );
         assert!(missing_dev_stat.iter().all(|&b| b == 0));
+
+        // GP100 GET_STATUS must align with GP100 GET_INFO (channels 0 and 1 only): unsupported
+        // mask bits such as `1 << 28` (memory) must return zeroed status instead of fabricating
+        // a 37 C memory reading, and mixed masks (`0x1000_0003`) must report only `0x3`.
+        let mut gp100_mem_only = [0xaa; 1832];
+        gp100_mem_only[4..8].copy_from_slice(&(1u32 << 28).to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_mem_only),
+            status::OK
+        );
+        assert!(gp100_mem_only.iter().all(|&b| b == 0));
+
+        let mut gp100_mixed = [0u8; 1832];
+        gp100_mixed[4..8].copy_from_slice(&0x1000_0003u32.to_le_bytes());
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_mixed),
+            status::OK
+        );
+        assert_eq!(word(&gp100_mixed, 4), 0x3);
+        assert_eq!(word(&gp100_mixed, 0x28 + 4), 37 << 8);
+        assert_eq!(word(&gp100_mixed, 0x28 + 0x38 + 4), 37 << 8);
+        assert_eq!(word(&gp100_mixed, 0x28 + 28 * 0x38), 0);
+        assert_eq!(word(&gp100_mixed, 0x28 + 28 * 0x38 + 4), 0);
 
         // Status: zero effective objMask returns all zeroes (even when temp_celsius <= 0) when a
         // decoded VBIOS table is present, while non-zero active masks require temp_celsius > 0;

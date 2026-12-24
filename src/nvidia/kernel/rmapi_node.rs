@@ -3844,25 +3844,55 @@ fn with_live_vbios_thermal_channel(
     VBIOS_THERMAL_CHANNEL.with_gpu(gpu_id, generation, cb);
 }
 
-/// Returns `true` when `storage` holds a decoded `VbiosThermalChannel` with at least one channel.
+/// Returns `true` when `(dev_storage, ch_storage)` hold a coherent decoded
+/// `VbiosThermalDevice` + `VbiosThermalChannel` pair with at least one active channel referencing
+/// an active thermal device in `dev_storage`.
 #[cfg(not(nv_rs_edu_guest))]
-fn storage_has_thermal_channels(storage: &crate::nvdec_bringup::Storage) -> bool {
-    use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel;
-    if !storage.aligned_for::<VbiosThermalChannel>() {
+fn storage_has_coherent_thermal_pair(
+    dev_storage: &crate::nvdec_bringup::Storage,
+    ch_storage: &crate::nvdec_bringup::Storage,
+) -> bool {
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        MAX_VBIOS_THERMAL_CHANNELS, MAX_VBIOS_THERMAL_DEVICES, VbiosThermalChannel,
+        VbiosThermalDevice,
+    };
+    if !dev_storage.aligned_for::<VbiosThermalDevice>()
+        || !ch_storage.aligned_for::<VbiosThermalChannel>()
+    {
         return false;
     }
-    // SAFETY: `storage` was allocated and initialized by `decode_vbios_thermal_channel`
-    // with `size_of::<VbiosThermalChannel>()` bytes and verified alignment above.
-    unsafe { storage.pointer.cast::<VbiosThermalChannel>().as_ref().channel_mask != 0 }
+    // SAFETY: `dev_storage` and `ch_storage` were allocated and initialized by
+    // `decode_vbios_thermal_device` / `decode_vbios_thermal_channel` with verified alignment above.
+    let (dev, ch) = unsafe {
+        (
+            dev_storage.pointer.cast::<VbiosThermalDevice>().as_ref(),
+            ch_storage.pointer.cast::<VbiosThermalChannel>().as_ref(),
+        )
+    };
+    if dev.device_mask == 0 || ch.channel_mask == 0 {
+        return false;
+    }
+    let mut c = 0usize;
+    while c < MAX_VBIOS_THERMAL_CHANNELS {
+        if (ch.channel_mask & (1u32 << c)) != 0 {
+            let dev_idx = ch.entries[c].therm_dev_idx as usize;
+            if dev_idx < MAX_VBIOS_THERMAL_DEVICES && (dev.device_mask & (1u32 << dev_idx)) != 0 {
+                return true;
+            }
+        }
+        c += 1;
+    }
+    false
 }
 
 /// Selects a coherent VBIOS Thermal Device + Thermal Channel pair across a primary ROM source
 /// (e.g. ACPI `_ROM`) and a fallback ROM source (BAR0 PROM):
-/// - Prefer a complete `(Some(dev), Some(ch))` pair with a populated channel table from primary,
-///   then from fallback (so a primary image with BIT perf slot `0x48 == 0` does not suppress a
-///   populated fallback channel table).
-/// - If neither source yields a populated pair, preserve a device-only reply from primary then
-///   fallback and return `None` for the channel table so the caller publishes an empty
+/// - Prefer a complete `(Some(dev), Some(ch))` pair whose channel table has at least one active
+///   channel referencing an active device in `dev` from primary, then from fallback (so a primary
+///   image with BIT perf slot `0x48 == 0` or a decoded-but-empty device table does not suppress a
+///   coherent fallback pair).
+/// - If neither source yields a coherent populated pair, preserve a device-only reply from primary
+///   then fallback and return `None` for the channel table so the caller publishes an empty
 ///   fail-closed channel table instead of falling back to static GV100 channels.
 #[cfg(not(nv_rs_edu_guest))]
 fn select_vbios_thermal_pair(
@@ -3873,12 +3903,16 @@ fn select_vbios_thermal_pair(
     Option<crate::nvdec_bringup::Storage>,
 ) {
     let (p_dev, p_ch) = decode_vbios_thermal_pair(primary);
-    if p_dev.is_some() && p_ch.as_ref().is_some_and(storage_has_thermal_channels) {
-        return (p_dev, p_ch);
+    if let (Some(d), Some(c)) = (p_dev.as_ref(), p_ch.as_ref()) {
+        if storage_has_coherent_thermal_pair(d, c) {
+            return (p_dev, p_ch);
+        }
     }
     let (f_dev, f_ch) = decode_vbios_thermal_pair(fallback);
-    if f_dev.is_some() && f_ch.as_ref().is_some_and(storage_has_thermal_channels) {
-        return (f_dev, f_ch);
+    if let (Some(d), Some(c)) = (f_dev.as_ref(), f_ch.as_ref()) {
+        if storage_has_coherent_thermal_pair(d, c) {
+            return (f_dev, f_ch);
+        }
     }
     (p_dev.or(f_dev), None)
 }
@@ -5251,11 +5285,11 @@ mod recovery_tests {
                 );
                 std::thread::yield_now();
             }
-            writes_started.store(true, core::sync::atomic::Ordering::Release);
             for _ in 0..64 {
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_b), true) };
                 latest_gen.store(read_live_gen(), core::sync::atomic::Ordering::Release);
+                writes_started.store(true, core::sync::atomic::Ordering::Release);
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_a), true) };
                 latest_gen.store(read_live_gen(), core::sync::atomic::Ordering::Release);
@@ -5365,7 +5399,10 @@ mod recovery_tests {
         );
         assert!(fb_dev.is_some());
         assert!(
-            fb_ch.as_ref().is_some_and(super::storage_has_thermal_channels),
+            fb_dev
+                .as_ref()
+                .zip(fb_ch.as_ref())
+                .is_some_and(|(d, c)| super::storage_has_coherent_thermal_pair(d, c)),
             "raw == 0 primary channel slot must fall back to populated BAR0 PROM channel table"
         );
         let (zero_dev, zero_ch) = super::select_vbios_thermal_pair(
@@ -5373,6 +5410,30 @@ mod recovery_tests {
             |_| None,
         );
         assert!(zero_dev.is_some() && zero_ch.is_none());
+
+        // Primary with a decoded-but-empty device table (0 active devices) paired with a
+        // populated channel table must not suppress a coherent fallback pair.
+        let mut empty_dev_rom = complete_rom;
+        nv_rs_core::le::idx::copy(
+            &mut empty_dev_rom[0x200..0x208],
+            &[0x10, 0x04, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00],
+        );
+        let (coherent_dev, coherent_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&empty_dev_rom),
+            rd_bytes(&complete_rom),
+        );
+        assert!(
+            coherent_dev
+                .as_ref()
+                .zip(coherent_ch.as_ref())
+                .is_some_and(|(d, c)| super::storage_has_coherent_thermal_pair(d, c)),
+            "empty primary thermal device table must fall back to coherent BAR0 PROM pair"
+        );
+        let (incoherent_dev, incoherent_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&empty_dev_rom),
+            |_| None,
+        );
+        assert!(incoherent_dev.is_some() && incoherent_ch.is_none());
     }
 
     #[test]
