@@ -4510,6 +4510,7 @@ mod recovery_tests {
                 .and_then(|f| f.vbios_thermal_policy)
                 .unwrap();
         let stop = core::sync::atomic::AtomicBool::new(false);
+        let reader_iters = core::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 while !stop.load(core::sync::atomic::Ordering::Acquire) {
@@ -4519,8 +4520,19 @@ mod recovery_tests {
                         }
                     });
                     let _ = std::format!("{live_copy:?}");
+                    reader_iters.fetch_add(1, core::sync::atomic::Ordering::Release);
                 }
             });
+            let start = std::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(5);
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == 0 {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread did not start within 5s"
+                );
+                std::thread::yield_now();
+            }
+            let iters_before_writes = reader_iters.load(core::sync::atomic::Ordering::Acquire);
             for _ in 0..64 {
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe {
@@ -4528,6 +4540,20 @@ mod recovery_tests {
                     publish_vbios_thermal_policy(raw, copy_gid, None);
                 }
             }
+            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == iters_before_writes {
+                assert!(
+                    start.elapsed() < timeout,
+                    "concurrent reader thread made no progress during publish/reset within 5s"
+                );
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe {
+                    publish_vbios_thermal_policy(raw, copy_gid, Some(empty));
+                    publish_vbios_thermal_policy(raw, copy_gid, None);
+                }
+                std::thread::yield_now();
+            }
+            let iters_before_stop = reader_iters.load(core::sync::atomic::Ordering::Acquire);
+            assert!(iters_before_stop > iters_before_writes);
             stop.store(true, core::sync::atomic::Ordering::Release);
             reader.join().unwrap();
         });
@@ -4552,6 +4578,22 @@ mod recovery_tests {
         });
         assert!(decoded_after_stale_err.is_some());
         assert!(acpi_cache.take_read_failure());
+        // Draining `take_read_failure` after a failed checked decode isolates subsequent readers.
+        assert!(!acpi_cache.take_read_failure());
+        assert!(acpi_cache.read32_checked(PROM_BASE + 0x1000, |_, _| false).is_none());
+        let _ = acpi_cache.take_read_failure();
+        assert_eq!(
+            acpi_cache.read32(PROM_BASE + 0x2000, |pg, dst| {
+                if pg == 0x2000 {
+                    dst[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+                    true
+                } else {
+                    false
+                }
+            }),
+            0x1234_5678
+        );
+        assert!(!acpi_cache.take_read_failure());
     }
 }
 
@@ -5339,6 +5381,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             acpi_cache.read32_checked(addr, acpi_fetch)
                         })
                         .or_else(|| decode_vbios_thermal_policy(try_rd));
+                        // Drain any sticky read failure from thermal-policy ACPI probing so an
+                        // independent Factory OC read on this shared cache is not discarded.
+                        let _ = acpi_cache.take_read_failure();
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
