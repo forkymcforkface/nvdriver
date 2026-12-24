@@ -1735,6 +1735,10 @@ impl KernelGpu {
                 pending_pcie,
             );
         }
+        if let Some(owner) = self.software.get_mut().as_ref() {
+            unsafe { (owner.operations.close_children)(owner.allocation)? };
+        }
+        self.close_dma()?;
         {
             let _guard = Gp104RetentionGuard::lock();
             if self.gp104_slot_owned.replace(false) {
@@ -1745,10 +1749,6 @@ impl KernelGpu {
                 handoff_gp104_recovery_at_removal(self.gp104_owner_gen, pending_gp104);
             }
         }
-        if let Some(owner) = self.software.get_mut().as_ref() {
-            unsafe { (owner.operations.close_children)(owner.allocation)? };
-        }
-        self.close_dma()?;
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.finish)(owner.allocation)? };
             *self.software.get_mut() = None;
@@ -3018,20 +3018,18 @@ fn check_or_claim_gp104_slot_atomic_with_hooks(
                 && slot.owner_gen != owner_gen
             {
                 found_other = true;
-                if slot.reserved {
+                if slot.reserved || slot.owner_gen > owner_gen {
                     outcome = Err(-16);
                 } else if cold_reset_verified == Some(true) {
-                    if slot.owner_gen <= owner_gen {
-                        put = slot.module_pinned;
-                        slot.clear();
-                    }
+                    put = slot.module_pinned;
+                    slot.clear();
                     rec_cell.set(Gp104PmuI2cRecovery::default());
                     if owned_cell.replace(false) {
                         put |= release_clean_gp104_slot_locked(owner_gen);
                     }
                     reset_cell.set(true);
                 } else {
-                    if !owned_cell.get() && slot.owner_gen <= owner_gen {
+                    if !owned_cell.get() {
                         slot.owner_gen = owner_gen;
                         slot.reserved = true;
                         owned_cell.set(true);
@@ -4890,8 +4888,17 @@ mod pm_tests {
         );
     }
 
+    fn lock_gp104_test_table() -> impl Drop {
+        extern crate std;
+        static TEST_GP104_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TEST_GP104_TABLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn gp104_recovery_survives_halt_timeout_removal_and_rebind() {
+        let _test_guard = lock_gp104_test_table();
         static TEST_GP104_PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             TEST_GP104_PINS.fetch_add(1, Ordering::AcqRel);
@@ -4969,7 +4976,6 @@ mod pm_tests {
     fn gp104_check_or_claim_is_atomic_across_concurrent_handoff() {
         extern crate std;
         static TEST_HANDOFF_PINS: AtomicU32 = AtomicU32::new(0);
-        static TEST_GP104_CONC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         fn pin_get() -> bool {
             TEST_HANDOFF_PINS.fetch_add(1, Ordering::AcqRel);
             true
@@ -4979,7 +4985,7 @@ mod pm_tests {
             assert!(prev > 0, "unbalanced GP104 concurrent pin put");
         }
 
-        let _test_guard = TEST_GP104_CONC_LOCK.lock().unwrap();
+        let _test_guard = lock_gp104_test_table();
         let uuid = [0x7du8; 16];
         let boot0 = 0x1340_00a1;
         let mut dirty = Gp104PmuI2cRecovery::default();
@@ -5047,6 +5053,78 @@ mod pm_tests {
             );
         }
         assert_eq!(TEST_HANDOFF_PINS.load(Ordering::Acquire), 0);
+        assert!(!has_any_waiting_gp104_recovery());
+    }
+
+    #[test]
+    fn gp104_check_or_claim_rejects_newer_generation_slot() {
+        let _test_guard = lock_gp104_test_table();
+        static TEST_NEWER_GEN_PINS: AtomicU32 = AtomicU32::new(0);
+        fn pin_get() -> bool {
+            TEST_NEWER_GEN_PINS.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn pin_put() {
+            let prev = TEST_NEWER_GEN_PINS.fetch_sub(1, Ordering::AcqRel);
+            assert!(prev > 0, "unbalanced GP104 newer-gen pin put");
+        }
+
+        let uuid = [0x6bu8; 16];
+        let boot0 = 0x1340_00a1;
+        let mut dirty = Gp104PmuI2cRecovery::default();
+        dirty.set_wpr_unresolved(true);
+
+        let (ok, prev) = reserve_gp104_recovery_slot_with_hooks(uuid, boot0, 20, pin_get, pin_put);
+        assert!(ok && prev.is_none());
+        handoff_gp104_recovery_at_removal_with_hooks(20, dirty, pin_put);
+        assert_eq!(TEST_NEWER_GEN_PINS.load(Ordering::Acquire), 1);
+
+        // An older owner (gen 10 < 20) must be rejected on both cold-reset and warm paths,
+        // without marking reset_cell or disturbing the newer owner's waiting slot.
+        for cold_reset in [Some(true), Some(false), None] {
+            let owned_cell = Cell::new(false);
+            let reset_cell = Cell::new(false);
+            let rec_cell = Cell::new(Gp104PmuI2cRecovery::default());
+            assert_eq!(
+                check_or_claim_gp104_slot_atomic_with_hooks(
+                    uuid,
+                    boot0,
+                    10,
+                    cold_reset,
+                    &owned_cell,
+                    &reset_cell,
+                    &rec_cell,
+                    pin_put,
+                ),
+                Err(-16)
+            );
+            assert!(!owned_cell.get());
+            assert!(!reset_cell.get());
+            assert!(rec_cell.get().is_clean());
+            assert_eq!(TEST_NEWER_GEN_PINS.load(Ordering::Acquire), 1);
+            assert!(has_any_waiting_gp104_recovery());
+        }
+
+        // A genuinely newer owner (gen 21 > 20) can still claim and clean up the waiting slot.
+        let owned_cell = Cell::new(false);
+        let reset_cell = Cell::new(false);
+        let rec_cell = Cell::new(Gp104PmuI2cRecovery::default());
+        assert_eq!(
+            check_or_claim_gp104_slot_atomic_with_hooks(
+                uuid,
+                boot0,
+                21,
+                Some(false),
+                &owned_cell,
+                &reset_cell,
+                &rec_cell,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert!(owned_cell.get() && reset_cell.get() && rec_cell.get().wpr_unresolved());
+        handoff_gp104_recovery_at_removal_with_hooks(21, Gp104PmuI2cRecovery::default(), pin_put);
+        assert_eq!(TEST_NEWER_GEN_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gp104_recovery());
     }
 }

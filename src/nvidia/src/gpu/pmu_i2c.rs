@@ -251,8 +251,8 @@ mod tests {
     fn encodes_pmu_i2c_rx_reg16_matching_580_layout() {
         let req = encode_rx_reg16(2, 0x40, 0x02, 400);
         assert_eq!(req[0], 0x00);
-        assert_eq!(req[1], UNIT_I2C);
-        assert_eq!(req[2], FUNC_I2C_RX_QUEUE);
+        assert_eq!(req[1], 0x01); // RM_PMU_UNIT_I2C
+        assert_eq!(req[2], 0x01); // RM_PMU_RPC_ID_I2C_RX_QUEUE
         assert_eq!(u16::from_le_bytes([req[0x10], req[0x11]]), 0x80);
         assert_eq!(u16::from_le_bytes([req[0x12], req[0x13]]), 2);
         // flags = 0x0f | (1 << 5) | 0x100 | 0xc00 | (2 << 12) = 0x2d2f
