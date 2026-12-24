@@ -197,14 +197,7 @@ impl gp106_sec2_control::Io for AcrIo<'_> {
         Ok(0)
     }
     fn timeout_check(&mut self, timer: &mut Self::Timer, _line: u32) -> Result<NvStatus, NvStatus> {
-        *timer = timer.saturating_add(1);
-        if *timer > TIMEOUT_POLLS {
-            Ok(gp106_sec2_control::TIMEOUT)
-        } else {
-            // SAFETY: thread-safe busy-wait delay helper.
-            unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
-            Ok(NvStatus::OK)
-        }
+        Ok(step_poll_timeout(timer, gp106_sec2_control::TIMEOUT))
     }
     fn delay_us(&mut self, us: u32) -> Result<(), NvStatus> {
         // SAFETY: thread-safe busy-wait delay helper.
@@ -384,14 +377,7 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         timeout: &mut Self::Timeout,
         _line: u32,
     ) -> Result<NvStatus, NvStatus> {
-        *timeout = timeout.saturating_add(1);
-        if *timeout > TIMEOUT_POLLS {
-            Ok(pmu_ls_start::TIMEOUT)
-        } else {
-            // SAFETY: thread-safe busy-wait delay helper.
-            unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
-            Ok(NvStatus::OK)
-        }
+        Ok(step_poll_timeout(timeout, pmu_ls_start::TIMEOUT))
     }
     fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
         Ok(())
@@ -1302,8 +1288,14 @@ impl Session {
         };
         let mut ws_buf =
             HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or_else(|| late_err(-12))?;
+        let ws_ptr = ws_buf.as_mut_slice().as_mut_ptr();
+        if (ws_ptr as usize) % mem::align_of::<Workspace>() != 0 {
+            return Err(late_err(-12));
+        }
+        // SAFETY: `ws_buf` is exclusively owned, zero-initialized, `size_of::<Workspace>()` bytes,
+        // and verified aligned to `align_of::<Workspace>()` above (`Workspace` is POD zero-valid).
+        let ws = unsafe { &mut *(ws_ptr as *mut Workspace) };
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
-        let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
         let mut guard = unsafe { lease.lock_register_io() }.map_err(late_err)?;
 
         let inner = self.inner_mut();
@@ -1880,24 +1872,37 @@ fn boot_acr(
         allocation_bytes: wpr_bytes,
         write_mask: wpr_attr1,
     };
-    if let Ok(st) = gp106_acr_verify::check_regions(&mut acr_io, expect) {
-        if st != NvStatus::OK {
-            let r1 = acr_wpr_region::read_region(&mut acr_io, 1)
-                .map_err(|_| -5)?
-                .map_err(|_| -5)?;
-            let r1_ok = r1.start == layout.wpr_primary
-                && r1.end == layout.wpr_primary + u64::from(wpr_bytes) - 1
-                && r1.fourth == wpr_attr1;
-            if !r1_ok {
-                // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
-                unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x33) };
-                return Err(-5);
-            }
-        }
-    } else {
+    if let Err(stage) = verify_acr_wpr_regions(&mut acr_io, expect) {
         // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
-        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x34) };
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, stage) };
         return Err(-5);
+    }
+    Ok(())
+}
+
+/// Verifies WPR1 bounds and write mask directly via `acr_wpr_region::read_region(io, 1)`.
+///
+/// Stock 580.178.04 `_nv016974rm` (`0xa3c72f`) loops `1..=acr->noOfRegions` (`0x394(%rbx)`).
+/// For our single-WPR1 GP104 ACR boot (`noOfRegions == 1`), region 2 is unallocated and on
+/// physical Tesla P4 (`GP104`) reads back `(start_raw=0, end_raw=0)` -> `end = 0x1_ffff` from
+/// `acr_wpr_region::read_region(io, 2)` (causing `gp106_acr_verify::check_regions`'s hardcoded
+/// `r2 == (0, 0, 0)` check to reject GP104 with stage `0x33`). Verifying region 1 directly
+/// matches stock `_nv016974rm` for `noOfRegions == 1` and propagates every status, bound,
+/// write-mask, and transport failure without overriding any verifier result.
+fn verify_acr_wpr_regions<S: acr_wpr_region::Services>(
+    io: &mut S,
+    expect: gp106_acr_verify::WprExpectation,
+) -> Result<(), u32> {
+    let Some(expected_end) = expect.end() else {
+        return Err(0x33);
+    };
+    let r1 = match acr_wpr_region::read_region(io, 1) {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return Err(0x33),
+        Err(_) => return Err(0x34),
+    };
+    if r1.start != expect.primary || r1.end != expected_end || r1.fourth != expect.write_mask {
+        return Err(0x33);
     }
     Ok(())
 }
@@ -2113,6 +2118,9 @@ fn run_acr_unload_with_fuse(
     let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut bl_scratch = HeapBuf::alloc(bl_scratch_sz).ok_or(-12)?;
 
+    if !guard.has_retained_dma_capacity() {
+        return Err(-16);
+    }
     let dma_bytes = meta.img_len.next_multiple_of(4096) as u64;
     // SAFETY: `pci` is a live bus-master-capable PCI device token owned by `lease` for the duration of `guard`.
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
@@ -2238,7 +2246,7 @@ fn run_acr_unload_with_fuse(
         }
         dma.close_in_place().is_ok()
     } else {
-        guard.retain_devinit_dma(dma);
+        let _ = guard.retain_devinit_dma(dma);
         false
     };
     drop(guard);
@@ -3627,8 +3635,17 @@ mod tests {
                 {
                     let mut guard = lease_a.lock_register_io().unwrap();
                     assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    assert!(guard.has_retained_dma_capacity());
                     let dma = LinuxDma::from_owned_pci(pci_a, 32).unwrap();
-                    guard.retain_devinit_dma(dma);
+                    assert!(guard.retain_devinit_dma(dma).is_ok());
+                    // Second retained DMA slot succeeds; third is refused without leaking.
+                    assert!(guard.has_retained_dma_capacity());
+                    let dma2 = LinuxDma::from_owned_pci(pci_a, 32).unwrap();
+                    assert!(guard.retain_devinit_dma(dma2).is_ok());
+                    assert!(!guard.has_retained_dma_capacity());
+                    let dma3 = LinuxDma::from_owned_pci(pci_a, 32).unwrap();
+                    let mut rejected = guard.retain_devinit_dma(dma3).unwrap_err();
+                    assert!(rejected.close_in_place().is_ok());
                 }
                 // Register-lock failure in `has_prior_unresolved` must fail closed (`true`).
                 FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
@@ -3682,6 +3699,144 @@ mod tests {
                 assert_eq!(fixture_pci_close(pci_b), 0);
                 fixture_gp104_disable();
             }
+        }
+
+        #[test]
+        fn gp104_same_owner_warm_reopen_keeps_own_recovery_obligations() {
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_set_dma_pending(false);
+                // First open has Devinit == 0 (cold boot) and no prior waiting slot.
+                fixture_gp104_enable(info.boot0, 0x0, 0x471, false);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                // Owner records its own pending recovery obligation (e.g. failed session stop).
+                let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+                rec.set_pmu_unresolved(true);
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                    // Warm reopen on the same owner with Devinit reading 0 must NOT discard the
+                    // owner's own pending recovery obligations.
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+                }
+                assert!(!lease.gp104_pmu_i2c_recovery().is_clean());
+
+                // Clean up.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn verify_acr_wpr_regions_checks_wpr1_and_propagates_errors() {
+            struct MockWpr1Io {
+                cmd: u32,
+                expect: gp106_acr_verify::WprExpectation,
+                mask_override: Option<u32>,
+                nv031156_status: NvStatus,
+            }
+            impl nv_rs_core::gpu::registers::RegisterIo for MockWpr1Io {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == acr_wpr_region::INDEXED_REGISTER {
+                        let idx = self.cmd & 0xf;
+                        let data = match idx {
+                            0x0 => 0,
+                            0x1 => self.mask_override.unwrap_or(self.expect.write_mask) & 0xf,
+                            0x2 => (self.expect.primary >> 12) as u32,
+                            0x3 => {
+                                let end = self.expect.primary
+                                    + u64::from(self.expect.allocation_bytes)
+                                    - 1;
+                                ((end - 0x1_ffff) >> 12) as u32
+                            }
+                            _ => 0,
+                        };
+                        return Ok((data << 4) | idx);
+                    }
+                    Ok(self.cmd)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == acr_wpr_region::INDEXED_REGISTER {
+                        self.cmd = value;
+                    }
+                    Ok(())
+                }
+            }
+            impl acr_wpr_region::Services for MockWpr1Io {
+                fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
+                    Ok(self.nv031156_status)
+                }
+                fn log_region(
+                    &mut self,
+                    _module: u32,
+                    _location: u32,
+                    _region: u32,
+                ) -> Result<(), NvStatus> {
+                    Ok(())
+                }
+            }
+            let expect = gp106_acr_verify::WprExpectation {
+                primary: 0x1_d000_0000,
+                allocation_bytes: 0x20_0000,
+                write_mask: 0x0000_000f,
+            };
+            let mut ok_io = MockWpr1Io {
+                cmd: 0,
+                expect,
+                mask_override: None,
+                nv031156_status: NvStatus::OK,
+            };
+            assert_eq!(verify_acr_wpr_regions(&mut ok_io, expect), Ok(()));
+
+            let mut bad_mask_io = MockWpr1Io {
+                cmd: 0,
+                expect,
+                mask_override: Some(0x3),
+                nv031156_status: NvStatus::OK,
+            };
+            assert_eq!(verify_acr_wpr_regions(&mut bad_mask_io, expect), Err(0x33));
+
+            let mut bad_status_io = MockWpr1Io {
+                cmd: 0,
+                expect,
+                mask_override: None,
+                nv031156_status: NvStatus(0xffff),
+            };
+            assert_eq!(
+                verify_acr_wpr_regions(&mut bad_status_io, expect),
+                Err(0x33)
+            );
         }
     }
 }

@@ -1121,7 +1121,23 @@ impl LockedGpuRegisters {
         // SAFETY: `self.registers.gpu.raw` points to a live pinned `KernelGpu` while this register guard exists.
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
     }
-    pub(crate) fn retain_devinit_dma(&mut self, dma: LinuxDma) {
+    pub(crate) fn has_retained_dma_capacity(&self) -> bool {
+        let gpu = self.registers.gpu.raw.as_ptr();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this register guard.
+        unsafe {
+            let dev = (*gpu).retained_devinit_dma.take();
+            let dev_free = dev.is_none();
+            (*gpu).retained_devinit_dma.set(dev);
+            if dev_free {
+                return true;
+            }
+            let unload = (*gpu).retained_unload_dma.take();
+            let unload_free = unload.is_none();
+            (*gpu).retained_unload_dma.set(unload);
+            unload_free
+        }
+    }
+    pub(crate) fn retain_devinit_dma(&mut self, dma: LinuxDma) -> Result<(), LinuxDma> {
         let gpu = self.registers.gpu.raw.as_ptr();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this register guard; `Cell` access and `pci` pointer remain valid.
         unsafe {
@@ -1131,17 +1147,15 @@ impl LockedGpuRegisters {
                 let prev_unload = (*gpu).retained_unload_dma.take();
                 if prev_unload.is_some() {
                     (*gpu).retained_unload_dma.set(prev_unload);
-                    // Preserve any unexpected third DMA context rather than calling Drop,
-                    // which would leave its allocations unrecoverable.
-                    core::mem::forget(dma);
-                } else {
-                    (*gpu).retained_unload_dma.set(Some(dma));
+                    return Err(dma);
                 }
+                (*gpu).retained_unload_dma.set(Some(dma));
             } else {
                 (*gpu).retained_devinit_dma.set(Some(dma));
             }
             (*gpu).devinit_progress.set(DevinitProgress::DmaRetained);
             nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
+            Ok(())
         }
     }
     pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
@@ -3043,16 +3057,10 @@ fn check_or_claim_gp104_slot_atomic_with_hooks(
             }
         }
 
-        if !found_other {
-            if cold_reset_verified == Some(true) {
-                rec_cell.set(Gp104PmuI2cRecovery::default());
-                if owned_cell.replace(false) {
-                    put |= release_clean_gp104_slot_locked(owner_gen);
-                }
-                reset_cell.set(true);
-            } else if cold_reset_verified.is_some() {
-                reset_cell.set(true);
-            }
+        // Restrict cold-reset retirement to inherited recovery from a prior owner (`found_other`);
+        // a same-owner warm reopen must never discard its own pending recovery obligations.
+        if !found_other && cold_reset_verified.is_some() {
+            reset_cell.set(true);
         }
         (outcome, put)
     };

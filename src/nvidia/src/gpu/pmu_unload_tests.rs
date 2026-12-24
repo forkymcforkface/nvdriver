@@ -173,8 +173,12 @@ fn pascal_detach_timeout_reads_gp10x_hpq_head() {
     };
     let out = unload(&mut m, &mut t, &inp).unwrap();
     assert!(!out.detached && out.reset);
-    assert!(m
+    let timeout_pos = m
         .trace
+        .iter()
+        .position(|e| e.starts_with("tc:") && e.ends_with(":65"))
+        .expect("timeout check event missing from trace");
+    assert!(m.trace[timeout_pos + 1..]
         .iter()
         .any(|e| e == &format!("r:{:x}:0", crate::gpu::pmu_fbq::GP10X_HPQ_HEAD)));
     assert!(!m

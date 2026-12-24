@@ -73,7 +73,7 @@ fn finish_gv100_devinit_dma(
     let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
     if !halted {
         let pci = guard.pci_token();
-        guard.retain_devinit_dma(dma);
+        let _ = guard.retain_devinit_dma(dma);
         // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
         unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
         return Err(-5);
@@ -1130,6 +1130,10 @@ fn gp104_cold_post(
         .as_slice()
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
+    if !guard.has_retained_dma_capacity() {
+        return Err(-16);
+    }
+    // SAFETY: `pci` is a live bus-master-capable PCI token owned by `guard`.
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
     let mut code_dma = None;
     let mut data_dma = None;
@@ -1160,7 +1164,7 @@ fn gp104_cold_post(
             return result;
         }
     }
-    guard.retain_devinit_dma(dma);
+    let _ = guard.retain_devinit_dma(dma);
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
     Err(-5)
 }
