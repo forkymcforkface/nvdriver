@@ -2210,10 +2210,6 @@ fn run_acr_unload_with_fuse(
         Ok((status, mb, r1_opt))
     })();
 
-    let pending_master_rec = {
-        let rec = guard.gp104_pmu_i2c_recovery();
-        rec.pci_master_restore().then_some(rec)
-    };
     let halted_or_reset = pmu_is_halted_or_reset(&mut guard);
     let dma_can_release = !pmu_state.dma_addresses_published
         || halted_or_reset
@@ -2224,15 +2220,24 @@ fn run_acr_unload_with_fuse(
         if dma.unmap(&backing, &mapping).is_ok() {
             let _ = dma.release(&backing);
         }
-        dma.close_in_place().is_ok()
+        if dma.close_in_place().is_ok() {
+            true
+        } else {
+            let _ = guard.retain_devinit_dma(dma);
+            false
+        }
     } else {
         let _ = guard.retain_devinit_dma(dma);
         false
     };
-    drop(guard);
+    let pending_master_rec = {
+        let rec = guard.gp104_pmu_i2c_recovery();
+        rec.pci_master_restore().then_some(rec)
+    };
     if let Some(master_rec) = pending_master_rec {
         lease.retain_gp104_pmu_i2c_recovery(master_rec);
     }
+    drop(guard);
     if dma_closed {
         exec_res
     } else {
