@@ -2947,7 +2947,8 @@ impl LiveEccState {
     }
 
     /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
-    /// previously unknown mask narrows after initial snapshots.
+    /// previously unknown mask narrows after initial snapshots, and recomputes `per_fbpa_*` and
+    /// `dram_*` totals from the remaining subpartitions.
     #[inline(never)]
     pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
         if expected_subp_mask == 0 || expected_subp_mask == u32::MAX {
@@ -2955,6 +2956,8 @@ impl LiveEccState {
         }
         self.established_subp_mask &= expected_subp_mask;
         self.valid_subp_mask &= expected_subp_mask;
+        let mut dram_sbe = 0u64;
+        let mut dram_dbe = 0u64;
         let mut i = 0usize;
         while i < 16 {
             let mut s = 0usize;
@@ -2968,8 +2971,16 @@ impl LiveEccState {
                 }
                 s += 1;
             }
+            let part_sbe = self.per_subp_sbe[i][0].saturating_add(self.per_subp_sbe[i][1]);
+            let part_dbe = self.per_subp_dbe[i][0].saturating_add(self.per_subp_dbe[i][1]);
+            self.per_fbpa_sbe[i] = part_sbe;
+            self.per_fbpa_dbe[i] = part_dbe;
+            dram_sbe = dram_sbe.saturating_add(part_sbe);
+            dram_dbe = dram_dbe.saturating_add(part_dbe);
             i += 1;
         }
+        self.dram_sbe = dram_sbe;
+        self.dram_dbe = dram_dbe;
         self.valid = self.valid_subp_mask != 0 && (expected_subp_mask & !self.valid_subp_mask) == 0;
     }
 
@@ -3636,18 +3647,26 @@ impl GpuFacts {
     pub fn has_verified_c0e1_geometry(&self) -> bool {
         self.is_gp100() || self.fb_geo.is_some()
     }
-    /// Derives `(partition_count, subpartition_count)` from a non-zero active FBPA subpartition
-    /// mask (`i * 2 + s`). Shared across `fb_geo_ecc_layout` and `c0e1_ecc_geometry`.
-    fn subp_mask_ecc_layout(active_subp_mask: u32) -> (u32, u32) {
-        let mut active_fbpa_mask = 0u32;
-        let mut p = 0u32;
+    /// Collapses a 32-bit active FBPA subpartition mask (`i * 2 + s`) into a 16-bit active
+    /// physical FBPA partition mask. Shared across `subp_mask_ecc_layout` and kernel polling
+    /// (`rmapi_node::gpu_ecc_partition_mask`).
+    pub fn subp_mask_to_fbpa_mask(active_subp_mask: u32) -> u16 {
+        let mut active_fbpa_mask = 0u16;
+        let mut p = 0usize;
         while p < 16 {
             if (active_subp_mask & (0b11u32 << (p * 2))) != 0 {
-                active_fbpa_mask |= 1u32 << p;
+                active_fbpa_mask |= 1u16 << p;
             }
             p += 1;
         }
-        let parts = active_fbpa_mask.count_ones().clamp(1, 16);
+        active_fbpa_mask
+    }
+    /// Derives `(partition_count, subpartition_count)` from a non-zero active FBPA subpartition
+    /// mask (`i * 2 + s`). Shared across `fb_geo_ecc_layout` and `c0e1_ecc_geometry`.
+    fn subp_mask_ecc_layout(active_subp_mask: u32) -> (u32, u32) {
+        let parts = u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask))
+            .count_ones()
+            .clamp(1, 16);
         let subp = if (active_subp_mask & 0xaaaa_aaaa) != 0 {
             2
         } else {

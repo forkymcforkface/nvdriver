@@ -36408,18 +36408,37 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     assert!(latest.iter().all(|&b| b == 0));
 
     // Narrowing expected mask after an initial broad (0xff) snapshot clears inactive established
-    // bits cleanly so subsequent narrowed (0x7f) polls keep `valid == true`.
+    // bits cleanly and immediately recomputes `per_fbpa_*` and `dram_*` totals before the next
+    // poll so excluded subpartitions cannot leave stale counts in published totals.
     {
         let narrow_facts = node.gpus.facts_mut(0x0100).unwrap();
         narrow_facts.clear_live_ecc();
         let mut broad = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
         broad.valid_subp_mask = 0xff;
         narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
+        // Accumulate errors on subp 6 (fbpa 3, subp 0) and subp 7 (fbpa 3, subp 1).
+        broad.per_subp_sbe[3][0] = 2;
+        broad.per_subp_dbe[3][0] = 1;
+        broad.per_subp_sbe[3][1] = 5;
+        broad.per_subp_dbe[3][1] = 3;
+        narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
         assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0xff);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 7);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 4);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 7);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 4);
         narrow_facts.live_ecc.reconcile_expected_mask(0x7f);
         assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0x7f);
+        assert_eq!(narrow_facts.live_ecc.per_subp_sbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_subp_dbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 2);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 1);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 2);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 1);
         let mut narrowed = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
         narrowed.valid_subp_mask = 0x7f;
+        narrowed.per_subp_sbe[3][0] = 2;
+        narrowed.per_subp_dbe[3][0] = 1;
         narrow_facts.live_ecc.update_from_snapshot(&narrowed, 0x7f);
         assert!(narrow_facts.live_ecc.valid);
     }

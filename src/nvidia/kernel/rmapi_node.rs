@@ -8485,6 +8485,12 @@ static mut LIVE_ECC_EVICTED_RETIRED_ENTRIES: [(u32, u64); LIVE_ECC_RETIRED_SLOTS
     [(u32::MAX, 0); LIVE_ECC_RETIRED_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ECC_EVICTED_RETIRED_CURSOR: usize = 0;
+/// Highest retired generation dropped from `LIVE_ECC_EVICTED_RETIRED_ENTRIES` after >128 distinct
+/// GPU churns. When non-zero, even `generation_live_in_registry == true` cannot bypass this floor
+/// for unlisted GPUs, preventing a retired generation evicted from both tables from reclaiming a
+/// telemetry slot while its worker is still registered.
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_ECC_EVICTED_OVERFLOW_FLOOR: u64 = 0;
 /// High-water mark of retired generations whose per-GPU entry was evicted after removal
 /// (`active_gen == 0`). Unlisted GPUs cannot accept generations `<= LIVE_ECC_EVICTED_RETIRED_FLOOR`,
 /// preventing a delayed poller for an evicted removed GPU from reclaiming a live telemetry slot.
@@ -8521,6 +8527,12 @@ unsafe fn live_ecc_record_evicted_retired_locked(gpu_id: u32, retired_gen: u64) 
         let cursor = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) };
         let pos = *cursor % LIVE_ECC_RETIRED_SLOTS;
         *cursor = pos + 1;
+        let dropped_gen = entries[pos].1;
+        // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
+        let overflow_floor = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) };
+        if dropped_gen > *overflow_floor {
+            *overflow_floor = dropped_gen;
+        }
         pos
     };
     entries[idx] = (gpu_id, retired_gen);
@@ -8610,7 +8622,8 @@ unsafe fn live_ecc_retired_gen_locked(gpu_id: u32, generation_live_in_registry: 
             i += 1;
         }
         if generation_live_in_registry {
-            return 0;
+            // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
+            return unsafe { *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) };
         }
         // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
         return unsafe { *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR) };
@@ -8734,15 +8747,7 @@ pub(crate) unsafe fn gpu_ecc_partition_mask(pci: *mut core::ffi::c_void) -> u16 
                 if subp_mask == 0 {
                     0xffff
                 } else {
-                    let mut pmask = 0u16;
-                    let mut p = 0usize;
-                    while p < 16 {
-                        if (subp_mask & (0b11u32 << (p * 2))) != 0 {
-                            pmask |= 1u16 << p;
-                        }
-                        p += 1;
-                    }
-                    pmask
+                    nv_rs_core::rmapi::gpu::GpuFacts::subp_mask_to_fbpa_mask(subp_mask)
                 }
             }
         } else {
@@ -19022,6 +19027,7 @@ mod live_ecc_tests {
             let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
             let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
             let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
+            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
             let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
             let suspended_gid = 0x0099_0000;
             set_live_ecc_expected_mask(suspended_gid, 7, Some(0xff));
@@ -19046,6 +19052,7 @@ mod live_ecc_tests {
             *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
         }
 
@@ -19166,6 +19173,7 @@ mod live_ecc_tests {
             let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
             let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
             let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
+            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
             let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
             let active_gpu = 0x7700_0001u32;
             let removed_gpu = 0x7700_0002u32;
@@ -19182,10 +19190,25 @@ mod live_ecc_tests {
                 release_live_ecc_slot(churn_id);
             }
             // Delayed poller for `removed_gpu` (gen 10) must stay blocked even if `gpu_registry`
-            // still reports gen 10 live before worker join (via `LIVE_ECC_EVICTED_RETIRED_ENTRIES`).
+            // still reports gen 10 live before worker join (via `LIVE_ECC_EVICTED_RETIRED_ENTRIES`),
+            // and must STILL stay blocked after >128 distinct GPU churns overflow both 64-entry
+            // tables (via `LIVE_ECC_EVICTED_OVERFLOW_FLOOR`).
             nv_rs_live_ecc_lock_acquire();
             assert_eq!(live_ecc_retired_gen_locked(removed_gpu, true), 10);
             assert_eq!(live_ecc_retired_gen_locked(removed_gpu, false), 10);
+            nv_rs_live_ecc_lock_release();
+            for k in 80..160u32 {
+                let churn_id = 0x7700_1000 + k;
+                let churn_gen = 20 + u64::from(k);
+                update_live_ecc_with_generation(churn_id, churn_gen, &active_snap);
+                release_live_ecc_slot(churn_id);
+            }
+            nv_rs_live_ecc_lock_acquire();
+            assert!(
+                live_ecc_retired_gen_locked(removed_gpu, true) >= 10,
+                "retired gen 10 must not bypass floor after >128 distinct GPU churns"
+            );
+            assert!(live_ecc_retired_gen_locked(removed_gpu, false) >= 10);
             nv_rs_live_ecc_lock_release();
             update_live_ecc_with_generation(removed_gpu, 10, &active_snap);
             assert!(live_ecc_slot_for(removed_gpu, false).is_none());
@@ -19220,6 +19243,7 @@ mod live_ecc_tests {
             *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
         }
     }
