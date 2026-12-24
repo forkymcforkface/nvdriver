@@ -333,16 +333,17 @@ fn update_cleanup_err(first_err: &mut Option<NvStatus>, status: NvStatus) {
     }
 }
 
-/// Restores rate bits `[19:18]`, original lane-width bits `[22:20]`, and clears `LTSSM_DIRECTIVE` `[3:0]` on failure/timeout.
+/// Restores rate bits `[19:18]` and original lane-width bits `[22:20]` once `NV_XP_PL_LINK_CONFIG_0`
+/// is idle (`[4:0] == 0`), returning timeout if another directive remains active.
 fn restore_xp_cfg0_rate_idle<R: RegisterIo>(
     io: &mut R,
     rate: PcieSpeed,
     orig_width_bits: u32,
+    delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let cur = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
-    let desired = (cur & !(0x007c_0000 | 0xf))
-        | pascal_link_rate_bits(rate)
-        | (orig_width_bits & 0x0070_0000);
+    let cur = poll_xp_link_config_idle(io, delay_us)?;
+    let desired =
+        (cur & !0x007c_0000) | pascal_link_rate_bits(rate) | (orig_width_bits & 0x0070_0000);
     if desired != cur {
         io.write32(NV_XP_PL_LINK_CONFIG_0, desired)?;
     }
@@ -557,14 +558,16 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
     let cfg0_target = (cfg0_base & !0x007c_0000) | pascal_link_rate_bits(target) | width_bits;
     latch_xp_link_config_0(io, cfg0_target, delay_us)?;
 
-    let trigger = (cfg0_target & !0xf) | 0x1;
+    let mut trigger = (cfg0_target & !0xf) | 0x1;
     let mut last_after = target;
     for attempt in 0..attempts {
         if attempt > 0 {
-            poll_xp_link_config_idle(io, delay_us)?;
-            if poll_settled_link_speed(io, delay_us)? == target {
+            let (settled, cfg0_now) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
+            if settled == target {
                 return Ok(target);
             }
+            let cfg0_retry = (cfg0_now & !0x007c_0000) | pascal_link_rate_bits(target) | width_bits;
+            trigger = (cfg0_retry & !0xf) | 0x1;
         }
         io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
         poll_xp_link_config_idle(io, delay_us)?;
@@ -675,7 +678,12 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                                     None,
                                     delay_us,
                                 )?;
-                                restore_xp_cfg0_rate_idle(io, recovered, orig_width_bits)?;
+                                restore_xp_cfg0_rate_idle(
+                                    io,
+                                    recovered,
+                                    orig_width_bits,
+                                    delay_us,
+                                )?;
                                 if recovered != before {
                                     return Err(NvStatus(0x65));
                                 }
@@ -685,12 +693,12 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                                 update_cleanup_err(&mut cleanup_err, err);
                             }
                         } else if let Err(err) =
-                            restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits)
+                            restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits, delay_us)
                         {
                             update_cleanup_err(&mut cleanup_err, err);
                         }
                     } else if let Err(err) =
-                        restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits)
+                        restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits, delay_us)
                     {
                         update_cleanup_err(&mut cleanup_err, err);
                     }
@@ -1072,7 +1080,7 @@ impl PcieBifState {
                 Some(&mut retrain_triggered),
                 delay_us,
             )?
-            .unwrap_or(PcieSpeed::Gen1);
+            .ok_or(NvStatus(0x56))?;
             if rollback_on_shortfall && after < effective {
                 return Err(NvStatus(0x65));
             }
@@ -4479,5 +4487,170 @@ mod tests {
         assert_eq!(res, Ok(PcieSpeed::Gen3));
         // Must return immediately on the retry's settled-speed check without re-triggering.
         assert_eq!(mock.triggers, 1);
+    }
+
+    #[test]
+    fn xp_retry_recomposes_trigger_from_refreshed_idle_cfg0_after_busy_wait() {
+        struct MidTrainingBusyMock {
+            cfg0: u32,
+            lcs: u32,
+            triggers: usize,
+            lcs_reads: usize,
+            inject_busy_after_lcs2: bool,
+            saw_mid_busy: bool,
+            last_trigger: u32,
+        }
+        impl RegisterIo for MidTrainingBusyMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if self.inject_busy_after_lcs2 {
+                            self.inject_busy_after_lcs2 = false;
+                            self.saw_mid_busy = true;
+                            // Another directive became active while training settled, and once
+                            // it completes an unrelated upper bit (bit 28) is updated.
+                            self.cfg0 |= 0x1000_0000;
+                            Ok(self.cfg0 | 0x2)
+                        } else {
+                            Ok(self.cfg0)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.lcs_reads == 2 {
+                            self.inject_busy_after_lcs2 = true;
+                        }
+                        Ok(self.lcs)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    if (value & 0x1) != 0 {
+                        self.triggers += 1;
+                        self.last_trigger = value;
+                        self.cfg0 = value & !0x1f;
+                        if self.triggers >= 2 {
+                            self.lcs = (16 << 20) | (3 << 16);
+                        }
+                    } else {
+                        self.cfg0 = value;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = MidTrainingBusyMock {
+            cfg0: 0x0008_0000,
+            lcs: (16 << 20) | (1 << 16),
+            triggers: 0,
+            lcs_reads: 0,
+            inject_busy_after_lcs2: false,
+            saw_mid_busy: false,
+            last_trigger: 0,
+        };
+        let res = run_pascal_xp_link_change_attempts(
+            &mut mock,
+            PcieSpeed::Gen3,
+            pascal_lane_width_bits(16),
+            3,
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(res, Ok(PcieSpeed::Gen3));
+        assert!(mock.saw_mid_busy);
+        assert_eq!(mock.triggers, 2);
+        assert_eq!(
+            mock.last_trigger & 0x1000_0000,
+            0x1000_0000,
+            "retry trigger must be composed from the refreshed idle CFG0 snapshot"
+        );
+    }
+
+    #[test]
+    fn restore_xp_cfg0_rate_idle_times_out_without_writing_when_cfg0_stays_busy() {
+        struct AlwaysBusyCfg0Mock {
+            writes: usize,
+        }
+        impl RegisterIo for AlwaysBusyCfg0Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    0x0008_0002
+                } else {
+                    0
+                })
+            }
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    self.writes += 1;
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = AlwaysBusyCfg0Mock { writes: 0 };
+        let res = restore_xp_cfg0_rate_idle(&mut mock, PcieSpeed::Gen1, 0x0030_0000, &mut |_| {});
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert_eq!(
+            mock.writes, 0,
+            "busy CFG0 must not be clobbered by rollback"
+        );
+    }
+
+    #[test]
+    fn retrain_to_effective_speed_rejects_zero_settled_speed_and_rolls_back() {
+        struct ZeroSettledSpeedMock {
+            lcs: u32,
+            lcs2: u32,
+            retrains: usize,
+        }
+        impl RegisterIo for ZeroSettledSpeedMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        if self.retrains == 1 {
+                            // Forward retrain settles with invalid speed encoding 0 (None).
+                            self.lcs = 16 << 20;
+                        } else {
+                            // Rollback retrain restores Gen1.
+                            self.lcs = (16 << 20) | (1 << 16);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = ZeroSettledSpeedMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 0x0001,
+            retrains: 0,
+        };
+        let state = PcieBifState::new(PcieSpeed::Gen3);
+        let res =
+            state.retrain_to_effective_speed(&mut mock, PcieSpeed::Gen1, PcieSpeed::Gen3, |_| {});
+        assert_eq!(res, Err(NvStatus(0x56)));
+        assert_eq!(
+            mock.retrains, 2,
+            "invalid settled speed must trigger rollback retrain"
+        );
+        assert_eq!(
+            mock.lcs2, 0x0001,
+            "rollback must restore original LCS2 target"
+        );
     }
 }

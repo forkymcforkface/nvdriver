@@ -1926,23 +1926,24 @@ impl stage::Services for StageOwner<'_> {
 #[inline(never)]
 fn resolve_bdf_pcie_gen_with<T>(
     pci: *mut core::ffi::c_void,
+    on_bdf_error_with_map: T,
     f: impl FnOnce(u32, &[u8], u16, u8, u8, u8) -> T,
 ) -> T {
     // SAFETY: `nv_rs_force_pcie_gen` atomically reads the module-level `force_pcie_gen` parameter.
     let global = unsafe { nv_rs_force_pcie_gen() };
+    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    // SAFETY: `buf` provides 256 writable bytes and `nv_rs_force_pcie_gen_map_copy` returns
+    // the initialized byte count bounded by `cap` (`256`).
+    let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    // SAFETY: `nv_rs_force_pcie_gen_map_copy` initialized the first `n` bytes of `buf`.
+    let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
     // SAFETY: `pci` is the active device handle from `GpuLease`; the out-pointers are valid stack locals.
     if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
-        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        // SAFETY: `buf` provides 256 writable bytes and `nv_rs_force_pcie_gen_map_copy` returns
-        // the initialized byte count bounded by `cap` (`256`).
-        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
-            .min(256);
-        if n > 0 {
-            // SAFETY: `nv_rs_force_pcie_gen_map_copy` initialized the first `n` bytes of `buf`.
-            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-            return f(global, slice, domain, bus, dev, func);
-        }
+        return f(global, slice, domain, bus, dev, func);
+    }
+    if !slice.trim_ascii().is_empty() {
+        return on_bdf_error_with_map;
     }
     f(global, &[], 0, 0, 0, 0)
 }
@@ -1953,13 +1954,18 @@ pub(crate) fn effective_pcie_gen_action(
 ) -> nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction {
     resolve_bdf_pcie_gen_with(
         pci,
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched,
         nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf,
     )
 }
 
 #[inline(never)]
 pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
-    resolve_bdf_pcie_gen_with(pci, nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf)
+    resolve_bdf_pcie_gen_with(
+        pci,
+        0,
+        nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf,
+    )
 }
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
