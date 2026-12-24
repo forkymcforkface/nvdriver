@@ -214,12 +214,19 @@ impl gp106_sec2_control::Retire for AcrIo<'_> {
         invalidate_mmu_space(self.guard, self.sec2_root, pmu_bar2::INVALIDATE_SPACE)
     }
     fn unpin_space(&mut self) -> Result<(), NvStatus> {
+        // Intentional no-op on static carved-VRAM layout: SEC2 page tables live in the
+        // pre-carved top-of-VRAM `CarveLayout` rather than dynamically pinned `MemoryDesc`
+        // allocations, so no separate unpin operation exists after `unmap_image` TLB flush.
         Ok(())
     }
     fn destroy_space(&mut self) -> Result<(), NvStatus> {
+        // Intentional no-op on static carved-VRAM layout: the SEC2 address space uses
+        // pre-carved fixed VRAM pages owned by the session rather than a heap-allocated MMU pool.
         Ok(())
     }
     fn release_instance(&mut self) -> Result<(), NvStatus> {
+        // Intentional no-op on static carved-VRAM layout: the SEC2 instance block resides in
+        // the fixed `CarveLayout` carveout rather than a dynamically allocated instance object.
         Ok(())
     }
 }
@@ -240,9 +247,14 @@ impl gp106_sec2_run::Services for AcrIo<'_> {
 
 impl acr_wpr_region::Services for AcrIo<'_> {
     fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
+        // Intentional no-op: stock `_nv031156rm` checks optional ACR region-policy overrides;
+        // GP104 single-WPR1 bring-up validates the carved WPR1 geometry upfront in
+        // `verify_acr_wpr_regions`, so returning `OK` proceeds directly to WPR1 programming.
         Ok(NvStatus::OK)
     }
     fn log_region(&mut self, _module: u32, _location: u32, _region: u32) -> Result<(), NvStatus> {
+        // Intentional no-op: stock diagnostic trace hook for WPR region bounds; non-functional
+        // logging is omitted in kernel-object code.
         Ok(())
     }
 }
@@ -728,26 +740,73 @@ pub(crate) fn reconcile_recovery(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
-        let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, None),
-            Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-        );
-        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
-        if let Ok(guard) = unsafe { lease.lock_register_io() } {
-            let mut rec = guard.gp104_pmu_i2c_recovery();
-            rec.set_wpr_unresolved(!unload_ok);
-            guard.set_gp104_pmu_i2c_recovery(rec);
-        } else if !unload_ok {
-            let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-            rec.set_wpr_unresolved(true);
-            lease.retain_gp104_pmu_i2c_recovery(rec);
-        }
-        if !unload_ok {
+        if !run_and_record_acr_unload(lease, pci, sec2_root, &pack, None) {
             return Err(-5);
         }
     }
     lease.release_gp104_recovery_if_clean();
     Ok(())
+}
+
+/// Runs HS ACR unload for a stale WPR1 and updates (or retains on lock failure) the GPU's
+/// `wpr_unresolved` recovery bit. Shared between `reconcile_recovery` and `start` (AGENTS.md §4).
+fn run_and_record_acr_unload(
+    lease: &GpuLease,
+    pci: *mut c_void,
+    sec2_root: u64,
+    pack: &Pack<'_>,
+    debug_fused_override: Option<bool>,
+) -> bool {
+    let unload_ok = matches!(
+        run_acr_unload(lease, pci, sec2_root, pack, debug_fused_override),
+        Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
+    );
+    // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
+    if let Ok(guard) = unsafe { lease.lock_register_io() } {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_unresolved(!unload_ok);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    } else if !unload_ok {
+        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        rec.set_wpr_unresolved(true);
+        lease.retain_gp104_pmu_i2c_recovery(rec);
+    }
+    unload_ok
+}
+
+/// Enables PCI bus mastering under `guard` and, when `nv_rs_pci_bus_master(pci, true)` fails after
+/// observing bus mastering disabled (excluding `-ENODEV`/`-EACCES`), restores MASTER off or
+/// records `pci_master_restore` so a later reopen/teardown clears it. Returns `Ok(master_was_on)`.
+pub(crate) fn enable_pci_bus_master_with_recovery(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut c_void,
+    skip_if_already_on: bool,
+) -> Result<bool, i32> {
+    const PCI_COMMAND: u32 = 0x8_8004;
+    const PCI_BUS_MASTER: u32 = 0x4;
+    const ENODEV: i32 = -19;
+    const EACCES: i32 = -13;
+    let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
+    if pci_cmd == u32::MAX {
+        return Err(-5);
+    }
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    let master_was_on = (pci_cmd & PCI_BUS_MASTER != 0) && !rec.pci_master_restore();
+    if skip_if_already_on && (pci_cmd & PCI_BUS_MASTER != 0) {
+        return Ok(master_was_on);
+    }
+    // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
+    let enable_err = unsafe { nv_rs_pci_bus_master(pci, true) };
+    if enable_err != 0 {
+        if !master_was_on && enable_err != ENODEV && enable_err != EACCES {
+            // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
+            let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
+            rec.set_pci_master_restore(!restored);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        return Err(enable_err);
+    }
+    Ok(master_was_on)
 }
 
 fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
@@ -1265,24 +1324,10 @@ impl Session {
             }
             (sec2_root, stale)
         };
-        if stale_wpr {
-            let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, debug_fused_override),
-                Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-            );
-            // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
-            if let Ok(guard) = unsafe { lease.lock_register_io() } {
-                let mut rec = guard.gp104_pmu_i2c_recovery();
-                rec.set_wpr_unresolved(!unload_ok);
-                guard.set_gp104_pmu_i2c_recovery(rec);
-            } else if !unload_ok {
-                let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-                rec.set_wpr_unresolved(true);
-                lease.retain_gp104_pmu_i2c_recovery(rec);
-            }
-            if !unload_ok {
-                return Err(StartError::Unresolved(-5));
-            }
+        if stale_wpr
+            && !run_and_record_acr_unload(lease, pci, sec2_root, pack, debug_fused_override)
+        {
+            return Err(StartError::Unresolved(-5));
         }
 
         let late_err = |e: i32| {
@@ -1324,6 +1369,12 @@ impl Session {
             if inner.pramin.recover(&mut bus).is_err() {
                 return None;
             }
+        }
+        // Refresh cached 0x1700 PRAMIN window from hardware after acquiring the register lock
+        // in case another register owner moved the window between polls.
+        let raw_win = guard.read(pmu_level::PRAMIN).ok()?;
+        if inner.pramin.observe_window(raw_win).is_err() {
+            return None;
         }
         let SessionInner {
             layout,
@@ -2150,29 +2201,9 @@ fn run_acr_unload_with_fuse(
         ..acr_unload::PmuState::default()
     };
     let exec_res = (|| {
-        const PCI_COMMAND: u32 = 0x8_8004;
-        const PCI_BUS_MASTER: u32 = 0x4;
-        const ENODEV: i32 = -19;
-        const EACCES: i32 = -13;
-        let pci_cmd = guard.read(PCI_COMMAND).unwrap_or(u32::MAX);
-        if pci_cmd == u32::MAX {
-            return Err(-5);
-        }
+        let master_was_on =
+            enable_pci_bus_master_with_recovery(&mut guard, pci, true).map_err(|_| -5)?;
         let mut rec = guard.gp104_pmu_i2c_recovery();
-        let master_was_on = (pci_cmd & PCI_BUS_MASTER != 0) && !rec.pci_master_restore();
-        if !master_was_on && (pci_cmd & PCI_BUS_MASTER == 0) {
-            // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
-            let enable_err = unsafe { nv_rs_pci_bus_master(pci, true) };
-            if enable_err != 0 {
-                if enable_err != ENODEV && enable_err != EACCES {
-                    // SAFETY: `pci` is valid and `guard` serializes config/register modifications on this GPU.
-                    let restored = unsafe { nv_rs_pci_bus_master(pci, false) == 0 };
-                    rec.set_pci_master_restore(!restored);
-                    guard.set_gp104_pmu_i2c_recovery(rec);
-                }
-                return Err(-5);
-            }
-        }
 
         let mut io = DevinitIo { guard: &mut guard };
         let mut flcn_state = acr_unload::PmuFalcon {
@@ -2400,6 +2431,7 @@ mod tests {
             fn fixture_dma_close_count() -> u32;
         }
 
+        static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
         static FAIL_NEXT_LOCK: AtomicBool = AtomicBool::new(false);
         static FAIL_SECOND_LOCK: AtomicBool = AtomicBool::new(false);
@@ -2557,6 +2589,7 @@ mod tests {
 
         #[test]
         fn preflight_rejects_zero_byte_unload_loader() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let zero_bytes = make_test_gp104_pack(0);
             let zero_pack = Pack::parse(&zero_bytes).unwrap();
             assert_eq!(preflight_acr_unload(&zero_pack, Some(false)), Err(-22));
@@ -2651,6 +2684,7 @@ mod tests {
 
         #[test]
         fn start_rejects_opposite_fuse_signature_before_activating_wpr() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dbg_only_bytes = make_test_gp104_pack_with_sig(
                 0x100,
                 Some(&0u32.to_le_bytes()),
@@ -2726,6 +2760,7 @@ mod tests {
 
         #[test]
         fn pmu_stop_confirmation_requires_verified_halt_or_reset() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             struct MockPmuStopIo {
                 cpuctl: u32,
                 reset: u32,
@@ -2838,6 +2873,7 @@ mod tests {
 
         #[test]
         fn wpr1_indexed_register_rejects_all_ones_fault_word() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
@@ -2893,6 +2929,7 @@ mod tests {
 
         #[test]
         fn start_returns_unresolved_on_lock_failure_when_recovery_pending() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let mut storage = core::mem::MaybeUninit::uninit();
@@ -2949,6 +2986,7 @@ mod tests {
 
         #[test]
         fn stop_final_pramin_retry_clears_retained_pramin_target_only() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3009,6 +3047,7 @@ mod tests {
 
         #[test]
         fn stop_final_pramin_retry_releases_clean_slot_even_with_stop_err() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3059,6 +3098,7 @@ mod tests {
 
         #[test]
         fn stop_submitted_sec2_finish_retains_wpr_cleanup_obligation() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut storage = core::mem::MaybeUninit::uninit();
             let info = gp104_probe_info();
             let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
@@ -3117,6 +3157,7 @@ mod tests {
 
         #[test]
         fn gp104_halt_timeout_stop_close_rebind_blocks_carve_reuse() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
@@ -3306,6 +3347,7 @@ mod tests {
 
         #[test]
         fn gp104_cold_reset_retires_after_probe_and_open_uuid_read_failures() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let info = gp104_probe_info();
 
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
@@ -3388,6 +3430,7 @@ mod tests {
 
         #[test]
         fn gp104_successor_blocked_until_removed_owner_releases_dirty_slot() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pack_bytes = make_test_gp104_pack(0x100);
             let pack = Pack::parse(&pack_bytes).unwrap();
             let info = gp104_probe_info();
@@ -3571,6 +3614,7 @@ mod tests {
 
         #[test]
         fn gp104_pwrclk_decodes_xtal_bypass_multipliers_and_delegates_sppll0() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             struct FakeClkIo {
                 mux: u32,
                 boot0: u32,
@@ -3641,6 +3685,7 @@ mod tests {
 
         #[test]
         fn gp104_failed_dma_drain_keeps_recovery_slot_reserved_across_rebind() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             static RETRY_SCHEDULED: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);
             unsafe extern "C" fn record_retry(_: *mut c_void) {
@@ -3748,6 +3793,7 @@ mod tests {
 
         #[test]
         fn gp104_same_owner_warm_reopen_keeps_own_recovery_obligations() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let info = gp104_probe_info();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -3805,6 +3851,7 @@ mod tests {
 
         #[test]
         fn verify_acr_wpr_regions_checks_wpr1_and_propagates_errors() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             struct MockWpr1Io {
                 cmd: u32,
                 expect: gp106_acr_verify::WprExpectation,
@@ -3886,6 +3933,7 @@ mod tests {
 
         #[test]
         fn gp104_reconcile_recovery_fails_closed_on_same_owner_dma_retained() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let info = gp104_probe_info();
             // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
             unsafe {
@@ -3924,6 +3972,155 @@ mod tests {
                 assert!(lease.has_gp104_recovery_or_waiting());
                 assert_eq!(reconcile_recovery(&lease, None), Err(-5));
 
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_poll_power_mw_refreshes_moved_pramin_window_between_polls() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let info = gp104_probe_info();
+            // SAFETY: serialized under `FIXTURE_LOCK` against shared C mock globals.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_set_dma_pending(false);
+                fixture_gp104_enable(info.boot0, 0x0, 0x471, false);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30).unwrap();
+                let mut storage_sess = HeapBuf::alloc(mem::size_of::<SessionInner>()).unwrap();
+                let cmd_buf = HeapBuf::alloc(pmu_fbq::COMMAND_ELEMENT as usize).unwrap();
+                let inner_ptr = storage_sess.as_mut_slice().as_mut_ptr() as *mut SessionInner;
+                (&raw mut (*inner_ptr).layout).write(layout);
+                (&raw mut (*inner_ptr).transport).write(pmu_fbq::Transport::default());
+                (*inner_ptr).transport.set_pascal_command_heads();
+                (&raw mut (*inner_ptr).pramin).write(pramin::Window::new());
+                (&raw mut (*inner_ptr).cmd_buf).write(cmd_buf);
+                (&raw mut (*inner_ptr).sec2_state).write(None);
+                (&raw mut (*inner_ptr).pmu_started).write(true);
+                (&raw mut (*inner_ptr).wpr_loaded).write(false);
+                let mut session = Session {
+                    storage: storage_sess,
+                };
+                // Cache an old PRAMIN window base (`0x1_0000_0000`) from a prior poll.
+                assert_eq!(session.inner_mut().pramin.observe_window(0x0001_0000), Ok(()));
+
+                // Simulate another register owner moving hardware `0x1700` to `0x2_0000_0000`
+                // between polls. `poll_power_mw` must refresh from `0x1700` after acquiring the
+                // register lock and restore the NEW `0x0002_0000` window rather than overwriting
+                // hardware `0x1700` with the stale cached `0x0001_0000`.
+                fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
+                let cfg = VbiosIna3221 {
+                    port: 1,
+                    addr_7bit: 0x40,
+                    shunts_fxp8_8: [0x0500, 0, 0],
+                };
+                let _ = session.poll_power_mw(&lease, cfg);
+                assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0002_0000);
+
+                // If another owner left a non-VID window (target bits 25:24 != 0) in `0x1700`,
+                // `poll_power_mw` must fail closed without clobbering `0x1700`.
+                session.inner_mut().transport = pmu_fbq::Transport::default();
+                session.inner_mut().transport.set_pascal_command_heads();
+                fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                assert_eq!(session.poll_power_mw(&lease, cfg), None);
+                assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
+
+                // Clear started state before drop so test teardown stays local.
+                session.inner_mut().pmu_started = false;
+                drop(session);
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_startup_bus_master_enable_failure_restores_or_records_recovery() {
+            let _fixture_guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let info = gp104_probe_info();
+            // SAFETY: serialized under `FIXTURE_LOCK` against shared C mock globals.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_set_dma_pending(false);
+                fixture_gp104_enable(info.boot0, 0x0, 0x471, false);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                // Case 1: startup `nv_rs_pci_bus_master(pci, true)` sets MASTER and returns -EIO,
+                // while immediate rollback disable succeeds -> MASTER cleared, recovery stays clean.
+                fixture_bus_master_set_failures(true, 0);
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert_eq!(
+                        enable_pci_bus_master_with_recovery(&mut guard, pci, false),
+                        Err(-5)
+                    );
+                }
+                assert!(!fixture_pci_bus_master(pci));
+                assert!(!lease.gp104_pmu_i2c_recovery().pci_master_restore());
+
+                // Case 2: startup `nv_rs_pci_bus_master(pci, true)` sets MASTER and returns -EIO,
+                // and immediate rollback disable also fails once -> recovery records obligation
+                // and subsequent `reconcile_recovery` clears MASTER and the flag.
+                fixture_bus_master_set_failures(true, 1);
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert_eq!(
+                        enable_pci_bus_master_with_recovery(&mut guard, pci, false),
+                        Err(-5)
+                    );
+                }
+                assert!(fixture_pci_bus_master(pci));
+                assert!(lease.gp104_pmu_i2c_recovery().pci_master_restore());
+                assert_eq!(reconcile_recovery(&lease, None), Ok(()));
+                assert!(!fixture_pci_bus_master(pci));
+                assert!(!lease.gp104_pmu_i2c_recovery().pci_master_restore());
+
+                fixture_bus_master_set_failures(false, 0);
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);

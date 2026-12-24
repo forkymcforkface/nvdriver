@@ -2771,15 +2771,29 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
+    let mut guard = unsafe { lease.lock_register_io() }?;
+
     // Enable PCI bus mastering only after any pending GP104 recovery restore has been
     // reconciled so outgoing MASTER disable cannot clear the incoming runtime's enable.
-    // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
-    let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
-    if bm_err != 0 {
-        return Err(bm_err);
+    // On GP104, apply the same MASTER rollback/recovery discipline as ACR unload if enable fails.
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp104 {
+        crate::gp104_pmu_i2c::enable_pci_bus_master_with_recovery(&mut guard, pci, false)?;
+    } else {
+        // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
+        let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
+        if bm_err != 0 {
+            return Err(bm_err);
+        }
     }
-
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    #[cfg(nv_rs_edu_guest)]
+    {
+        // SAFETY: `pci` is valid for this GPU lease in sleepable first-open context.
+        let bm_err = unsafe { nv_rs_pci_bus_master(pci, true) };
+        if bm_err != 0 {
+            return Err(bm_err);
+        }
+    }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
