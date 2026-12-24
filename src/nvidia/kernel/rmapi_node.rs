@@ -6018,6 +6018,25 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(
     }
 }
 
+/// Evicts GPU L2 system-memory lines for a pre-GSP GPU (`gpu_id`) before mapping GPU-cacheable
+/// external system memory (`nvUvmInterfaceGetExternalAllocPtes` -> `_nv046777rm` -> `_nv041642rm`
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta). Returns `Ok(())`
+/// when `gpu_id` is not backed by a live pre-GSP engine (GSP-RM GPUs are tracked separately in
+/// `#1941`/`#1010`). Caller must hold `nv_rs_rmapi_lock` with no active borrow of `LIVE_ENGINES`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn evict_sysmem_from_l2(gpu_id: u32) -> Result<(), nv_rs_abi::NvStatus> {
+    // SAFETY: caller holds `nv_rs_rmapi_lock` with no active borrow of `LIVE_ENGINES`.
+    unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
+        .by_gpu_mut(gpu_id)
+        .map_or(Ok(()), |engine| engine.evict_sysmem_from_l2(gpu_id))
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn evict_sysmem_from_l2(_gpu_id: u32) -> Result<(), nv_rs_abi::NvStatus> {
+    Ok(())
+}
+
 /// [`flush_gpu_tlb`] for a caller that must know the invalidate completed: `true` when it issued at least one
 /// invalidate and every one completed; `false` when one timed out or a register access failed
 /// (`gsp_route::ga10x_flush` gives `Some(false)`, `LiveEnginePool::flush_gpu_tlb_completed` `(true, false)`), or when

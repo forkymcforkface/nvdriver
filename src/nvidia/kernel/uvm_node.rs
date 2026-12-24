@@ -4560,6 +4560,22 @@ fn bind_and_invalidate(gpu_va_space: u64, bind: impl FnOnce() -> NvStatus) -> Nv
     st
 }
 
+/// Evicts GPU L2 system-memory lines before writing GPU-cacheable external sysmem PTEs.
+/// Matches stock 580.178.04 `_nv046777rm` -> `_nv041642rm` (`!bIsVolatile && aperture in 2..=4`)
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta pre-GSP GPUs
+/// (`bNeedL2InvalidateAtUnmap` is unconditionally `0` via `_nv041643rm`).
+fn evict_cached_external_sysmem_l2_with(
+    cached: bool,
+    length: u64,
+    evict: impl FnOnce() -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    if cached && length > 0 {
+        evict()
+    } else {
+        Ok(())
+    }
+}
+
 fn finish_or_rollback_external_map(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -5355,6 +5371,21 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        if let Err(st) = evict_cached_external_sysmem_l2_with(cached, length, || {
+            // SAFETY: `map_external` runs under `nv_rs_rmapi_lock` with no active borrow of
+            // `LIVE_ENGINES`.
+            unsafe { rmapi_node::evict_sysmem_from_l2(gpu_id) }
+        }) {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"l2-evict".as_ptr(),
+                // SAFETY: `map_external` runs under `nv_rs_rmapi_lock`, which guards the GPU
+                // registry table read by `lookup_gpu_by_uuid`.
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: 0,
+            };
+            return Ok(st);
+        }
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -20692,5 +20723,47 @@ mod tests {
                 assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE), "case {case}");
             });
         }
+    }
+
+    #[test]
+    fn external_sysmem_map_evicts_l2_only_when_gpu_cacheable_and_nonempty() {
+        let mut evicted = 0usize;
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1);
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(false, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "uncached external sysmem must not evict L2");
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, 0, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "zero-length external sysmem must not evict L2");
+
+        let err = evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+            evicted += 1;
+            Err(nv_rs_core::rmapi::status::TIMEOUT)
+        });
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::TIMEOUT));
+        assert_eq!(evicted, 2);
+
+        // No live engine owns gpu_id == 0 (or GSP-RM GPUs): returns Ok(()) cleanly.
+        // SAFETY: host unit test with no concurrent engine mutation.
+        assert_eq!(unsafe { rmapi_node::evict_sysmem_from_l2(0) }, Ok(()));
     }
 }
