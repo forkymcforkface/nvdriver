@@ -4511,6 +4511,12 @@ mod recovery_tests {
                 .unwrap();
         let stop = core::sync::atomic::AtomicBool::new(false);
         let reader_iters = core::sync::atomic::AtomicUsize::new(0);
+        struct StopOnDrop<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, core::sync::atomic::Ordering::Release);
+            }
+        }
         std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 while !stop.load(core::sync::atomic::Ordering::Acquire) {
@@ -4523,6 +4529,7 @@ mod recovery_tests {
                     reader_iters.fetch_add(1, core::sync::atomic::Ordering::Release);
                 }
             });
+            let _stop_guard = StopOnDrop(&stop);
             let start = std::time::Instant::now();
             let timeout = std::time::Duration::from_secs(5);
             while reader_iters.load(core::sync::atomic::Ordering::Acquire) == 0 {
