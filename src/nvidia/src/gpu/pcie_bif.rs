@@ -506,6 +506,24 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
     Err(NvStatus(0x65))
 }
 
+fn poll_consistent_speed_and_idle_cfg0<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(PcieSpeed, u32), NvStatus> {
+    for _ in 0..3 {
+        let cfg0_pre = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
+        if (cfg0_pre & 0x1f) != 0 {
+            let _ = poll_xp_link_config_idle(io, delay_us)?;
+        }
+        let speed = poll_settled_link_speed(io, delay_us)?;
+        let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
+        if (cfg0 & 0x1f) == 0 {
+            return Ok((speed, cfg0));
+        }
+    }
+    Err(NvStatus(0x65))
+}
+
 fn latch_xp_link_config_0<R: RegisterIo>(
     io: &mut R,
     value: u32,
@@ -544,7 +562,9 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
     for attempt in 0..attempts {
         if attempt > 0 {
             poll_xp_link_config_idle(io, delay_us)?;
-            poll_link_training_clear(io, delay_us, 250)?;
+            if poll_settled_link_speed(io, delay_us)? == target {
+                return Ok(target);
+            }
         }
         io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
         poll_xp_link_config_idle(io, delay_us)?;
@@ -784,21 +804,11 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         } else {
             update_reg_saved(io, NV_XP_PL_CYA_1, 0, 0x0080_0000, &mut s_cya1)?;
         }
-        // Drain any in-flight CFG0 directive, refresh settled link speed unconditionally,
-        // and re-read/verify CFG0 idle right before computing `cfg0_new` so neither an
-        // in-flight directive nor an intervening CFG0 change during `poll_settled_link_speed`
-        // can leave `cfg0_old` stale.
-        let cfg0_pre = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
-        if (cfg0_pre & 0x1f) != 0 {
-            let _ = poll_xp_link_config_idle(io, &mut delay_us)?;
-        }
-        before = poll_settled_link_speed(io, &mut delay_us)?;
-        let cfg0_cur = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
-        let cfg0_old = if (cfg0_cur & 0x1f) == 0 {
-            cfg0_cur
-        } else {
-            poll_xp_link_config_idle(io, &mut delay_us)?
-        };
+        // Drain any in-flight CFG0 directive and refresh `(before, cfg0_old)` in a bounded
+        // loop until `CFG0` remains idle after `poll_settled_link_speed`, guaranteeing
+        // `before` and `cfg0_old` are mutually consistent.
+        let (settled_before, cfg0_old) = poll_consistent_speed_and_idle_cfg0(io, &mut delay_us)?;
+        before = settled_before;
         let cfg0_new = (cfg0_old & !0x000c_0000) | pascal_link_rate_bits(before);
         if cfg0_new != cfg0_old {
             io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_new)?;
@@ -1501,12 +1511,13 @@ mod tests {
 
         // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1,
         // and report recovery retrain timeout in `cleanup_status`.
-        struct StuckAfterRetrainRegs {
+        struct LcsRetrainMock {
             lcs: u32,
             lcs2: u32,
             retrains: u32,
+            stuck_on_retrain: bool,
         }
-        impl RegisterIo for StuckAfterRetrainRegs {
+        impl RegisterIo for LcsRetrainMock {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 read_lcs_pair(offset, self.lcs, self.lcs2)
             }
@@ -1515,7 +1526,14 @@ mod tests {
                     NV_XVE_LINK_CONTROL_STATUS => {
                         if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
                             self.retrains += 1;
-                            self.lcs |= LINK_STATUS_TRAINING_BIT;
+                            if self.stuck_on_retrain {
+                                self.lcs |= LINK_STATUS_TRAINING_BIT;
+                            } else {
+                                self.lcs = (value & !LINK_CTRL_RETRAIN_BIT & !(0xf << 16))
+                                    | ((self.lcs2 & 0xf) << 16);
+                            }
+                        } else if !self.stuck_on_retrain {
+                            self.lcs = value;
                         }
                     }
                     NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
@@ -1524,10 +1542,11 @@ mod tests {
                 Ok(())
             }
         }
-        let mut stuck = StuckAfterRetrainRegs {
+        let mut stuck = LcsRetrainMock {
             lcs: 1 << 16,
             lcs2: 1,
             retrains: 0,
+            stuck_on_retrain: true,
         };
         let mut bridge_tls = 1u32;
         let init_bridge = bridge_tls as i32;
@@ -1556,31 +1575,11 @@ mod tests {
         assert_eq!(stuck.retrains, 1);
 
         // Successful retrain retains the new upstream bridge TLS.
-        struct PromotingBifRegs {
-            lcs: u32,
-            lcs2: u32,
-        }
-        impl RegisterIo for PromotingBifRegs {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                read_lcs_pair(offset, self.lcs, self.lcs2)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => {
-                        self.lcs = value & !LINK_CTRL_RETRAIN_BIT;
-                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
-                            self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
-                        }
-                    }
-                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
-                    _ => {}
-                }
-                Ok(())
-            }
-        }
-        let mut ok_regs = PromotingBifRegs {
+        let mut ok_regs = LcsRetrainMock {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
+            retrains: 0,
+            stuck_on_retrain: false,
         };
         let mut ok_bridge_tls = 1u32;
         let init_ok_bridge = ok_bridge_tls as i32;
@@ -4369,10 +4368,13 @@ mod tests {
                         self.lcs_reads += 1;
                         if self.lcs_reads == 1 {
                             Ok((16 << 20) | (1 << 16))
-                        } else {
-                            // During the pre-CFG0 `poll_settled_link_speed`, hardware updates
-                            // unrelated CFG0 bits (`0x0040_0000`) and briefly marks CFG0 busy.
+                        } else if self.lcs_reads == 2 {
+                            // During the first `poll_settled_link_speed`, hardware reports Gen2
+                            // while updating unrelated CFG0 bits (`0x0040_0000`) and briefly
+                            // marking CFG0 busy; the loop must retry and refresh `before` to Gen3.
                             self.cfg0 = 0x0048_0001;
+                            Ok((16 << 20) | (2 << 16))
+                        } else {
                             Ok((16 << 20) | (3 << 16))
                         }
                     }
@@ -4420,5 +4422,62 @@ mod tests {
             mock.cfg0,
             0x0040_0000 | pascal_link_rate_bits(PcieSpeed::Gen3)
         );
+        assert!(mock.lcs_reads >= 3);
+    }
+
+    #[test]
+    fn xp_retry_returns_ok_if_link_reached_target_during_backoff() {
+        struct DelayedPromoteMock {
+            cfg0: u32,
+            lcs: u32,
+            triggers: usize,
+            lcs_reads: usize,
+        }
+        impl RegisterIo for DelayedPromoteMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XP_PL_LINK_CONFIG_0 => Ok(self.cfg0),
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        // Attempt 1 settled check still sees Gen1; the pre-retry check on
+                        // attempt 2 sees that hardware finished promoting to Gen3 during backoff.
+                        if self.lcs_reads >= 2 {
+                            self.lcs = (16 << 20) | (3 << 16);
+                        }
+                        Ok(self.lcs)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    if (value & 0x1) != 0 {
+                        self.triggers += 1;
+                        self.cfg0 = value & !0x1f;
+                    } else {
+                        self.cfg0 = value;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = DelayedPromoteMock {
+            cfg0: 0x0008_0000,
+            lcs: (16 << 20) | (1 << 16),
+            triggers: 0,
+            lcs_reads: 0,
+        };
+        let res = run_pascal_xp_link_change_attempts(
+            &mut mock,
+            PcieSpeed::Gen3,
+            pascal_lane_width_bits(16),
+            3,
+            None,
+            &mut |_| {},
+        );
+        assert_eq!(res, Ok(PcieSpeed::Gen3));
+        // Must return immediately on the retry's settled-speed check without re-triggering.
+        assert_eq!(mock.triggers, 1);
     }
 }
