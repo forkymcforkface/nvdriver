@@ -5182,13 +5182,27 @@ mod recovery_tests {
         let copy_gid = add_test_gpu(raw, 1, 0x1bb3, 0x1340_00a1);
         // SAFETY: `raw` is a valid test `Node` pointer.
         unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_a), true) };
+        let read_live_gen = || -> u64 {
+            // SAFETY: `raw` is a valid test `Node` pointer; acquire node lock for facts read.
+            let _g = unsafe { super::RmapiNodeLockGuard::acquire() };
+            // SAFETY: `raw` is a valid test `Node` pointer guarded by `_g`.
+            match unsafe { (*raw).gpus.facts(copy_gid) }.and_then(|f| f.vbios_thermal_channel) {
+                Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live { generation, .. }) => {
+                    generation
+                }
+                _ => 0,
+            }
+        };
         let live_copy =
             // SAFETY: `raw` is a valid test `Node` pointer.
             unsafe { (*raw).gpus.facts(copy_gid) }
                 .and_then(|f| f.vbios_thermal_channel)
                 .unwrap();
+        let latest_gen = core::sync::atomic::AtomicU64::new(read_live_gen());
+        let writes_started = core::sync::atomic::AtomicBool::new(false);
         let stop = core::sync::atomic::AtomicBool::new(false);
         let reader_iters = core::sync::atomic::AtomicUsize::new(0);
+        let populated_during_writes = core::sync::atomic::AtomicUsize::new(0);
         struct StopOnDrop<'a>(&'a core::sync::atomic::AtomicBool);
         impl Drop for StopOnDrop<'_> {
             fn drop(&mut self) {
@@ -5204,7 +5218,26 @@ mod recovery_tests {
                             assert_eq!(c.entries[0].therm_dev_idx, 0);
                         }
                     });
-                    let _ = std::format!("{live_copy:?}");
+                    let current_gen = latest_gen.load(core::sync::atomic::Ordering::Acquire);
+                    let fresh_live = nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live {
+                        gpu_id: copy_gid,
+                        generation: current_gen,
+                        with_table: super::with_live_vbios_thermal_channel,
+                    };
+                    fresh_live.with_table(|ch| {
+                        if let Some(c) = ch {
+                            let is_a = c.channel_mask == 0x1 && c.entries[0].therm_dev_idx == 0;
+                            let is_b = c.channel_mask == 0x3
+                                && c.entries[0].therm_dev_idx == 1
+                                && c.entries[1].therm_dev_idx == 2;
+                            assert!(is_a || is_b, "unexpected thermal channel table: {c:?}");
+                            if writes_started.load(core::sync::atomic::Ordering::Acquire) {
+                                populated_during_writes
+                                    .fetch_add(1, core::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    });
+                    let _ = std::format!("{fresh_live:?}");
                     reader_iters.fetch_add(1, core::sync::atomic::Ordering::Release);
                 }
             });
@@ -5218,29 +5251,31 @@ mod recovery_tests {
                 );
                 std::thread::yield_now();
             }
-            let iters_before_writes = reader_iters.load(core::sync::atomic::Ordering::Acquire);
+            writes_started.store(true, core::sync::atomic::Ordering::Release);
             for _ in 0..64 {
                 // SAFETY: `raw` is a valid test `Node` pointer.
-                unsafe {
-                    publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_b), true);
-                    publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_a), true);
-                    publish_vbios_thermal_channel(raw, copy_gid, None, true);
-                }
+                unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_b), true) };
+                latest_gen.store(read_live_gen(), core::sync::atomic::Ordering::Release);
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_a), true) };
+                latest_gen.store(read_live_gen(), core::sync::atomic::Ordering::Release);
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe { publish_vbios_thermal_channel(raw, copy_gid, None, true) };
             }
-            while reader_iters.load(core::sync::atomic::Ordering::Acquire) == iters_before_writes {
+            while populated_during_writes.load(core::sync::atomic::Ordering::Acquire) == 0 {
                 assert!(
                     start.elapsed() < timeout,
-                    "concurrent reader thread made no progress during publish/reset within 5s"
+                    "concurrent reader thread observed no populated table during publish/reset within 5s"
                 );
                 // SAFETY: `raw` is a valid test `Node` pointer.
-                unsafe {
-                    publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_b), true);
-                    publish_vbios_thermal_channel(raw, copy_gid, None, true);
-                }
+                unsafe { publish_vbios_thermal_channel(raw, copy_gid, Some(&ch_b), true) };
+                latest_gen.store(read_live_gen(), core::sync::atomic::Ordering::Release);
+                std::thread::yield_now();
+                // SAFETY: `raw` is a valid test `Node` pointer.
+                unsafe { publish_vbios_thermal_channel(raw, copy_gid, None, true) };
                 std::thread::yield_now();
             }
-            let iters_before_stop = reader_iters.load(core::sync::atomic::Ordering::Acquire);
-            assert!(iters_before_stop > iters_before_writes);
+            assert!(populated_during_writes.load(core::sync::atomic::Ordering::Acquire) > 0);
             stop.store(true, core::sync::atomic::Ordering::Release);
             reader.join().unwrap();
         });
