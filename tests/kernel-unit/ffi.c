@@ -50,6 +50,19 @@ struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t vbios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_vbios_pool_lock(void)
+{
+    if (pthread_mutex_lock(&vbios_pool_lock))
+        abort();
+}
+
+void nv_rs_vbios_pool_unlock(void)
+{
+    if (pthread_mutex_unlock(&vbios_pool_lock))
+        abort();
+}
 
 void nv_rs_live_fan_lock_acquire(void)
 {

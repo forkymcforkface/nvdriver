@@ -2419,14 +2419,16 @@ impl VbiosThermalPolicy {
 /// [`crate::rmapi::gpu::GpuFacts`].
 ///
 /// Unit tests construct `Static(&'static T)` directly, while live kernel activation stores
-/// `Live { gpu_id, with_table }` so `rmapi_node` never exposes `&'static T` references into
-/// resettable/republishable static slot storage (even across copied `GpuFacts` values).
+/// `Live { gpu_id, generation, with_table }` so `rmapi_node` never exposes `&'static T`
+/// references into resettable/republishable static slot storage (even across copied `GpuFacts`
+/// values or hot-unplug/rebind at the same `gpu_id`).
 #[derive(Clone, Copy)]
 pub enum VbiosTableRef<T: 'static> {
     Static(&'static T),
     Live {
         gpu_id: u32,
-        with_table: fn(u32, &mut dyn FnMut(Option<&T>)),
+        generation: u64,
+        with_table: fn(u32, u64, &mut dyn FnMut(Option<&T>)),
     },
 }
 
@@ -2436,10 +2438,14 @@ impl<T: 'static> VbiosTableRef<T> {
     pub fn with_table<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
         match *self {
             Self::Static(table) => f(Some(table)),
-            Self::Live { gpu_id, with_table } => {
+            Self::Live {
+                gpu_id,
+                generation,
+                with_table,
+            } => {
                 let mut f = Some(f);
                 let mut out = None;
-                with_table(gpu_id, &mut |table| {
+                with_table(gpu_id, generation, &mut |table| {
                     if let Some(cb) = f.take() {
                         out = Some(cb(table));
                     }
@@ -2457,13 +2463,15 @@ impl<T: PartialEq + 'static> PartialEq for VbiosTableRef<T> {
             (
                 Self::Live {
                     gpu_id: a,
+                    generation: gen_a,
                     with_table: fa,
                 },
                 Self::Live {
                     gpu_id: b,
+                    generation: gen_b,
                     with_table: fb,
                 },
-            ) => a == b && core::ptr::fn_addr_eq(*fa, *fb),
+            ) => a == b && gen_a == gen_b && core::ptr::fn_addr_eq(*fa, *fb),
             _ => false,
         }
     }
@@ -10706,19 +10714,21 @@ mod tests {
         assert!(cache.take_read_failure());
 
         // Mixed Static/Live VbiosTableRef comparisons stay consistently non-equal for Eq transitivity.
-        fn live_provider_a(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+        fn live_provider_a(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
             cb(Some(&VbiosThermalPolicy::EMPTY));
         }
-        fn live_provider_b(_: u32, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
+        fn live_provider_b(_: u32, _: u64, cb: &mut dyn FnMut(Option<&VbiosThermalPolicy>)) {
             cb(Some(&VbiosThermalPolicy::EMPTY));
         }
         let static_ref = VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY);
         let live_a = VbiosTableRef::Live {
             gpu_id: 0,
+            generation: 1,
             with_table: live_provider_a,
         };
         let live_b = VbiosTableRef::Live {
             gpu_id: 1,
+            generation: 2,
             with_table: live_provider_b,
         };
         assert_ne!(live_a, static_ref);

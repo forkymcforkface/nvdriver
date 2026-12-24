@@ -439,6 +439,20 @@ void nv_rs_version_unlock(void)
 {
     mutex_unlock(&nv_rs_version_lock_mtx);
 }
+/* Leaf mutex serializing SyncVbiosPool reads/writes so preemptible and PREEMPT_RT
+ * kernels never spin with preemption enabled while holding a VBIOS table lock.
+ * Lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> nv_rs_vbios_pool_mtx. Zero inner locks. */
+static DEFINE_MUTEX(nv_rs_vbios_pool_mtx);
+void nv_rs_vbios_pool_lock(void);
+void nv_rs_vbios_pool_lock(void)
+{
+    mutex_lock(&nv_rs_vbios_pool_mtx);
+}
+void nv_rs_vbios_pool_unlock(void);
+void nv_rs_vbios_pool_unlock(void)
+{
+    mutex_unlock(&nv_rs_vbios_pool_mtx);
+}
 static void *nv_rs_rmapi_state;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
