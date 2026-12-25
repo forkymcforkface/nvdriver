@@ -517,7 +517,7 @@ mod tests {
             let err =
                 ina3221_read_board_power_fxp8_8(&mut io, &mut transport, 2, 0x40, shunts, 100)
                     .unwrap_err();
-            assert_eq!(err, I2cError::BusError, "bad_reg=0x{bad_reg:02x}");
+            assert_eq!(err, I2cError::InvalidSample, "bad_reg=0x{bad_reg:02x}");
             for &s in skipped {
                 assert!(
                     !io.seen_regs.contains(&s),

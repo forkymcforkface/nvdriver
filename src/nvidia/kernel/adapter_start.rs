@@ -2666,6 +2666,7 @@ fn poll_legacy_ina3221(
                 I2cError::NoAck => (4, true),
                 I2cError::Timeout => (5, true),
                 I2cError::BusBusy => (6, true),
+                I2cError::InvalidSample => (8, true),
             };
             let override_rb = if probe_override {
                 if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {

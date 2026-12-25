@@ -93,6 +93,7 @@ pub enum I2cError {
     NoAck,
     Timeout,
     BusBusy,
+    InvalidSample,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,7 +594,7 @@ where
         let shunt = read_reg16(regs_pair[i].0)?;
         let bus = read_reg16(regs_pair[i].1)?;
         if shunt == 0xffff || bus == 0xffff {
-            return Err(I2cError::BusError);
+            return Err(I2cError::InvalidSample);
         }
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
@@ -724,7 +725,7 @@ mod tests {
                         other => panic!("unexpected reg 0x{other:02x}"),
                     })
                 });
-                assert_eq!(res, Err(I2cError::BusError));
+                assert_eq!(res, Err(I2cError::InvalidSample));
                 assert!(!regs_seen.contains(&channels[disabled_idx].0));
                 assert!(!regs_seen.contains(&channels[disabled_idx].1));
             }

@@ -2240,6 +2240,7 @@ fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
         I2cError::NoAck => 0x4003,
         I2cError::Timeout => 0x4004,
         I2cError::BusBusy => 0x4005,
+        I2cError::InvalidSample => 0x4006,
     }
 }
 
