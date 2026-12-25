@@ -1269,10 +1269,16 @@ impl LockedGpuRegisters {
                 return ColdPostDmaExit::Precondition(error.0);
             }
         };
+        let prev_progress = self.devinit_progress().get();
+        if prev_progress == DevinitProgress::DmaRetained {
+            self.devinit_progress().set(DevinitProgress::Idle);
+        }
         let result = run(self, &mut dma);
-        if self.devinit_progress().get() != DevinitProgress::DmaRetained
-            && dma.close_in_place().is_ok()
-        {
+        let attempt_retained = self.devinit_progress().get() == DevinitProgress::DmaRetained;
+        if prev_progress == DevinitProgress::DmaRetained {
+            self.devinit_progress().set(DevinitProgress::DmaRetained);
+        }
+        if !attempt_retained && dma.close_in_place().is_ok() {
             if result.is_ok() {
                 self.record_gp104_devinit_posted(true);
             }
@@ -1383,6 +1389,22 @@ impl LockedGpuRegisters {
         };
         has_other_reserved_gp104_recovery(uuid, boot0, owner_gen)
     }
+    fn read_and_record_gp104_devinit_if_unchecked(&self) -> Result<Option<u32>, i32> {
+        let gpu = self.registers.gpu.raw.as_ptr();
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
+        if unsafe { (*gpu).gp104_reset_checked.get() } {
+            return Ok(None);
+        }
+        // SAFETY: `(*gpu).pci` is a valid live PCI token owned by this active `LockedGpuRegisters`.
+        let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) }) else {
+            return Err(-5);
+        };
+        self.record_gp104_devinit_posted(
+            devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
+        );
+        Ok(Some(devinit_word))
+    }
+
     /// Verifies cold-reset status (before any legacy programming runs) and claims any
     /// waiting GP104 recovery record belonging to this die, or blocks with `-EBUSY` (`-16`)
     /// while a removed-but-still-referenced owner still holds an active reservation on the
@@ -1419,22 +1441,9 @@ impl LockedGpuRegisters {
             // create recovery state. Otherwise a later open with pending obligations
             // reads the same uncompleted POST word and mistakes it for a fresh cold
             // reset that superseded them.
-            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
-            if unsafe { !(*gpu).gp104_reset_checked.get() } {
-                // SAFETY: `pci` is valid for this active `LockedGpuRegisters`.
-                let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) })
-                else {
-                    return Err(-5);
-                };
-                // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
-                unsafe {
-                    (*gpu).gp104_devinit_posted.set(Some(
-                        devinit_word
-                            & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
-                            != 0,
-                    ));
-                    (*gpu).gp104_reset_checked.set(true);
-                }
+            if self.read_and_record_gp104_devinit_if_unchecked()?.is_some() {
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
+                unsafe { (*gpu).gp104_reset_checked.set(true) };
             }
             return Ok(());
         }
@@ -1449,21 +1458,7 @@ impl LockedGpuRegisters {
             }
             observed_uuid = Some(uuid);
         }
-        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
-        if unsafe { !(*gpu).gp104_reset_checked.get() } {
-            // SAFETY: `(*gpu).pci` is a valid live PCI token owned by this active `LockedGpuRegisters`.
-            let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) })
-            else {
-                return Err(-5);
-            };
-            // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
-            unsafe {
-                (*gpu).gp104_devinit_posted.set(Some(
-                    devinit_word
-                        & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
-                        != 0,
-                ));
-            }
+        if let Some(devinit_word) = self.read_and_record_gp104_devinit_if_unchecked()? {
             if is_verified_cold_reset_word(devinit_word) {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {

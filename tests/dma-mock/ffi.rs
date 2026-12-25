@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn fixture_gp104_enable(boot0: u32, devinit_word: u32, fuse_seed: u32, sec2_halted: bool);
     fn fixture_gp104_disable();
     fn fixture_gp104_set_fail_devinit(fail: bool);
+    fn fixture_gp104_set_devinit(word: u32);
     fn fixture_set_dma_pending(pending: bool);
 }
 #[test]
@@ -802,6 +803,22 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
                 "same-owner retry with retained DMA must preserve DMA_RETAINED"
             );
 
+            // A subsequent clean callback after prior retention must close its own DMA handle
+            // without consuming a second slot, while preserving the original reservation and
+            // `DMA_RETAINED` obligation.
+            assert_eq!(
+                reg1.with_gp104_cold_post_dma(true, |_guard, _dma| Ok(())),
+                kernel_gpu::ColdPostDmaExit::Completed(Ok(()))
+            );
+            assert!(
+                reg1.has_retained_dma_capacity(),
+                "clean second callback after prior retention must not consume the second DMA slot"
+            );
+            assert!(
+                reg1.gp104_slot_owned() && reg1.gp104_pmu_i2c_recovery().dma_retained(),
+                "clean second callback must preserve prior recovery slot and DMA_RETAINED"
+            );
+
             // 3. Second retained-DMA exit fills slot 2 -> capacity exhausted -> 3rd call fails closed with -EBUSY (-16).
             assert_eq!(
                 reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
@@ -872,10 +889,15 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
         assert_eq!(fixture_pci_close(pci1), 0);
         {
             let mut reg2 = lease2.lock_register_io().unwrap();
-            // Faulty REG_DEVINIT_COMPLETED read fails closed with -EIO (-5).
+            // Faulty REG_DEVINIT_COMPLETED read (PCI read error or PRI-fault words) fails closed with -EIO (-5).
             fixture_gp104_set_fail_devinit(true);
             assert_eq!(reg2.check_or_claim_gp104_recovery(), Err(-5));
             fixture_gp104_set_fail_devinit(false);
+            for fault_word in [0xffff_ffffu32, 0xbad0_0000u32] {
+                fixture_gp104_set_devinit(fault_word);
+                assert_eq!(reg2.check_or_claim_gp104_recovery(), Err(-5));
+            }
+            fixture_gp104_set_devinit(0);
             assert_eq!(reg2.check_or_claim_gp104_recovery(), Ok(()));
             assert!(reg2.gp104_reset_checked());
         }
