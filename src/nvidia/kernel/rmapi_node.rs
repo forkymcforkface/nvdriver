@@ -6308,6 +6308,42 @@ pub(crate) unsafe fn legacy_ina3221_config(
     }
 }
 
+/// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `gpu_id`
+/// from an already-locked `Node`. Fails closed (`false`) unless `pbl_status(gpu_id)` is
+/// `NvStatus::OK`, preserving verified empty lists while rejecting unreadable/unknown PBLs.
+#[cfg(not(nv_rs_edu_guest))]
+fn collect_legacy_pmu_i2c_carve_constraints(
+    node: &Node,
+    gpu_id: u32,
+    retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    let Some(facts) = node.gpus.facts(gpu_id) else {
+        return false;
+    };
+    if node.gpus.pbl_status(gpu_id) != nv_rs_abi::NvStatus::OK {
+        return false;
+    }
+    if let Some(video) = facts.video {
+        let bytes = video.last.saturating_sub(video.base).saturating_add(1);
+        if reserved_ranges
+            .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
+                base: video.base,
+                bytes,
+            })
+            .is_none()
+        {
+            return false;
+        }
+    }
+    for &(rgpu, page_base) in node.classes.memory.retired_pages() {
+        if rgpu == gpu_id && retired_pages.push(page_base).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `pci` so
 /// `gp104_pmu_i2c::Session::start` validates its top-VRAM carve against live memory state.
 /// Returns `false` (fail closed) if the GPU's live RM facts or retired-page table cannot be
@@ -6332,37 +6368,80 @@ pub(crate) unsafe fn legacy_pmu_i2c_carve_constraints(
         let ok = if RMAPI_NODE_PTR.is_null() {
             false
         } else {
-            let node = &*RMAPI_NODE_PTR;
-            match node.gpus.facts(gpu_id) {
-                None => false,
-                Some(facts) => {
-                    let mut all_ok = true;
-                    if let Some(video) = facts.video {
-                        let bytes = video.last.saturating_sub(video.base).saturating_add(1);
-                        if reserved_ranges
-                            .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
-                                base: video.base,
-                                bytes,
-                            })
-                            .is_none()
-                        {
-                            all_ok = false;
-                        }
-                    }
-                    if all_ok {
-                        for &(rgpu, page_base) in node.classes.memory.retired_pages() {
-                            if rgpu == gpu_id && retired_pages.push(page_base).is_none() {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    all_ok
-                }
-            }
+            collect_legacy_pmu_i2c_carve_constraints(
+                &*RMAPI_NODE_PTR,
+                gpu_id,
+                retired_pages,
+                reserved_ranges,
+            )
         };
         nv_rs_rmapi_node_unlock();
         ok
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
+    let test_node = test_rmapi_node();
+    // SAFETY: `test_node` exclusively owns the `Node` allocation for the duration of the test.
+    unsafe {
+        let gpu_id = add_test_gpu(test_node.node, 0x01, 0x1bb3, 0x1340_00a1);
+        let node = &mut *test_node.node;
+        let facts = node.gpus.facts_mut(gpu_id).unwrap();
+        facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+            base: 0x1_fe00_0000,
+            last: 0x1_feff_ffff,
+        });
+
+        // Unread PBL (default NOT_READ) must fail closed even with an empty exclusion list.
+        let mut retired = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut reserved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+
+        // Failed PBL read must also fail closed.
+        let mut failed_pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+        failed_pbl.status = nv_rs_abi::NvStatus(0x28);
+        node.gpus.set_pbl_entries(gpu_id, &failed_pbl);
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+
+        // Verified empty PBL (status == OK) succeeds and preserves the empty retired-page list.
+        let mut ok_pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+        ok_pbl.status = nv_rs_abi::NvStatus::OK;
+        node.gpus.set_pbl_entries(gpu_id, &ok_pbl);
+        assert!(collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+        assert!(retired.0.as_slice().is_empty());
+        assert_eq!(reserved.0.as_slice().len(), 1);
+        assert_eq!(reserved.0.as_slice()[0].base, 0x1_fe00_0000);
+        assert_eq!(reserved.0.as_slice()[0].bytes, 0x0100_0000);
+
+        // Verified non-empty PBL returns the retired page addresses alongside reserved ranges.
+        assert!(node.classes.memory.set_retired_pfns(gpu_id, &[0x1_ffc0_0]).is_ok());
+        let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut reserved2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired2.0,
+            &mut reserved2.0,
+        ));
+        assert_eq!(retired2.0.as_slice(), &[0x1_ffc0_0000]);
+        assert_eq!(reserved2.0.as_slice().len(), 1);
     }
 }
 
