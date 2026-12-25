@@ -528,6 +528,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
 ) -> Result<(), NvStatus> {
     let cur = poll_settled_link_speed(io, delay_us)?;
     if cur == target_before {
+        poll_xp_link_config_idle(io, delay_us)?;
         pending.recovery_retrain_to = None;
         return Ok(());
     }
@@ -556,7 +557,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
             wrote_8b8c0 = true;
         }
         let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
-        let orig_width_bits = cfg0 & 0x000c_0000;
+        let orig_width_bits = cfg0 & 0x0070_0000;
         let recovered = run_pascal_xp_link_change_attempts(
             io,
             target_before,
@@ -5876,7 +5877,7 @@ mod tests {
         let mut mock = PartialThenRecoverMock {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
-            cfg0: 0,
+            cfg0: 0x0044_5800,
             dl_mgr0: 0x0064_0003,
             priv_xv0: 0x180,
             fail_lcs2_restore_once: true,
@@ -5930,6 +5931,11 @@ mod tests {
         );
         assert_eq!(res3, Ok(None));
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(
+            mock.cfg0 & 0x0070_0000,
+            0x0040_0000,
+            "deferred recovery retrain must preserve original lane-width bits [22:20]"
+        );
         assert!(pending.is_empty());
     }
 }
