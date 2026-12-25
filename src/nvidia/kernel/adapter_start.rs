@@ -3342,7 +3342,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
     // before running a new override or continuing into later init stages (even if the link
     // already reached target or `force_pcie_gen=0`).
-    let mut pending_pcie_restore = lease.pending_legacy_pcie_restore();
+    let mut pending_pcie_restore = match lease.pending_legacy_pcie_restore() {
+        Ok(pending) => pending,
+        Err(errno) => {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, 0x8100_0000);
+            }
+            return Err(errno);
+        }
+    };
     if !pending_pcie_restore.is_empty() {
         let restore_res = pending_pcie_restore.try_restore(&mut guard, |us| {
             // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
