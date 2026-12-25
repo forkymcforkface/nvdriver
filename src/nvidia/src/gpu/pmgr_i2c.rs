@@ -592,6 +592,9 @@ where
         }
         let shunt = read_reg16(regs_pair[i].0)?;
         let bus = read_reg16(regs_pair[i].1)?;
+        if shunt == 0xffff || bus == 0xffff {
+            return Err(I2cError::BusError);
+        }
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
@@ -688,6 +691,59 @@ mod tests {
             ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, 0x0280),
             192_000
         );
+    }
+
+    #[test]
+    fn ina3221_rejects_ffff_on_any_enabled_channel_and_skips_disabled() {
+        let mut regs_seen = std::vec::Vec::new();
+        let valid_shunt = 0x07d0u16; // 5 mOhm -> 24,000 mW with bus 0x2ee0
+        let valid_bus = 0x2ee0u16;
+        let channels = [
+            (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
+            (INA3221_REG_CH2_SHUNT, INA3221_REG_CH2_BUS),
+            (INA3221_REG_CH3_SHUNT, INA3221_REG_CH3_BUS),
+        ];
+        for (ch_idx, (shunt_reg, bus_reg)) in channels.iter().copied().enumerate() {
+            for bad_reg in [shunt_reg, bus_reg] {
+                regs_seen.clear();
+                let mut shunts = [0x0500u32; 3];
+                let disabled_idx = (ch_idx + 2) % 3;
+                shunts[disabled_idx] = 0;
+                let res = ina3221_read_board_power_with(shunts, |reg| {
+                    regs_seen.push(reg);
+                    Ok(match reg {
+                        INA3221_REG_MFG_ID => INA3221_MFG_ID_TI,
+                        INA3221_REG_DIE_ID => INA3221_DIE_ID_3221,
+                        r if r == bad_reg => 0xffff,
+                        INA3221_REG_CH1_SHUNT | INA3221_REG_CH2_SHUNT | INA3221_REG_CH3_SHUNT => {
+                            valid_shunt
+                        }
+                        INA3221_REG_CH1_BUS | INA3221_REG_CH2_BUS | INA3221_REG_CH3_BUS => {
+                            valid_bus
+                        }
+                        other => panic!("unexpected reg 0x{other:02x}"),
+                    })
+                });
+                assert_eq!(res, Err(I2cError::BusError));
+                assert!(!regs_seen.contains(&channels[disabled_idx].0));
+                assert!(!regs_seen.contains(&channels[disabled_idx].1));
+            }
+        }
+
+        // Disabled channel returning 0xffff if ignored does not affect valid enabled channels.
+        let reading = ina3221_read_board_power_with([0x0500, 0, 0x0500], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT | INA3221_REG_CH3_SHUNT => Ok(valid_shunt),
+            INA3221_REG_CH1_BUS | INA3221_REG_CH3_BUS => Ok(valid_bus),
+            INA3221_REG_CH2_SHUNT | INA3221_REG_CH2_BUS => {
+                panic!("disabled CH2 must not be polled")
+            }
+            other => panic!("unexpected reg 0x{other:02x}"),
+        })
+        .unwrap();
+        assert_eq!(reading.ch_mw, [24_000, 0, 24_000]);
+        assert_eq!(reading.total_mw, 48_000);
     }
 
     #[test]
