@@ -1185,7 +1185,23 @@ fn gp104_cold_post(
         .as_slice()
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
-    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
+    let track_recovery = matches!(chip, PascalDevinitChip::Gp104 | PascalDevinitChip::Gp106);
+    if !guard.has_retained_dma_capacity() {
+        return Err(-16);
+    }
+    if track_recovery {
+        let _ = guard.reserve_gp104_recovery_slot()?;
+    }
+    // SAFETY: `pci` is a live bus-master-capable PCI token owned by `guard`.
+    let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+        Ok(dma) => dma,
+        Err(error) => {
+            if track_recovery {
+                guard.release_gp104_recovery_if_clean();
+            }
+            return Err(error.0);
+        }
+    };
     let mut code_dma = None;
     let mut data_dma = None;
     let result = (|| {
@@ -1214,6 +1230,9 @@ fn gp104_cold_post(
         if dma.close_in_place().is_ok() {
             if result.is_ok() {
                 guard.record_gp104_devinit_posted(true);
+            }
+            if track_recovery {
+                guard.release_gp104_recovery_if_clean();
             }
             return result;
         }

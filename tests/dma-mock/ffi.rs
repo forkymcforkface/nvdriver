@@ -14,6 +14,10 @@ unsafe extern "C" {
     fn fixture_volta_sys_pde(address: u64, depth: u32, ats: u32) -> u64;
     fn fixture_volta_small_sys_pde(address: u64) -> u64;
     fn fixture_volta_video_pte(address: u64) -> u64;
+    fn fixture_gp104_enable(boot0: u32, devinit_word: u32, fuse_seed: u32, sec2_halted: bool);
+    fn fixture_gp104_disable();
+    fn fixture_gp104_set_fail_devinit(fail: bool);
+    fn fixture_set_dma_pending(pending: bool);
 }
 #[test]
 fn actual_rust_backend_links_actual_c_adapter() {
@@ -696,6 +700,123 @@ fn locked_register_owner_unlocks_before_cleanup_and_rechecks_removed_after_lock(
             );
             assert_eq!(fixture_module_pins(), 0);
         }
+    }
+}
+
+#[test]
+fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
+    use core::mem::MaybeUninit;
+    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
+
+    let _guard = OS_MOCK_LOCK.lock().unwrap();
+    let info = kernel_gpu::ProbeInfo {
+        vendor: 0x10de,
+        device: 0x1bb3,
+        subvendor: 0x10de,
+        subdevice: 0x11d8,
+        boot0: 0x1340_00a1,
+        boot1: 0,
+        boot42: 0x1340_0000,
+    };
+    // SAFETY: host dma-mock test allocates isolated `KernelGpu` storage and mock PCI tokens.
+    unsafe {
+        fixture_gp104_enable(0x1340_00a1, 0x0, 0x1122_3344, true);
+        fixture_set_dma_pending(false);
+        let pci1 = fixture_pci_create();
+        let pci2 = fixture_pci_create();
+        let mut storage1 = MaybeUninit::<kernel_gpu::KernelGpu>::uninit();
+        let mut storage2 = MaybeUninit::<kernel_gpu::KernelGpu>::uninit();
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_prepare_owned(
+                pci1,
+                &info,
+                storage1.as_mut_ptr(),
+                pci1,
+                Some(noop_destroy),
+                Some(noop_retry),
+                Some(ok_lock),
+                Some(noop_unlock),
+            ),
+            0
+        );
+        let gpu1 = storage1.as_mut_ptr();
+        let lease1 = kernel_gpu::GpuLease::acquire_pinned(gpu1).unwrap();
+        {
+            let mut reg1 = lease1.lock_register_io().unwrap();
+            assert!(!reg1.gp104_slot_owned());
+            assert!(reg1.has_retained_dma_capacity());
+            assert_eq!(reg1.reserve_gp104_recovery_slot(), Ok(false));
+            assert!(reg1.gp104_slot_owned());
+            let dma = linux_dma::LinuxDma::from_owned_pci(pci1, 32).unwrap();
+            reg1.retain_devinit_dma(dma);
+            // Retained DMA must prevent clean-release from dropping the recovery slot.
+            reg1.release_gp104_recovery_if_clean();
+            assert!(reg1.gp104_slot_owned());
+        }
+        drop(lease1);
+
+        // Simulate remove failing to drain retained DMA: slot remains reserved for gpu1.
+        fixture_set_dma_pending(true);
+        kernel_gpu::nv_rs_gpu_mark_removed(gpu1);
+        fixture_pci_remove(pci1);
+        kernel_gpu::nv_rs_gpu_release_driver(gpu1);
+
+        // Successor probe on the same GP104 die must observe the reserved predecessor via
+        // production `nv_rs_gpu_set_probe_identity` (leaving `gp104_reset_checked` false) and
+        // block with `-EBUSY` (`-16`) in `check_or_claim_gp104_recovery`.
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_prepare_owned(
+                pci2,
+                &info,
+                storage2.as_mut_ptr(),
+                pci2,
+                Some(noop_destroy),
+                Some(noop_retry),
+                Some(ok_lock),
+                Some(noop_unlock),
+            ),
+            0
+        );
+        let gpu2 = storage2.as_mut_ptr();
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_set_probe_identity(gpu2, 0, 1, 0, 0, 0),
+            0
+        );
+        let lease2 = kernel_gpu::GpuLease::acquire_pinned(gpu2).unwrap();
+        {
+            let mut reg2 = lease2.lock_register_io().unwrap();
+            assert!(
+                !reg2.gp104_reset_checked(),
+                "nv_rs_gpu_set_probe_identity must not mark reset checked while predecessor DMA is retained"
+            );
+            // Active reservation on gpu1 blocks gpu2 immediately with -EBUSY (-16).
+            assert_eq!(reg2.check_or_claim_gp104_recovery(), Err(-16));
+        }
+
+        // Once gpu1's retry cleanup drains DMA cleanly, the recovery slot is released and gpu2 proceeds.
+        fixture_set_dma_pending(false);
+        kernel_gpu::nv_rs_gpu_retry_cleanup(gpu1);
+        assert_eq!(fixture_pci_close(pci1), 0);
+        {
+            let mut reg2 = lease2.lock_register_io().unwrap();
+            // Faulty REG_DEVINIT_COMPLETED read fails closed with -EIO (-5).
+            fixture_gp104_set_fail_devinit(true);
+            assert_eq!(reg2.check_or_claim_gp104_recovery(), Err(-5));
+            fixture_gp104_set_fail_devinit(false);
+            assert_eq!(reg2.check_or_claim_gp104_recovery(), Ok(()));
+            assert!(reg2.gp104_reset_checked());
+        }
+        drop(lease2);
+        kernel_gpu::nv_rs_gpu_mark_removed(gpu2);
+        fixture_pci_remove(pci2);
+        kernel_gpu::nv_rs_gpu_release_driver(gpu2);
+        assert_eq!(fixture_pci_close(pci2), 0);
+        fixture_gp104_disable();
     }
 }
 
