@@ -2867,7 +2867,10 @@ pub(crate) unsafe fn read_upstream_port_id(
 
 /// Restores Target Link Speed ONLY on the original upstream PCIe port captured in `port`.
 /// Fails closed (`-19` / `-ENODEV`) if `port` is missing, there is no PCIe parent, or the
-/// current parent does not match the original port.
+/// current parent does not match the original port's `(bdf_key, vid_did, dsn)`.
+/// Note: on bridges that expose no PCIe DSN capability (`dsn == 0`), identity falls back to
+/// `(bdf_key, vid_did)` (requiring nonzero DSN would fail closed on all DSN-less bridges,
+/// including standard QEMU/host root ports); the write remains bounded by the bridge's `LNKCAP`.
 ///
 /// # Safety
 /// `pci` must be a valid live PCI handle.
@@ -2930,6 +2933,9 @@ struct RetainedLegacyPcieSlot {
 
 impl RetainedLegacyPcieSlot {
     fn match_identity(&self, ident: LegacyPcieIdentity) -> RetainedLegacyPcieMatch {
+        if self.boot0 != 0 && ident.boot0 != 0 && self.boot0 != ident.boot0 {
+            return RetainedLegacyPcieMatch::DifferentDevice;
+        }
         let slot_has_uuid = !nv_rs_core::le::idx::eq(&self.silicon_uuid, &[0u8; 16]);
         let cur_has_uuid = !nv_rs_core::le::idx::eq(&ident.silicon_uuid, &[0u8; 16]);
         let comparable_dsn = self.dsn != 0 && ident.dsn != 0;
@@ -6706,6 +6712,25 @@ mod pm_tests {
             pin_put,
         );
         assert_eq!(replaced, RetainedLegacyPcieLoad::None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+
+        // Verified different chip (`boot0` mismatch) retires the slot even when the replacement
+        // has `dsn == 0` and an unreadable silicon fuse UUID (must not stall as UnverifiedIdentity).
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id, id_vfio_a, 11, true, &pending, pin_get, pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        let diff_chip = load_retained_legacy_pcie_restore_verified_with_hooks(
+            id,
+            LegacyPcieIdentity {
+                dsn: 0,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1360_00a1,
+            },
+            12,
+            pin_put,
+        );
+        assert_eq!(diff_chip, RetainedLegacyPcieLoad::None);
         assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 }

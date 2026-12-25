@@ -1801,8 +1801,9 @@ impl PcieBifState {
 
     /// Restores the endpoint's saved `NV_XVE_LINK_CONTROL_STATUS_2` target and, if a retrain had
     /// already been kicked off, waits for any in-flight training to clear before issuing a
-    /// recovery retrain strobe (and when `wait_for_settle` is true, verifies the link settles
-    /// back to `orig_negotiated` speed).
+    /// recovery retrain strobe (and when `wait_for_settle` is true, temporarily targets
+    /// `orig_negotiated` if `orig_lcs2` had a higher TLS, verifies the link settles back to
+    /// `orig_negotiated`, and then restores `orig_lcs2`).
     fn rollback_endpoint_target(
         io: &mut impl RegisterIo,
         orig_lcs2: u32,
@@ -1811,29 +1812,36 @@ impl PcieBifState {
         wait_for_settle: bool,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), NvStatus> {
-        write_xve_link_ctrl2(io, orig_lcs2)?;
-        if retrain_triggered {
+        if retrain_triggered && wait_for_settle {
+            let target_bits = (orig_negotiated as u32) & 0xf;
+            let temp_lcs2 = (orig_lcs2 & !0xf) | target_bits;
+            write_xve_link_ctrl2(io, temp_lcs2)?;
             // Do not issue a recovery retrain strobe while prior training is still active;
             // otherwise hardware can ignore the strobe and the post-strobe poll can mistake
             // completion of the original request for successful recovery.
-            let cur1 = if wait_for_settle {
-                Self::wait_for_link_training_clear(io, delay_us)?
-            } else {
-                let st = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
-                if (st & LINK_STATUS_TRAINING_BIT) != 0 {
-                    return Err(NvStatus(0x65));
-                }
-                st
-            };
-            if wait_for_settle {
+            let retrain_res = Self::wait_for_link_training_clear(io, delay_us).and_then(|cur1| {
                 let after = Self::strobe_retrain_and_wait_settled(io, cur1, None, delay_us)?
                     .ok_or(NvStatus(0x56))?;
                 if after != orig_negotiated {
                     return Err(NvStatus(0x65));
                 }
+                Ok(())
+            });
+            let restore_res = if temp_lcs2 != orig_lcs2 {
+                write_xve_link_ctrl2(io, orig_lcs2)
             } else {
-                write_xve_link_ctrl(io, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+                Ok(())
+            };
+            restore_res?;
+            return retrain_res;
+        }
+        write_xve_link_ctrl2(io, orig_lcs2)?;
+        if retrain_triggered {
+            let st = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+            if (st & LINK_STATUS_TRAINING_BIT) != 0 {
+                return Err(NvStatus(0x65));
             }
+            write_xve_link_ctrl(io, st | LINK_CTRL_RETRAIN_BIT)?;
         }
         Ok(())
     }
@@ -6736,5 +6744,65 @@ mod tests {
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.lcs2 & 0xf, 3);
         assert_eq!(mock.retrains, 1);
+    }
+
+    #[test]
+    fn inline_generic_rollback_targets_before_when_saved_lcs2_is_higher() {
+        struct ShortfallHigherLcs2Mock {
+            lcs: u32,
+            lcs2: u32,
+            retrains: u32,
+        }
+        impl RegisterIo for ShortfallHigherLcs2Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2 = value & !0x8020_0000;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        // Forward Gen3 target falls short at Gen2; recovery Gen1 target reaches Gen1.
+                        let target = self.lcs2 & 0xf;
+                        let settled = if target >= 3 { 2 } else { target };
+                        self.lcs = (self.lcs & !(0xf << 16)) | (settled << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Link starts negotiated at Gen1 while saved endpoint LCS2 already has TLS=Gen3
+        // and upstream bridge TLS is already Gen3 (`prev_tls == None`).
+        let mut mock = ShortfallHigherLcs2Mock {
+            lcs: 1u32 << 16,
+            lcs2: 3,
+            retrains: 0,
+        };
+        let mut pending = PendingLegacyPcieRestore::default();
+        let err = apply_pcie_gen_override_with_upstream_and_pending(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 3,
+            |_| 0,
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status, NvStatus(0x65));
+        assert_eq!(err.cleanup_status, None);
+        assert!(pending.is_empty());
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(mock.lcs2 & 0xf, 3);
+        assert_eq!(mock.retrains, 2);
     }
 }

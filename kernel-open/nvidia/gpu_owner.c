@@ -728,6 +728,14 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     return nv_rs_pci_bridge_write_target_gen(bridge, target_gen);
 }
 
+/*
+ * Restore Target Link Speed only if the current upstream PCIe bridge still
+ * matches the original (bdf_key, vid_did, dsn) captured before mutation.
+ * Limitation: bridges without a PCIe DSN capability report dsn == 0 and match
+ * on (bdf_key, vid_did) alone; requiring a nonzero DSN would fail closed on
+ * every DSN-less bridge (including standard QEMU/host root ports). Any write
+ * remains bounded by the bridge's LNKCAP.
+ */
 int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
                                           u64 expected_bdf_key,
                                           u32 expected_vid_did,
