@@ -8601,11 +8601,13 @@ unsafe fn live_ecc_gen_entry_locked(gpu_id: u32, claim: bool) -> Option<usize> {
 }
 
 /// Returns the highest retired live-ECC generation recorded for `gpu_id` (`nv_rs_live_ecc_lock` held).
-/// If `gpu_id` is not present in the primary table:
+/// Active registered GPUs (including registered-but-unopened GPUs recorded via
+/// `record_live_ecc_active_generation`) stay pinned in the primary table because
+/// `LIVE_ECC_ACTIVE_GENS[idx] != 0` is never evicted. If `gpu_id` is not present in the primary table:
 /// - first checks `LIVE_ECC_EVICTED_RETIRED_ENTRIES` so an evicted removed GPU stays rejected even
 ///   if `gpu_registry` still lists its generation prior to worker join;
-/// - otherwise, when `generation_live_in_registry` is `true`, returns `0` so a registered-but-unopened
-///   GPU whose generation was assigned before >64 other GPUs churned remains eligible for ECC publication;
+/// - otherwise, when `generation_live_in_registry` is `true`, returns `LIVE_ECC_EVICTED_OVERFLOW_FLOOR`
+///   (zero until >128 distinct GPU churns overflow both tables);
 /// - otherwise returns `LIVE_ECC_EVICTED_RETIRED_FLOOR` so a delayed poller for an already-removed
 ///   and evicted GPU cannot reclaim a slot.
 #[cfg(not(nv_rs_edu_guest))]
@@ -8647,6 +8649,22 @@ unsafe fn live_ecc_record_active_gen_locked(gpu_id: u32, active_gen: u64) {
             gens[idx] = active_gen;
         }
     }
+}
+
+/// Pins a newly registered GPU's generation in `LIVE_ECC_ACTIVE_GENS` before its first open so
+/// >128 distinct churns of other GPUs (which advance `LIVE_ECC_EVICTED_OVERFLOW_FLOOR`) never
+/// reject an unopened live GPU's subsequent first-open ECC publication.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn record_live_ecc_active_generation(gpu_id: u32, generation: u64) {
+    if gpu_id == u32::MAX || generation == 0 {
+        return;
+    }
+    // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` does not nest any RMAPI or registry lock.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    // SAFETY: `nv_rs_live_ecc_lock` is held.
+    unsafe { live_ecc_record_active_gen_locked(gpu_id, generation) };
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+    unsafe { nv_rs_live_ecc_lock_release() };
 }
 
 /// Retires `slot_gen` and any previously seen active generation for `gpu_id` on GPU removal so
@@ -11130,6 +11148,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 // The retired pages of a GPU that was at this address before (stock divergence
                 // SD-111). An empty list needs no storage, so this cannot fail.
                 let _ = node.classes.memory.set_retired_pfns(gpu_id, &[]);
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(gen_id) = crate::gpu_registry::find_live_generation(|pci| {
+                    // SAFETY: `find_live_generation` passes only non-null live PCI leases.
+                    nv_rs_pci_gpu_id(pci) == gpu_id
+                }) {
+                    // SAFETY: `find_live_generation` released the registry lock; leaf
+                    // `nv_rs_live_ecc_lock` pins this live unopened generation against overflow churn.
+                    record_live_ecc_active_generation(gpu_id, gen_id);
+                }
                 // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
                 // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
                 // reads the build version (0x101) before any 0xd2 negotiation and fails
@@ -19324,14 +19351,39 @@ mod live_ecc_tests {
         // SAFETY: serialized under `_pool` in host unit test.
         unsafe {
             release_live_ecc_slot(gpu_id);
+            let saved_owners = *ptr::addr_of!(LIVE_ECC_RETIRED_OWNERS);
+            let saved_active = *ptr::addr_of!(LIVE_ECC_ACTIVE_GENS);
+            let saved_gens = *ptr::addr_of!(LIVE_ECC_RETIRED_GENS);
+            let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
+            let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
+            let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
+            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
             let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
+            // A registered-but-unopened GPU pins its generation in `LIVE_ECC_ACTIVE_GENS` before
+            // first open, so advancing BOTH `LIVE_ECC_EVICTED_RETIRED_FLOOR` and
+            // `LIVE_ECC_EVICTED_OVERFLOW_FLOOR` past its generation never rejects its later
+            // ECC publication.
+            let unopened_gpu = 0x9999u32;
+            let unopened_gen = 5u64;
+            record_live_ecc_active_generation(unopened_gpu, unopened_gen);
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = 100;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = 100;
             nv_rs_live_ecc_lock_acquire();
-            // Unlisted GPU with a live registry generation stays eligible (floor 0), whereas an
-            // unlisted removed GPU (`generation_live_in_registry == false`) is blocked by floor 100.
-            assert_eq!(live_ecc_retired_gen_locked(0x9999, true), 0);
-            assert_eq!(live_ecc_retired_gen_locked(0x9999, false), 100);
+            assert_eq!(live_ecc_retired_gen_locked(unopened_gpu, true), 0);
+            // Unlisted GPUs stay blocked by the overflow/retired floors (100).
+            assert_eq!(live_ecc_retired_gen_locked(0x9998, true), 100);
+            assert_eq!(live_ecc_retired_gen_locked(0x9998, false), 100);
             nv_rs_live_ecc_lock_release();
+            set_live_ecc_expected_mask(unopened_gpu, unopened_gen, Some(0x3ff));
+            assert!(live_ecc_slot_for(unopened_gpu, false).is_some());
+            release_live_ecc_slot(unopened_gpu);
+            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = saved_owners;
+            *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = saved_active;
+            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = saved_gens;
+            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
+            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
         }
     }

@@ -221,6 +221,17 @@ pub(crate) fn is_generation_live(generation: u64) -> bool {
         .any(|s| !s.gpu.is_null() && s.generation == generation)
 }
 
+/// Returns the live registration generation for the first active PCI slot matching `pred`.
+#[allow(dead_code)]
+pub(crate) fn find_live_generation(mut pred: impl FnMut(*mut c_void) -> bool) -> Option<u64> {
+    let mut lock = Locked::acquire();
+    lock.state()
+        .slots
+        .iter()
+        .find(|s| !s.gpu.is_null() && !s.pci.is_null() && pred(s.pci))
+        .map(|s| s.generation)
+}
+
 /// # Safety
 /// Caller retains the managed driver base. Hardware/IRQ/deferred users must be
 /// quiesced before base release, as for owner_remove. This makes the GPU removed
