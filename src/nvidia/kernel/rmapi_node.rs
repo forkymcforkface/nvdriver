@@ -6425,10 +6425,20 @@ unsafe fn read_legacy_vbios_facts(
     try_rd: impl Fn(u64) -> Option<u32> + Copy,
     thermal_device: Option<&mut Option<crate::nvdec_bringup::Storage>>,
     thermal_policy: Option<&mut Option<crate::nvdec_bringup::Storage>>,
+    thermal_channel: Option<&mut Option<crate::nvdec_bringup::Storage>>,
 ) -> Option<(u32, u8)> {
     // SAFETY: the caller holds the node lock and passes a live PCI handle.
     let (bios, limits) = unsafe {
-        read_vbios_facts(pci, facts, rd, try_rd, false, thermal_device, thermal_policy)
+        read_vbios_facts(
+            pci,
+            facts,
+            rd,
+            try_rd,
+            false,
+            thermal_device,
+            thermal_policy,
+            thermal_channel,
+        )
     };
     apply_vbios_power_limits(facts, gpu_id, limits);
     bios
@@ -16887,11 +16897,11 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     // slot together, so no power control can bring them back without the mark.
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1170_00a2, 0x139b_10de, 0, 0xa1);
     // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
-    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None) };
+    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None, None) };
     assert!(facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_some());
     assert_eq!(gpu_vbios_power_limits(gpu_id), facts.vbios_pwr_limits);
     // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
-    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None) };
+    unsafe { read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None, None) };
     assert!(!facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_none());
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 
@@ -16915,11 +16925,11 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, device, 0, 0xa1);
         let (_, limits) =
             // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
-            unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, false, None, None) };
+            unsafe { read_vbios_facts(pci, &mut facts, rd, try_rd, false, None, None, None) };
         assert_eq!((limits, facts.vbios_no_pwr_limit), (None, expected));
         assert_eq!(facts.pwr_limits().default_mw, if device == 0x1e30_10de { 260_000 } else { 300_000 });
         // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
-        unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None) };
+        unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None, None) };
         assert!(!facts.vbios_no_pwr_limit);
     }
     reset_gpu_power_limit_slot(gpu_id);
@@ -17267,7 +17277,7 @@ fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
         unsafe {
             nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
             nv_rs_test_rom_acpi_fail_once(fail);
-            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None, None);
             nv_rs_test_rom_acpi_reset();
         }
         (facts.vbios_no_pwr_limit, facts.vbios_volt3x_built)
@@ -17291,7 +17301,7 @@ fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
         let (bios, _) = unsafe {
             nv_rs_test_rom_acpi_set_image(rom.as_ptr(), rom.len());
             nv_rs_test_rom_acpi_fail_call(fail_call);
-            let read = read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
+            let read = read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None, None);
             nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             nv_rs_test_rom_acpi_reset();
             read
