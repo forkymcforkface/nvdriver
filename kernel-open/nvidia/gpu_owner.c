@@ -725,9 +725,14 @@ static int nv_rs_pci_bridge_identity(struct pci_dev *bridge, u64 *bdf_key_out,
 int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
                                 u32 *vid_did_out, u64 *dsn_out)
 {
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct device *device;
     struct pci_dev *bridge;
-    if (!device || !bdf_key_out || !vid_did_out || !dsn_out)
+    if (!pci || !bdf_key_out || !vid_did_out || !dsn_out)
+        return -EINVAL;
+    if (nv_rs_pci_is_removed(pci))
+        return -EIO;
+    device = nv_rs_pci_device(pci);
+    if (!device)
         return -EINVAL;
     bridge = pci_upstream_bridge(to_pci_dev(device));
     return nv_rs_pci_bridge_identity(bridge, bdf_key_out, vid_did_out, dsn_out);
@@ -778,11 +783,14 @@ int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
                                           u32 expected_vid_did,
                                           u64 expected_dsn)
 {
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct device *device;
     struct pci_dev *bridge;
     u64 cur_bdf_key = 0, cur_dsn = 0;
     u32 cur_vid_did = 0;
     int rc;
+    if (!pci || nv_rs_pci_is_removed(pci))
+        return -ENODEV;
+    device = nv_rs_pci_device(pci);
     if (!device || target_gen < 1 || target_gen > 5 || expected_bdf_key == 0)
         return -EINVAL;
     bridge = pci_upstream_bridge(to_pci_dev(device));
@@ -1626,8 +1634,11 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 {
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct device *device;
     u64 dsn = 0;
+    if (!pci || nv_rs_pci_is_removed(pci))
+        return 0;
+    device = nv_rs_pci_device(pci);
     if (!device)
         return 0;
     if (nv_rs_pci_read_dsn_checked(to_pci_dev(device), &dsn) != 0)
