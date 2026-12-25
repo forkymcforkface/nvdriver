@@ -1923,7 +1923,10 @@ pub fn ecc_detailed_error_counts_with_dram(
     let unit = get(params, 0);
     let loc = get(params, 4);
     let subloc = get(params, 8);
-    if ecc_enabled && unit == 9 && !live_ecc_valid {
+    let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
+        .map(|bit| bit as usize)
+        .filter(|&bit| bit < per_fbpa_sbe.len());
+    if ecc_enabled && unit == 9 && partition.is_some() && !live_ecc_valid {
         return status::NOT_SUPPORTED;
     }
     zero_slice(params);
@@ -1933,9 +1936,6 @@ pub fn ecc_detailed_error_counts_with_dram(
     if ecc_enabled {
         let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
         put(params, 0x10, flags);
-        let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
-            .map(|bit| bit as usize)
-            .filter(|&bit| bit < per_fbpa_sbe.len());
         if let (9, 0, Some(partition)) = (unit, subloc, partition) {
             crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[partition]);
             crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[partition]);
@@ -14271,11 +14271,31 @@ mod tests {
         assert_eq!(get(&lrf, 0x10), 0x3);
 
         let mut dram = [0u8; 56];
-        put(&mut dram, 0, 9); // DRAM FBPA
+        put(&mut dram, 0, 9); // DRAM FBPA (location 0 in-range)
         assert_eq!(
             ecc_detailed_error_counts_with_dram(true, false, 0xffff, &[0; 16], &[0; 16], &mut dram),
             status::NOT_SUPPORTED
         );
+
+        // Past the last enabled FBPA (location 16 on 16-FBPA GV100): stock returns empty OK
+        // even when no live DRAM ECC sample is present.
+        let mut dram_past_end = [0u8; 56];
+        put(&mut dram_past_end, 0, 9);
+        put(&mut dram_past_end, 4, 16);
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(
+                true,
+                false,
+                0xffff,
+                &[0; 16],
+                &[0; 16],
+                &mut dram_past_end,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&dram_past_end, 0x10), 0x1);
+        assert_eq!(crate::le::idx::u64(&dram_past_end, 0x18), 0);
+        assert_eq!(crate::le::idx::u64(&dram_past_end, 0x28), 0);
     }
 
     #[test]
