@@ -4164,10 +4164,14 @@ pub fn thermal_channel_status_with_tables(
 /// never report a fabricated GPU die temperature.
 #[inline(never)]
 pub fn thermal_channel_status_gp100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 1832 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let req_mask = get(params, 4);
     thermal_channel_status_inner(
         temp_celsius,
-        true,
-        |req_mask| req_mask & 0x0000_0003,
+        req_mask != 0,
+        |mask| mask & 0x0000_0003,
         |_| 0,
         params,
     )
@@ -13028,7 +13032,7 @@ mod tests {
         let mut gp100_empty_zero_temp = [0xaa; 1832];
         gp100_empty_zero_temp[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
-            thermal_channel_status(0, &mut gp100_empty_zero_temp),
+            thermal_channel_status_gp100(0, &mut gp100_empty_zero_temp),
             status::NOT_SUPPORTED
         );
         assert!(gp100_empty_zero_temp[..4].iter().all(|&b| b == 0xAA));
@@ -13037,7 +13041,10 @@ mod tests {
 
         let mut gp100_empty_ok = [0xaa; 1832];
         gp100_empty_ok[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(thermal_channel_status(37, &mut gp100_empty_ok), status::OK);
+        assert_eq!(
+            thermal_channel_status_gp100(37, &mut gp100_empty_ok),
+            status::OK
+        );
         assert_eq!(word(&gp100_empty_ok, 0x00), 1);
         assert_eq!(word(&gp100_empty_ok, 0x04), 0);
 
