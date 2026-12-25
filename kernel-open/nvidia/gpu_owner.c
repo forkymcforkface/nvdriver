@@ -2495,12 +2495,16 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
+        int pcie_rc = nv_rs_gpu_retry_legacy_pcie_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
         if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);
+        if (pcie_rc)
+            pr_err("nvidia_rs: legacy PCIe baseline restore failed (%d) during removal; retaining pending baseline for same physical GPU\n",
+                   pcie_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);

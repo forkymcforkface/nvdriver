@@ -448,6 +448,10 @@ pub struct PendingLegacyPcieRestore {
     pub xp_dl_mgr_0: Option<u32>,
     /// Saved `NV_XVE_PRIV_XV_0` (`0x88150`) value (`[8:7]` mask) if its restore failed.
     pub xve_priv_xv_0: Option<u32>,
+    /// Original link speed to retrain back to when a partial promotion skipped its inner
+    /// recovery retrain because the inner LCS2 restore write failed (and the outer rollback
+    /// restored LCS2 cleanly).
+    pub recovery_retrain_to: Option<PcieSpeed>,
     /// True if any other cleanup step (ASPM, CFG0, LCS2, prereq rollback, upstream TLS)
     /// also failed to restore.
     pub other_unrecovered: bool,
@@ -456,13 +460,21 @@ pub struct PendingLegacyPcieRestore {
 impl PendingLegacyPcieRestore {
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.xp_dl_mgr_0.is_none() && self.xve_priv_xv_0.is_none() && !self.other_unrecovered
+        self.xp_dl_mgr_0.is_none()
+            && self.xve_priv_xv_0.is_none()
+            && self.recovery_retrain_to.is_none()
+            && !self.other_unrecovered
     }
 
-    /// Attempts to restore any pending `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0` baselines.
-    /// Clears each restored register on success and returns `Ok(())` only when no
-    /// unrecovered state (including `other_unrecovered`) remains.
-    pub fn try_restore<R: RegisterIo>(&mut self, io: &mut R) -> Result<(), NvStatus> {
+    /// Attempts to restore any pending `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0` baselines and
+    /// retry any skipped partial-promotion recovery retrain back to `recovery_retrain_to`.
+    /// Clears each restored item on success and returns `Ok(())` only when no unrecovered
+    /// state (including `other_unrecovered`) remains.
+    pub fn try_restore<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
         let mut last_err: Option<NvStatus> = None;
         if let Some(orig_8b8c0) = self.xp_dl_mgr_0 {
             match io.write32(NV_XP_DL_MGR_0, orig_8b8c0) {
@@ -486,11 +498,126 @@ impl PendingLegacyPcieRestore {
                 Err(err) => update_cleanup_err(&mut last_err, err),
             }
         }
+        if self.xp_dl_mgr_0.is_none() && self.xve_priv_xv_0.is_none() && !self.other_unrecovered {
+            if let Some(target_before) = self.recovery_retrain_to {
+                if let Err(err) =
+                    retry_recovery_retrain_to_before(io, target_before, self, &mut delay_us)
+                {
+                    update_cleanup_err(&mut last_err, err);
+                }
+            }
+        }
         if self.is_empty() {
             Ok(())
         } else {
             Err(last_err.unwrap_or(NvStatus(0x56)))
         }
+    }
+}
+
+/// Retries a skipped partial-promotion recovery retrain back to `target_before` after the
+/// outer rollback restored endpoint LCS2. Clears `pending.recovery_retrain_to` only once the
+/// link settles at `target_before` and `NV_XP_PL_LINK_CONFIG_0` is restored; any register
+/// cleanup failure during the retry is recorded back into `pending`.
+#[inline(never)]
+fn retry_recovery_retrain_to_before<R: RegisterIo>(
+    io: &mut R,
+    target_before: PcieSpeed,
+    pending: &mut PendingLegacyPcieRestore,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let cur = poll_settled_link_speed(io, delay_us)?;
+    if cur == target_before {
+        pending.recovery_retrain_to = None;
+        return Ok(());
+    }
+    let lcs = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+    let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
+    let mut wrote_aspm = false;
+    if orig_aspm != 0 {
+        write_xve_link_ctrl(io, lcs & !LINK_CTRL_ASPM_MASK)?;
+        wrote_aspm = true;
+    }
+    let mut orig_88150 = 0u32;
+    let mut wrote_88150 = false;
+    let mut orig_8b8c0 = 0u32;
+    let mut wrote_8b8c0 = false;
+    let res = (|| -> Result<(), NvStatus> {
+        let v_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0)?;
+        orig_88150 = v_88150;
+        if (v_88150 & 0x180) != 0x180 {
+            io.write32(NV_XVE_PRIV_XV_0, v_88150 | 0x180)?;
+            wrote_88150 = true;
+        }
+        let v_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0)?;
+        orig_8b8c0 = v_8b8c0;
+        if (v_8b8c0 & 0x4) == 0 {
+            io.write32(NV_XP_DL_MGR_0, v_8b8c0 | 0x4)?;
+            wrote_8b8c0 = true;
+        }
+        let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
+        let orig_width_bits = cfg0 & 0x000c_0000;
+        let recovered = run_pascal_xp_link_change_attempts(
+            io,
+            target_before,
+            orig_width_bits,
+            1,
+            None,
+            delay_us,
+        )?;
+        restore_xp_cfg0_rate_idle(io, recovered, orig_width_bits, delay_us)?;
+        if recovered != target_before {
+            return Err(NvStatus(0x65));
+        }
+        Ok(())
+    })();
+    let mut cleanup_err: Option<NvStatus> = None;
+    if wrote_8b8c0 {
+        if let Err(err) = io.write32(NV_XP_DL_MGR_0, orig_8b8c0) {
+            update_cleanup_err(&mut cleanup_err, err);
+            pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(orig_8b8c0));
+        }
+    }
+    if wrote_88150 {
+        match read_valid_bar0(io, NV_XVE_PRIV_XV_0) {
+            Ok(cur_88150) => {
+                let restored = (cur_88150 & !0x180) | (orig_88150 & 0x180);
+                if restored != cur_88150 {
+                    if let Err(err) = io.write32(NV_XVE_PRIV_XV_0, restored) {
+                        update_cleanup_err(&mut cleanup_err, err);
+                        pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
+                    }
+                }
+            }
+            Err(err) => {
+                update_cleanup_err(&mut cleanup_err, err);
+                pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
+            }
+        }
+    }
+    if wrote_aspm {
+        match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
+            Ok(cur_lcs) => {
+                if let Err(err) =
+                    write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm)
+                {
+                    update_cleanup_err(&mut cleanup_err, err);
+                    pending.other_unrecovered = true;
+                }
+            }
+            Err(err) => {
+                update_cleanup_err(&mut cleanup_err, err);
+                pending.other_unrecovered = true;
+            }
+        }
+    }
+    if res.is_ok() {
+        pending.recovery_retrain_to = None;
+    }
+    match (res, cleanup_err) {
+        (Ok(()), None) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(err)) => Err(err),
     }
 }
 
@@ -722,6 +849,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 
     let mut cleanup_err: Option<NvStatus> = None;
     let mut other_unrecovered = false;
+    let mut skipped_recovery_target: Option<PcieSpeed> = None;
     if res.is_err() {
         // Restore upstream bridge TLS before any recovery retrain back to `before`.
         // Track inner TLS failure separately because the outer rollback path retries
@@ -743,7 +871,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                         if let Some(orig_lcs2) = saved_lcs2 {
                             if let Err(err) = write_xve_link_ctrl2(io, orig_lcs2) {
                                 update_cleanup_err(&mut cleanup_err, err);
-                                other_unrecovered = true;
+                                skipped_recovery_target = Some(before);
                                 lcs2_restored = false;
                             }
                         }
@@ -837,9 +965,14 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             }
         }
     }
-    if other_unrecovered {
+    if other_unrecovered || skipped_recovery_target.is_some() {
         if let Some(pending) = pending_restore {
-            pending.other_unrecovered = true;
+            if other_unrecovered {
+                pending.other_unrecovered = true;
+            }
+            if let Some(target_before) = skipped_recovery_target {
+                pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
+            }
         }
     }
 
@@ -931,11 +1064,11 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
     io: &mut R,
-    delay_us: impl FnMut(u32),
+    mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
     if let Some(pending) = pending_restore.as_deref_mut() {
         if !pending.is_empty() {
-            if let Err(err) = pending.try_restore(io) {
+            if let Err(err) = pending.try_restore(io, &mut delay_us) {
                 return Err(LegacyBifError {
                     status: err,
                     cleanup_status: Some(err),
@@ -975,7 +1108,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
     if let Some(pending) = pending_restore.as_deref_mut() {
         if !pending.is_empty() {
-            if let Err(err) = pending.try_restore(io) {
+            if let Err(err) = pending.try_restore(io, &mut delay_us) {
                 return Err(LegacyBifError {
                     status: err,
                     cleanup_status: Some(err),
@@ -5673,6 +5806,130 @@ mod tests {
             Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
         );
         assert_eq!(mock.dl_mgr0, orig_dl_mgr0);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn skipped_recovery_retrain_after_lcs2_failure_recovers_on_next_open() {
+        struct PartialThenRecoverMock {
+            lcs: u32,
+            lcs2: u32,
+            cfg0: u32,
+            dl_mgr0: u32,
+            priv_xv0: u32,
+            fail_lcs2_restore_once: bool,
+            fail_recovery_retrain: bool,
+        }
+        impl RegisterIo for PartialThenRecoverMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => (1 << 12) | 1,
+                    NV_FUSE_OPT_PCIE_GEN3_DISABLE => 0,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XP_DL_MGR_0 => self.dl_mgr0,
+                    NV_XVE_PRIV_XV_0 => self.priv_xv0,
+                    NV_XVE_PRIV_MISC_1 => 0xc0b4_0500,
+                    NV_XP_PL_CYA_0 => 0x0002_0036,
+                    NV_XP_PL_CYA_1 => 0x0687_11b2,
+                    NV_THERM_PCIE_GEN_CTRL => 0x0000_0001,
+                    NV_XP_CYA_8C300 => 0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if self.fail_lcs2_restore_once && (value & 0xf) == 1 {
+                            self.fail_lcs2_restore_once = false;
+                            return Err(NvStatus(0x56));
+                        }
+                        self.lcs2 = value;
+                    }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & 0x1) != 0 {
+                            let rate_bits = value & 0x000c_0000;
+                            if rate_bits == pascal_link_rate_bits(PcieSpeed::Gen1) {
+                                if !self.fail_recovery_retrain {
+                                    self.lcs = (self.lcs & !(0xf << 16)) | (1 << 16);
+                                }
+                            } else {
+                                self.lcs = (self.lcs & !(0xf << 16)) | (2 << 16);
+                            }
+                            self.cfg0 = value & !0x1f;
+                        } else {
+                            self.cfg0 = value;
+                        }
+                    }
+                    NV_XP_DL_MGR_0 => self.dl_mgr0 = value,
+                    NV_XVE_PRIV_XV_0 => self.priv_xv0 = value,
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs = (self.lcs & 0xffff_0000) | (value & 0xffff);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = PartialThenRecoverMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            cfg0: 0,
+            dl_mgr0: 0x0064_0003,
+            priv_xv0: 0x180,
+            fail_lcs2_restore_once: true,
+            fail_recovery_retrain: true,
+        };
+        let mut pending = PendingLegacyPcieRestore::default();
+
+        // Open #1: Gen1 -> partial Gen2; inner LCS2 restore fails once (skipping recovery retrain),
+        // outer rollback restores LCS2 to Gen1, leaving `recovery_retrain_to = Some(Gen1)`.
+        let res1 = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            3,
+            || 3,
+            |_| 0,
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        );
+        assert!(res1.is_err());
+        assert_eq!((mock.lcs >> 16) & 0xf, 2);
+        assert_eq!(mock.lcs2 & 0xf, 1);
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+        assert!(!pending.other_unrecovered);
+
+        // Open #2 while recovery retrain fails to settle at Gen1: stays latched and fails closed.
+        let res2 = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            0,
+            3,
+            || 3,
+            |_| 0,
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        );
+        assert!(res2.is_err());
+        assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
+
+        // Open #3 once recovery retrain settles at Gen1: clears latch and proceeds cleanly.
+        mock.fail_recovery_retrain = false;
+        let res3 = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            0,
+            3,
+            || 3,
+            |_| 0,
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(res3, Ok(None));
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert!(pending.is_empty());
     }
 }

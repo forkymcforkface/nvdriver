@@ -3344,7 +3344,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // already reached target or `force_pcie_gen=0`).
     let mut pending_pcie_restore = lease.pending_legacy_pcie_restore();
     if !pending_pcie_restore.is_empty() {
-        let restore_res = pending_pcie_restore.try_restore(&mut guard);
+        let restore_res = pending_pcie_restore.try_restore(&mut guard, |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+            unsafe { nv_rs_os_busy_us(us) }
+        });
         lease.set_pending_legacy_pcie_restore(pending_pcie_restore);
         if let Err(err) = restore_res {
             // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
