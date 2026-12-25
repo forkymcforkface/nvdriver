@@ -4210,16 +4210,12 @@ mod tests {
                 let mut session = make_session_for_test(layout, None, false, None);
                 session.inner_mut().transport = make_ready_transport();
                 session.inner_mut().pmu_started = true;
-                // Cache an old PRAMIN window base (`0x1_0000_0000`) from a prior poll.
+                // Cache old PRAMIN base `0x0001_0000`, then simulate another owner moving
+                // `0x1700` to `0x0002_0000`: `poll_power_mw` must refresh and restore `0x0002_0000`.
                 assert_eq!(
                     session.inner_mut().pramin.observe_window(0x0001_0000),
                     Ok(())
                 );
-
-                // Simulate another owner moving hardware `0x1700` to `0x2_0000_0000`
-                // between polls. `poll_power_mw` must refresh from `0x1700` after
-                // acquiring the register lock, move `0x1700` to access the FBQ surface,
-                // and restore `0x0002_0000` rather than stale `0x0001_0000`.
                 fixture_gp104_set_pramin_window(0x0002_0000, false, 0);
                 fixture_gp104_reset_counters();
                 let cfg = VbiosIna3221 {
@@ -4232,8 +4228,7 @@ mod tests {
                 assert!(fixture_gp104_carve_writes_count() > 0);
                 assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0002_0000);
 
-                // Non-VID window (target bits 25:24 != 0) must fail closed without
-                // moving or clobbering `0x1700`.
+                // Non-VID window (`bits 25:24 != 0`) must fail closed without touching `0x1700`.
                 session.inner_mut().transport = make_ready_transport();
                 fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
                 fixture_gp104_reset_counters();
@@ -4242,15 +4237,43 @@ mod tests {
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
                 assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
 
-                // Move `0x1700` to `0x0003_0000` before `Session::stop`: `stop` must
-                // refresh from hardware, touch FBQ during unload, and restore `0x0003_0000`.
+                // Valid VID window on `stop`: refreshes `0x1700`, touches FBQ, restores `0x0003_0000`.
                 session.inner_mut().transport = make_ready_transport();
                 fixture_gp104_set_pramin_window(0x0003_0000, false, 0);
                 fixture_gp104_reset_counters();
-                let _ = session.stop(&lease, None);
+                assert_eq!(session.stop(&lease, None), Err(-5));
                 assert!(fixture_gp104_pramin_writes_count() >= 2);
                 assert!(fixture_gp104_carve_writes_count() > 0);
                 assert_eq!(fixture_gp104_pramin_window() & 0x00ff_ffff, 0x0003_0000);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.pmu_unresolved() && !rec.wpr_unresolved() && !rec.has_sec2_state());
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+
+                // Non-VID window on `stop`: fails closed (`Err(-5)`), zero writes, preserves obligations.
+                let mut sec2_state = gp106_sec2_run::State::new();
+                sec2_state.submitted = true;
+                sec2_state.resources.running = true;
+                let mut session_non_vid =
+                    make_session_for_test(layout, Some(sec2_state), true, None);
+                session_non_vid.inner_mut().pmu_started = true;
+                fixture_gp104_set_pramin_window(0x0100_0005, false, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(session_non_vid.stop(&lease, None), Err(-5));
+                assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert_eq!(fixture_gp104_pramin_window(), 0x0100_0005);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.has_sec2_state() && rec.sec2_root == layout.sec2_page(1));
+                assert!(
+                    rec.wpr_unresolved() && rec.pmu_unresolved() && rec.pramin_restore().is_none()
+                );
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
 
                 lease.release_gp104_recovery_if_clean();
                 drop(lease);
