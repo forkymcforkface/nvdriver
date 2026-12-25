@@ -788,6 +788,20 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             reg1.release_gp104_recovery_if_clean();
             assert!(reg1.gp104_slot_owned());
 
+            // Same-owner retry while `gp104_reset_checked` is still false and Devinit is still
+            // clear must NOT retire the recovery record or drop the slot while DMA is retained.
+            assert!(!reg1.gp104_reset_checked());
+            assert_eq!(reg1.check_or_claim_gp104_recovery(), Ok(()));
+            assert!(reg1.gp104_reset_checked());
+            assert!(
+                reg1.gp104_slot_owned(),
+                "same-owner retry with retained DMA must keep the recovery slot reserved"
+            );
+            assert!(
+                reg1.gp104_pmu_i2c_recovery().dma_retained(),
+                "same-owner retry with retained DMA must preserve DMA_RETAINED"
+            );
+
             // 3. Second retained-DMA exit fills slot 2 -> capacity exhausted -> 3rd call fails closed with -EBUSY (-16).
             assert_eq!(
                 reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {

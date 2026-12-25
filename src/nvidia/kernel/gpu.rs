@@ -184,6 +184,10 @@ impl Gp104PmuI2cRecovery {
         self.set_flag(Self::RESET_EVIDENCE_REQUIRED, value);
     }
 
+    pub(crate) const fn dma_retained(self) -> bool {
+        self.flag(Self::DMA_RETAINED)
+    }
+
     pub(crate) fn set_dma_retained(&mut self, value: bool) {
         self.set_flag(Self::DMA_RETAINED, value);
     }
@@ -1477,13 +1481,26 @@ impl LockedGpuRegisters {
                         let _guard = Gp104RetentionGuard::lock();
                         // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&mut self`.
                         unsafe {
-                            (*gpu)
-                                .gp104_pmu_i2c_recovery
-                                .set(Gp104PmuI2cRecovery::default());
-                            if (*gpu).gp104_slot_owned.replace(false) {
-                                release_clean_gp104_slot_locked(owner_gen)
-                            } else {
+                            let dma_retained =
+                                (*gpu).devinit_progress.get() == DevinitProgress::DmaRetained
+                                    || (*gpu).gp104_pmu_i2c_recovery.get().dma_retained();
+                            if dma_retained {
+                                let mut rec = Gp104PmuI2cRecovery::default();
+                                rec.set_dma_retained(true);
+                                (*gpu).gp104_pmu_i2c_recovery.set(rec);
+                                if (*gpu).gp104_slot_owned.get() {
+                                    update_gp104_recovery_for_owner_locked(owner_gen, rec);
+                                }
                                 false
+                            } else {
+                                (*gpu)
+                                    .gp104_pmu_i2c_recovery
+                                    .set(Gp104PmuI2cRecovery::default());
+                                if (*gpu).gp104_slot_owned.replace(false) {
+                                    release_clean_gp104_slot_locked(owner_gen)
+                                } else {
+                                    false
+                                }
                             }
                         }
                     };
