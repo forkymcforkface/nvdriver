@@ -2126,11 +2126,14 @@ fn try_restore_pending_legacy_pcie(
         }
     };
     if !pending.is_empty() {
-        let restore_res = pending.try_restore(guard, |us| {
+        let restore_res = pending.try_restore_with_upstream(
+            guard,
+            // SAFETY: `pci` remains valid for the duration of this synchronous PCIe restore call.
+            |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
             // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
-            unsafe { nv_rs_os_busy_us(us) }
-        });
-        lease.set_pending_legacy_pcie_restore(pending);
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+        lease.set_pending_legacy_pcie_restore(&pending);
         if let Err(err) = restore_res {
             // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
             unsafe {
@@ -2188,21 +2191,53 @@ pub(crate) fn record_legacy_pcie_gen_outcome(
     }
 }
 
-#[cfg(test)]
-fn run_after_pcie_gen_outcome<T>(
+#[inline(never)]
+fn run_legacy_pcie_gen_stage(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
-    outcome: Result<
-        Option<(
-            nv_rs_core::gpu::pcie_bif::PcieSpeed,
-            nv_rs_core::gpu::pcie_bif::PcieSpeed,
-            nv_rs_core::gpu::pcie_bif::PcieSpeed,
-        )>,
-        nv_rs_core::gpu::pcie_bif::LegacyBifError,
-    >,
-    next_stage: impl FnOnce() -> T,
-) -> Result<T, i32> {
-    record_legacy_pcie_gen_outcome(pci, outcome)?;
-    Ok(next_stage())
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
+    // before running a new override or continuing into later init stages (even if the link
+    // already reached target or `force_pcie_gen=0`).
+    let mut pending_pcie_restore = try_restore_pending_legacy_pcie(lease, pci, guard)?;
+    // Opt-in PCIe link-speed override (#168); default `force_pcie_gen=0` remains untouched
+    // in this PR. Maxwell/Pascal route opt-in overrides through the audited XP BIF state
+    // machine. Reserve a module-lifetime recovery slot BEFORE mutating hardware so removal
+    // can never drop an unrecovered baseline.
+    let req_gen = effective_force_pcie_gen(pci);
+    if req_gen < 2 {
+        return Ok(());
+    }
+    let outcome =
+        if let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id) {
+            if !lease.reserve_legacy_pcie_slot() {
+                return Ok(());
+            }
+            apply_opt_in_legacy_bif_pcie_gen_override(
+                pci,
+                bif_chip,
+                &mut pending_pcie_restore,
+                guard,
+                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            )
+        } else {
+            apply_opt_in_pcie_gen_override(
+                pci,
+                guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            )
+        };
+    if !pending_pcie_restore.is_empty() {
+        lease.record_pending_legacy_pcie_restore(&pending_pcie_restore);
+    } else {
+        lease.release_unused_legacy_pcie_slot();
+    }
+    record_legacy_pcie_gen_outcome(pci, outcome)
 }
 
 #[inline(never)]
@@ -3378,42 +3413,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     );
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
-    // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
-    // before running a new override or continuing into later init stages (even if the link
-    // already reached target or `force_pcie_gen=0`).
-    let mut pending_pcie_restore = try_restore_pending_legacy_pcie(lease, pci, &mut guard)?;
-    // Opt-in PCIe link-speed override (#168); default `force_pcie_gen=0` remains untouched
-    // in this PR. Maxwell/Pascal route opt-in overrides through the audited XP BIF state
-    // machine. Unrecovered cleanup failures persist on `KernelGpu` and fail closed before
-    // later init stages run.
-    let outcome =
-        if let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(profile.id) {
-            apply_opt_in_legacy_bif_pcie_gen_override(
-                pci,
-                bif_chip,
-                &mut pending_pcie_restore,
-                &mut guard,
-                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            )
-        } else {
-            apply_opt_in_pcie_gen_override(
-                pci,
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            )
-        };
-    if let Err(ref err) = outcome {
-        if err.cleanup_status.is_some() && pending_pcie_restore.is_empty() {
-            pending_pcie_restore.other_unrecovered = true;
-        }
-    }
-    if !pending_pcie_restore.is_empty() {
-        lease.record_pending_legacy_pcie_restore(pending_pcie_restore);
-    }
-    record_legacy_pcie_gen_outcome(pci, outcome)?;
+    run_legacy_pcie_gen_stage(lease, pci, profile.id, &mut guard)?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -5313,41 +5313,45 @@ mod pm_verify_tests {
 
     #[test]
     fn unrecovered_pcie_gen_cleanup_fails_closed_before_next_stage() {
-        use nv_rs_abi::NvStatus;
-        use nv_rs_core::gpu::pcie_bif::LegacyBifError;
-        let mut ran = false;
-        assert_eq!(
-            super::run_after_pcie_gen_outcome(
-                core::ptr::null_mut(),
-                Err(LegacyBifError {
-                    status: NvStatus(0xffff),
-                    cleanup_status: None,
-                }),
-                || {
-                    ran = true;
-                },
-            ),
-            Ok(())
-        );
-        assert!(ran, "clean rollback failure should allow later stages");
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore;
 
-        ran = false;
+        // Exercise the production `run_legacy_pcie_gen_stage` control flow on a GP104 fixture:
+        // with an unrecovered ASPM baseline persisted on the GPU and a failing BAR0 read,
+        // `run_legacy_pcie_gen_stage` must fail closed (`Err(-5)`) before any later stage runs.
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+        let lease = fixture.lease();
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            ..PendingLegacyPcieRestore::default()
+        };
+        lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: configure only this fixture's isolated MMIO map to fail the ASPM read once.
+        unsafe {
+            super::fixture_mmio_fail_read_nth(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                1,
+            );
+        }
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
         assert_eq!(
-            super::run_after_pcie_gen_outcome(
-                core::ptr::null_mut(),
-                Err(LegacyBifError {
-                    status: NvStatus(0xffff),
-                    cleanup_status: Some(NvStatus(0x65)),
-                }),
-                || {
-                    ran = true;
-                },
-            ),
+            super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
             Err(-5)
         );
-        assert!(
-            !ran,
-            "unrecovered cleanup timeout must fail closed before later stages run"
+        // Once the transient BAR0 fault clears, the next open recovers the ASPM baseline cleanly
+        // and proceeds (`Ok(())`).
+        // SAFETY: configure only this fixture's isolated MMIO map with a valid LCS word.
+        unsafe {
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+        }
+        assert_eq!(
+            super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+            Ok(())
         );
+        assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
     }
 }

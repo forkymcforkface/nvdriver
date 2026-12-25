@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
+    fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target_gen: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar0_info(
         pci: *mut c_void,
@@ -366,12 +367,11 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
-    // Unrecovered temporary PCIe control baselines from a failed legacy BIF link-speed
-    // cleanup: bit 32 set means bits [31:0] hold the saved baseline; flags bit 0 =
-    // `other_unrecovered`, bits [3:1] = `recovery_retrain_to` (0 = none, 1..=3 = Gen1..=Gen3).
-    legacy_pcie_unrecovered_dl_mgr_0: AtomicU64,
-    legacy_pcie_unrecovered_priv_xv_0: AtomicU64,
-    legacy_pcie_unrecovered_flags: AtomicU8,
+    // Unrecovered legacy PCIe control baselines from a failed legacy BIF link-speed
+    // cleanup (synchronized by `LegacyPcieRetentionGuard`), plus an atomic flag when
+    // a retained slot exists at this BDF whose physical identity could not be verified.
+    legacy_pcie_pending: UnsafeCell<nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore>,
+    legacy_pcie_identity_unverified: AtomicBool,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -894,52 +894,67 @@ impl GpuLease {
             Ok(load_gpu_pending_legacy_pcie_restore(gpu))
         }
     }
-    /// Persists unrecovered legacy PCIe control baselines without overwriting earlier saved baselines.
+    /// Reserves a module-lifetime legacy PCIe baseline retention slot and module pin BEFORE
+    /// mutating hardware during an opt-in legacy PCIe link-speed override.
+    pub(crate) fn reserve_legacy_pcie_slot(&self) -> bool {
+        // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            let Some(id) = gpu.pci_identity else {
+                return false;
+            };
+            let dsn = if gpu.pci_dsn != 0 {
+                gpu.pci_dsn
+            } else {
+                nv_rs_pci_dsn(gpu.pci.as_ptr())
+            };
+            reserve_legacy_pcie_slot_for_identity(id, dsn, gpu.boot.boot0)
+        }
+    }
+    /// Releases a previously reserved (uncommitted) legacy PCIe retention slot when the
+    /// opt-in override completed cleanly with no pending restoration work.
+    pub(crate) fn release_unused_legacy_pcie_slot(&self) {
+        // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            if load_gpu_pending_legacy_pcie_restore(gpu).is_empty() {
+                if let Some(id) = gpu.pci_identity {
+                    release_unused_legacy_pcie_slot_for_identity(id);
+                }
+            }
+        }
+    }
+    /// Persists unrecovered legacy PCIe control baselines without overwriting earlier saved baselines,
+    /// and commits them into the pre-reserved module-lifetime retention slot when present.
     pub(crate) fn record_pending_legacy_pcie_restore(
         &self,
-        pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+        pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
     ) {
         // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
         unsafe {
             let gpu = &*self.raw.as_ptr();
-            if let Some(v) = pending.xp_dl_mgr_0 {
-                let _ = gpu.legacy_pcie_unrecovered_dl_mgr_0.compare_exchange(
-                    0,
-                    (1u64 << 32) | u64::from(v),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+            let merged = merge_gpu_pending_legacy_pcie_restore(gpu, pending);
+            if !merged.is_empty() {
+                if let Some(id) = gpu.pci_identity {
+                    let dsn = if gpu.pci_dsn != 0 {
+                        gpu.pci_dsn
+                    } else {
+                        nv_rs_pci_dsn(gpu.pci.as_ptr())
+                    };
+                    let _ = retain_legacy_pcie_restore_for_identity(
+                        id,
+                        dsn,
+                        gpu.boot.boot0,
+                        &merged,
+                    );
+                }
             }
-            if let Some(v) = pending.xve_priv_xv_0 {
-                let _ = gpu.legacy_pcie_unrecovered_priv_xv_0.compare_exchange(
-                    0,
-                    (1u64 << 32) | u64::from(v),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-            let _ = gpu.legacy_pcie_unrecovered_flags.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| {
-                    let mut next = cur;
-                    if pending.other_unrecovered {
-                        next |= 1;
-                    }
-                    if (cur & 0x0e) == 0 {
-                        if let Some(speed) = pending.recovery_retrain_to {
-                            next |= ((speed as u8) & 0x7) << 1;
-                        }
-                    }
-                    Some(next)
-                },
-            );
         }
     }
     /// Replaces the persisted legacy PCIe pending-restore state after a recovery attempt.
     pub(crate) fn set_pending_legacy_pcie_restore(
         &self,
-        pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+        pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
     ) {
         // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
         unsafe {
@@ -2025,9 +2040,8 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
-                legacy_pcie_unrecovered_dl_mgr_0: AtomicU64::new(0),
-                legacy_pcie_unrecovered_priv_xv_0: AtomicU64::new(0),
-                legacy_pcie_unrecovered_flags: AtomicU8::new(0),
+                legacy_pcie_pending: UnsafeCell::new(EMPTY_PENDING_LEGACY_PCIE),
+                legacy_pcie_identity_unverified: AtomicBool::new(false),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -2085,7 +2099,7 @@ impl KernelGpu {
                         id,
                         dsn,
                         self.boot.boot0,
-                        pending_pcie,
+                        &pending_pcie,
                     ),
                     None => false,
                 };
@@ -2243,16 +2257,12 @@ impl KernelGpu {
                 self.gp100_hbm_baseline,
             );
             ptr::write(
-                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_dl_mgr_0),
-                self.legacy_pcie_unrecovered_dl_mgr_0,
+                ptr::addr_of_mut!((*storage).legacy_pcie_pending),
+                self.legacy_pcie_pending,
             );
             ptr::write(
-                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_priv_xv_0),
-                self.legacy_pcie_unrecovered_priv_xv_0,
-            );
-            ptr::write(
-                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_flags),
-                self.legacy_pcie_unrecovered_flags,
+                ptr::addr_of_mut!((*storage).legacy_pcie_identity_unverified),
+                self.legacy_pcie_identity_unverified,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
@@ -2334,13 +2344,13 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
             RetainedLegacyPcieLoad::None => {}
             RetainedLegacyPcieLoad::Verified(retained_pcie) => {
                 if !retained_pcie.is_empty() {
-                    store_gpu_pending_legacy_pcie_restore(&*storage, retained_pcie);
+                    store_gpu_pending_legacy_pcie_restore(&*storage, &retained_pcie);
                 }
             }
             RetainedLegacyPcieLoad::UnverifiedIdentity => {
                 (*storage)
-                    .legacy_pcie_unrecovered_flags
-                    .store(LEGACY_PCIE_FLAG_IDENTITY_UNVERIFIED, Ordering::Release);
+                    .legacy_pcie_identity_unverified
+                    .store(true, Ordering::Release);
             }
         }
         if boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
@@ -2746,31 +2756,46 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
     }
 }
 
-struct RetainedLegacyPcieRestore {
-    bdf_key: AtomicU64,
-    dsn: AtomicU64,
-    boot0: AtomicU32,
-    dl_mgr_0: AtomicU64,
-    priv_xv_0: AtomicU64,
-    recovery_target: AtomicU8,
-    other: AtomicBool,
-    module_pinned: AtomicBool,
+const EMPTY_PENDING_LEGACY_PCIE: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore =
+    nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+        xp_dl_mgr_0: None,
+        xve_priv_xv_0: None,
+        xve_aspm: None,
+        xve_lcs2: None,
+        xve_dev_ctrl: None,
+        upstream_tls: None,
+        recovery_retrain_to: None,
+        prereq_mask: 0,
+        prereq_vals: [0; 9],
+    };
+
+#[derive(Clone, Copy)]
+struct RetainedLegacyPcieSlot {
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    reserved: bool,
+    module_pinned: bool,
+    pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
 }
 
-#[allow(clippy::declare_interior_mutable_const)]
-const EMPTY_RETAINED_LEGACY_PCIE: RetainedLegacyPcieRestore = RetainedLegacyPcieRestore {
-    bdf_key: AtomicU64::new(0),
-    dsn: AtomicU64::new(0),
-    boot0: AtomicU32::new(0),
-    dl_mgr_0: AtomicU64::new(0),
-    priv_xv_0: AtomicU64::new(0),
-    recovery_target: AtomicU8::new(0),
-    other: AtomicBool::new(false),
-    module_pinned: AtomicBool::new(false),
+const EMPTY_RETAINED_LEGACY_PCIE: RetainedLegacyPcieSlot = RetainedLegacyPcieSlot {
+    bdf_key: 0,
+    dsn: 0,
+    boot0: 0,
+    reserved: false,
+    module_pinned: false,
+    pending: EMPTY_PENDING_LEGACY_PCIE,
 };
 
-/// Serializes access to `RETAINED_LEGACY_PCIE_RESTORE` so module-pin acquisition/release and
-/// slot state transitions are atomic across concurrent probes, closes, and retries.
+struct RetainedLegacyPcieTable(UnsafeCell<[RetainedLegacyPcieSlot; 32]>);
+
+// SAFETY: All accesses to `RetainedLegacyPcieTable` are serialized by `LegacyPcieRetentionGuard`.
+unsafe impl Sync for RetainedLegacyPcieTable {}
+
+/// Serializes access to `RETAINED_LEGACY_PCIE_RESTORE` and per-GPU `legacy_pcie_pending`
+/// so module-pin acquisition/release and slot state transitions are atomic across concurrent
+/// probes, closes, and retries.
 static RETAINED_LEGACY_PCIE_LOCK: AtomicBool = AtomicBool::new(false);
 
 struct LegacyPcieRetentionGuard;
@@ -2796,13 +2821,10 @@ impl Drop for LegacyPcieRetentionGuard {
 /// Module-lifetime table (32 slots, matching `RETAINED_GP100_BASELINES`) preserving unrecovered
 /// legacy PCIe control baselines across PCI removal/re-probe for the same physical GPU
 /// (verified by non-zero PCIe DSN and matching `PMC_BOOT_0`). Every occupied slot holds one
-/// balanced recovery-owned module reference released only on verified restoration or verified
-/// hardware replacement.
-static RETAINED_LEGACY_PCIE_RESTORE: [RetainedLegacyPcieRestore; 32] =
-    [EMPTY_RETAINED_LEGACY_PCIE; 32];
-
-const LEGACY_PCIE_FLAG_OTHER_UNRECOVERED: u8 = 1 << 0;
-const LEGACY_PCIE_FLAG_IDENTITY_UNVERIFIED: u8 = 1 << 4;
+/// balanced recovery-owned module reference released only on verified restoration, unused
+/// reservation release, or verified hardware replacement.
+static RETAINED_LEGACY_PCIE_RESTORE: RetainedLegacyPcieTable =
+    RetainedLegacyPcieTable(UnsafeCell::new([EMPTY_RETAINED_LEGACY_PCIE; 32]));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetainedLegacyPcieLoad {
@@ -2811,57 +2833,83 @@ enum RetainedLegacyPcieLoad {
     UnverifiedIdentity,
 }
 
-fn encode_legacy_pcie_flags(pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore) -> u8 {
-    let other = if pending.other_unrecovered {
-        LEGACY_PCIE_FLAG_OTHER_UNRECOVERED
-    } else {
-        0
-    };
-    let target = pending.recovery_retrain_to.map_or(0, |s| (s as u8) & 0x7);
-    other | (target << 1)
-}
-
-fn load_gpu_pending_legacy_pcie_restore(
-    gpu: &KernelGpu,
-) -> nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
-    let decode = |v: u64| ((v & (1u64 << 32)) != 0).then_some(v as u32);
-    let flags = gpu.legacy_pcie_unrecovered_flags.load(Ordering::Acquire);
-    nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
-        xp_dl_mgr_0: decode(gpu.legacy_pcie_unrecovered_dl_mgr_0.load(Ordering::Acquire)),
-        xve_priv_xv_0: decode(
-            gpu.legacy_pcie_unrecovered_priv_xv_0.load(Ordering::Acquire),
-        ),
-        recovery_retrain_to: nv_rs_core::gpu::pcie_bif::PcieSpeed::from_u32(u32::from(
-            (flags >> 1) & 0x7,
-        )),
-        other_unrecovered: (flags & LEGACY_PCIE_FLAG_OTHER_UNRECOVERED) != 0,
+fn copy_pending_legacy_pcie(
+    dst: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    src: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+) {
+    dst.xp_dl_mgr_0 = src.xp_dl_mgr_0;
+    dst.xve_priv_xv_0 = src.xve_priv_xv_0;
+    dst.xve_aspm = src.xve_aspm;
+    dst.xve_lcs2 = src.xve_lcs2;
+    dst.xve_dev_ctrl = src.xve_dev_ctrl;
+    dst.upstream_tls = src.upstream_tls;
+    dst.recovery_retrain_to = src.recovery_retrain_to;
+    dst.prereq_mask = src.prereq_mask;
+    let mut i = 0;
+    while i < dst.prereq_vals.len() {
+        dst.prereq_vals[i] = src.prereq_vals[i];
+        i += 1;
     }
 }
 
+fn retire_retained_legacy_pcie_slot(slot: &mut RetainedLegacyPcieSlot) -> bool {
+    let pinned = slot.module_pinned;
+    slot.bdf_key = 0;
+    slot.dsn = 0;
+    slot.boot0 = 0;
+    slot.reserved = false;
+    slot.module_pinned = false;
+    copy_pending_legacy_pcie(&mut slot.pending, &EMPTY_PENDING_LEGACY_PCIE);
+    pinned
+}
+
+#[inline(never)]
+fn load_gpu_pending_legacy_pcie_restore(
+    gpu: &KernelGpu,
+) -> nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+    let _guard = LegacyPcieRetentionGuard::lock();
+    let mut out = EMPTY_PENDING_LEGACY_PCIE;
+    // SAFETY: `LegacyPcieRetentionGuard` serializes all accesses to `gpu.legacy_pcie_pending`.
+    unsafe { copy_pending_legacy_pcie(&mut out, &*gpu.legacy_pcie_pending.get()) };
+    out
+}
+
+#[inline(never)]
 fn store_gpu_pending_legacy_pcie_restore(
     gpu: &KernelGpu,
-    pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
 ) {
-    let encode = |opt: Option<u32>| opt.map_or(0, |v| (1u64 << 32) | u64::from(v));
-    gpu.legacy_pcie_unrecovered_dl_mgr_0
-        .store(encode(pending.xp_dl_mgr_0), Ordering::Release);
-    gpu.legacy_pcie_unrecovered_priv_xv_0
-        .store(encode(pending.xve_priv_xv_0), Ordering::Release);
-    gpu.legacy_pcie_unrecovered_flags
-        .store(encode_legacy_pcie_flags(pending), Ordering::Release);
+    let _guard = LegacyPcieRetentionGuard::lock();
+    // SAFETY: `LegacyPcieRetentionGuard` serializes all accesses to `gpu.legacy_pcie_pending`.
+    unsafe { copy_pending_legacy_pcie(&mut *gpu.legacy_pcie_pending.get(), pending) };
+    gpu.legacy_pcie_identity_unverified
+        .store(false, Ordering::Release);
+}
+
+#[inline(never)]
+fn merge_gpu_pending_legacy_pcie_restore(
+    gpu: &KernelGpu,
+    newer: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+) -> nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+    let _guard = LegacyPcieRetentionGuard::lock();
+    let mut out = EMPTY_PENDING_LEGACY_PCIE;
+    // SAFETY: `LegacyPcieRetentionGuard` serializes all accesses to `gpu.legacy_pcie_pending`.
+    unsafe {
+        let cur = &mut *gpu.legacy_pcie_pending.get();
+        cur.merge_from(newer);
+        copy_pending_legacy_pcie(&mut out, cur);
+    }
+    out
 }
 
 /// Revalidates an unverified binding's identity against `RETAINED_LEGACY_PCIE_RESTORE` before
 /// init, retry, or close. Returns `true` when identity is verified (or was never unverified),
-/// importing any retained baseline cleanly without contaminating `other_unrecovered`.
+/// importing any retained baseline cleanly.
 ///
 /// # Safety
 /// `gpu` must be a live `KernelGpu` with a valid PCI handle.
 unsafe fn try_revalidate_legacy_pcie_identity(gpu: &KernelGpu) -> bool {
-    if (gpu.legacy_pcie_unrecovered_flags.load(Ordering::Acquire)
-        & LEGACY_PCIE_FLAG_IDENTITY_UNVERIFIED)
-        == 0
-    {
+    if !gpu.legacy_pcie_identity_unverified.load(Ordering::Acquire) {
         return true;
     }
     let Some(id) = gpu.pci_identity else {
@@ -2875,14 +2923,11 @@ unsafe fn try_revalidate_legacy_pcie_identity(gpu: &KernelGpu) -> bool {
     };
     match load_retained_legacy_pcie_restore_verified(id, dsn, gpu.boot.boot0) {
         RetainedLegacyPcieLoad::Verified(pending) => {
-            store_gpu_pending_legacy_pcie_restore(gpu, pending);
+            store_gpu_pending_legacy_pcie_restore(gpu, &pending);
             true
         }
         RetainedLegacyPcieLoad::None => {
-            store_gpu_pending_legacy_pcie_restore(
-                gpu,
-                nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default(),
-            );
+            store_gpu_pending_legacy_pcie_restore(gpu, &EMPTY_PENDING_LEGACY_PCIE);
             true
         }
         RetainedLegacyPcieLoad::UnverifiedIdentity => false,
@@ -2890,70 +2935,155 @@ unsafe fn try_revalidate_legacy_pcie_identity(gpu: &KernelGpu) -> bool {
 }
 
 fn merge_retained_legacy_pcie_slot(
-    slot: &RetainedLegacyPcieRestore,
+    slot: &mut RetainedLegacyPcieSlot,
     dsn: u64,
     boot0: u32,
-    pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
 ) -> bool {
-    let encode = |opt: Option<u32>| opt.map_or(0, |v| (1u64 << 32) | u64::from(v));
-    let decode = |v: u64| ((v & (1u64 << 32)) != 0).then_some(v as u32);
-    let stored_dsn = slot.dsn.load(Ordering::Acquire);
-    let stored_boot0 = slot.boot0.load(Ordering::Acquire);
-    let same_verified = stored_dsn != 0 && dsn != 0 && stored_dsn == dsn && stored_boot0 == boot0;
-    let same_unidentified = stored_dsn == 0 && dsn == 0 && stored_boot0 == boot0;
+    let same_verified =
+        slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
+    let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
     if !same_verified && !same_unidentified {
-        // Never assign a successor's DSN/boot0 to an unidentified (`stored_dsn == 0`) slot,
+        // Never assign a successor's DSN/boot0 to an unidentified (`slot.dsn == 0`) slot,
         // and never clobber an identified baseline from an unverified or mismatched binding.
         return false;
     }
-    let (merged_dl, merged_xv, merged_target, merged_other) = if same_verified {
+    if same_verified {
         // A verified exclusive BAR0 owner already imported the retained record on probe/revalidation,
         // so its current `pending` state is the authoritative remaining work; do not resurrect
         // register restores it already completed.
-        (
-            pending.xp_dl_mgr_0,
-            pending.xve_priv_xv_0,
-            pending.recovery_retrain_to.map_or(0, |s| s as u8),
-            pending.other_unrecovered,
-        )
+        copy_pending_legacy_pcie(&mut slot.pending, pending);
     } else {
-        (
-            decode(slot.dl_mgr_0.load(Ordering::Acquire)).or(pending.xp_dl_mgr_0),
-            decode(slot.priv_xv_0.load(Ordering::Acquire)).or(pending.xve_priv_xv_0),
-            pending.recovery_retrain_to.map_or_else(
-                || slot.recovery_target.load(Ordering::Acquire),
-                |s| s as u8,
-            ),
-            slot.other.load(Ordering::Acquire) || pending.other_unrecovered,
-        )
-    };
-    slot.dl_mgr_0.store(encode(merged_dl), Ordering::Release);
-    slot.priv_xv_0.store(encode(merged_xv), Ordering::Release);
-    slot.recovery_target.store(merged_target, Ordering::Release);
-    slot.other.store(merged_other, Ordering::Release);
+        slot.pending.merge_from(pending);
+    }
+    slot.reserved = false;
     true
+}
+
+fn reserve_legacy_pcie_slot_with_hooks(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    module_get: fn() -> bool,
+    module_put: fn(),
+) -> bool {
+    let key = gp100_bdf_key(id);
+    {
+        let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
+        for slot in slots.iter() {
+            if slot.bdf_key == key {
+                let same_verified =
+                    slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
+                let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
+                return same_verified || same_unidentified;
+            }
+        }
+    }
+    if !module_get() {
+        return false;
+    }
+    let (accepted, release_pin) = {
+        let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
+        let mut existing = None;
+        for slot in slots.iter() {
+            if slot.bdf_key == key {
+                let same_verified =
+                    slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
+                let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
+                existing = Some((same_verified || same_unidentified, true));
+                break;
+            }
+        }
+        if let Some(res) = existing {
+            res
+        } else {
+            let mut allocated = false;
+            for slot in slots.iter_mut() {
+                if slot.bdf_key == 0 {
+                    slot.bdf_key = key;
+                    slot.dsn = dsn;
+                    slot.boot0 = boot0;
+                    slot.reserved = true;
+                    slot.module_pinned = true;
+                    copy_pending_legacy_pcie(&mut slot.pending, &EMPTY_PENDING_LEGACY_PCIE);
+                    allocated = true;
+                    break;
+                }
+            }
+            if allocated {
+                (true, false)
+            } else {
+                (false, true)
+            }
+        }
+    };
+    if release_pin {
+        module_put();
+    }
+    accepted
+}
+
+fn reserve_legacy_pcie_slot_for_identity(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
+    reserve_legacy_pcie_slot_with_hooks(
+        id,
+        dsn,
+        boot0,
+        real_gv100_module_get,
+        real_gv100_module_put,
+    )
+}
+
+fn release_unused_legacy_pcie_slot_with_hooks(id: PciIdentity, module_put: fn()) {
+    let key = gp100_bdf_key(id);
+    let need_put = {
+        let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
+        let mut pinned = false;
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                if slot.reserved && slot.pending.is_empty() {
+                    pinned = retire_retained_legacy_pcie_slot(slot);
+                }
+                break;
+            }
+        }
+        pinned
+    };
+    if need_put {
+        module_put();
+    }
+}
+
+fn release_unused_legacy_pcie_slot_for_identity(id: PciIdentity) {
+    release_unused_legacy_pcie_slot_with_hooks(id, real_gv100_module_put);
 }
 
 fn retain_legacy_pcie_restore_with_hooks(
     id: PciIdentity,
     dsn: u64,
     boot0: u32,
-    pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
     module_get: fn() -> bool,
     module_put: fn(),
 ) -> bool {
     if pending.is_empty() {
         return true;
     }
-    let encode = |opt: Option<u32>| opt.map_or(0, |v| (1u64 << 32) | u64::from(v));
     let key = gp100_bdf_key(id);
 
-    // Fast path: update an existing occupied slot (which already holds a module pin) without
-    // taking an extra module reference.
+    // Fast path: update an existing occupied/reserved slot (which already holds a module pin)
+    // without taking an extra module reference.
     {
         let _guard = LegacyPcieRetentionGuard::lock();
-        for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
-            if slot.bdf_key.load(Ordering::Acquire) == key {
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
                 return merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending);
             }
         }
@@ -2966,9 +3096,11 @@ fn retain_legacy_pcie_restore_with_hooks(
     }
     let (accepted, release_pin) = {
         let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
         let mut res = None;
-        for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
-            if slot.bdf_key.load(Ordering::Acquire) == key {
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
                 res = Some((
                     merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending),
                     true,
@@ -2980,22 +3112,14 @@ fn retain_legacy_pcie_restore_with_hooks(
             r
         } else {
             let mut allocated = false;
-            for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
-                if slot.bdf_key.load(Ordering::Acquire) == 0 {
-                    slot.dsn.store(dsn, Ordering::Release);
-                    slot.boot0.store(boot0, Ordering::Release);
-                    slot.dl_mgr_0
-                        .store(encode(pending.xp_dl_mgr_0), Ordering::Release);
-                    slot.priv_xv_0
-                        .store(encode(pending.xve_priv_xv_0), Ordering::Release);
-                    slot.recovery_target.store(
-                        pending.recovery_retrain_to.map_or(0, |s| s as u8),
-                        Ordering::Release,
-                    );
-                    slot.other
-                        .store(pending.other_unrecovered, Ordering::Release);
-                    slot.module_pinned.store(true, Ordering::Release);
-                    slot.bdf_key.store(key, Ordering::Release);
+            for slot in slots.iter_mut() {
+                if slot.bdf_key == 0 {
+                    slot.bdf_key = key;
+                    slot.dsn = dsn;
+                    slot.boot0 = boot0;
+                    slot.reserved = false;
+                    slot.module_pinned = true;
+                    copy_pending_legacy_pcie(&mut slot.pending, pending);
                     allocated = true;
                     break;
                 }
@@ -3017,7 +3141,7 @@ fn retain_legacy_pcie_restore_for_identity(
     id: PciIdentity,
     dsn: u64,
     boot0: u32,
-    pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
 ) -> bool {
     retain_legacy_pcie_restore_with_hooks(
         id,
@@ -3035,47 +3159,31 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
     boot0: u32,
     module_put: fn(),
 ) -> RetainedLegacyPcieLoad {
-    let decode = |v: u64| ((v & (1u64 << 32)) != 0).then_some(v as u32);
     let key = gp100_bdf_key(id);
     let (loaded, need_put) = {
         let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
         let mut out = (RetainedLegacyPcieLoad::None, false);
-        for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
-            if slot.bdf_key.load(Ordering::Acquire) == key {
-                let stored_dsn = slot.dsn.load(Ordering::Acquire);
-                let stored_boot0 = slot.boot0.load(Ordering::Acquire);
-                if dsn != 0 && stored_dsn != 0 && stored_dsn == dsn && stored_boot0 == boot0 {
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                if slot.reserved && slot.pending.is_empty() {
+                    out = (RetainedLegacyPcieLoad::None, false);
+                } else if dsn != 0 && slot.dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0 {
                     // Verified same physical GPU: import the saved baseline for restoration.
-                    out = (
-                        RetainedLegacyPcieLoad::Verified(
-                            nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
-                                xp_dl_mgr_0: decode(slot.dl_mgr_0.load(Ordering::Acquire)),
-                                xve_priv_xv_0: decode(slot.priv_xv_0.load(Ordering::Acquire)),
-                                recovery_retrain_to: nv_rs_core::gpu::pcie_bif::PcieSpeed::from_u32(
-                                    u32::from(slot.recovery_target.load(Ordering::Acquire)),
-                                ),
-                                other_unrecovered: slot.other.load(Ordering::Acquire),
-                            },
-                        ),
-                        false,
-                    );
-                } else if dsn != 0 && stored_dsn != 0 {
+                    let mut copy = EMPTY_PENDING_LEGACY_PCIE;
+                    copy_pending_legacy_pcie(&mut copy, &slot.pending);
+                    out = (RetainedLegacyPcieLoad::Verified(copy), false);
+                } else if dsn != 0 && slot.dsn != 0 {
                     // Verified different physical GPU at this BDF: retire the old slot and
                     // release its module pin.
-                    slot.dl_mgr_0.store(0, Ordering::Release);
-                    slot.priv_xv_0.store(0, Ordering::Release);
-                    slot.recovery_target.store(0, Ordering::Release);
-                    slot.other.store(false, Ordering::Release);
-                    slot.dsn.store(0, Ordering::Release);
-                    slot.boot0.store(0, Ordering::Release);
-                    let pinned = slot.module_pinned.swap(false, Ordering::AcqRel);
-                    slot.bdf_key.store(0, Ordering::Release);
+                    let pinned = retire_retained_legacy_pcie_slot(slot);
                     out = (RetainedLegacyPcieLoad::None, pinned);
                 } else {
-                    // Missing or unreadable DSN (`dsn == 0 || stored_dsn == 0`) cannot verify
+                    // Missing or unreadable DSN (`dsn == 0 || slot.dsn == 0`) cannot verify
                     // whether this is the same physical GPU. Preserve the retained slot and
-                    // module pin, mark identity uncertainty separately from hardware cleanup
-                    // failure, and do NOT copy stored register baselines to an unverified binding.
+                    // module pin, mark identity uncertainty, and do NOT copy stored register
+                    // baselines to an unverified binding.
                     out = (RetainedLegacyPcieLoad::UnverifiedIdentity, false);
                 }
                 break;
@@ -3101,17 +3209,12 @@ fn clear_retained_legacy_pcie_restore_with_hooks(id: PciIdentity, module_put: fn
     let key = gp100_bdf_key(id);
     let need_put = {
         let _guard = LegacyPcieRetentionGuard::lock();
+        // SAFETY: `LegacyPcieRetentionGuard` serializes access to `RETAINED_LEGACY_PCIE_RESTORE`.
+        let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
         let mut pinned = false;
-        for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
-            if slot.bdf_key.load(Ordering::Acquire) == key {
-                slot.dl_mgr_0.store(0, Ordering::Release);
-                slot.priv_xv_0.store(0, Ordering::Release);
-                slot.recovery_target.store(0, Ordering::Release);
-                slot.other.store(false, Ordering::Release);
-                slot.dsn.store(0, Ordering::Release);
-                slot.boot0.store(0, Ordering::Release);
-                pinned = slot.module_pinned.swap(false, Ordering::AcqRel);
-                slot.bdf_key.store(0, Ordering::Release);
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                pinned = retire_retained_legacy_pcie_slot(slot);
                 break;
             }
         }
@@ -4281,28 +4384,33 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_legacy_pcie_restore(storage: *mut Kerne
             return 0;
         }
         let mut io = DirectPciRegIo(gpu.pci.as_ptr());
-        let res = pending.try_restore(&mut io, |us| nv_rs_os_busy_us(us));
-        store_gpu_pending_legacy_pcie_restore(gpu, pending);
+        let res = pending.try_restore_with_upstream(
+            &mut io,
+            |target_gen| nv_rs_pci_upstream_set_target_gen(gpu.pci.as_ptr(), target_gen),
+            |us| nv_rs_os_busy_us(us),
+        );
+        store_gpu_pending_legacy_pcie_restore(gpu, &pending);
         if res.is_ok() && pending.is_empty() {
             if let Some(id) = gpu.pci_identity {
                 clear_retained_legacy_pcie_restore(id);
             }
             0
         } else {
-            if let Some(id) = gpu.pci_identity {
+            let retained = if let Some(id) = gpu.pci_identity {
                 let dsn = if gpu.pci_dsn != 0 {
                     gpu.pci_dsn
                 } else {
                     nv_rs_pci_dsn(gpu.pci.as_ptr())
                 };
-                let _ = retain_legacy_pcie_restore_for_identity(
-                    id,
-                    dsn,
-                    gpu.boot.boot0,
-                    pending,
-                );
+                retain_legacy_pcie_restore_for_identity(id, dsn, gpu.boot.boot0, &pending)
+            } else {
+                false
+            };
+            if retained {
+                -5
+            } else {
+                -12
             }
-            -5
         }
     }
 }
@@ -6064,16 +6172,33 @@ mod pm_tests {
         let pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
             xp_dl_mgr_0: Some(0x0064_0003),
             xve_priv_xv_0: Some(0x0000_0180),
+            xve_aspm: Some(0x3),
             recovery_retrain_to: Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1),
-            other_unrecovered: false,
+            ..EMPTY_PENDING_LEGACY_PCIE
         };
+
+        // Pre-mutation reservation acquires one module pin and releases cleanly when unused.
+        assert!(!reserve_legacy_pcie_slot_with_hooks(
+            id,
+            dsn,
+            boot0,
+            pin_get_fail,
+            pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        assert!(reserve_legacy_pcie_slot_with_hooks(
+            id, dsn, boot0, pin_get, pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_legacy_pcie_slot_with_hooks(id, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
 
         // Failed module pin refuses retention.
         assert!(!retain_legacy_pcie_restore_with_hooks(
             id,
             dsn,
             boot0,
-            pending,
+            &pending,
             pin_get_fail,
             pin_put,
         ));
@@ -6081,23 +6206,21 @@ mod pm_tests {
 
         // Retaining acquires exactly one module pin; updating the same slot does not add another.
         assert!(retain_legacy_pcie_restore_with_hooks(
-            id, dsn, boot0, pending, pin_get, pin_put,
+            id, dsn, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
         assert!(retain_legacy_pcie_restore_with_hooks(
-            id, dsn, boot0, pending, pin_get, pin_put,
+            id, dsn, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
 
         // Re-probe with unreadable/missing DSN (`0`) must NOT discard the slot, must NOT leak
-        // the saved baseline to an unverified binding, and must report `UnverifiedIdentity`
-        // separately from hardware cleanup failure (`other_unrecovered`).
+        // the saved baseline to an unverified binding, and must report `UnverifiedIdentity`.
         let unverified = load_retained_legacy_pcie_restore_verified_with_hooks(id, 0, boot0, pin_put);
         assert_eq!(unverified, RetainedLegacyPcieLoad::UnverifiedIdentity);
         assert_eq!(PINS.load(Ordering::Acquire), 1);
 
-        // Re-probe with the verified same DSN + boot0 imports the intact baseline with
-        // `other_unrecovered == false` (not contaminated by the earlier temporary DSN failure).
+        // Re-probe with the verified same DSN + boot0 imports the intact baseline.
         let verified = load_retained_legacy_pcie_restore_verified_with_hooks(id, dsn, boot0, pin_put);
         assert_eq!(verified, RetainedLegacyPcieLoad::Verified(pending));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
@@ -6106,13 +6229,11 @@ mod pm_tests {
         // `xve_priv_xv_0` remaining) updates the retained snapshot rather than resurrecting
         // already-completed register writes.
         let partial = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
-            xp_dl_mgr_0: None,
             xve_priv_xv_0: pending.xve_priv_xv_0,
-            recovery_retrain_to: None,
-            other_unrecovered: false,
+            ..EMPTY_PENDING_LEGACY_PCIE
         };
         assert!(retain_legacy_pcie_restore_with_hooks(
-            id, dsn, boot0, partial, pin_get, pin_put,
+            id, dsn, boot0, &partial, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
         assert_eq!(
@@ -6128,16 +6249,16 @@ mod pm_tests {
         // claim or overwrite the slot's DSN/boot0, must return `false` on rejected merge, and
         // loading with that successor's DSN must remain `UnverifiedIdentity`.
         assert!(retain_legacy_pcie_restore_with_hooks(
-            id, 0, boot0, pending, pin_get, pin_put,
+            id, 0, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
         assert!(!retain_legacy_pcie_restore_with_hooks(
             id,
             dsn,
             boot0 ^ 1,
-            nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
-                other_unrecovered: true,
-                ..nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default()
+            &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+                xve_aspm: Some(0x1),
+                ..EMPTY_PENDING_LEGACY_PCIE
             },
             pin_get,
             pin_put,
@@ -6156,7 +6277,7 @@ mod pm_tests {
 
         // Verified different GPU (different nonzero DSN) retires the slot and releases its pin.
         assert!(retain_legacy_pcie_restore_with_hooks(
-            id, dsn, boot0, pending, pin_get, pin_put,
+            id, dsn, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
         let replaced =

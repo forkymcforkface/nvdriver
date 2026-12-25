@@ -302,20 +302,6 @@ fn update_reg_saved<R: RegisterIo>(
     Ok(new)
 }
 
-#[inline(never)]
-fn restore_if_modified<R: RegisterIo>(
-    io: &mut R,
-    reg: u32,
-    orig: Option<u32>,
-    cleanup_err: &mut Option<NvStatus>,
-) {
-    if let Some(v) = orig {
-        if let Err(err) = io.write32(reg, v) {
-            update_cleanup_err(cleanup_err, err);
-        }
-    }
-}
-
 fn update_cleanup_err(first_err: &mut Option<NvStatus>, status: NvStatus) {
     if first_err.is_none() {
         *first_err = Some(status);
@@ -442,19 +428,41 @@ impl LegacyBifChip {
 
 /// Unrecovered temporary PCIe control baselines left behind when a legacy BIF
 /// link-speed transition fails during post-training/post-failure cleanup.
+/// Plain BAR0 prerequisite registers whose original values can be saved into
+/// [`PendingLegacyPcieRestore`] if inline rollback fails.
+const PENDING_PREREQ_REGS: [u32; 9] = [
+    NV_XP_CYA_8C300,
+    NV_THERM_PCIE_GEN_CTRL,
+    NV_XVE_PRIV_MISC_1,
+    NV_XP_PL_CYA_0,
+    NV_XP_PL_CYA_1,
+    NV_XP_CYA_8B940,
+    NV_XP_CYA_8C384,
+    NV_XVE_PRIV_XV_708,
+    NV_XVE_PRIV_MISC_2,
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingLegacyPcieRestore {
     /// Saved `NV_XP_DL_MGR_0` (`0x8b8c0`) value if its restore write failed.
     pub xp_dl_mgr_0: Option<u32>,
     /// Saved `NV_XVE_PRIV_XV_0` (`0x88150`) value (`[8:7]` mask) if its restore failed.
     pub xve_priv_xv_0: Option<u32>,
-    /// Original link speed to retrain back to when a partial promotion skipped its inner
-    /// recovery retrain because the inner LCS2 restore write failed (and the outer rollback
-    /// restored LCS2 cleanly).
+    /// Saved `NV_XVE_LINK_CONTROL_STATUS` ASPM bits (`[1:0]`) if restore failed.
+    pub xve_aspm: Option<u8>,
+    /// Saved `NV_XVE_LINK_CONTROL_STATUS_2` value if its restore failed.
+    pub xve_lcs2: Option<u32>,
+    /// Saved `NV_XVE_DEVICE_CONTROL_STATUS` value if its restore failed.
+    pub xve_dev_ctrl: Option<u32>,
+    /// Saved upstream bridge Target Link Speed (`1..=15`) if its restore failed.
+    pub upstream_tls: Option<u8>,
+    /// Original link speed to retrain (or restore `CFG0` rate bits) back to when recovery
+    /// could not complete inline.
     pub recovery_retrain_to: Option<PcieSpeed>,
-    /// True if any other cleanup step (ASPM, CFG0, LCS2, prereq rollback, upstream TLS)
-    /// also failed to restore.
-    pub other_unrecovered: bool,
+    /// Bitmask of entries in `prereq_vals` (`PENDING_PREREQ_REGS`) awaiting restore.
+    pub prereq_mask: u16,
+    /// Saved original values indexed by [`PENDING_PREREQ_REGS`].
+    pub prereq_vals: [u32; 9],
 }
 
 impl PendingLegacyPcieRestore {
@@ -462,17 +470,75 @@ impl PendingLegacyPcieRestore {
     pub const fn is_empty(&self) -> bool {
         self.xp_dl_mgr_0.is_none()
             && self.xve_priv_xv_0.is_none()
+            && self.xve_aspm.is_none()
+            && self.xve_lcs2.is_none()
+            && self.xve_dev_ctrl.is_none()
+            && self.upstream_tls.is_none()
             && self.recovery_retrain_to.is_none()
-            && !self.other_unrecovered
+            && self.prereq_mask == 0
     }
 
-    /// Attempts to restore any pending `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0` baselines and
-    /// retry any skipped partial-promotion recovery retrain back to `recovery_retrain_to`.
-    /// Clears each restored item on success and returns `Ok(())` only when no unrecovered
-    /// state (including `other_unrecovered`) remains.
-    pub fn try_restore<R: RegisterIo>(
+    /// Records a failed plain-BAR0 prerequisite register rollback without overwriting an
+    /// earlier saved baseline for the same register.
+    pub fn record_prereq_reg(&mut self, reg: u32, val: u32) {
+        let mut i = 0;
+        while i < PENDING_PREREQ_REGS.len() {
+            if PENDING_PREREQ_REGS[i] == reg {
+                let bit = 1u16 << i;
+                if (self.prereq_mask & bit) == 0 {
+                    self.prereq_mask |= bit;
+                    self.prereq_vals[i] = val;
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Merges any newly unrecovered fields from `newer` into `self` without overwriting
+    /// earlier saved baselines already present in `self`.
+    pub fn merge_from(&mut self, newer: &Self) {
+        if self.xp_dl_mgr_0.is_none() {
+            self.xp_dl_mgr_0 = newer.xp_dl_mgr_0;
+        }
+        if self.xve_priv_xv_0.is_none() {
+            self.xve_priv_xv_0 = newer.xve_priv_xv_0;
+        }
+        if self.xve_aspm.is_none() {
+            self.xve_aspm = newer.xve_aspm;
+        }
+        if self.xve_lcs2.is_none() {
+            self.xve_lcs2 = newer.xve_lcs2;
+        }
+        if self.xve_dev_ctrl.is_none() {
+            self.xve_dev_ctrl = newer.xve_dev_ctrl;
+        }
+        if self.upstream_tls.is_none() {
+            self.upstream_tls = newer.upstream_tls;
+        }
+        if self.recovery_retrain_to.is_none() {
+            self.recovery_retrain_to = newer.recovery_retrain_to;
+        }
+        let mut i = 0;
+        while i < PENDING_PREREQ_REGS.len() {
+            let bit = 1u16 << i;
+            if (self.prereq_mask & bit) == 0 && (newer.prereq_mask & bit) != 0 {
+                self.prereq_mask |= bit;
+                self.prereq_vals[i] = newer.prereq_vals[i];
+            }
+            i += 1;
+        }
+    }
+
+    /// Attempts to restore all pending legacy PCIe baselines (including ASPM, prerequisite
+    /// registers, upstream bridge TLS, and any skipped partial-promotion recovery retrain or
+    /// `CFG0` rate-bit fixup). Clears each item only after verified restoration and returns
+    /// `Ok(())` only when `self.is_empty()`.
+    #[inline(never)]
+    pub fn try_restore_with_upstream<R: RegisterIo>(
         &mut self,
         io: &mut R,
+        mut set_upstream_tls: impl FnMut(u32) -> i32,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(), NvStatus> {
         let mut last_err: Option<NvStatus> = None;
@@ -498,7 +564,64 @@ impl PendingLegacyPcieRestore {
                 Err(err) => update_cleanup_err(&mut last_err, err),
             }
         }
-        if self.xp_dl_mgr_0.is_none() && self.xve_priv_xv_0.is_none() && !self.other_unrecovered {
+        if let Some(orig_aspm) = self.xve_aspm {
+            let aspm_bits = u32::from(orig_aspm) & LINK_CTRL_ASPM_MASK;
+            match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
+                Ok(cur_lcs) => {
+                    if (cur_lcs & LINK_CTRL_ASPM_MASK) == aspm_bits {
+                        self.xve_aspm = None;
+                    } else {
+                        match write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | aspm_bits)
+                        {
+                            Ok(()) => self.xve_aspm = None,
+                            Err(err) => update_cleanup_err(&mut last_err, err),
+                        }
+                    }
+                }
+                Err(err) => update_cleanup_err(&mut last_err, err),
+            }
+        }
+        if let Some(prev_tls) = self.upstream_tls {
+            if set_upstream_tls(u32::from(prev_tls)) == 0 {
+                self.upstream_tls = None;
+            } else {
+                update_cleanup_err(&mut last_err, NvStatus(0x56));
+            }
+        }
+        if let Some(orig_lcs2) = self.xve_lcs2 {
+            match write_xve_link_ctrl2(io, orig_lcs2) {
+                Ok(()) => self.xve_lcs2 = None,
+                Err(err) => update_cleanup_err(&mut last_err, err),
+            }
+        }
+        if let Some(orig_dev_ctrl) = self.xve_dev_ctrl {
+            match write_xve_dev_ctrl(io, orig_dev_ctrl) {
+                Ok(()) => self.xve_dev_ctrl = None,
+                Err(err) => update_cleanup_err(&mut last_err, err),
+            }
+        }
+        let mut i = 0;
+        while i < PENDING_PREREQ_REGS.len() {
+            let bit = 1u16 << i;
+            if (self.prereq_mask & bit) != 0 {
+                match io.write32(PENDING_PREREQ_REGS[i], self.prereq_vals[i]) {
+                    Ok(()) => {
+                        self.prereq_mask &= !bit;
+                        self.prereq_vals[i] = 0;
+                    }
+                    Err(err) => update_cleanup_err(&mut last_err, err),
+                }
+            }
+            i += 1;
+        }
+        if self.xp_dl_mgr_0.is_none()
+            && self.xve_priv_xv_0.is_none()
+            && self.xve_aspm.is_none()
+            && self.upstream_tls.is_none()
+            && self.xve_lcs2.is_none()
+            && self.xve_dev_ctrl.is_none()
+            && self.prereq_mask == 0
+        {
             if let Some(target_before) = self.recovery_retrain_to {
                 if let Err(err) =
                     retry_recovery_retrain_to_before(io, target_before, self, &mut delay_us)
@@ -512,6 +635,15 @@ impl PendingLegacyPcieRestore {
         } else {
             Err(last_err.unwrap_or(NvStatus(0x56)))
         }
+    }
+
+    /// Convenience wrapper for callers without an upstream bridge TLS setter.
+    pub fn try_restore<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        self.try_restore_with_upstream(io, |_| -19, delay_us)
     }
 }
 
@@ -528,7 +660,12 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
 ) -> Result<(), NvStatus> {
     let cur = poll_settled_link_speed(io, delay_us)?;
     if cur == target_before {
-        poll_xp_link_config_idle(io, delay_us)?;
+        let cfg0 = poll_xp_link_config_idle(io, delay_us)?;
+        let want_rate = pascal_link_rate_bits(target_before);
+        if (cfg0 & 0x000c_0000) != want_rate {
+            let orig_width_bits = cfg0 & 0x0070_0000;
+            restore_xp_cfg0_rate_idle(io, target_before, orig_width_bits, delay_us)?;
+        }
         pending.recovery_retrain_to = None;
         return Ok(());
     }
@@ -603,12 +740,12 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
                     write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm)
                 {
                     update_cleanup_err(&mut cleanup_err, err);
-                    pending.other_unrecovered = true;
+                    pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
                 }
             }
             Err(err) => {
                 update_cleanup_err(&mut cleanup_err, err);
-                pending.other_unrecovered = true;
+                pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
             }
         }
     }
@@ -849,7 +986,6 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     })();
 
     let mut cleanup_err: Option<NvStatus> = None;
-    let mut other_unrecovered = false;
     let mut skipped_recovery_target: Option<PcieSpeed> = None;
     if res.is_err() {
         // Restore upstream bridge TLS before any recovery retrain back to `before`.
@@ -899,24 +1035,24 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                             })();
                             if let Err(err) = recover {
                                 update_cleanup_err(&mut cleanup_err, err);
-                                other_unrecovered = true;
+                                skipped_recovery_target = Some(before);
                             }
                         } else if let Err(err) =
                             restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits, delay_us)
                         {
                             update_cleanup_err(&mut cleanup_err, err);
-                            other_unrecovered = true;
+                            skipped_recovery_target = Some(before);
                         }
                     } else if let Err(err) =
                         restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits, delay_us)
                     {
                         update_cleanup_err(&mut cleanup_err, err);
-                        other_unrecovered = true;
+                        skipped_recovery_target = Some(before);
                     }
                 }
                 Err(err) => {
                     update_cleanup_err(&mut cleanup_err, err);
-                    other_unrecovered = true;
+                    skipped_recovery_target = Some(before);
                 }
             }
         }
@@ -957,23 +1093,22 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                     write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm)
                 {
                     update_cleanup_err(&mut cleanup_err, err);
-                    other_unrecovered = true;
+                    if let Some(pending) = pending_restore.as_deref_mut() {
+                        pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
+                    }
                 }
             }
             Err(err) => {
                 update_cleanup_err(&mut cleanup_err, err);
-                other_unrecovered = true;
+                if let Some(pending) = pending_restore.as_deref_mut() {
+                    pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
+                }
             }
         }
     }
-    if other_unrecovered || skipped_recovery_target.is_some() {
+    if let Some(target_before) = skipped_recovery_target {
         if let Some(pending) = pending_restore {
-            if other_unrecovered {
-                pending.other_unrecovered = true;
-            }
-            if let Some(target_before) = skipped_recovery_target {
-                pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
-            }
+            pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
         }
     }
 
@@ -1062,14 +1197,16 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     req_gen: u32,
     upstream_raw: u32,
     get_upstream_tls: impl FnOnce() -> i32,
-    set_upstream_tls: impl FnMut(u32) -> i32,
+    mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
     if let Some(pending) = pending_restore.as_deref_mut() {
         if !pending.is_empty() {
-            if let Err(err) = pending.try_restore(io, &mut delay_us) {
+            if let Err(err) =
+                pending.try_restore_with_upstream(io, &mut set_upstream_tls, &mut delay_us)
+            {
                 return Err(LegacyBifError {
                     status: err,
                     cleanup_status: Some(err),
@@ -1109,7 +1246,9 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
     if let Some(pending) = pending_restore.as_deref_mut() {
         if !pending.is_empty() {
-            if let Err(err) = pending.try_restore(io, &mut delay_us) {
+            if let Err(err) =
+                pending.try_restore_with_upstream(io, &mut set_upstream_tls, &mut delay_us)
+            {
                 return Err(LegacyBifError {
                     status: err,
                     cleanup_status: Some(err),
@@ -1126,7 +1265,8 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     if target < PcieSpeed::Gen2 {
         return Ok(None);
     }
-    let mut before = poll_settled_link_speed(io, &mut delay_us).map_err(LegacyBifError::primary)?;
+    let (mut before, _) =
+        poll_consistent_speed_and_idle_cfg0(io, &mut delay_us).map_err(LegacyBifError::primary)?;
     if requested_cap.is_some() && before >= target {
         return Ok(Some((before, target, before)));
     }
@@ -1209,18 +1349,68 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         update_reg_saved(io, NV_XVE_PRIV_XV_0, 0, 0x180, &mut s_88150)?;
         Ok(())
     })();
+    fn restore_prereq_reg<R: RegisterIo>(
+        io: &mut R,
+        reg: u32,
+        saved: Option<u32>,
+        cleanup_err: &mut Option<NvStatus>,
+        pending: Option<&mut PendingLegacyPcieRestore>,
+    ) {
+        if let Some(orig) = saved {
+            if let Err(err) = io.write32(reg, orig) {
+                update_cleanup_err(cleanup_err, err);
+                if let Some(p) = pending {
+                    p.record_prereq_reg(reg, orig);
+                }
+            }
+        }
+    }
     macro_rules! rollback_prereqs {
-        ($io:expr, $restore_cfg0:expr, $cleanup_err:expr) => {{
-            restore_if_modified($io, NV_XVE_PRIV_XV_0, s_88150, $cleanup_err);
+        ($io:expr, $restore_cfg0:expr, $cleanup_err:expr, $pending:expr) => {{
+            if let Some(orig_88150) = s_88150 {
+                if let Err(err) = $io.write32(NV_XVE_PRIV_XV_0, orig_88150) {
+                    update_cleanup_err($cleanup_err, err);
+                    if let Some(p) = $pending.as_deref_mut() {
+                        p.xve_priv_xv_0 = p.xve_priv_xv_0.or(Some(orig_88150));
+                    }
+                }
+            }
             if let Some(orig_88080) = s_88080 {
                 if let Err(err) = write_xve_dev_ctrl($io, orig_88080) {
                     update_cleanup_err($cleanup_err, err);
+                    if let Some(p) = $pending.as_deref_mut() {
+                        p.xve_dev_ctrl = p.xve_dev_ctrl.or(Some(orig_88080));
+                    }
                 }
             }
-            restore_if_modified($io, NV_XVE_PRIV_MISC_2, s_88484, $cleanup_err);
-            restore_if_modified($io, NV_XVE_PRIV_XV_708, s_88708, $cleanup_err);
-            restore_if_modified($io, NV_XP_CYA_8C384, s_8c384, $cleanup_err);
-            restore_if_modified($io, NV_XP_CYA_8B940, s_8b940, $cleanup_err);
+            restore_prereq_reg(
+                $io,
+                NV_XVE_PRIV_MISC_2,
+                s_88484,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_XVE_PRIV_XV_708,
+                s_88708,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_XP_CYA_8C384,
+                s_8c384,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_XP_CYA_8B940,
+                s_8b940,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
             if $restore_cfg0 {
                 if let Some(orig_cfg0) = s_cfg0 {
                     if let Err(err) = write_xp_cfg0_rmw_idle(
@@ -1231,29 +1421,60 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                         &mut delay_us,
                     ) {
                         update_cleanup_err($cleanup_err, err);
+                        if let Some(p) = $pending.as_deref_mut() {
+                            p.recovery_retrain_to = p.recovery_retrain_to.or(Some(before));
+                        }
                     }
                 }
             }
-            restore_if_modified($io, NV_XP_PL_CYA_1, s_cya1, $cleanup_err);
-            restore_if_modified($io, NV_XP_PL_CYA_0, s_cya0, $cleanup_err);
+            restore_prereq_reg(
+                $io,
+                NV_XP_PL_CYA_1,
+                s_cya1,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_XP_PL_CYA_0,
+                s_cya0,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
             if let Some(orig_lcs2) = s_lcs2 {
                 if let Err(err) = write_xve_link_ctrl2($io, orig_lcs2) {
                     update_cleanup_err($cleanup_err, err);
+                    if let Some(p) = $pending.as_deref_mut() {
+                        p.xve_lcs2 = p.xve_lcs2.or(Some(orig_lcs2));
+                    }
                 }
             }
-            restore_if_modified($io, NV_XVE_PRIV_MISC_1, s_8841c, $cleanup_err);
-            restore_if_modified($io, NV_THERM_PCIE_GEN_CTRL, s_2241c, $cleanup_err);
-            restore_if_modified($io, NV_XP_CYA_8C300, s_8c300, $cleanup_err);
+            restore_prereq_reg(
+                $io,
+                NV_XVE_PRIV_MISC_1,
+                s_8841c,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_THERM_PCIE_GEN_CTRL,
+                s_2241c,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
+            restore_prereq_reg(
+                $io,
+                NV_XP_CYA_8C300,
+                s_8c300,
+                $cleanup_err,
+                $pending.as_deref_mut(),
+            );
         }};
     }
     if let Err(err) = prereq_res {
         let mut cleanup_status = None;
-        rollback_prereqs!(io, true, &mut cleanup_status);
-        if cleanup_status.is_some() {
-            if let Some(pending) = pending_restore.as_deref_mut() {
-                pending.other_unrecovered = true;
-            }
-        }
+        rollback_prereqs!(io, true, &mut cleanup_status, pending_restore);
         return Err(LegacyBifError {
             status: err,
             cleanup_status,
@@ -1269,12 +1490,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
             Ok(state) => state,
             Err(status) => {
                 let mut cleanup_status = None;
-                rollback_prereqs!(io, true, &mut cleanup_status);
-                if cleanup_status.is_some() {
-                    if let Some(pending) = pending_restore.as_deref_mut() {
-                        pending.other_unrecovered = true;
-                    }
-                }
+                rollback_prereqs!(io, true, &mut cleanup_status, pending_restore);
                 return Err(LegacyBifError {
                     status,
                     cleanup_status,
@@ -1300,14 +1516,14 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
             if !promoted {
                 let mut outer_only = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_only);
-                // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
-                // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
-                rollback_prereqs!(io, false, &mut outer_only);
-                if outer_only.is_some() {
-                    if let Some(pending) = pending_restore {
-                        pending.other_unrecovered = true;
+                if let Some(prev_tls) = upstream_tls.prev_tls {
+                    if let Some(pending) = pending_restore.as_deref_mut() {
+                        pending.upstream_tls = pending.upstream_tls.or(Some(prev_tls as u8));
                     }
                 }
+                // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
+                // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
+                rollback_prereqs!(io, false, &mut outer_only, pending_restore);
                 let mut outer_cleanup = outer_only;
                 if let Some(inner_err) = error.cleanup_status {
                     update_cleanup_err(&mut outer_cleanup, inner_err);
@@ -5602,8 +5818,8 @@ mod tests {
                     NV_XP_PL_LINK_CONFIG_0 => {
                         if (value & 0x1) != 0 {
                             let target = match (value >> 18) & 0x3 {
+                                0 => 3,
                                 1 => 2,
-                                2 => 3,
                                 _ => 1,
                             };
                             self.lcs = (self.lcs & !(0xf << 16)) | (target << 16);
@@ -5654,6 +5870,27 @@ mod tests {
             Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen2, PcieSpeed::Gen2)))
         );
         assert_eq!((mock.lcs >> 16) & 0xf, 2);
+
+        // req_gen = 3 on a Gen3-capable GP104 at Gen1 trains Gen1 -> Gen3 using CFG0 rate 0.
+        let mut mock = OptInLegacyMock::gp104(1);
+        let res = apply_legacy_bif_pcie_gen_override_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            3,
+            || 3,
+            |_| 0,
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!((mock.lcs >> 16) & 0xf, 3);
+        assert_eq!(
+            mock.cfg0 & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen3)
+        );
 
         // req_gen = 2 when already at Gen3 returns early with zero register writes.
         let mut mock = OptInLegacyMock::gp104(3);
@@ -5901,7 +6138,9 @@ mod tests {
         assert_eq!((mock.lcs >> 16) & 0xf, 2);
         assert_eq!(mock.lcs2 & 0xf, 1);
         assert_eq!(pending.recovery_retrain_to, Some(PcieSpeed::Gen1));
-        assert!(!pending.other_unrecovered);
+        assert!(pending.xp_dl_mgr_0.is_none());
+        assert!(pending.xve_priv_xv_0.is_none());
+        assert!(pending.xve_aspm.is_none());
 
         // Open #2 while recovery retrain fails to settle at Gen1: stays latched and fails closed.
         let res2 = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
@@ -5937,5 +6176,120 @@ mod tests {
             "deferred recovery retrain must preserve original lane-width bits [22:20]"
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn deferred_recovery_fixes_stale_cfg0_rate_bits_when_link_already_at_target_before() {
+        struct StaleCfg0Mock {
+            lcs: u32,
+            cfg0: u32,
+            cfg0_writes: u32,
+        }
+        impl RegisterIo for StaleCfg0Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    self.cfg0_writes += 1;
+                    self.cfg0 = value & !0x1f;
+                }
+                Ok(())
+            }
+        }
+        // Link independently dropped back to Gen1 while CFG0 still holds Gen2 rate bits (0x0004_0000)
+        // and lane width bits 0x0040_0000.
+        let mut mock = StaleCfg0Mock {
+            lcs: (16 << 20) | (1 << 16),
+            cfg0: 0x0044_5800,
+            cfg0_writes: 0,
+        };
+        let mut pending = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen1),
+            ..PendingLegacyPcieRestore::default()
+        };
+        assert_eq!(pending.try_restore(&mut mock, |_| {}), Ok(()));
+        assert!(pending.is_empty());
+        assert!(mock.cfg0_writes > 0);
+        assert_eq!(
+            mock.cfg0 & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen1)
+        );
+        assert_eq!(mock.cfg0 & 0x0070_0000, 0x0040_0000);
+    }
+
+    #[test]
+    fn pending_aspm_prereq_and_upstream_tls_recover_cleanly_on_retry() {
+        struct TransientRestoreMock {
+            lcs: u32,
+            lcs2: u32,
+            cya0: u32,
+            fail_writes: bool,
+        }
+        impl RegisterIo for TransientRestoreMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XP_PL_CYA_0 => self.cya0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_writes {
+                    return Err(NvStatus(0x56));
+                }
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XP_PL_CYA_0 => self.cya0 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut mock = TransientRestoreMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 3,
+            cya0: 0x0003_0000,
+            fail_writes: true,
+        };
+        let mut pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            xve_lcs2: Some(1),
+            upstream_tls: Some(1),
+            ..PendingLegacyPcieRestore::default()
+        };
+        pending.record_prereq_reg(NV_XP_PL_CYA_0, 0x0001_0000);
+        let mut bridge_tls = 3u32;
+
+        // First attempt fails while hardware/bridge reject writes; state remains pending.
+        assert!(pending
+            .try_restore_with_upstream(&mut mock, |_| -5, |_| {})
+            .is_err());
+        assert!(!pending.is_empty());
+
+        // Second attempt succeeds once transient fault clears; every baseline is restored.
+        mock.fail_writes = false;
+        assert_eq!(
+            pending.try_restore_with_upstream(
+                &mut mock,
+                |tls| {
+                    bridge_tls = tls;
+                    0
+                },
+                |_| {},
+            ),
+            Ok(())
+        );
+        assert!(pending.is_empty());
+        assert_eq!(mock.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+        assert_eq!(mock.lcs2, 1);
+        assert_eq!(mock.cya0, 0x0001_0000);
+        assert_eq!(bridge_tls, 1);
     }
 }
