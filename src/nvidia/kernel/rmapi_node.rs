@@ -6310,7 +6310,8 @@ pub(crate) unsafe fn legacy_ina3221_config(
 
 /// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `gpu_id`
 /// from an already-locked `Node`. Fails closed (`false`) unless `pbl_status(gpu_id)` is
-/// `NvStatus::OK`, preserving verified empty lists while rejecting unreadable/unknown PBLs.
+/// `NvStatus::OK` and `facts.video` is `Some` with valid bounds, preserving verified empty
+/// retired-page lists while rejecting unreadable/unknown PBLs or missing video bounds.
 #[cfg(not(nv_rs_edu_guest))]
 fn collect_legacy_pmu_i2c_carve_constraints(
     node: &Node,
@@ -6324,23 +6325,24 @@ fn collect_legacy_pmu_i2c_carve_constraints(
     if node.gpus.pbl_status(gpu_id) != nv_rs_abi::NvStatus::OK {
         return false;
     }
-    if let Some(video) = facts.video {
-        let Some(bytes) = video
-            .last
-            .checked_sub(video.base)
-            .and_then(|span| span.checked_add(1))
-        else {
-            return false;
-        };
-        if reserved_ranges
-            .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
-                base: video.base,
-                bytes,
-            })
-            .is_none()
-        {
-            return false;
-        }
+    let Some(video) = facts.video else {
+        return false;
+    };
+    let Some(bytes) = video
+        .last
+        .checked_sub(video.base)
+        .and_then(|span| span.checked_add(1))
+    else {
+        return false;
+    };
+    if reserved_ranges
+        .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
+            base: video.base,
+            bytes,
+        })
+        .is_none()
+    {
+        return false;
     }
     for &(rgpu, page_base) in node.classes.memory.retired_pages() {
         if rgpu == gpu_id && retired_pages.push(page_base).is_none() {
@@ -6389,8 +6391,10 @@ pub(crate) unsafe fn legacy_pmu_i2c_carve_constraints(
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
+    let _pool = lock_test_engine_pool();
     let test_node = test_rmapi_node();
-    // SAFETY: `test_node` exclusively owns the `Node` allocation for the duration of the test.
+    // SAFETY: `test_node` exclusively owns the `Node` allocation and `_pool` serializes
+    // access to `INFOROM_SCAN_SCRATCH` for the duration of the test.
     unsafe {
         let gpu_id = add_test_gpu(test_node.node, 0x01, 0x1bb3, 0x1340_00a1);
         let node = &mut *test_node.node;
@@ -6436,8 +6440,18 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         assert_eq!(reserved.0.as_slice()[0].base, 0x1_fe00_0000);
         assert_eq!(reserved.0.as_slice()[0].bytes, 0x0100_0000);
 
-        // Verified non-empty PBL returns the retired page addresses alongside reserved ranges.
-        assert!(node.classes.memory.set_retired_pfns(gpu_id, &[0x1_ffc0_0]).is_ok());
+        // Verified non-empty PBL ingested through `apply_live_inforom_retired_pages` returns the
+        // retired page addresses alongside reserved ranges.
+        let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
+        scratch.pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+        scratch.pbl.status = nv_rs_abi::NvStatus::OK;
+        scratch.pbl.count = 1;
+        scratch.pbl.ecc_on[0] = 0x1_ffc0_0;
+        scratch.pbl.ecc_off[0] = 0x1_ffc0_0;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false),
+            Ok(())
+        );
         let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
         let mut reserved2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
         assert!(collect_legacy_pmu_i2c_carve_constraints(
@@ -6448,6 +6462,19 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         ));
         assert_eq!(retired2.0.as_slice(), &[0x1_ffc0_0000]);
         assert_eq!(reserved2.0.as_slice().len(), 1);
+
+        // Missing `facts.video` (`None`) must fail closed even when PBL status is OK.
+        node.gpus.facts_mut(gpu_id).unwrap().video = None;
+        let mut retired_none =
+            crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut reserved_none =
+            crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired_none.0,
+            &mut reserved_none.0,
+        ));
 
         // Malformed video bounds (`last < base` or full-range overflow) must fail closed.
         for bad_video in [
