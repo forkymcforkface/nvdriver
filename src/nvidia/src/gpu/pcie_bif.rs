@@ -668,7 +668,10 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     let mut cleanup_err: Option<NvStatus> = None;
     if res.is_err() {
         // Restore upstream bridge TLS before any recovery retrain back to `before`.
-        upstream_tls.restore(set_upstream_tls, &mut cleanup_err);
+        // Track inner TLS failure separately because the outer rollback path retries
+        // `upstream_tls.restore`; a recovered retry must not leave a stale `cleanup_status`.
+        let mut inner_tls_err: Option<NvStatus> = None;
+        upstream_tls.restore(set_upstream_tls, &mut inner_tls_err);
         if let Some(orig_width_bits) = programmed_cfg0_width {
             match poll_xp_link_config_idle(io, delay_us)
                 .and_then(|_| poll_settled_link_speed(io, delay_us))
@@ -766,7 +769,10 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             promoted: false,
         }),
         (Ok(_), Some(err)) => Err(XpLinkChangeError {
-            error: LegacyBifError::primary(err),
+            error: LegacyBifError {
+                status: err,
+                cleanup_status: Some(err),
+            },
             promoted: true,
         }),
         (Ok(pair), None) => Ok(pair),
@@ -816,14 +822,13 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream<R: RegisterIo>(
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    if req_gen < 2 {
+    let Some(requested) = PcieSpeed::from_u32(req_gen) else {
+        return Ok(None);
+    };
+    if requested < PcieSpeed::Gen2 {
         return Ok(None);
     }
-    let cap = if req_gen == 2 {
-        PcieSpeed::Gen2
-    } else {
-        PcieSpeed::Gen3
-    };
+    let cap = requested.min(PcieSpeed::Gen3);
     apply_legacy_bif_link_speed_inner(
         chip,
         Some(cap),
@@ -1014,8 +1019,11 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
             promoted,
         }) => {
             if !promoted {
-                let mut outer_cleanup = error.cleanup_status;
+                let mut outer_cleanup = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_cleanup);
+                if let Some(inner_err) = error.cleanup_status {
+                    update_cleanup_err(&mut outer_cleanup, inner_err);
+                }
                 // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
                 // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
                 rollback_prereqs!(io, false, &mut outer_cleanup);
@@ -2373,7 +2381,8 @@ mod tests {
         assert_eq!(dl_read_fail.lcs & LINK_CTRL_ASPM_MASK, 0x3);
         assert_eq!(dl_read_fail.write_counts[1], 0);
 
-        // 8. Cleanup failure restoring ASPM after successful link promotion propagates error.
+        // 8. Cleanup failure restoring ASPM or `NV_XP_DL_MGR_0` after successful link promotion
+        //    sets `cleanup_status` so startup fails closed without rolling back the promotion.
         let mut aspm_restore_fail = LegacyBifMock::pascal_p4_gen1();
         aspm_restore_fail.fail_write_offset = Some((NV_XVE_LINK_CONTROL_STATUS, 1));
         let mut tls_after_ok = 1u32;
@@ -2389,9 +2398,42 @@ mod tests {
             &mut aspm_restore_fail,
             |_| {},
         );
-        assert_eq!(res_aspm, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(
+            res_aspm,
+            Err(LegacyBifError {
+                status: NvStatus(0x56),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
         assert_eq!(tls_after_ok, 3);
+        assert_eq!(aspm_restore_fail.lcs2 & 0xf, 3);
         assert_eq!(aspm_restore_fail.r8b8c0, 0x10);
+
+        let mut dl_restore_fail = LegacyBifMock::pascal_p4_gen1();
+        dl_restore_fail.fail_write_offset = Some((NV_XP_DL_MGR_0, 1));
+        let mut tls_dl_fail = 1u32;
+        let res_dl_restore = apply_legacy_bif_pcie_gen_override_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            4,
+            || 1,
+            |v| {
+                tls_dl_fail = v;
+                0
+            },
+            &mut dl_restore_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_dl_restore,
+            Err(LegacyBifError {
+                status: NvStatus(0x56),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(tls_dl_fail, 3);
+        assert_eq!(dl_restore_fail.lcs2 & 0xf, 3);
+        assert_eq!(dl_restore_fail.lcs & LINK_CTRL_ASPM_MASK, 0x3);
 
         // 9. Cleanup failure when training ALSO failed preserves primary error AND surfaces cleanup_status.
         let mut both_fail = LegacyBifMock::pascal_p4_gen1();
@@ -2913,7 +2955,13 @@ mod tests {
             &mut post_promo,
             |_| {},
         );
-        assert_eq!(res_post_promo, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(
+            res_post_promo,
+            Err(LegacyBifError {
+                status: NvStatus(0x56),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
         assert!(post_promo.promoted_once);
         assert_eq!(post_promo_tls, 3);
         assert_eq!(post_promo.inner.r88484, 0x11b);
@@ -3681,7 +3729,8 @@ mod tests {
             pascal_link_rate_bits(PcieSpeed::Gen2)
         );
 
-        // Case C: inner upstream TLS restore fails once (-5); outer rollback retries and succeeds.
+        // Case C: inner upstream TLS restore fails once (-5); outer rollback retries and succeeds,
+        // clearing the recovered TLS cleanup error while preserving the primary failure status.
         let mut mock_retry = AutoPartialMock::new(true);
         let mut bridge_tls3 = 1u32;
         let mut restore_attempts = 0u32;
@@ -3706,11 +3755,76 @@ mod tests {
             res_retry,
             Err(LegacyBifError {
                 status: NvStatus(0xffff),
-                cleanup_status: Some(NvStatus(0x56)),
+                cleanup_status: None,
             })
         );
         assert_eq!(restore_attempts, 2);
         assert_eq!(bridge_tls3, 1);
+
+        // Case D: inner AND outer upstream TLS restores both fail (-5); cleanup_status stays Some(0x56).
+        let mut mock_tls_fail = AutoPartialMock::new(true);
+        let mut tls_fail_attempts = 0u32;
+        let res_tls_fail = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                if v == 1 {
+                    tls_fail_attempts += 1;
+                    return -5;
+                }
+                0
+            },
+            &mut mock_tls_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_tls_fail,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(tls_fail_attempts, 2);
+    }
+
+    #[test]
+    fn legacy_bif_override_rejects_out_of_range_req_gen_without_register_access() {
+        struct PanicIo;
+        impl RegisterIo for PanicIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                panic!("unexpected read32({offset:#x}) for invalid req_gen");
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                panic!("unexpected write32({offset:#x}, {value:#x}) for invalid req_gen");
+            }
+        }
+
+        for req in [0u32, 1, 6, 258, u32::MAX] {
+            let mut io = PanicIo;
+            let mut get_tls_called = false;
+            let mut set_tls_called = false;
+            let res = apply_legacy_bif_pcie_gen_override_with_upstream(
+                LegacyBifChip::Gp102ToGp104,
+                req,
+                3,
+                || {
+                    get_tls_called = true;
+                    1
+                },
+                |_| {
+                    set_tls_called = true;
+                    0
+                },
+                &mut io,
+                |_| {},
+            );
+            assert_eq!(res, Ok(None), "req_gen={req} must be a no-op");
+            assert!(
+                !get_tls_called && !set_tls_called,
+                "req_gen={req} must not touch upstream TLS"
+            );
+        }
     }
 
     #[test]
