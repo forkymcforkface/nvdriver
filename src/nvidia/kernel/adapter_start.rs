@@ -4232,6 +4232,7 @@ fn open_trace_note(pci: *mut core::ffi::c_void, step: u32) {
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+    // SAFETY: Caller guarantees `key` points to a valid `gpu_registry::Key` for this sleepable VFS open; alignment and non-null are checked before reading.
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -4263,6 +4264,16 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                         log_register_inventory(&lease)?;
                     }
                     let (_runtime, level) = resolve_bringup_mode();
+                    if level > 0 {
+                        let mut guard = lease.lock_register_io()?;
+                        let pci_token = guard.pci_token();
+                        let _ = try_restore_pending_legacy_pcie(
+                            &lease,
+                            pci_token,
+                            &mut guard,
+                            |us| nv_rs_os_busy_us(us),
+                        )?;
+                    }
                     return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
                 }
                 if let Some(legacy_profile) =

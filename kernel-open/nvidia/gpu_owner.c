@@ -689,8 +689,10 @@ static int nv_rs_pci_read_dsn_checked(struct pci_dev *pdev, u64 *dsn_out)
     if (!pdev || !dsn_out)
         return -EINVAL;
     *dsn_out = 0;
-    if (!pci_is_pcie(pdev) || pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
+    if (!pci_is_pcie(pdev))
         return 0;
+    if (pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
+        return -EIO;
 
     while (ttl-- > 0) {
         int next;
@@ -731,14 +733,15 @@ static int nv_rs_pci_bridge_identity(struct pci_dev *bridge, u64 *bdf_key_out,
 
     if (!bridge || !pci_is_pcie(bridge) || !bridge->bus)
         return -ENODEV;
-    rc = nv_rs_pci_read_dsn_checked(bridge, &dsn);
-    if (rc != 0)
-        return rc;
     *bdf_key_out = (1ULL << 63) |
                    ((u64)(u32)pci_domain_nr(bridge->bus) << 16) |
                    ((u64)bridge->bus->number << 8) |
                    (u64)bridge->devfn;
     *vid_did_out = ((u32)bridge->vendor << 16) | (u32)bridge->device;
+    *dsn_out = 0;
+    rc = nv_rs_pci_read_dsn_checked(bridge, &dsn);
+    if (rc != 0)
+        return rc;
     *dsn_out = dsn;
     return 0;
 }
