@@ -6308,6 +6308,64 @@ pub(crate) unsafe fn legacy_ina3221_config(
     }
 }
 
+/// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `pci` so
+/// `gp104_pmu_i2c::Session::start` validates its top-VRAM carve against live memory state.
+/// Returns `false` (fail closed) if the GPU's live RM facts or retired-page table cannot be
+/// queried or if copying the constraints fails.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_pmu_i2c_carve_constraints(
+    pci: *mut core::ffi::c_void,
+    retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    // SAFETY: A non-null PCI handle is live by contract. The caller holds the RM API lock
+    // and the node lock protects the facts and memory-class reads.
+    unsafe {
+        if pci.is_null() {
+            return false;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return false;
+        }
+        nv_rs_rmapi_node_lock();
+        let ok = if RMAPI_NODE_PTR.is_null() {
+            false
+        } else {
+            let node = &*RMAPI_NODE_PTR;
+            match node.gpus.facts(gpu_id) {
+                None => false,
+                Some(facts) => {
+                    let mut all_ok = true;
+                    if let Some(video) = facts.video {
+                        let bytes = video.last.saturating_sub(video.base).saturating_add(1);
+                        if reserved_ranges
+                            .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
+                                base: video.base,
+                                bytes,
+                            })
+                            .is_none()
+                        {
+                            all_ok = false;
+                        }
+                    }
+                    if all_ok {
+                        for &(rgpu, page_base) in node.classes.memory.retired_pages() {
+                            if rgpu == gpu_id && retired_pages.push(page_base).is_none() {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    all_ok
+                }
+            }
+        };
+        nv_rs_rmapi_node_unlock();
+        ok
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_p4_ce_topology(
     pci: *mut core::ffi::c_void,

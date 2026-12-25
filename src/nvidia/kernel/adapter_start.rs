@@ -3107,19 +3107,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) => match crate::gp104_pmu_i2c::Session::start(
-                    lease,
-                    fw,
-                    probed_vram_bytes,
-                    vram_bytes,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                    Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                        pmu_i2c_err = Some(err);
-                        None
+                (Some(_), Some(fw)) => {
+                    let mut retired_pages =
+                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+                    );
+                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+                        pci,
+                        &mut retired_pages.0,
+                        &mut reserved_ranges.0,
+                    );
+                    let res = crate::gp104_pmu_i2c::Session::start(
+                        lease,
+                        fw,
+                        probed_vram_bytes,
+                        vram_bytes,
+                        constraints_ok.then_some(retired_pages.0.as_slice()),
+                        reserved_ranges.0.as_slice(),
+                    );
+                    match res {
+                        Ok(session) => Some(session),
+                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                            pmu_i2c_err = Some(err);
+                            None
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;

@@ -1025,12 +1025,16 @@ impl Session {
     }
 
     /// Boots GP104 ACR + LS PMU inside the top VRAM carve and waits for `INIT`.
+    /// Fails closed when `retired_pages` is `None` (retired-page availability unknown) or when
+    /// any retired page or reserved range overlaps the top-VRAM carve.
     #[inline(never)]
     pub fn start(
         lease: &GpuLease,
         fw_pack: &Result<LoadedPack, crate::firmware_pack::Error>,
         probed_vram: Option<u64>,
         vram_bytes: u64,
+        retired_pages: Option<&[u64]>,
+        reserved_ranges: &[pmu_i2c::ReservedRange],
     ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
@@ -1050,7 +1054,14 @@ impl Session {
                 StartError::Clean(-22)
             }
         })?;
-        Self::start_with_pack(lease, &pack, probed_vram, vram_bytes)
+        Self::start_with_pack(
+            lease,
+            &pack,
+            probed_vram,
+            vram_bytes,
+            retired_pages,
+            reserved_ranges,
+        )
     }
 
     #[inline(never)]
@@ -1059,6 +1070,8 @@ impl Session {
         pack: &Pack<'_>,
         probed_vram: Option<u64>,
         vram_bytes: u64,
+        retired_pages: Option<&[u64]>,
+        reserved_ranges: &[pmu_i2c::ReservedRange],
     ) -> Result<Self, StartError> {
         let pci = lease.pci_token();
         let prior_unresolved = has_prior_unresolved(lease);
@@ -1080,7 +1093,9 @@ impl Session {
                 StartError::Clean(err)
             });
         }
-        let Some(layout) = CarveLayout::from_vram(probed_vram, vram_bytes, &[], &[]) else {
+        let Some(layout) = retired_pages
+            .and_then(|pages| CarveLayout::from_vram(probed_vram, vram_bytes, pages, reserved_ranges))
+        else {
             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
             return Err(if prior_unresolved {
@@ -1608,6 +1623,23 @@ impl Session {
 }
 
 #[inline(never)]
+fn build_sec2_mapping(layout: &CarveLayout, hs_len: u32) -> Result<gp106_sec2::Mapping, i32> {
+    gp106_sec2::Mapping::new(
+        [
+            layout.sec2_page(0),
+            layout.sec2_page(1),
+            layout.sec2_page(2),
+            layout.sec2_page(3),
+            layout.sec2_page(4),
+            layout.sec2_page(5),
+        ],
+        layout.sec2_hs(),
+        hs_len,
+    )
+    .map_err(|_| -22)
+}
+
+#[inline(never)]
 fn prepare_wpr_and_upload(
     guard: &mut LockedGpuRegisters,
     layout: &CarveLayout,
@@ -1692,19 +1724,7 @@ fn prepare_wpr_and_upload(
     gp106_acr::patch_wpr(hs.bytes, hs.layout, wpr_region).map_err(|_| -22)?;
 
     let hs_len = hs.bytes.len() as u32;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_page(0)),
-            black_box(layout.sec2_page(1)),
-            black_box(layout.sec2_page(2)),
-            black_box(layout.sec2_page(3)),
-            black_box(layout.sec2_page(4)),
-            black_box(layout.sec2_page(5)),
-        ],
-        layout.sec2_hs(),
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = build_sec2_mapping(layout, hs_len)?;
     mapping
         .prepare(sec2_pages.as_mut_slice())
         .map_err(|_| -22)?;
@@ -1779,19 +1799,7 @@ fn boot_acr(
         .map_err(|_| -22)?;
     let (hs_len, wpr_bytes, wpr_attr1) =
         prepare_wpr_and_upload(guard, layout, pack, ws, win, descriptor)?;
-    let mapping = gp106_sec2::Mapping::new(
-        [
-            black_box(layout.sec2_page(0)),
-            black_box(layout.sec2_page(1)),
-            black_box(layout.sec2_page(2)),
-            black_box(layout.sec2_page(3)),
-            black_box(layout.sec2_page(4)),
-            black_box(layout.sec2_page(5)),
-        ],
-        layout.sec2_hs(),
-        hs_len,
-    )
-    .map_err(|_| -22)?;
+    let mapping = build_sec2_mapping(layout, hs_len)?;
 
     let loader_scratch_sz = gp106_acr::loader_scratch_bytes(pack).map_err(|_| -22)?;
     let mut loader_scratch = HeapBuf::alloc(loader_scratch_sz).ok_or(-12)?;
@@ -2647,8 +2655,40 @@ mod tests {
                 drop(acr_io);
                 drop(guard);
                 assert!(matches!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]),
                     Err(StartError::Clean(-5))
+                ));
+                // Startup-level carve constraint checks: reject a retired page inside the carve
+                // (0x1_ffc0_0000), a reserved range overlapping the carve, or unknown (`None`)
+                // retired-page availability with `-ENOSPC` (`-28`) before touching VRAM or WPR.
+                assert!(matches!(
+                    Session::start_with_pack(
+                        &lease,
+                        &pack,
+                        Some(8u64 << 30),
+                        8u64 << 30,
+                        Some(&[0x1_ffc0_0000]),
+                        &[],
+                    ),
+                    Err(StartError::Clean(-28))
+                ));
+                assert!(matches!(
+                    Session::start_with_pack(
+                        &lease,
+                        &pack,
+                        Some(8u64 << 30),
+                        8u64 << 30,
+                        Some(&[]),
+                        &[pmu_i2c::ReservedRange {
+                            base: 0x1_ffc0_0000,
+                            bytes: 0x1000,
+                        }],
+                    ),
+                    Err(StartError::Clean(-28))
+                ));
+                assert!(matches!(
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, None, &[]),
+                    Err(StartError::Clean(-28))
                 ));
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
@@ -2697,7 +2737,7 @@ mod tests {
                     assert!(acr_wpr_region::read_region(&mut acr_io, 1).is_err());
                 }
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(6u64 << 30), 6u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(6u64 << 30), 6u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Clean(-5))
                 );
                 drop(lease);
@@ -2748,7 +2788,7 @@ mod tests {
                     // A clean record and a locked, readable WPR1 mean the region
                     // is pre-existing/foreign: refuse cleanly without unload.
                     assert_eq!(
-                        Session::start_with_pack(&lease, &pack, Some(vram), vram).err(),
+                        Session::start_with_pack(&lease, &pack, Some(vram), vram, Some(&[]), &[]).err(),
                         Some(StartError::Clean(-16))
                     );
                     {
@@ -2820,7 +2860,7 @@ mod tests {
                 // unload. The mock unload launch fails, so the obligation must
                 // stay retained as Unresolved instead of being dropped.
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-5))
                 );
                 let rec = lease.gp104_pmu_i2c_recovery();
@@ -2938,7 +2978,7 @@ mod tests {
                 LOCK_CALLS.store(0, AtomicOrdering::Release);
                 FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
@@ -3242,7 +3282,7 @@ mod tests {
                 fixture_gp104_reset_counters();
                 assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
                 assert_eq!(
-                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
                 assert_eq!(fixture_gp104_carve_writes_count(), 0);
@@ -3473,7 +3513,7 @@ mod tests {
                 let lease_b = GpuLease::acquire_pinned(gpu_b).unwrap();
                 assert_eq!(reconcile_recovery(&lease_b, None), Err(-16));
                 assert_eq!(
-                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease_b, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-16))
                 );
 
@@ -3823,7 +3863,7 @@ mod tests {
                 assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
                 let lease = GpuLease::acquire_pinned(gpu).unwrap();
                 assert_eq!(
-                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30).err(),
+                    Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, Some(&[]), &[]).err(),
                     Some(StartError::Unresolved(-5))
                 );
                 fixture_gp104_set_fail_uuid(false);
