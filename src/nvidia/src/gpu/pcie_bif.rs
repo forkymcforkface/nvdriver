@@ -459,6 +459,9 @@ pub struct PendingLegacyPcieRestore {
     /// Original link speed to retrain (or restore `CFG0` rate bits) back to when recovery
     /// could not complete inline.
     pub recovery_retrain_to: Option<PcieSpeed>,
+    /// Original `NV_XP_PL_LINK_CONFIG_0` width bits (`[22:20]`) saved alongside
+    /// `recovery_retrain_to` so deferred recovery restores the pre-mutation width field.
+    pub recovery_cfg0_width: Option<u32>,
     /// Bitmask of entries in `prereq_vals` (`PENDING_PREREQ_REGS`) awaiting restore.
     pub prereq_mask: u16,
     /// Saved original values indexed by [`PENDING_PREREQ_REGS`].
@@ -475,6 +478,7 @@ impl PendingLegacyPcieRestore {
             && self.xve_dev_ctrl.is_none()
             && self.upstream_tls.is_none()
             && self.recovery_retrain_to.is_none()
+            && self.recovery_cfg0_width.is_none()
             && self.prereq_mask == 0
     }
 
@@ -518,6 +522,9 @@ impl PendingLegacyPcieRestore {
         }
         if self.recovery_retrain_to.is_none() {
             self.recovery_retrain_to = newer.recovery_retrain_to;
+        }
+        if self.recovery_cfg0_width.is_none() {
+            self.recovery_cfg0_width = newer.recovery_cfg0_width;
         }
         let mut i = 0;
         while i < PENDING_PREREQ_REGS.len() {
@@ -658,15 +665,15 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
     pending: &mut PendingLegacyPcieRestore,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let cur = poll_settled_link_speed(io, delay_us)?;
+    let (cur, cfg0) = poll_consistent_speed_and_idle_cfg0(io, delay_us)?;
+    let orig_width_bits = pending.recovery_cfg0_width.unwrap_or(cfg0 & 0x0070_0000);
     if cur == target_before {
-        let cfg0 = poll_xp_link_config_idle(io, delay_us)?;
         let want_rate = pascal_link_rate_bits(target_before);
-        if (cfg0 & 0x000c_0000) != want_rate {
-            let orig_width_bits = cfg0 & 0x0070_0000;
+        if (cfg0 & 0x000c_0000) != want_rate || (cfg0 & 0x0070_0000) != orig_width_bits {
             restore_xp_cfg0_rate_idle(io, target_before, orig_width_bits, delay_us)?;
         }
         pending.recovery_retrain_to = None;
+        pending.recovery_cfg0_width = None;
         return Ok(());
     }
     let lcs = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
@@ -694,7 +701,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
             wrote_8b8c0 = true;
         }
         let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
-        let orig_width_bits = cfg0 & 0x0070_0000;
+        let orig_width_bits = pending.recovery_cfg0_width.unwrap_or(cfg0 & 0x0070_0000);
         let recovered = run_pascal_xp_link_change_attempts(
             io,
             target_before,
@@ -751,6 +758,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
     }
     if res.is_ok() {
         pending.recovery_retrain_to = None;
+        pending.recovery_cfg0_width = None;
     }
     match (res, cleanup_err) {
         (Ok(()), None) => Ok(()),
@@ -1109,6 +1117,9 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     if let Some(target_before) = skipped_recovery_target {
         if let Some(pending) = pending_restore {
             pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
+            if let Some(orig_width_bits) = programmed_cfg0_width {
+                pending.recovery_cfg0_width = pending.recovery_cfg0_width.or(Some(orig_width_bits));
+            }
         }
     }
 
@@ -6291,5 +6302,93 @@ mod tests {
         assert_eq!(mock.lcs2, 1);
         assert_eq!(mock.cya0, 0x0001_0000);
         assert_eq!(bridge_tls, 1);
+    }
+
+    #[test]
+    fn pending_recovery_revalidates_speed_after_cfg0_idle_and_restores_saved_width() {
+        struct InflightDirectiveMock {
+            lcs: u32,
+            cfg0: u32,
+            cfg0_reads: u32,
+            dl_mgr_0: u32,
+            priv_xv_0: u32,
+            retrains: u32,
+        }
+        impl RegisterIo for InflightDirectiveMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0_reads += 1;
+                        if self.cfg0_reads == 2 {
+                            // Directive finishes while waiting for CFG0 idle, advancing link to Gen2.
+                            self.cfg0 &= !0x1f;
+                            self.lcs = (16 << 20) | (2 << 16);
+                        }
+                        Ok(self.cfg0)
+                    }
+                    NV_XP_DL_MGR_0 => Ok(self.dl_mgr_0),
+                    NV_XVE_PRIV_XV_0 => Ok(self.priv_xv_0),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0 = value & !0x1f;
+                        if (value & 0x1f) == 1 {
+                            self.retrains += 1;
+                            let speed = match value & 0x000c_0000 {
+                                0x0008_0000 => 1u32,
+                                0x0004_0000 => 2,
+                                0x0000_0000 => 3,
+                                _ => 1,
+                            };
+                            self.lcs = (16 << 20) | (speed << 16);
+                        }
+                    }
+                    NV_XP_DL_MGR_0 => self.dl_mgr_0 = value,
+                    NV_XVE_PRIV_XV_0 => self.priv_xv_0 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        // Starts at Gen1 with CFG0 busy and width zeroed (`0x0000_5801`).
+        let mut mock = InflightDirectiveMock {
+            lcs: (16 << 20) | (1 << 16),
+            cfg0: 0x0000_5801,
+            cfg0_reads: 0,
+            dl_mgr_0: 0,
+            priv_xv_0: 0,
+            retrains: 0,
+        };
+        let mut pending = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen1),
+            recovery_cfg0_width: Some(0x0040_0000),
+            ..PendingLegacyPcieRestore::default()
+        };
+        assert_eq!(pending.try_restore(&mut mock, |_| {}), Ok(()));
+        assert!(pending.is_empty());
+        assert_eq!(mock.retrains, 1);
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(
+            mock.cfg0 & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen1)
+        );
+        assert_eq!(mock.cfg0 & 0x0070_0000, 0x0040_0000);
+
+        // Already at Gen1 with Gen1 rate bits, but width was zeroed: deferred restore must still
+        // restore `recovery_cfg0_width`.
+        mock.cfg0 = pascal_link_rate_bits(PcieSpeed::Gen1) | 0x0000_5800;
+        mock.cfg0_reads = 10;
+        let mut pending_width = PendingLegacyPcieRestore {
+            recovery_retrain_to: Some(PcieSpeed::Gen1),
+            recovery_cfg0_width: Some(0x0040_0000),
+            ..PendingLegacyPcieRestore::default()
+        };
+        assert_eq!(pending_width.try_restore(&mut mock, |_| {}), Ok(()));
+        assert!(pending_width.is_empty());
+        assert_eq!(mock.cfg0 & 0x0070_0000, 0x0040_0000);
     }
 }

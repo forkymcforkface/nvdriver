@@ -896,6 +896,10 @@ impl GpuLease {
     }
     /// Reserves a module-lifetime legacy PCIe baseline retention slot and module pin BEFORE
     /// mutating hardware during an opt-in legacy PCIe link-speed override.
+    ///
+    /// Uses the probe-time `gpu.pci_dsn` consistently from admission through publication so
+    /// reservation and retention always share one stable identity (either verified nonzero DSN
+    /// + `PMC_BOOT_0`, or BDF + `PMC_BOOT_0` on environments like VFIO that do not expose DSN).
     pub(crate) fn reserve_legacy_pcie_slot(&self) -> bool {
         // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
         unsafe {
@@ -903,12 +907,7 @@ impl GpuLease {
             let Some(id) = gpu.pci_identity else {
                 return false;
             };
-            let dsn = if gpu.pci_dsn != 0 {
-                gpu.pci_dsn
-            } else {
-                nv_rs_pci_dsn(gpu.pci.as_ptr())
-            };
-            reserve_legacy_pcie_slot_for_identity(id, dsn, gpu.boot.boot0)
+            reserve_legacy_pcie_slot_for_identity(id, gpu.pci_dsn, gpu.boot.boot0)
         }
     }
     /// Releases a previously reserved (uncommitted) legacy PCIe retention slot when the
@@ -936,14 +935,9 @@ impl GpuLease {
             let merged = merge_gpu_pending_legacy_pcie_restore(gpu, pending);
             if !merged.is_empty() {
                 if let Some(id) = gpu.pci_identity {
-                    let dsn = if gpu.pci_dsn != 0 {
-                        gpu.pci_dsn
-                    } else {
-                        nv_rs_pci_dsn(gpu.pci.as_ptr())
-                    };
                     let _ = retain_legacy_pcie_restore_for_identity(
                         id,
-                        dsn,
+                        gpu.pci_dsn,
                         gpu.boot.boot0,
                         &merged,
                     );
@@ -2088,16 +2082,10 @@ impl KernelGpu {
         if unsafe { try_revalidate_legacy_pcie_identity(self) } {
             let pending_pcie = load_gpu_pending_legacy_pcie_restore(self);
             if !pending_pcie.is_empty() {
-                let dsn = if self.pci_dsn != 0 {
-                    self.pci_dsn
-                } else {
-                    // SAFETY: `self.pci` is a live PCI handle owned by `KernelGpu` during close.
-                    unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) }
-                };
                 let retained = match self.pci_identity {
                     Some(id) => retain_legacy_pcie_restore_for_identity(
                         id,
-                        dsn,
+                        self.pci_dsn,
                         self.boot.boot0,
                         &pending_pcie,
                     ),
@@ -2765,6 +2753,7 @@ const EMPTY_PENDING_LEGACY_PCIE: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRes
         xve_dev_ctrl: None,
         upstream_tls: None,
         recovery_retrain_to: None,
+        recovery_cfg0_width: None,
         prereq_mask: 0,
         prereq_vals: [0; 9],
     };
@@ -2844,6 +2833,7 @@ fn copy_pending_legacy_pcie(
     dst.xve_dev_ctrl = src.xve_dev_ctrl;
     dst.upstream_tls = src.upstream_tls;
     dst.recovery_retrain_to = src.recovery_retrain_to;
+    dst.recovery_cfg0_width = src.recovery_cfg0_width;
     dst.prereq_mask = src.prereq_mask;
     let mut i = 0;
     while i < dst.prereq_vals.len() {
@@ -3169,19 +3159,23 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
             if slot.bdf_key == key {
                 if slot.reserved && slot.pending.is_empty() {
                     out = (RetainedLegacyPcieLoad::None, false);
-                } else if dsn != 0 && slot.dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0 {
-                    // Verified same physical GPU: import the saved baseline for restoration.
+                } else if (dsn != 0 && slot.dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0)
+                    || (dsn == 0 && slot.dsn == 0 && slot.boot0 == boot0)
+                {
+                    // Verified same physical GPU (matching non-zero DSN + `PMC_BOOT_0`, or
+                    // matching BDF + `PMC_BOOT_0` on DSN-less environments such as VFIO):
+                    // import the saved baseline for restoration.
                     let mut copy = EMPTY_PENDING_LEGACY_PCIE;
                     copy_pending_legacy_pcie(&mut copy, &slot.pending);
                     out = (RetainedLegacyPcieLoad::Verified(copy), false);
-                } else if dsn != 0 && slot.dsn != 0 {
+                } else if (dsn != 0 && slot.dsn != 0) || (dsn == 0 && slot.dsn == 0) {
                     // Verified different physical GPU at this BDF: retire the old slot and
                     // release its module pin.
                     let pinned = retire_retained_legacy_pcie_slot(slot);
                     out = (RetainedLegacyPcieLoad::None, pinned);
                 } else {
-                    // Missing or unreadable DSN (`dsn == 0 || slot.dsn == 0`) cannot verify
-                    // whether this is the same physical GPU. Preserve the retained slot and
+                    // One side has a non-zero DSN and the other has `0` (e.g. transient DSN
+                    // read failure or mixed DSN/DSN-less swap): preserve the retained slot and
                     // module pin, mark identity uncertainty, and do NOT copy stored register
                     // baselines to an unverified binding.
                     out = (RetainedLegacyPcieLoad::UnverifiedIdentity, false);
@@ -4397,12 +4391,12 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_legacy_pcie_restore(storage: *mut Kerne
             0
         } else {
             let retained = if let Some(id) = gpu.pci_identity {
-                let dsn = if gpu.pci_dsn != 0 {
-                    gpu.pci_dsn
-                } else {
-                    nv_rs_pci_dsn(gpu.pci.as_ptr())
-                };
-                retain_legacy_pcie_restore_for_identity(id, dsn, gpu.boot.boot0, &pending)
+                retain_legacy_pcie_restore_for_identity(
+                    id,
+                    gpu.pci_dsn,
+                    gpu.boot.boot0,
+                    &pending,
+                )
             } else {
                 false
             };
@@ -6177,7 +6171,14 @@ mod pm_tests {
             ..EMPTY_PENDING_LEGACY_PCIE
         };
 
-        // Pre-mutation reservation acquires one module pin and releases cleanly when unused.
+        // Pre-mutation reservation acquires one module pin and releases cleanly when unused
+        // (for both DSN-bearing and DSN-less VFIO GPUs).
+        assert!(reserve_legacy_pcie_slot_with_hooks(
+            id, 0, boot0, pin_get, pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_legacy_pcie_slot_with_hooks(id, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
         assert!(!reserve_legacy_pcie_slot_with_hooks(
             id,
             dsn,
@@ -6245,13 +6246,17 @@ mod pm_tests {
         clear_retained_legacy_pcie_restore_with_hooks(id, pin_put);
         assert_eq!(PINS.load(Ordering::Acquire), 0);
 
-        // Unidentified baseline (`stored_dsn == 0`): a successor with a nonzero DSN must NOT
-        // claim or overwrite the slot's DSN/boot0, must return `false` on rejected merge, and
-        // loading with that successor's DSN must remain `UnverifiedIdentity`.
+        // DSN-less baseline (`stored_dsn == 0`, e.g. VFIO): a matching DSN-less rebind with the
+        // same BDF + `PMC_BOOT_0` adopts the pending restore cleanly, while a successor with a
+        // nonzero DSN must NOT claim or overwrite the slot's DSN/boot0.
         assert!(retain_legacy_pcie_restore_with_hooks(
             id, 0, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(id, 0, boot0, pin_put),
+            RetainedLegacyPcieLoad::Verified(pending)
+        );
         assert!(!retain_legacy_pcie_restore_with_hooks(
             id,
             dsn,
