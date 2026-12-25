@@ -701,12 +701,15 @@ a new entry starts at SD-26.
   `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
 - **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
   so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
-  maximum. The NVML counts stay, or fall to the new sum if that is smaller, and go on from there: too low, never too
-  high. Counts from before the start are only in the Xid 48 totals.
+  maximum. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
+  to its new reading if smaller (too low, never too high), and an already-established subpartition preserves its runtime
+  delta even on a poll where a previously unreadable sibling subpartition is first observed and baselined at 0 (matching
+  stock's per-subpartition session start without exposing pre-start errors). Counts from before the start are only in
+  the Xid 48 totals.
 - **Why:** the poll only reads, and what a write to the status word does has not been tested on a card.
 - **Stock's likely reason:** guess: it clears the interrupt with the same write, and starts each session at 0.
 - **Suspect it when:** the first Xid 48 total is larger than its `delta`, a total is above 4.29 billion, or NVML counts fall.
-- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `update_live_ecc_snapshot` in `rmapi/gpu.rs`.
+- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `LiveEccState::update_from_snapshot` in `rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-125: some of the GV100 driver's own memory can lie on a retired page

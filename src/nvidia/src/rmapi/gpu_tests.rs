@@ -8036,6 +8036,15 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [[501, 300], [62, 30]], (1, 2)),
         (3, [[502, 300], [63, 30]], (2, 3)),
     ];
+    // Per-subpartition baselines preserve subpartition 0's full runtime delta (`+99` -> `100`)
+    // even on the same poll where previously unreadable subpartition 1 first reports (`300`),
+    // while excluding subpartition 1's pre-start errors (`SD-120`).
+    let simultaneous_advance_and_first_obs: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (1, [[500, 0], [60, 0]], (0, 0)),
+        (1, [[501, 0], [62, 0]], (1, 2)),
+        (3, [[600, 300], [62, 30]], (100, 2)),
+        (3, [[600, 305], [62, 31]], (105, 3)),
+    ];
     let falls: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
         (3, [[900, 0], [100, 0]], (0, 0)),
         (3, [[910, 0], [104, 0]], (10, 4)),
@@ -8045,7 +8054,13 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [[400, 0], [40, 0]], (10, 4)),
         (3, [[401, 0], [42, 0]], (11, 6)),
     ];
-    for polls in [both_read_at_start, unread_at_start, falls, overflow] {
+    for polls in [
+        both_read_at_start,
+        unread_at_start,
+        simultaneous_advance_and_first_obs,
+        falls,
+        overflow,
+    ] {
         let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
         for &(subps, [sbe, dbe], published) in polls {
             let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
@@ -37249,5 +37264,48 @@ fn pascal_detailed_ecc_counts_uses_fb_geo_partition_mask_when_live_ecc_invalid()
             want.0,
             "location={loc}"
         );
+    }
+}
+
+#[test]
+fn pascal_detailed_ecc_counts_falls_back_to_fuse_subp_mask_when_fb_geo_absent() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.fb_geo = None;
+        // Floorswept fuse mask `0xf3`: active physical FBPAs are 0, 2, 3 (physical 1 disabled).
+        facts.ecc_active_subp_mask = Some(0xf3);
+        facts.live_ecc.valid = true;
+        facts.live_ecc.per_fbpa_sbe[0] = 11;
+        facts.live_ecc.per_fbpa_sbe[1] = 999; // inactive physical partition 1
+        facts.live_ecc.per_fbpa_sbe[2] = 22;
+        facts.live_ecc.per_fbpa_sbe[3] = 33;
+    }
+
+    // Logical partition 1 must map to active physical partition 2 (SBE=22), NOT inactive
+    // physical partition 1 (SBE=999), and logical partition 3 must return empty OK.
+    for (loc, want_sbe) in [(0u32, 11u64), (1, 22), (2, 33), (3, 0)] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = logical FBPA
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0,
+            "location={loc}"
+        );
+        let got_sbe = u64::from_le_bytes(params[24..32].try_into().unwrap());
+        assert_eq!(got_sbe, want_sbe, "location={loc}");
     }
 }

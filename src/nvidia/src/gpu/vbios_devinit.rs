@@ -1291,22 +1291,17 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
             (sbe, dbe)
         }
         4 if header.subversion == 1 => {
-            let needed = 0x10 + 16 * 20;
-            if header.size < needed as u16 || raw.len() < needed {
-                return Err(NvStatus(0x25));
-            }
             let mut sbe = 0u64;
             let mut dbe = 0u64;
-            let mut p = 0usize;
-            while p < 16 {
-                let entry = decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20);
+            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
                 sbe = sbe
                     .saturating_add(u64::from(entry[4]))
                     .saturating_add(u64::from(entry[6]));
                 dbe = dbe
                     .saturating_add(u64::from(entry[5]))
                     .saturating_add(u64::from(entry[7]));
-                p += 1;
+            }) {
+                return Err(NvStatus(0x25));
             }
             (sbe, dbe)
         }
@@ -1342,6 +1337,29 @@ fn decode_inforom_ecc_v41_partition(raw: &[u8], b: usize) -> [u32; 8] {
     ]
 }
 
+#[inline]
+fn for_each_inforom_ecc_v41_partition(
+    header: &InfoRomObjectHeader,
+    raw: &[u8],
+    mut visit: impl FnMut(usize, [u32; 8]),
+) -> bool {
+    const NEEDED: usize = 0x10 + 16 * 20;
+    if !crate::le::idx::eq(&header.object_type, b"ECC")
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < NEEDED as u16
+        || raw.len() < NEEDED
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        visit(p, decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20));
+        p += 1;
+    }
+    true
+}
+
 /// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (`0` kernel stack,
 /// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
 /// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]`.
@@ -1355,26 +1373,13 @@ pub fn parse_inforom_ecc_v41_into_with_checksum(
     let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
         return false;
     };
-    let needed = 0x10 + 16 * 20;
-    if !crate::le::idx::eq(&header.object_type, b"ECC")
-        || header.version != 4
-        || header.subversion != 1
-        || header.size < needed as u16
-        || raw.len() < needed
-    {
-        return false;
-    }
-    let mut p = 0usize;
-    while p < 16 {
-        let entry = decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20);
+    for_each_inforom_ecc_v41_partition(&header, raw, |p, entry| {
         let mut k = 0usize;
         while k < 8 {
             out[p][k] = entry[k];
             k += 1;
         }
-        p += 1;
-    }
-    true
+    })
 }
 
 /// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place, verifying the

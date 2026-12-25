@@ -18923,14 +18923,81 @@ fn read_vbios_facts_keeps_bar0_chip_sku_when_acpi_rom_lacks_it() {
     );
 }
 
-#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 mod live_ecc_tests {
     use super::*;
     use nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot;
 
+    fn with_live_ecc_lock<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: Balances `nv_rs_live_ecc_lock_acquire` below.
+                unsafe { nv_rs_live_ecc_lock_release() };
+            }
+        }
+        // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` protects all `LIVE_ECC_*` globals.
+        unsafe { nv_rs_live_ecc_lock_acquire() };
+        let _guard = Guard;
+        f()
+    }
+
+    fn live_ecc_has_slot(gpu_id: u32) -> bool {
+        // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+        with_live_ecc_lock(|| unsafe { live_ecc_slot_for(gpu_id, false).is_some() })
+    }
+
+    struct LiveEccRetiredStateGuard {
+        owners: [u32; LIVE_ECC_RETIRED_SLOTS],
+        active: [u64; LIVE_ECC_RETIRED_SLOTS],
+        retired: [u64; LIVE_ECC_RETIRED_SLOTS],
+        cursor: usize,
+        evicted: [(u32, u64); LIVE_ECC_RETIRED_SLOTS],
+        evicted_cursor: usize,
+        overflow_floor: u64,
+        floor: u64,
+    }
+
+    impl LiveEccRetiredStateGuard {
+        fn save() -> Self {
+            with_live_ecc_lock(|| {
+                // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+                unsafe {
+                    Self {
+                        owners: *ptr::addr_of!(LIVE_ECC_RETIRED_OWNERS),
+                        active: *ptr::addr_of!(LIVE_ECC_ACTIVE_GENS),
+                        retired: *ptr::addr_of!(LIVE_ECC_RETIRED_GENS),
+                        cursor: *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR),
+                        evicted: *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES),
+                        evicted_cursor: *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR),
+                        overflow_floor: *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR),
+                        floor: *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR),
+                    }
+                }
+            })
+        }
+    }
+
+    impl Drop for LiveEccRetiredStateGuard {
+        fn drop(&mut self) {
+            with_live_ecc_lock(|| {
+                // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+                unsafe {
+                    *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = self.owners;
+                    *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = self.active;
+                    *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = self.retired;
+                    *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = self.cursor;
+                    *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = self.evicted;
+                    *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = self.evicted_cursor;
+                    *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = self.overflow_floor;
+                    *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = self.floor;
+                }
+            });
+        }
+    }
+
     #[test]
     fn live_ecc_slot_updates_syncs_and_clears_safely() {
-        #[cfg(feature = "host")]
         let _pool = lock_test_engine_pool();
         let gpu_id = 0x4200;
         let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
@@ -19011,8 +19078,7 @@ mod live_ecc_tests {
         }
         assert!(facts.live_ecc.valid);
         assert_eq!(facts.live_ecc.dram_sbe, 0);
-        // SAFETY: Serialized test holds `_pool`; read-only slot lookup for `gpu_id`.
-        assert!(unsafe { live_ecc_slot_for(gpu_id, false) }.is_some());
+        assert!(live_ecc_has_slot(gpu_id));
         // SAFETY: Serialized test holds `_pool`; syncing under wrong generation (3 != 2) clears live_ecc.
         unsafe {
             sync_live_ecc_into_facts(gpu_id, 3, &mut facts);
@@ -19028,7 +19094,10 @@ mod live_ecc_tests {
             update_live_ecc_with_generation(gpu_id, 1, &stale_gen1);
             update_live_ecc_with_generation(gpu_id, 2, &next);
             set_live_ecc_expected_mask(gpu_id, 2, Some(0x03));
-            assert!(live_ecc_slot_for(gpu_id, false).is_none());
+        }
+        assert!(!live_ecc_has_slot(gpu_id));
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             sync_live_ecc_into_facts(gpu_id, 0, &mut facts);
             assert!(!facts.live_ecc.valid);
             sync_live_ecc_into_facts(gpu_id, 2, &mut facts);
@@ -19056,8 +19125,11 @@ mod live_ecc_tests {
             assert!(facts.live_ecc.valid);
             assert_eq!(facts.live_ecc.dram_sbe, 5);
             release_live_ecc_slot(0);
-            assert!(live_ecc_slot_for(0, false).is_none());
+        }
+        assert!(!live_ecc_has_slot(0));
 
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             let mut zero_gpu_entries = [[0u32; 8]; 16];
             zero_gpu_entries[0][4] = 99;
             let ir_handle = publish_inforom_ecc_v41(0, &zero_gpu_entries)
@@ -19065,43 +19137,33 @@ mod live_ecc_tests {
             ir_handle.with_table(|t| assert_eq!(t.map(|v| v[0][4]), Some(99)));
             release_inforom_slots(0);
             ir_handle.with_table(|t| assert!(t.is_none()));
+        }
 
-            // Regression (`gpt-6.3-astra`): round-robin churn of >64 removed GPUs must NOT evict
-            // a suspended GPU's active generation record, so subsequent removal still retires it
-            // and blocks delayed pollers from reclaiming a live-ECC slot.
-            let saved_owners = *ptr::addr_of!(LIVE_ECC_RETIRED_OWNERS);
-            let saved_active = *ptr::addr_of!(LIVE_ECC_ACTIVE_GENS);
-            let saved_retired = *ptr::addr_of!(LIVE_ECC_RETIRED_GENS);
-            let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
-            let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
-            let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
-            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
-            let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
+        // Regression (`gpt-6.3-astra`): round-robin churn of >64 removed GPUs must NOT evict
+        // a suspended GPU's active generation record, so subsequent removal still retires it
+        // and blocks delayed pollers from reclaiming a live-ECC slot.
+        {
+            let _retired_guard = LiveEccRetiredStateGuard::save();
             let suspended_gid = 0x0099_0000;
-            set_live_ecc_expected_mask(suspended_gid, 7, Some(0xff));
-            update_live_ecc_with_generation(suspended_gid, 7, &base);
-            // Suspend (runtime stop without GPU removal): frees slot, keeps active_gen = 7.
-            release_live_ecc_slot_for_generation(suspended_gid, Some(7));
-            for k in 0..80u32 {
-                let churn_gid = 0x00a0_0000 + k;
-                set_live_ecc_expected_mask(churn_gid, 1, Some(0xff));
-                release_live_ecc_slot(churn_gid);
+            // SAFETY: Serialized test holds `_pool`; helpers acquire `nv_rs_live_ecc_lock` internally.
+            unsafe {
+                set_live_ecc_expected_mask(suspended_gid, 7, Some(0xff));
+                update_live_ecc_with_generation(suspended_gid, 7, &base);
+                // Suspend (runtime stop without GPU removal): frees slot, keeps active_gen = 7.
+                release_live_ecc_slot_for_generation(suspended_gid, Some(7));
+                for k in 0..80u32 {
+                    let churn_gid = 0x00a0_0000 + k;
+                    set_live_ecc_expected_mask(churn_gid, 1, Some(0xff));
+                    release_live_ecc_slot(churn_gid);
+                }
+                // Now remove the suspended GPU: its active_gen (7) must still be tracked and retired.
+                release_live_ecc_slot(suspended_gid);
+                update_live_ecc_with_generation(suspended_gid, 7, &next);
             }
-            // Now remove the suspended GPU: its active_gen (7) must still be tracked and retired.
-            release_live_ecc_slot(suspended_gid);
-            update_live_ecc_with_generation(suspended_gid, 7, &next);
             assert!(
-                live_ecc_slot_for(suspended_gid, false).is_none(),
+                !live_ecc_has_slot(suspended_gid),
                 "delayed poller from removed suspended GPU must not reclaim a slot after churn"
             );
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = saved_owners;
-            *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = saved_active;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = saved_retired;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
         }
 
         // When full FbGeometry fails (e.g. L2/FBIO broadcast unavailable), refresh_live_fb_geometry
@@ -19159,7 +19221,6 @@ mod live_ecc_tests {
 
     #[test]
     fn live_ecc_suspend_resume_preserves_generation_until_gpu_remove() {
-        #[cfg(feature = "host")]
         let _pool = lock_test_engine_pool();
         let gpu_id = 0x4202;
         let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
@@ -19185,7 +19246,10 @@ mod live_ecc_tests {
 
             // Suspend runtime stop (`clear_live_ecc` -> `Some(1)`): clears slot without retiring gen 1.
             release_live_ecc_slot_for_generation(gpu_id, Some(1));
-            assert!(live_ecc_slot_for(gpu_id, false).is_none());
+        }
+        assert!(!live_ecc_has_slot(gpu_id));
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             sync_live_ecc_into_facts(gpu_id, 1, &mut facts);
             assert!(!facts.live_ecc.valid);
 
@@ -19207,27 +19271,26 @@ mod live_ecc_tests {
             release_live_ecc_slot_for_generation(gpu_id, Some(1));
             release_live_ecc_slot(gpu_id);
             update_live_ecc_with_generation(gpu_id, 1, &resumed_base);
-            assert!(live_ecc_slot_for(gpu_id, false).is_none());
+        }
+        assert!(!live_ecc_has_slot(gpu_id));
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             sync_live_ecc_into_facts(gpu_id, 1, &mut facts);
             assert!(!facts.live_ecc.valid);
+        }
 
-            // Removal-before-churn regression: evicting a removed GPU's retired-gen record
-            // after >64 distinct GPU IDs churn must raise `LIVE_ECC_EVICTED_RETIRED_FLOOR` so a
-            // delayed poller for the removed GPU can NEVER reclaim a live telemetry slot, while
-            // an active GPU that stayed in the table keeps publishing cleanly.
-            let saved_owners = *ptr::addr_of!(LIVE_ECC_RETIRED_OWNERS);
-            let saved_active = *ptr::addr_of!(LIVE_ECC_ACTIVE_GENS);
-            let saved_retired = *ptr::addr_of!(LIVE_ECC_RETIRED_GENS);
-            let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
-            let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
-            let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
-            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
-            let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
-            let active_gpu = 0x7700_0001u32;
-            let removed_gpu = 0x7700_0002u32;
-            let mut active_snap = FbpaEccSnapshot::zero();
-            active_snap.valid_subp_mask = 0x3;
-            active_snap.per_subp_sbe[0] = [1, 2];
+        // Removal-before-churn regression: evicting a removed GPU's retired-gen record
+        // after >64 distinct GPU IDs churn must raise `LIVE_ECC_EVICTED_RETIRED_FLOOR` so a
+        // delayed poller for the removed GPU can NEVER reclaim a live telemetry slot, while
+        // an active GPU that stayed in the table keeps publishing cleanly.
+        let _retired_guard = LiveEccRetiredStateGuard::save();
+        let active_gpu = 0x7700_0001u32;
+        let removed_gpu = 0x7700_0002u32;
+        let mut active_snap = FbpaEccSnapshot::zero();
+        active_snap.valid_subp_mask = 0x3;
+        active_snap.per_subp_sbe[0] = [1, 2];
+        // SAFETY: Serialized test holds `_pool`; helpers acquire `nv_rs_live_ecc_lock` internally.
+        unsafe {
             update_live_ecc_with_generation(active_gpu, 5, &active_snap);
             update_live_ecc_with_generation(removed_gpu, 10, &active_snap);
             release_live_ecc_slot(removed_gpu);
@@ -19237,33 +19300,51 @@ mod live_ecc_tests {
                 update_live_ecc_with_generation(churn_id, churn_gen, &active_snap);
                 release_live_ecc_slot(churn_id);
             }
-            // Delayed poller for `removed_gpu` (gen 10) must stay blocked even if `gpu_registry`
-            // still reports gen 10 live before worker join (via `LIVE_ECC_EVICTED_RETIRED_ENTRIES`),
-            // and must STILL stay blocked after >128 distinct GPU churns overflow both 64-entry
-            // tables (via `LIVE_ECC_EVICTED_OVERFLOW_FLOOR`).
-            nv_rs_live_ecc_lock_acquire();
-            assert_eq!(live_ecc_retired_gen_locked(removed_gpu, true), 10);
-            assert_eq!(live_ecc_retired_gen_locked(removed_gpu, false), 10);
-            nv_rs_live_ecc_lock_release();
+        }
+        // Delayed poller for `removed_gpu` (gen 10) must stay blocked even if `gpu_registry`
+        // still reports gen 10 live before worker join (via `LIVE_ECC_EVICTED_RETIRED_ENTRIES`),
+        // and must STILL stay blocked after >128 distinct GPU churns overflow both 64-entry
+        // tables (via `LIVE_ECC_EVICTED_OVERFLOW_FLOOR`).
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                assert_eq!(live_ecc_retired_gen_locked(removed_gpu, true), 10);
+                assert_eq!(live_ecc_retired_gen_locked(removed_gpu, false), 10);
+            }
+        });
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             for k in 80..160u32 {
                 let churn_id = 0x7700_1000 + k;
                 let churn_gen = 20 + u64::from(k);
                 update_live_ecc_with_generation(churn_id, churn_gen, &active_snap);
                 release_live_ecc_slot(churn_id);
             }
-            nv_rs_live_ecc_lock_acquire();
-            assert!(
-                live_ecc_retired_gen_locked(removed_gpu, true) >= 10,
-                "retired gen 10 must not bypass floor after >128 distinct GPU churns"
-            );
-            assert!(live_ecc_retired_gen_locked(removed_gpu, false) >= 10);
-            nv_rs_live_ecc_lock_release();
+        }
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                assert!(
+                    live_ecc_retired_gen_locked(removed_gpu, true) >= 10,
+                    "retired gen 10 must not bypass floor after >128 distinct GPU churns"
+                );
+                assert!(live_ecc_retired_gen_locked(removed_gpu, false) >= 10);
+            }
+        });
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             update_live_ecc_with_generation(removed_gpu, 10, &active_snap);
-            assert!(live_ecc_slot_for(removed_gpu, false).is_none());
-            // Active GPU (gen 5) remained in the table and still updates cleanly.
-            active_snap.per_subp_sbe[0] = [4, 5];
+        }
+        assert!(!live_ecc_has_slot(removed_gpu));
+        // Active GPU (gen 5) remained in the table and still updates cleanly.
+        active_snap.per_subp_sbe[0] = [4, 5];
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             update_live_ecc_with_generation(active_gpu, 5, &active_snap);
-            assert!(live_ecc_slot_for(active_gpu, false).is_some());
+        }
+        assert!(live_ecc_has_slot(active_gpu));
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
             release_live_ecc_slot(active_gpu);
             // Concurrent publish vs remove under the real `nv_rs_live_ecc_lock` spinlock.
             // Seed `conc_gpu` at `conc_gen` first so `release_live_ecc_slot(conc_gpu)` retires
@@ -19283,23 +19364,13 @@ mod live_ecc_tests {
             }
             release_live_ecc_slot(conc_gpu);
             publisher.join().unwrap();
-            assert!(live_ecc_slot_for(conc_gpu, false).is_none());
-            // Restore retired-generation state so unrelated tests in this binary keep low generations.
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = saved_owners;
-            *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = saved_active;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = saved_retired;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
+            assert!(!live_ecc_has_slot(conc_gpu));
         }
     }
 
     #[test]
     fn live_ecc_narrowing_expected_mask_recomputes_validity_and_unopened_registered_gpu_survives_floor()
     {
-        #[cfg(feature = "host")]
         let _pool = lock_test_engine_pool();
         let gpu_id = 0x4277;
         let gen_id = 3u64;
@@ -19325,15 +19396,26 @@ mod live_ecc_tests {
         // runtime ticks do not re-read PTOP/FUSE registers every second.
         let full_gpu_id = 0x4278;
         // SAFETY: serialized under `_pool` in host unit test.
-        unsafe {
-            set_live_ecc_expected_mask(full_gpu_id, 1, None);
-            let slot_before = live_ecc_slot_for(full_gpu_id, false).unwrap();
-            assert!(!(*ptr::addr_of!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot_before]);
-            set_live_ecc_expected_mask(full_gpu_id, 1, Some(u32::MAX));
-            assert!((*ptr::addr_of!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot_before]);
-            assert_eq!((*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot_before], u32::MAX);
-            release_live_ecc_slot(full_gpu_id);
-        }
+        unsafe { set_live_ecc_expected_mask(full_gpu_id, 1, None) };
+        let slot_before = with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                let slot = live_ecc_slot_for(full_gpu_id, false).unwrap();
+                assert!(!(*ptr::addr_of!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot]);
+                slot
+            }
+        });
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { set_live_ecc_expected_mask(full_gpu_id, 1, Some(u32::MAX)) };
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                assert!((*ptr::addr_of!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot_before]);
+                assert_eq!((*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot_before], u32::MAX);
+            }
+        });
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { release_live_ecc_slot(full_gpu_id) };
 
         // Once fb_geo narrows the expected mask to 0xff (all bits present in the slot),
         // `sync_live_ecc_into_facts` reconciles validity immediately without waiting for the next poll.
@@ -19370,70 +19452,67 @@ mod live_ecc_tests {
         assert!(!facts.live_ecc.valid);
 
         // SAFETY: serialized under `_pool` in host unit test.
-        unsafe {
-            release_live_ecc_slot(gpu_id);
-            let saved_owners = *ptr::addr_of!(LIVE_ECC_RETIRED_OWNERS);
-            let saved_active = *ptr::addr_of!(LIVE_ECC_ACTIVE_GENS);
-            let saved_gens = *ptr::addr_of!(LIVE_ECC_RETIRED_GENS);
-            let saved_cursor = *ptr::addr_of!(LIVE_ECC_RETIRED_CURSOR);
-            let saved_evicted = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
-            let saved_evicted_cursor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_CURSOR);
-            let saved_overflow_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR);
-            let saved_floor = *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR);
-            // A registered-but-unopened GPU pins its generation in `LIVE_ECC_ACTIVE_GENS` before
-            // first open, so advancing BOTH `LIVE_ECC_EVICTED_RETIRED_FLOOR` and
-            // `LIVE_ECC_EVICTED_OVERFLOW_FLOOR` past its generation never rejects its later
-            // ECC publication.
-            let unopened_gpu = 0x9999u32;
-            let unopened_gen = 5u64;
-            record_live_ecc_active_generation(unopened_gpu, unopened_gen);
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = 100;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = 100;
-            nv_rs_live_ecc_lock_acquire();
-            assert_eq!(
-                live_ecc_retired_gen_locked(unopened_gpu, true),
-                unopened_gen - 1
-            );
-            // Unlisted GPUs stay blocked by the overflow/retired floors (100).
-            assert_eq!(live_ecc_retired_gen_locked(0x9998, true), 100);
-            assert_eq!(live_ecc_retired_gen_locked(0x9998, false), 100);
-            nv_rs_live_ecc_lock_release();
-            set_live_ecc_expected_mask(unopened_gpu, unopened_gen, Some(0x3ff));
-            assert!(live_ecc_slot_for(unopened_gpu, false).is_some());
-            release_live_ecc_slot(unopened_gpu);
+        unsafe { release_live_ecc_slot(gpu_id) };
+        let _retired_guard = LiveEccRetiredStateGuard::save();
+        // A registered-but-unopened GPU pins its generation in `LIVE_ECC_ACTIVE_GENS` before
+        // first open, so advancing BOTH `LIVE_ECC_EVICTED_RETIRED_FLOOR` and
+        // `LIVE_ECC_EVICTED_OVERFLOW_FLOOR` past its generation never rejects its later
+        // ECC publication.
+        let unopened_gpu = 0x9999u32;
+        let unopened_gen = 5u64;
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { record_live_ecc_active_generation(unopened_gpu, unopened_gen) };
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = 100;
+                *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = 100;
+                assert_eq!(
+                    live_ecc_retired_gen_locked(unopened_gpu, true),
+                    unopened_gen - 1
+                );
+                // Unlisted GPUs stay blocked by the overflow/retired floors (100).
+                assert_eq!(live_ecc_retired_gen_locked(0x9998, true), 100);
+                assert_eq!(live_ecc_retired_gen_locked(0x9998, false), 100);
+            }
+        });
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { set_live_ecc_expected_mask(unopened_gpu, unopened_gen, Some(0x3ff)) };
+        assert!(live_ecc_has_slot(unopened_gpu));
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { release_live_ecc_slot(unopened_gpu) };
 
-            // Remove -> evict into secondary table -> reprobe as newer gen -> delayed older-gen
-            // publication must still be rejected while the newer reprobed gen is admitted.
-            let reprobe_gpu = 0x9997u32;
-            let old_gen = 10u64;
-            let new_gen = 200u64;
-            nv_rs_live_ecc_lock_acquire();
-            live_ecc_record_evicted_retired_locked(reprobe_gpu, old_gen);
-            nv_rs_live_ecc_lock_release();
-            record_live_ecc_active_generation(reprobe_gpu, new_gen);
-            nv_rs_live_ecc_lock_acquire();
-            assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) >= old_gen);
-            assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) < new_gen);
-            nv_rs_live_ecc_lock_release();
-            set_live_ecc_expected_mask(reprobe_gpu, old_gen, Some(0x3ff));
-            assert!(
-                live_ecc_slot_for(reprobe_gpu, false).is_none(),
-                "delayed publication from evicted old generation must be rejected after reprobe"
-            );
-            set_live_ecc_expected_mask(reprobe_gpu, new_gen, Some(0x3ff));
-            assert!(
-                live_ecc_slot_for(reprobe_gpu, false).is_some(),
-                "reprobed active generation must still be admitted"
-            );
-            release_live_ecc_slot(reprobe_gpu);
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = saved_owners;
-            *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = saved_active;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = saved_gens;
-            *ptr::addr_of_mut!(LIVE_ECC_RETIRED_CURSOR) = saved_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES) = saved_evicted;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_CURSOR) = saved_evicted_cursor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = saved_overflow_floor;
-            *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = saved_floor;
-        }
+        // Remove -> evict into secondary table -> reprobe as newer gen -> delayed older-gen
+        // publication must still be rejected while the newer reprobed gen is admitted.
+        let reprobe_gpu = 0x9997u32;
+        let old_gen = 10u64;
+        let new_gen = 200u64;
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe { live_ecc_record_evicted_retired_locked(reprobe_gpu, old_gen) };
+        });
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { record_live_ecc_active_generation(reprobe_gpu, new_gen) };
+        with_live_ecc_lock(|| {
+            // SAFETY: `with_live_ecc_lock` holds `nv_rs_live_ecc_lock`.
+            unsafe {
+                assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) >= old_gen);
+                assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) < new_gen);
+            }
+        });
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { set_live_ecc_expected_mask(reprobe_gpu, old_gen, Some(0x3ff)) };
+        assert!(
+            !live_ecc_has_slot(reprobe_gpu),
+            "delayed publication from evicted old generation must be rejected after reprobe"
+        );
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { set_live_ecc_expected_mask(reprobe_gpu, new_gen, Some(0x3ff)) };
+        assert!(
+            live_ecc_has_slot(reprobe_gpu),
+            "reprobed active generation must still be admitted"
+        );
+        // SAFETY: serialized under `_pool` in host unit test.
+        unsafe { release_live_ecc_slot(reprobe_gpu) };
     }
 }
