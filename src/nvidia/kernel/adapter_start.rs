@@ -2667,7 +2667,7 @@ fn poll_legacy_ina3221(
                 I2cError::BusBusy => (6, true),
                 I2cError::InvalidSample => (8, true),
             };
-            let override_rb = if probe_override {
+            let override_rb = if probe_override && !matches!(err, I2cError::InvalidSample) {
                 if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
                     if let Ok(prev) = regs.read32(ov_reg) {
                         let _ = regs.write32(

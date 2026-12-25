@@ -449,7 +449,7 @@ fn pre_launch_map_image_failure_and_unrestored_irq_recover_through_finish() {
 }
 
 #[test]
-fn create_space_failure_finish_restores_irq_and_returns_state_error() {
+fn create_space_failure_finish_restores_irq_and_completes_recovery() {
     let loader = boot::Loader::new(&[0; 256], 0, 64).unwrap();
     let mut bus = Bus::new(CASES[2]);
     let mut state = State::new();
