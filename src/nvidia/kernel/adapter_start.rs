@@ -2108,6 +2108,44 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 /// Records the outcome of a legacy PCIe link-speed transition as bring-up notes.
 /// Fails closed with `Err(-5)` when `cleanup_status` is `Some(...)` so subsequent
 /// hardware init stages do not proceed while a PCIe register/directive state is unrecovered.
+/// Attempts to recover any pending legacy PCIe control baselines stored on `lease` before
+/// returning early or entering later init stages. Emits `NOTE_LEGACY_PCIE_GEN` on failure.
+fn try_restore_pending_legacy_pcie(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore, i32> {
+    let mut pending = match lease.pending_legacy_pcie_restore() {
+        Ok(pending) => pending,
+        Err(errno) => {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, 0x8100_0000);
+            }
+            return Err(errno);
+        }
+    };
+    if !pending.is_empty() {
+        let restore_res = pending.try_restore(guard, |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+            unsafe { nv_rs_os_busy_us(us) }
+        });
+        lease.set_pending_legacy_pcie_restore(pending);
+        if let Err(err) = restore_res {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN,
+                    0x8100_0000 | (err.0 & 0x00ff_ffff),
+                );
+            }
+            return Err(-5);
+        }
+    }
+    Ok(pending)
+}
+
 #[inline(never)]
 pub(crate) fn record_legacy_pcie_gen_outcome(
     pci: *mut core::ffi::c_void,
@@ -3298,11 +3336,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // `None` only in diagnostic bring-up (`runtime_engines=0`), which publishes no memory.
         Ok(size) => size,
         Err(errno) => {
-            // No NEW obligation exists yet, but a retained HBM or GDDR5X
+            // No NEW obligation exists yet, but a retained HBM, GDDR5X, or PCIe
             // baseline from an earlier session still belongs to this board:
             // attempt its restore so repeated failed opens cannot leave it
             // dangling. Tuning and initialization stay refused.
             restore_retained_memory_baselines(lease, pci, &mut guard);
+            let _ = try_restore_pending_legacy_pcie(lease, pci, &mut guard);
             let raw = guard
                 .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
                 .unwrap_or(u32::MAX);
@@ -3342,34 +3381,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
     // before running a new override or continuing into later init stages (even if the link
     // already reached target or `force_pcie_gen=0`).
-    let mut pending_pcie_restore = match lease.pending_legacy_pcie_restore() {
-        Ok(pending) => pending,
-        Err(errno) => {
-            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
-            unsafe {
-                nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, 0x8100_0000);
-            }
-            return Err(errno);
-        }
-    };
-    if !pending_pcie_restore.is_empty() {
-        let restore_res = pending_pcie_restore.try_restore(&mut guard, |us| {
-            // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
-            unsafe { nv_rs_os_busy_us(us) }
-        });
-        lease.set_pending_legacy_pcie_restore(pending_pcie_restore);
-        if let Err(err) = restore_res {
-            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
-            unsafe {
-                nv_rs_bringup_note(
-                    pci,
-                    NOTE_LEGACY_PCIE_GEN,
-                    0x8100_0000 | (err.0 & 0x00ff_ffff),
-                );
-            }
-            return Err(-5);
-        }
-    }
+    let mut pending_pcie_restore = try_restore_pending_legacy_pcie(lease, pci, &mut guard)?;
     // Opt-in PCIe link-speed override (#168); default `force_pcie_gen=0` remains untouched
     // in this PR. Maxwell/Pascal route opt-in overrides through the audited XP BIF state
     // machine. Unrecovered cleanup failures persist on `KernelGpu` and fail closed before

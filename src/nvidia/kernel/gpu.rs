@@ -2894,7 +2894,7 @@ fn merge_retained_legacy_pcie_slot(
     dsn: u64,
     boot0: u32,
     pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
-) {
+) -> bool {
     let encode = |opt: Option<u32>| opt.map_or(0, |v| (1u64 << 32) | u64::from(v));
     let decode = |v: u64| ((v & (1u64 << 32)) != 0).then_some(v as u32);
     let stored_dsn = slot.dsn.load(Ordering::Acquire);
@@ -2904,19 +2904,34 @@ fn merge_retained_legacy_pcie_slot(
     if !same_verified && !same_unidentified {
         // Never assign a successor's DSN/boot0 to an unidentified (`stored_dsn == 0`) slot,
         // and never clobber an identified baseline from an unverified or mismatched binding.
-        return;
+        return false;
     }
-    let merged_dl = decode(slot.dl_mgr_0.load(Ordering::Acquire)).or(pending.xp_dl_mgr_0);
-    let merged_xv = decode(slot.priv_xv_0.load(Ordering::Acquire)).or(pending.xve_priv_xv_0);
-    let merged_target = pending.recovery_retrain_to.map_or_else(
-        || slot.recovery_target.load(Ordering::Acquire),
-        |s| s as u8,
-    );
-    let merged_other = slot.other.load(Ordering::Acquire) || pending.other_unrecovered;
+    let (merged_dl, merged_xv, merged_target, merged_other) = if same_verified {
+        // A verified exclusive BAR0 owner already imported the retained record on probe/revalidation,
+        // so its current `pending` state is the authoritative remaining work; do not resurrect
+        // register restores it already completed.
+        (
+            pending.xp_dl_mgr_0,
+            pending.xve_priv_xv_0,
+            pending.recovery_retrain_to.map_or(0, |s| s as u8),
+            pending.other_unrecovered,
+        )
+    } else {
+        (
+            decode(slot.dl_mgr_0.load(Ordering::Acquire)).or(pending.xp_dl_mgr_0),
+            decode(slot.priv_xv_0.load(Ordering::Acquire)).or(pending.xve_priv_xv_0),
+            pending.recovery_retrain_to.map_or_else(
+                || slot.recovery_target.load(Ordering::Acquire),
+                |s| s as u8,
+            ),
+            slot.other.load(Ordering::Acquire) || pending.other_unrecovered,
+        )
+    };
     slot.dl_mgr_0.store(encode(merged_dl), Ordering::Release);
     slot.priv_xv_0.store(encode(merged_xv), Ordering::Release);
     slot.recovery_target.store(merged_target, Ordering::Release);
     slot.other.store(merged_other, Ordering::Release);
+    true
 }
 
 fn retain_legacy_pcie_restore_with_hooks(
@@ -2939,8 +2954,7 @@ fn retain_legacy_pcie_restore_with_hooks(
         let _guard = LegacyPcieRetentionGuard::lock();
         for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
             if slot.bdf_key.load(Ordering::Acquire) == key {
-                merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending);
-                return true;
+                return merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending);
             }
         }
     }
@@ -2955,8 +2969,10 @@ fn retain_legacy_pcie_restore_with_hooks(
         let mut res = None;
         for slot in RETAINED_LEGACY_PCIE_RESTORE.iter() {
             if slot.bdf_key.load(Ordering::Acquire) == key {
-                merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending);
-                res = Some((true, true));
+                res = Some((
+                    merge_retained_legacy_pcie_slot(slot, dsn, boot0, pending),
+                    true,
+                ));
                 break;
             }
         }
@@ -6086,18 +6102,36 @@ mod pm_tests {
         assert_eq!(verified, RetainedLegacyPcieLoad::Verified(pending));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
 
+        // Partial progress by a verified owner (e.g. `xp_dl_mgr_0` restored, only
+        // `xve_priv_xv_0` remaining) updates the retained snapshot rather than resurrecting
+        // already-completed register writes.
+        let partial = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+            xp_dl_mgr_0: None,
+            xve_priv_xv_0: pending.xve_priv_xv_0,
+            recovery_retrain_to: None,
+            other_unrecovered: false,
+        };
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id, dsn, boot0, partial, pin_get, pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(id, dsn, boot0, pin_put),
+            RetainedLegacyPcieLoad::Verified(partial)
+        );
+
         // Verified restoration clears the slot and releases the module pin.
         clear_retained_legacy_pcie_restore_with_hooks(id, pin_put);
         assert_eq!(PINS.load(Ordering::Acquire), 0);
 
         // Unidentified baseline (`stored_dsn == 0`): a successor with a nonzero DSN must NOT
-        // claim or overwrite the slot's DSN/boot0, and loading with that successor's DSN must
-        // remain `UnverifiedIdentity`.
+        // claim or overwrite the slot's DSN/boot0, must return `false` on rejected merge, and
+        // loading with that successor's DSN must remain `UnverifiedIdentity`.
         assert!(retain_legacy_pcie_restore_with_hooks(
             id, 0, boot0, pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
-        assert!(retain_legacy_pcie_restore_with_hooks(
+        assert!(!retain_legacy_pcie_restore_with_hooks(
             id,
             dsn,
             boot0 ^ 1,
