@@ -751,13 +751,66 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             let mut reg1 = lease1.lock_register_io().unwrap();
             assert!(!reg1.gp104_slot_owned());
             assert!(reg1.has_retained_dma_capacity());
-            assert_eq!(reg1.reserve_gp104_recovery_slot(), Ok(false));
+            // 1. Clean production cold-POST exit: reserves slot during run, then releases it cleanly.
+            assert_eq!(
+                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                    assert!(
+                        guard.gp104_slot_owned(),
+                        "production with_gp104_cold_post_dma must reserve recovery slot before DMA work"
+                    );
+                    Ok(())
+                }),
+                kernel_gpu::ColdPostDmaExit::Completed(Ok(()))
+            );
+            assert!(
+                !reg1.gp104_slot_owned(),
+                "clean cold-POST exit must release recovery slot"
+            );
+            assert!(reg1.has_retained_dma_capacity());
+
+            // 2. First retained-DMA exit: reserves slot via production path and occupies slot 1 (capacity still true).
+            assert_eq!(
+                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                    assert!(guard.gp104_slot_owned());
+                    guard
+                        .devinit_progress()
+                        .set(kernel_gpu::DevinitProgress::DmaRetained);
+                    Err(-5)
+                }),
+                kernel_gpu::ColdPostDmaExit::Retained
+            );
             assert!(reg1.gp104_slot_owned());
-            let dma = linux_dma::LinuxDma::from_owned_pci(pci1, 32).unwrap();
-            reg1.retain_devinit_dma(dma);
+            assert!(
+                reg1.has_retained_dma_capacity(),
+                "1 of 2 retained-DMA slots occupied must still report capacity"
+            );
             // Retained DMA must prevent clean-release from dropping the recovery slot.
             reg1.release_gp104_recovery_if_clean();
             assert!(reg1.gp104_slot_owned());
+
+            // 3. Second retained-DMA exit fills slot 2 -> capacity exhausted -> 3rd call fails closed with -EBUSY (-16).
+            assert_eq!(
+                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                    guard
+                        .devinit_progress()
+                        .set(kernel_gpu::DevinitProgress::DmaRetained);
+                    Err(-5)
+                }),
+                kernel_gpu::ColdPostDmaExit::Retained
+            );
+            assert!(
+                !reg1.has_retained_dma_capacity(),
+                "both retained-DMA slots occupied must report no capacity"
+            );
+            let mut ran_when_full = false;
+            assert_eq!(
+                reg1.with_gp104_cold_post_dma(pci1, true, |_guard, _dma| {
+                    ran_when_full = true;
+                    Ok(())
+                }),
+                kernel_gpu::ColdPostDmaExit::Precondition(-16)
+            );
+            assert!(!ran_when_full);
         }
         drop(lease1);
 

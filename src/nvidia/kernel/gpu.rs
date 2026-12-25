@@ -62,6 +62,13 @@ impl PciIdentity {
         ((self.domain as u64) << 32) | ((self.bus as u64) << 8) | self.slot as u64
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColdPostDmaExit {
+    Completed(Result<(), i32>),
+    Retained,
+    Precondition(i32),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevinitProgress {
     Fresh,
@@ -1228,6 +1235,51 @@ impl LockedGpuRegisters {
     pub(crate) fn release_gp104_recovery_if_clean(&self) {
         self.registers.gpu.release_gp104_recovery_if_clean();
     }
+    /// Runs `run` with a bus-master-capable cold-POST `LinuxDma` handle while enforcing
+    /// retained-DMA capacity, optional GP104/GP106 recovery-slot reservation before DMA
+    /// publication, clean-exit slot release, and durable DMA retention on incomplete teardown.
+    pub(crate) fn with_gp104_cold_post_dma<F>(
+        &mut self,
+        pci: *mut c_void,
+        track_recovery: bool,
+        run: F,
+    ) -> ColdPostDmaExit
+    where
+        F: FnOnce(&mut Self, &mut LinuxDma) -> Result<(), i32>,
+    {
+        if !self.has_retained_dma_capacity() {
+            return ColdPostDmaExit::Precondition(-16);
+        }
+        if track_recovery {
+            if let Err(err) = self.reserve_gp104_recovery_slot() {
+                return ColdPostDmaExit::Precondition(err);
+            }
+        }
+        // SAFETY: `pci` is a live bus-master-capable PCI token owned by `self`.
+        let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+            Ok(dma) => dma,
+            Err(error) => {
+                if track_recovery {
+                    self.release_gp104_recovery_if_clean();
+                }
+                return ColdPostDmaExit::Precondition(error.0);
+            }
+        };
+        let result = run(self, &mut dma);
+        if self.devinit_progress().get() != DevinitProgress::DmaRetained
+            && dma.close_in_place().is_ok()
+        {
+            if result.is_ok() {
+                self.record_gp104_devinit_posted(true);
+            }
+            if track_recovery {
+                self.release_gp104_recovery_if_clean();
+            }
+            return ColdPostDmaExit::Completed(result);
+        }
+        self.retain_devinit_dma(dma);
+        ColdPostDmaExit::Retained
+    }
     #[cfg(test)]
     pub(crate) fn gp104_slot_owned(&self) -> bool {
         let _guard = Gp104RetentionGuard::lock();
@@ -1393,8 +1445,9 @@ impl LockedGpuRegisters {
             }
             observed_uuid = Some(uuid);
         }
-        // SAFETY: `pci` is valid for this active `LockedGpuRegisters`.
+        // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
         if unsafe { !(*gpu).gp104_reset_checked.get() } {
+            // SAFETY: `(*gpu).pci` is a valid live PCI token owned by this active `LockedGpuRegisters`.
             let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) })
             else {
                 return Err(-5);
@@ -1934,6 +1987,8 @@ impl KernelGpu {
             );
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
+            // SAFETY: `self` is exclusively owned during removal teardown, `owner.operations.close_children`
+            // is the registered teardown callback, and `owner.allocation` remains valid until `finish`.
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
         self.close_dma()?;
@@ -2105,6 +2160,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
     function: u32,
     flags: u32,
 ) -> i32 {
+    // SAFETY: C probe caller passes an initialized `KernelGpu` storage pointer validated via `valid(storage)` before exclusive single-reference setup.
     unsafe {
         if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
             return -22;
