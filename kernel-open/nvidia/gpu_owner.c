@@ -671,19 +671,36 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
         return rc < 0 ? rc : -EIO;
     return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
-int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
+static int nv_rs_pci_bridge_identity(struct pci_dev *bridge, u64 *bdf_key_out,
+                                     u32 *vid_did_out, u64 *dsn_out)
+{
+    if (!bridge || !pci_is_pcie(bridge) || !bridge->bus)
+        return -ENODEV;
+    *bdf_key_out = (1ULL << 63) |
+                   ((u64)(u32)pci_domain_nr(bridge->bus) << 16) |
+                   ((u64)bridge->bus->number << 8) |
+                   (u64)bridge->devfn;
+    *vid_did_out = ((u32)bridge->vendor << 16) | (u32)bridge->device;
+    *dsn_out = pci_get_dsn(bridge);
+    return 0;
+}
+
+int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
+                                u32 *vid_did_out, u64 *dsn_out)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
+    struct pci_dev *bridge;
+    if (!device || !bdf_key_out || !vid_did_out || !dsn_out)
+        return -EINVAL;
+    bridge = pci_upstream_bridge(to_pci_dev(device));
+    return nv_rs_pci_bridge_identity(bridge, bdf_key_out, vid_did_out, dsn_out);
+}
+
+static int nv_rs_pci_bridge_write_target_gen(struct pci_dev *bridge, u32 target_gen)
+{
     u32 lnkcap = 0, max_gen;
     u16 lnkctl2 = 0;
     int rc;
-    if (!device || target_gen < 1 || target_gen > 5)
-        return -EINVAL;
-    pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
-        return 0;
     rc = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
     if (rc != 0)
         return rc < 0 ? rc : -EIO;
@@ -696,6 +713,42 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     rc = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
     return rc <= 0 ? rc : -EIO;
+}
+
+int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev, *bridge;
+    if (!device || target_gen < 1 || target_gen > 5)
+        return -EINVAL;
+    pdev = to_pci_dev(device);
+    bridge = pci_upstream_bridge(pdev);
+    if (!bridge || !pci_is_pcie(bridge))
+        return 0;
+    return nv_rs_pci_bridge_write_target_gen(bridge, target_gen);
+}
+
+int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
+                                          u64 expected_bdf_key,
+                                          u32 expected_vid_did,
+                                          u64 expected_dsn)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *bridge;
+    u64 cur_bdf_key = 0, cur_dsn = 0;
+    u32 cur_vid_did = 0;
+    int rc;
+    if (!device || target_gen < 1 || target_gen > 5 || expected_bdf_key == 0)
+        return -EINVAL;
+    bridge = pci_upstream_bridge(to_pci_dev(device));
+    rc = nv_rs_pci_bridge_identity(bridge, &cur_bdf_key, &cur_vid_did, &cur_dsn);
+    if (rc != 0)
+        return rc;
+    if (cur_bdf_key != expected_bdf_key ||
+        cur_vid_did != expected_vid_did ||
+        cur_dsn != expected_dsn)
+        return -ENODEV;
+    return nv_rs_pci_bridge_write_target_gen(bridge, target_gen);
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);

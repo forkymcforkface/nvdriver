@@ -488,6 +488,15 @@ const PENDING_PREREQ_REGS: [u32; 9] = [
     NV_XVE_PRIV_MISC_2,
 ];
 
+/// Identity of the PCIe upstream bridge/root port whose Target Link Speed was modified,
+/// ensuring deferred cross-binding restoration only ever writes back to the original port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpstreamPortId {
+    pub bdf_key: u64,
+    pub vid_did: u32,
+    pub dsn: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingLegacyPcieRestore {
     /// Saved `NV_XP_DL_MGR_0` (`0x8b8c0`) value if its restore write failed.
@@ -502,6 +511,8 @@ pub struct PendingLegacyPcieRestore {
     pub xve_dev_ctrl: Option<u32>,
     /// Saved upstream bridge Target Link Speed (`1..=15`) if its restore failed.
     pub upstream_tls: Option<u8>,
+    /// Identity of the original upstream bridge/root port for `upstream_tls`.
+    pub upstream_port: Option<UpstreamPortId>,
     /// Original link speed to retrain (or restore `CFG0` rate bits) back to when recovery
     /// could not complete inline.
     pub recovery_retrain_to: Option<PcieSpeed>,
@@ -573,6 +584,9 @@ impl PendingLegacyPcieRestore {
         }
         if self.upstream_tls.is_none() {
             self.upstream_tls = newer.upstream_tls;
+            self.upstream_port = newer.upstream_port;
+        } else if self.upstream_port.is_none() {
+            self.upstream_port = newer.upstream_port;
         }
         if self.recovery_retrain_to.is_none() {
             self.recovery_retrain_to = newer.recovery_retrain_to;
@@ -651,6 +665,7 @@ impl PendingLegacyPcieRestore {
         if let Some(prev_tls) = self.upstream_tls {
             if set_upstream_tls(u32::from(prev_tls)) == 0 {
                 self.upstream_tls = None;
+                self.upstream_port = None;
             } else {
                 update_cleanup_err(&mut last_err, NvStatus(0x56));
             }
@@ -715,20 +730,54 @@ impl PendingLegacyPcieRestore {
                             self.generic_retrain_to = None;
                         }
                         Ok(_) => {
-                            match PcieBifState::wait_for_link_training_clear(io, &mut delay_us)
-                                .and_then(|cur_lcs| {
-                                    PcieBifState::strobe_retrain_and_wait_settled(
+                            let target_bits = (target_before as u32) & 0xf;
+                            let orig_lcs2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2);
+                            let temp_lcs2 = match orig_lcs2 {
+                                Ok(lcs2) if (lcs2 & 0xf) != target_bits => {
+                                    let patched = (lcs2 & !0xf) | target_bits;
+                                    match write_xve_link_ctrl2(io, patched) {
+                                        Ok(()) => Ok(Some(lcs2)),
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Ok(_) => Ok(None),
+                                Err(err) => Err(err),
+                            };
+                            match temp_lcs2 {
+                                Ok(saved_lcs2) => {
+                                    let retrain_res = PcieBifState::wait_for_link_training_clear(
                                         io,
-                                        cur_lcs,
-                                        None,
                                         &mut delay_us,
                                     )
-                                }) {
-                                Ok(Some(after)) if after == target_before => {
-                                    self.generic_retrain_to = None;
+                                    .and_then(|cur_lcs| {
+                                        PcieBifState::strobe_retrain_and_wait_settled(
+                                            io,
+                                            cur_lcs,
+                                            None,
+                                            &mut delay_us,
+                                        )
+                                    });
+                                    if let Some(restore_lcs2) = saved_lcs2 {
+                                        if let Err(err) = write_xve_link_ctrl2(io, restore_lcs2) {
+                                            if self.xve_lcs2.is_none() {
+                                                self.xve_lcs2 = Some(restore_lcs2);
+                                            }
+                                            update_cleanup_err(&mut last_err, err);
+                                        }
+                                    }
+                                    match retrain_res {
+                                        Ok(Some(after)) if after == target_before => {
+                                            self.generic_retrain_to = None;
+                                        }
+                                        Ok(Some(_)) => {
+                                            update_cleanup_err(&mut last_err, NvStatus(0x65));
+                                        }
+                                        Ok(None) => {
+                                            update_cleanup_err(&mut last_err, NvStatus(0x56));
+                                        }
+                                        Err(err) => update_cleanup_err(&mut last_err, err),
+                                    }
                                 }
-                                Ok(Some(_)) => update_cleanup_err(&mut last_err, NvStatus(0x65)),
-                                Ok(None) => update_cleanup_err(&mut last_err, NvStatus(0x56)),
                                 Err(err) => update_cleanup_err(&mut last_err, err),
                             }
                         }
@@ -6638,5 +6687,54 @@ mod tests {
         assert_eq!(mock.lcs2 & 0xf, 1);
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.retrains, 2);
+    }
+
+    #[test]
+    fn deferred_generic_retrain_targets_before_when_saved_lcs2_is_higher() {
+        struct HigherLcs2Mock {
+            lcs: u32,
+            lcs2: u32,
+            retrains: u32,
+        }
+        impl RegisterIo for HigherLcs2Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2 = value & !0x8020_0000;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        // Hardware retrains to whatever endpoint LCS2.TLS is currently set to.
+                        let target = self.lcs2 & 0xf;
+                        self.lcs = (self.lcs & !(0xf << 16)) | (target << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Link drifted to Gen2 while saved baseline endpoint LCS2 had TLS=Gen3 and before=Gen1.
+        let mut mock = HigherLcs2Mock {
+            lcs: 2u32 << 16,
+            lcs2: 3,
+            retrains: 0,
+        };
+        let mut pending = PendingLegacyPcieRestore {
+            generic_retrain_to: Some(PcieSpeed::Gen1),
+            ..Default::default()
+        };
+        assert_eq!(pending.try_restore(&mut mock, |_| {}), Ok(()));
+        assert!(pending.is_empty());
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(mock.lcs2 & 0xf, 3);
+        assert_eq!(mock.retrains, 1);
     }
 }

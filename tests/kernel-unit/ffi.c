@@ -14,6 +14,20 @@
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
 int nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
 int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+int nv_rs_pci_upstream_identity(void *pci, u64 *bdf_key_out, u32 *vid_did_out, u64 *dsn_out)
+{
+    (void)pci;
+    if (bdf_key_out) *bdf_key_out = (1ULL << 63) | 0x0010ULL;
+    if (vid_did_out) *vid_did_out = 0x80861234u;
+    if (dsn_out) *dsn_out = 0;
+    return 0;
+}
+int nv_rs_pci_upstream_restore_target_gen(void *pci, u32 gen, u64 expected_bdf_key,
+                                          u32 expected_vid_did, u64 expected_dsn)
+{
+    (void)pci; (void)gen; (void)expected_vid_did; (void)expected_dsn;
+    return expected_bdf_key ? 0 : -22;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;

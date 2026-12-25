@@ -4719,7 +4719,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // FMC directly from `fw_family.boot_mode()`.
     #[cfg(not(nv_rs_edu_guest))]
     if fw_family.boot_mode().is_some() && crate::ga10x::gsp_enabled() {
-        return crate::ga10x::open(pci, level);
+        return crate::ga10x::open(lease, pci, level);
     }
 
     // A live session already owns this GPU's GSP, so a second open of the node must reuse
