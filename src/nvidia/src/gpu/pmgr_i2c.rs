@@ -580,6 +580,14 @@ where
 {
     let mfg_id = read_reg16(INA3221_REG_MFG_ID)?;
     let die_id = read_reg16(INA3221_REG_DIE_ID)?;
+    if mfg_id != INA3221_MFG_ID_TI || die_id != INA3221_DIE_ID_3221 {
+        return Ok(Ina3221Reading {
+            mfg_id,
+            die_id,
+            ch_mw: [0; 3],
+            total_mw: 0,
+        });
+    }
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
     let regs_pair = [
@@ -745,6 +753,27 @@ mod tests {
         .unwrap();
         assert_eq!(reading.ch_mw, [24_000, 0, 24_000]);
         assert_eq!(reading.total_mw, 48_000);
+    }
+
+    #[test]
+    fn ina3221_preserves_unrecognized_ids_before_channel_sample_check() {
+        for (bad_mfg, bad_die) in [(0x1234, INA3221_DIE_ID_3221), (INA3221_MFG_ID_TI, 0x9999)] {
+            let mut regs_seen = std::vec::Vec::new();
+            let reading = ina3221_read_board_power_with([0x0500, 0x0500, 0x0500], |reg| {
+                regs_seen.push(reg);
+                Ok(match reg {
+                    INA3221_REG_MFG_ID => bad_mfg,
+                    INA3221_REG_DIE_ID => bad_die,
+                    _ => 0xffff,
+                })
+            })
+            .expect("wrong IDs must return Ok(reading) for non-retryable ID classification");
+            assert_eq!(reading.mfg_id, bad_mfg);
+            assert_eq!(reading.die_id, bad_die);
+            assert_eq!(reading.ch_mw, [0, 0, 0]);
+            assert_eq!(reading.total_mw, 0);
+            assert_eq!(regs_seen, [INA3221_REG_MFG_ID, INA3221_REG_DIE_ID]);
+        }
     }
 
     #[test]
