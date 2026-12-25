@@ -6340,21 +6340,37 @@ fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
                 }
             }
             for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-                if let Ok(r) =
-                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                        nv_rs_os_busy_us(us)
-                    })
-                {
-                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
-                    let loc_word = (port << 8) | u32::from(addr);
-                    unsafe {
-                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                match pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| {
+                    // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+                    unsafe { nv_rs_os_busy_us(us) }
+                }) {
+                    Ok(r) => {
+                        let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                        let loc_word = (port << 8) | u32::from(addr);
+                        // SAFETY: `nv_rs_pmgr_power_log` logs scalar telemetry words only.
+                        unsafe {
+                            nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                        }
+                        if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
+                            && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+                        {
+                            return Some((port, addr));
+                        }
                     }
-                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
-                    {
+                    Err(pmgr_i2c::I2cError::InvalidSample) => {
+                        // `ina3221_read_board_power_with` only returns `InvalidSample` after
+                        // confirming `INA3221_MFG_ID_TI` / `INA3221_DIE_ID_3221`; preserve sensor
+                        // discovery so subsequent polls can retry once the sample settles.
+                        let id_word = (u32::from(pmgr_i2c::INA3221_MFG_ID_TI) << 16)
+                            | u32::from(pmgr_i2c::INA3221_DIE_ID_3221);
+                        let loc_word = (port << 8) | u32::from(addr);
+                        // SAFETY: `nv_rs_pmgr_power_log` logs scalar telemetry words only.
+                        unsafe {
+                            nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, 0, 0);
+                        }
                         return Some((port, addr));
                     }
+                    Err(_) => {}
                 }
             }
         }
