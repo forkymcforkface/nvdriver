@@ -37200,3 +37200,54 @@ fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
         assert_eq!(fb0_sbe, (p + 1) as u64, "logical partition {p}");
     }
 }
+
+#[test]
+fn pascal_detailed_ecc_counts_uses_fb_geo_partition_mask_when_live_ecc_invalid() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.live_ecc.valid = false;
+        facts.fb_geo = Some(FbGeometry {
+            bus_width: 128,
+            fbp_count: 2,
+            ltc_count: 4,
+            lts_count: 8,
+            l2_cache_bytes: 1024 * 1024,
+            ram_type: 3,
+            fbp_mask: 0x05,
+            partition_mask: 0x05,
+            active_subp_mask: 0x33,
+        });
+    }
+
+    // `partition_mask = 0x05` has 2 enabled FBPAs (physical 0 and 2), so logical locations
+    // `0..2` resolve to present FBPAs (`NOT_SUPPORTED` while `!live_ecc.valid`), while logical
+    // locations `>= 2` are absent and return empty `OK`.
+    for (loc, want) in [
+        (0u32, status::NOT_SUPPORTED),
+        (1, status::NOT_SUPPORTED),
+        (2, status::OK),
+        (4, status::OK),
+    ] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = FBPA index
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            want.0,
+            "location={loc}"
+        );
+    }
+}

@@ -15249,7 +15249,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
                 let partitions = match gv100.and(fb_topology_for_gpu(gpu, gpu.fb_geo)) {
                     Some(fb) => fb.partition_mask,
-                    None => 0xffff,
+                    None => gpu.fb_geo.map_or(0xffff, |geo| geo.partition_mask),
                 };
                 let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
                     place == status::OK && (gpu.ecc_enabled || gv100.is_some()),
