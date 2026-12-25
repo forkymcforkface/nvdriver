@@ -4018,6 +4018,13 @@ pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu)
 
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
+/// Serialize users of `RETAINED_GP104_RECOVERY` across the PM tests and the DMA fixture.
+#[cfg(test)]
+pub(crate) fn gp104_recovery_table() -> std::sync::MutexGuard<'static, ()> {
+    static TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod pm_tests {
     use super::*;
@@ -5135,6 +5142,7 @@ mod pm_tests {
 
     #[test]
     fn gp104_recovery_survives_halt_timeout_removal_and_rebind() {
+        let _table = gp104_recovery_table();
         static TEST_GP104_PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             TEST_GP104_PINS.fetch_add(1, Ordering::AcqRel);
@@ -5211,6 +5219,7 @@ mod pm_tests {
 
     #[test]
     fn gp104_open_claim_or_defer_decides_from_one_same_die_view() {
+        let _table = gp104_recovery_table();
         static PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             PINS.fetch_add(1, Ordering::AcqRel);
@@ -5269,6 +5278,7 @@ mod pm_tests {
 
     #[test]
     fn gp104_verified_reset_view_decides_retire_defer_and_reserve_atomically() {
+        let _table = gp104_recovery_table();
         static PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             PINS.fetch_add(1, Ordering::AcqRel);
@@ -5342,6 +5352,7 @@ mod pm_tests {
 
     #[test]
     fn pmu_i2c_recovery_slot_accepts_gp104_and_gp106_boot0_only() {
+        let _table = gp104_recovery_table();
         static PINS: AtomicU32 = AtomicU32::new(0);
         fn pin_get() -> bool {
             PINS.fetch_add(1, Ordering::AcqRel);
