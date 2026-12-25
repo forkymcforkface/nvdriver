@@ -7007,6 +7007,35 @@ pub(crate) fn any_active() -> bool {
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
+/// Runs the opt-in GA10x PCIe link-speed stage once `ga10x_gsp::boot` has passed attach
+/// preflight (GMC family, WPR2-already-up, DMA, init) and is ready to launch firmware.
+///
+/// # Safety
+/// `ctx` must point to a live `GpuLease` valid for the duration of this synchronous call.
+unsafe fn run_ga10x_pcie_gen_hook(ctx: *const c_void, pci: *mut c_void) -> Result<(), i32> {
+    // SAFETY: Caller guarantees `ctx` is a valid `&GpuLease` for the duration of `ga10x_gsp::boot`.
+    let lease = unsafe { &*(ctx.cast::<crate::gpu::GpuLease>()) };
+    // SAFETY: `lease` is active for this first-open sequence and no register lock is held.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    if let Some((before, target, after)) = crate::adapter_start::run_generic_pcie_gen_stage(
+        lease,
+        pci,
+        &mut guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+        ga10x_gsp::sleep_us,
+    )? {
+        ga10x_gsp::note(
+            pci,
+            b"PCIe link speed override (before, target, after)\0",
+            before as u64,
+            target as u64,
+            after as u64,
+            0,
+        );
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn boot(
     lease: &crate::gpu::GpuLease,
@@ -7099,31 +7128,19 @@ fn boot(
     // LibOS / WPR2 setup) started nothing on the falcons and is no boot attempt
     let mut firmware_started = false;
     let r = (|| -> Result<(Heap<Ga10xGpu>, Result<(), i32>), (i32, bool, u32)> {
-        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
-        // Always runs pending rollback recovery BEFORE checking `force_pcie_gen` or starting
-        // GSP firmware so an earlier failed open cannot leak an unrestored PCIe baseline.
+        // Always recover any pending PCIe rollback from an earlier failed open before
+        // allocating GSP state or checking attach preflight, while deferring fresh opt-in
+        // link training until `ga10x_gsp::boot` passes attach preflight (GMC/WPR2/DMA/init).
         {
             // SAFETY: `lease` is active for this first-open sequence and no register lock is held.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| (e, false, 0))?;
-            if let Some((before, target, after)) =
-                crate::adapter_start::run_generic_pcie_gen_stage(
-                    lease,
-                    pci,
-                    &mut guard,
-                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
-                    ga10x_gsp::sleep_us,
-                )
-                .map_err(|e| (e, false, 0))?
-            {
-                ga10x_gsp::note(
-                    pci,
-                    b"PCIe link speed override (before, target, after)\0",
-                    before as u64,
-                    target as u64,
-                    after as u64,
-                    0,
-                );
-            }
+            let _ = crate::adapter_start::try_restore_pending_legacy_pcie(
+                lease,
+                pci,
+                &mut guard,
+                ga10x_gsp::sleep_us,
+            )
+            .map_err(|e| (e, false, 0))?;
         }
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
@@ -7135,18 +7152,27 @@ fn boot(
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
         }
-        let Some(state) = ga10x_gsp::alloc_state() else {
+        let Some(mut state) = ga10x_gsp::alloc_state() else {
             ga10x_gsp::free(g.scratch);
             return Err((ENOMEM, false, 0));
         };
+        ga10x_gsp::set_pcie_gen_hook(
+            &mut state,
+            core::ptr::from_ref(lease).cast(),
+            run_ga10x_pcie_gen_hook,
+        );
         g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
-            Ok(gsp) => gsp.into_raw(),
+            Ok(mut gsp) => {
+                ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
+                gsp.into_raw()
+            }
             Err(failed) => {
                 firmware_started =
                     failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
                 ga10x_gsp::free(g.scratch);
                 g.scratch = ptr::null_mut();
-                if let Some(gsp) = failed.retained {
+                if let Some(mut gsp) = failed.retained {
+                    ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
                     g.gsp = gsp.into_raw();
                     slot.gpu.store(h.into_raw(), Ordering::Relaxed);
                 }

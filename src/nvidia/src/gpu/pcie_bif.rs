@@ -547,6 +547,45 @@ impl PendingLegacyPcieRestore {
             && self.prereq_mask == 0
     }
 
+    /// Returns `true` when the only remaining restoration obligation is the upstream
+    /// bridge `Target Link Speed` (no endpoint BAR0 state remains pending).
+    #[inline]
+    pub const fn is_upstream_only(&self) -> bool {
+        self.upstream_tls.is_some()
+            && self.xp_dl_mgr_0.is_none()
+            && self.xve_priv_xv_0.is_none()
+            && self.xve_aspm.is_none()
+            && self.xve_lcs2.is_none()
+            && self.xve_dev_ctrl.is_none()
+            && self.recovery_retrain_to.is_none()
+            && self.recovery_cfg0_width.is_none()
+            && self.prereq_cfg0_rate.is_none()
+            && self.generic_retrain_to.is_none()
+            && self.prereq_mask == 0
+    }
+
+    /// Strips all endpoint-specific BAR0 baselines while keeping any pending upstream
+    /// bridge restoration (`upstream_tls` + `upstream_port`). Used when a verified
+    /// replacement GPU is probed under the same upstream bridge.
+    #[inline]
+    pub const fn upstream_only(&self) -> Self {
+        Self {
+            xp_dl_mgr_0: None,
+            xve_priv_xv_0: None,
+            xve_aspm: None,
+            xve_lcs2: None,
+            xve_dev_ctrl: None,
+            upstream_tls: self.upstream_tls,
+            upstream_port: self.upstream_port,
+            recovery_retrain_to: None,
+            recovery_cfg0_width: None,
+            prereq_cfg0_rate: None,
+            generic_retrain_to: None,
+            prereq_mask: 0,
+            prereq_vals: [0; 9],
+        }
+    }
+
     /// Records a failed plain-BAR0 prerequisite register rollback without overwriting an
     /// earlier saved baseline for the same register.
     pub fn record_prereq_reg(&mut self, reg: u32, val: u32) {

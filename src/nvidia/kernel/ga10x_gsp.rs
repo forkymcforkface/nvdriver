@@ -1150,6 +1150,10 @@ pub(crate) struct Ga10xGsp {
     rc_notify_head: usize,
     /// How long the Xid lines have waited for a busy head of `rc_notify`.
     rc_xid_hold: RcXidHold,
+    /// Optional pre-launch PCIe link-speed override callback installed by `ga10x::boot` for
+    /// the duration of `ga10x_gsp::boot` (deferred until attach preflight passes).
+    pcie_gen_ctx: *const c_void,
+    pcie_gen_hook: Option<unsafe fn(*const c_void, *mut c_void) -> Result<(), i32>>,
 }
 
 /// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
@@ -5332,6 +5336,15 @@ impl Ga10xGsp {
                 nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
             }
         }
+        // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168),
+        // deferred until attach preflight (GMC family, WPR2-already-up, DMA, init) passes.
+        if let Some(hook) = self.pcie_gen_hook.take() {
+            let ctx = self.pcie_gen_ctx;
+            self.pcie_gen_ctx = ptr::null();
+            // SAFETY: `pcie_gen_ctx` was installed by `ga10x::boot` from a live `GpuLease`
+            // that outlives this synchronous `ga10x_gsp::boot` call and is cleared on exit.
+            unsafe { hook(ctx, self.pci) }?;
+        }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_cot(self.fw_family) {
             self.fsp_boot(meta_dma, false)?;
@@ -8097,6 +8110,26 @@ pub(crate) struct BootFailure {
     pub pending_hbm: u32,
     pub launch_reached: bool,
     pub retained: Option<Heap<Ga10xGsp>>,
+}
+
+/// Installs the pre-launch PCIe link-speed override callback on `h` for the duration of
+/// a synchronous [`boot`] call.
+pub(crate) fn set_pcie_gen_hook(
+    h: &mut Heap<Ga10xGsp>,
+    ctx: *const c_void,
+    hook: unsafe fn(*const c_void, *mut c_void) -> Result<(), i32>,
+) {
+    let g = h.get();
+    g.pcie_gen_ctx = ctx;
+    g.pcie_gen_hook = Some(hook);
+}
+
+/// Clears any installed pre-launch PCIe link-speed override callback so `Ga10xGsp` never
+/// retains a caller context pointer after [`boot`] returns.
+pub(crate) fn clear_pcie_gen_hook(h: &mut Heap<Ga10xGsp>) {
+    let g = h.get();
+    g.pcie_gen_ctx = ptr::null();
+    g.pcie_gen_hook = None;
 }
 
 /// Boots GSP-RM using the zeroed state from [`alloc_state`]. On failure the caller

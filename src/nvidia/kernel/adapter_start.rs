@@ -2107,7 +2107,8 @@ fn apply_opt_in_legacy_bif_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 
 /// Attempts to recover any pending legacy PCIe control baselines stored on `lease` before
 /// returning early or entering later init stages. Emits `NOTE_LEGACY_PCIE_GEN` on failure.
-fn try_restore_pending_legacy_pcie<R: nv_rs_core::gpu::registers::RegisterIo>(
+#[inline(never)]
+pub(crate) fn try_restore_pending_legacy_pcie<R: nv_rs_core::gpu::registers::RegisterIo>(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     io: &mut R,
