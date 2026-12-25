@@ -2715,9 +2715,7 @@ impl FbGeometry {
         }
         let fbio_word = if matches!(arch, 0x110 | 0x120) { 10 } else { 9 };
         let mut rests_on = 0x3f | 1u16 << fbio_word;
-        if matches!(arch, 0x110 | 0x120)
-            && Self::is_valid_fb_pri(words[6])
-            && (words[6] >> 28) != 0
+        if matches!(arch, 0x110 | 0x120) && Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0
         {
             rests_on |= 1 << 6;
         }
@@ -2886,6 +2884,19 @@ impl LiveEccState {
         (total_sbe, total_dbe)
     }
 
+    fn normalize_expected_subp_mask(expected_subp_mask: u32) -> u32 {
+        if expected_subp_mask == 0 {
+            u32::MAX
+        } else {
+            expected_subp_mask
+        }
+    }
+
+    fn has_all_expected_subps(expected_subp_mask: u32, effective_valid: u32) -> bool {
+        effective_valid != 0
+            && (expected_subp_mask == 0 || (expected_subp_mask & !effective_valid) == 0)
+    }
+
     /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
     /// Known-inactive (`expected_subp_mask` bit `0`) and unreadable (`snap.valid_subp_mask` bit `0`)
     /// subpartitions never initialize/reset baselines; unreadable established subpartitions keep
@@ -2897,11 +2908,7 @@ impl LiveEccState {
         snap: &crate::gpu::hbm_clock::FbpaEccSnapshot,
         expected_subp_mask: u32,
     ) {
-        let active_subps = if expected_subp_mask == 0 {
-            u32::MAX
-        } else {
-            expected_subp_mask
-        };
+        let active_subps = Self::normalize_expected_subp_mask(expected_subp_mask);
         self.reconcile_expected_mask(expected_subp_mask);
         let effective_valid = snap.valid_subp_mask & active_subps;
         let out = LiveEccOutputs {
@@ -2942,10 +2949,7 @@ impl LiveEccState {
             },
         );
         self.established_subp_mask &= active_subps;
-        let missing_expected =
-            expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
-        self.valid = effective_valid != 0
-            && !missing_expected
+        self.valid = Self::has_all_expected_subps(expected_subp_mask, effective_valid)
             && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
     }
 
@@ -2984,7 +2988,7 @@ impl LiveEccState {
         }
         self.dram_sbe = dram_sbe;
         self.dram_dbe = dram_dbe;
-        self.valid = self.valid_subp_mask != 0 && (expected_subp_mask & !self.valid_subp_mask) == 0;
+        self.valid = Self::has_all_expected_subps(expected_subp_mask, self.valid_subp_mask);
     }
 
     /// Clears live BAR0 FBPA DRAM ECC telemetry and baselines on teardown.
@@ -3015,11 +3019,7 @@ impl LiveEccState {
     /// `expected_subp_mask` bits and enforcing completeness against floorswept partitions.
     #[inline(never)]
     pub fn copy_outputs_from(&mut self, src: &Self, expected_subp_mask: u32) {
-        let active_subps = if expected_subp_mask == 0 {
-            u32::MAX
-        } else {
-            expected_subp_mask
-        };
+        let active_subps = Self::normalize_expected_subp_mask(expected_subp_mask);
         self.reconcile_expected_mask(expected_subp_mask);
         let effective_valid = src.valid_subp_mask & active_subps;
         let copy_mask = (src.valid_subp_mask | src.established_subp_mask) & active_subps;
@@ -3036,9 +3036,7 @@ impl LiveEccState {
             (src.per_subp_sbe[i][s], src.per_subp_dbe[i][s])
         });
         self.valid_subp_mask = effective_valid;
-        let missing_expected =
-            expected_subp_mask != 0 && (expected_subp_mask & !effective_valid) != 0;
-        self.valid = src.valid && effective_valid != 0 && !missing_expected;
+        self.valid = src.valid && Self::has_all_expected_subps(expected_subp_mask, effective_valid);
     }
 }
 
@@ -4139,12 +4137,10 @@ impl GpuFacts {
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
     /// physical FBPA BAR0 indices (or `0` when 1:1 physical == logical applies).
+    /// Shares `known_live_ecc_subp_mask` with `c0e1_ecc_geometry` so `partition_count` and
+    /// logical-to-physical mapping always derive from the same authoritative geometry source.
     pub fn c0e1_active_subp_mask(&self) -> u32 {
-        self.fb_geo
-            .map(|geo| geo.active_subp_mask)
-            .filter(|&m| m != 0)
-            .or_else(|| self.ecc_active_subp_mask.filter(|&m| m != 0))
-            .unwrap_or(0)
+        self.known_live_ecc_subp_mask().unwrap_or(0)
     }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
     /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was

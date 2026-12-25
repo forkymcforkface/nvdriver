@@ -37140,3 +37140,63 @@ fn active_fbpa_subp_mask_from_fuses_rejects_unrepresentable_fbpa_ge_16() {
         Some(u32::MAX)
     );
 }
+
+#[test]
+fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    // `fb_geo` has a 256-bit bus width (4 full FBPAs) with `active_subp_mask == 0`, while
+    // `ecc_active_subp_mask` holds a narrower 3-partition mask (`0xf3`: phys 0, 2, 3).
+    // Both `c0e1_ecc_geometry` and `c0e1_active_subp_mask` must derive from the same
+    // authoritative `fb_geo` source (4 partitions, mask `0xff`) so logical partitions 2 and 3
+    // never alias onto physical partition 3.
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        fbp_count: 4,
+        ltc_count: 8,
+        lts_count: 16,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ram_type: 3,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        active_subp_mask: 0,
+    });
+    facts.ecc_active_subp_mask = Some(0xf3);
+    let geo = facts.c0e1_ecc_geometry();
+    let active_mask = facts.c0e1_active_subp_mask();
+    assert_eq!(geo.partition_count, 4);
+    assert_eq!(active_mask, 0xff);
+
+    let mut snap0 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap0.valid_subp_mask = 0xff;
+    facts.update_live_ecc_from_snapshot(&snap0);
+
+    let mut snap1 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap1.valid_subp_mask = 0xff;
+    snap1.per_subp_sbe[0][0] = 1;
+    snap1.per_subp_sbe[1][0] = 2;
+    snap1.per_subp_sbe[2][0] = 3;
+    snap1.per_subp_sbe[3][0] = 4;
+    facts.update_live_ecc_from_snapshot(&snap1);
+
+    let mut counts = [0u8; 0x410];
+    counts[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // sliceCount
+    counts[0x04..0x08].copy_from_slice(&2u32.to_le_bytes()); // subLocationCount
+    counts[0x08..0x0c].copy_from_slice(&4u32.to_le_bytes()); // partitionCount
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            active_mask,
+            facts.live_ecc.valid,
+            &facts.live_ecc.per_subp_sbe,
+            &facts.live_ecc.per_subp_dbe,
+            &mut counts,
+        ),
+        status::OK
+    );
+    for p in 0..4usize {
+        let entry = 0x10 + p * 0x40;
+        let fb0_sbe = u64::from_le_bytes(counts[entry + 0x20..entry + 0x28].try_into().unwrap());
+        assert_eq!(fb0_sbe, (p + 1) as u64, "logical partition {p}");
+    }
+}
