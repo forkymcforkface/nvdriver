@@ -3845,8 +3845,9 @@ fn with_live_vbios_thermal_channel(
 }
 
 /// Returns `true` when `(dev_storage, ch_storage)` hold a coherent decoded
-/// `VbiosThermalDevice` + `VbiosThermalChannel` pair with at least one active channel referencing
-/// an active thermal device in `dev_storage`.
+/// `VbiosThermalDevice` + `VbiosThermalChannel` pair: both tables have non-zero masks,
+/// `ch.channel_mask` has no out-of-range bits, and every active channel in `ch.channel_mask`
+/// references an active thermal device in `dev_storage`.
 ///
 /// # Safety
 /// `dev_storage` must point to an initialized `VbiosThermalDevice` allocation and `ch_storage`
@@ -3877,17 +3878,35 @@ unsafe fn storage_has_coherent_thermal_pair(
     if dev.device_mask == 0 || ch.channel_mask == 0 {
         return false;
     }
+    let valid_channel_bits = if MAX_VBIOS_THERMAL_CHANNELS >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << MAX_VBIOS_THERMAL_CHANNELS) - 1
+    };
+    if (ch.channel_mask & !valid_channel_bits) != 0 {
+        return false;
+    }
     let mut c = 0usize;
     while c < MAX_VBIOS_THERMAL_CHANNELS {
         if (ch.channel_mask & (1u32 << c)) != 0 {
             let dev_idx = ch.entries[c].therm_dev_idx as usize;
-            if dev_idx < MAX_VBIOS_THERMAL_DEVICES && (dev.device_mask & (1u32 << dev_idx)) != 0 {
-                return true;
+            if dev_idx >= MAX_VBIOS_THERMAL_DEVICES || (dev.device_mask & (1u32 << dev_idx)) == 0 {
+                return false;
             }
         }
         c += 1;
     }
-    false
+    true
+}
+
+/// Decodes only the VBIOS Thermal Device table (preferring `primary`, falling back to `fallback`),
+/// used when the caller does not decode a VBIOS Thermal Channel table (e.g. GP100).
+#[cfg(not(nv_rs_edu_guest))]
+fn select_vbios_thermal_device_only(
+    primary: impl FnMut(u64) -> Option<u32>,
+    fallback: impl FnMut(u64) -> Option<u32>,
+) -> Option<crate::nvdec_bringup::Storage> {
+    decode_vbios_thermal_device(primary).or_else(|| decode_vbios_thermal_device(fallback))
 }
 
 /// Selects a coherent VBIOS Thermal Device + Thermal Channel pair across a primary ROM source
@@ -5462,6 +5481,80 @@ mod recovery_tests {
             rd_bytes(&empty_dev_rom),
         );
         assert!(direct_dev.is_some() && direct_ch.is_none());
+
+        // Mixed-validity channel table: device_mask = 0x1, channel 0 -> device 0 (valid),
+        // channel 1 -> device 1 (absent). Must be treated as incoherent so GET_INFO cannot
+        // advertise channel 1 while GET_STATUS drops it.
+        let mut mixed_rom = complete_rom;
+        // Channel table at 0x240 (hdr_sz=9, entry_sz=5, count=2): ch0 -> dev 0, ch1 -> dev 1.
+        nv_rs_core::le::idx::copy(
+            &mut mixed_rom[0x240..0x253],
+            &[
+                0x10, 0x09, 0x05, 0x02, 0x00, 0xff, 0xff, 0xff, 0xff, // hdr
+                0x01, 0x00, 0x00, 0x00, 0x00, // ch0: GPU_AVG -> dev 0
+                0x01, 0x01, 0x00, 0x00, 0x00, // ch1: GPU_AVG -> dev 1 (absent)
+            ],
+        );
+        let (mixed_dev, mixed_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&mixed_rom),
+            |_| None,
+        );
+        assert!(
+            mixed_dev.is_some() && mixed_ch.is_none(),
+            "mixed-validity channel table (ch1 referencing absent dev1) must be rejected"
+        );
+        let (mixed_fb_dev, mixed_fb_ch) = super::select_vbios_thermal_pair(
+            rd_bytes(&mixed_rom),
+            rd_bytes(&complete_rom),
+        );
+        assert!(
+            mixed_fb_dev
+                .as_ref()
+                .zip(mixed_fb_ch.as_ref())
+                // SAFETY: `select_vbios_thermal_pair` returns initialized thermal device/channel storage.
+                .is_some_and(|(d, c)| unsafe { super::storage_has_coherent_thermal_pair(d, c) }),
+            "mixed-validity primary channel table must fall back to coherent BAR0 PROM pair"
+        );
+        let mut direct_mixed_dev = None;
+        let mut direct_mixed_ch = None;
+        let mut direct_mixed_ch_slot = Some(&mut direct_mixed_ch);
+        super::decode_vbios_thermal_slots(
+            &mut direct_mixed_dev,
+            &mut direct_mixed_ch_slot,
+            rd_bytes(&mixed_rom),
+        );
+        assert!(direct_mixed_dev.is_some() && direct_mixed_ch.is_none());
+
+        // GP100 uses dedicated channel handlers and passes `thermal_channel = None` so a
+        // device-only ACPI table is preserved even when PROM carries a different device table
+        // plus channels.
+        let mut prom_diff_dev_rom = complete_rom;
+        // PROM device table has two active devices (dev0 + dev1 -> device_mask = 0x3).
+        nv_rs_core::le::idx::copy(
+            &mut prom_diff_dev_rom[0x200..0x20c],
+            &[
+                0x10, 0x04, 0x04, 0x02, // hdr: ver=0x10, hdr_sz=4, entry_sz=4, count=2
+                0x01, 0x00, 0x00, 0x00, // dev0: GPU
+                0x01, 0x00, 0x00, 0x00, // dev1: GPU
+            ],
+        );
+        let gp100_dev = super::select_vbios_thermal_device_only(
+            rd_bytes(&dev_only_rom),
+            rd_bytes(&prom_diff_dev_rom),
+        )
+        .expect("GP100 device-only selection must decode ACPI device table");
+        // SAFETY: `select_vbios_thermal_device_only` returns initialized `VbiosThermalDevice` storage.
+        let gp100_dev_mask = unsafe {
+            gp100_dev
+                .pointer
+                .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice>()
+                .as_ref()
+                .device_mask
+        };
+        assert_eq!(
+            gp100_dev_mask, 0x1,
+            "GP100 device-only selection must keep ACPI device_mask=0x1 rather than PROM device_mask=0x3"
+        );
     }
 
     #[test]
@@ -6294,10 +6387,10 @@ unsafe fn read_vbios_facts(
                                 try_rd,
                             );
                         } else {
-                            *dev_slot = decode_vbios_thermal_device(|addr| {
-                                acpi_cache.try_read32(addr, acpi_fetch)
-                            })
-                            .or_else(|| decode_vbios_thermal_device(try_rd));
+                            *dev_slot = select_vbios_thermal_device_only(
+                                |addr| acpi_cache.try_read32(addr, acpi_fetch),
+                                try_rd,
+                            );
                         }
                     }
                     if thermal_policy.is_some() {
@@ -7073,6 +7166,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
+            // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
+            // `thermal_channel_status_gp100`), so pass `None` for `thermal_channel` to avoid
+            // replacing a valid ACPI thermal-device table with a PROM pair on GP100.
+            let thermal_channel_slot =
+                (!matches!(facts.arch(), [0x130, 0, _])).then_some(&mut decoded_thermal_channel);
             bios = read_legacy_vbios_facts(
                 pci,
                 facts,
@@ -7081,7 +7179,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 try_rd,
                 Some(&mut decoded_thermal_device),
                 Some(&mut decoded_thermal_policy),
-                Some(&mut decoded_thermal_channel),
+                thermal_channel_slot,
             );
             inforom_seed = seed_legacy_inforom(facts, gpu_id, pci, try_rd);
         }
