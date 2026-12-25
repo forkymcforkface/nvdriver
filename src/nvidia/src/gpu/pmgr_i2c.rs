@@ -612,8 +612,11 @@ where
             continue;
         }
         let shunt = read_reg16(regs_pair[i].0)?;
+        if shunt == 0xffff {
+            return Err(I2cError::InvalidSample);
+        }
         let bus = read_reg16(regs_pair[i].1)?;
-        if shunt == 0xffff || bus == 0xffff {
+        if bus == 0xffff {
             return Err(I2cError::InvalidSample);
         }
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
@@ -1102,5 +1105,26 @@ mod tests {
             Err(I2cError::NoAck)
         );
         assert_eq!(bus.release_attempts, 3);
+    }
+
+    #[test]
+    fn ina3221_shunt_0xffff_returns_invalid_sample_before_bus_read_error() {
+        let mut bus_read = false;
+        let err = ina3221_read_board_power_with([0x0500, 0, 0], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT => Ok(0xffff),
+            INA3221_REG_CH1_BUS => {
+                bus_read = true;
+                Err(I2cError::Timeout)
+            }
+            _ => Err(I2cError::BusError),
+        })
+        .unwrap_err();
+        assert_eq!(err, I2cError::InvalidSample);
+        assert!(
+            !bus_read,
+            "bus register must not be read after shunt == 0xffff"
+        );
     }
 }

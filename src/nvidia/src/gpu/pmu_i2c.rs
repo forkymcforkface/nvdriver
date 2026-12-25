@@ -536,11 +536,12 @@ mod tests {
         assert!(CarveLayout::from_vram(None, vram, &[], &[]).is_none());
         assert!(CarveLayout::from_vram(Some(256 << 20), 256 << 20, &[], &[]).is_none());
 
-        // Retired page just below the carve is allowed; inside the carve is rejected.
+        // Retired page just below the carve is allowed; inside the carve or overflowing is rejected.
         assert!(CarveLayout::from_vram(Some(vram), vram, &[layout.base - K4], &[]).is_some());
         assert!(CarveLayout::from_vram(Some(vram), vram, &[layout.base], &[]).is_none());
         assert!(CarveLayout::from_vram(Some(vram), vram, &[layout.base + 0x1234], &[]).is_none());
         assert!(CarveLayout::from_vram(Some(vram), vram, &[layout.end() - K4], &[]).is_none());
+        assert!(CarveLayout::from_vram(Some(vram), vram, &[u64::MAX], &[]).is_none());
 
         // Non-overlapping reserved range is allowed; overlapping or overflowing range is rejected.
         let before = ReservedRange {

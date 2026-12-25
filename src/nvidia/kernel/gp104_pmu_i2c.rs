@@ -2660,6 +2660,7 @@ mod tests {
                 // Startup-level carve constraint checks: reject a retired page inside the carve
                 // (0x1_ffc0_0000), a reserved range overlapping the carve, or unknown (`None`)
                 // retired-page availability with `-ENOSPC` (`-28`) before touching VRAM or WPR.
+                fixture_gp104_reset_counters();
                 assert!(matches!(
                     Session::start_with_pack(
                         &lease,
@@ -2689,6 +2690,8 @@ mod tests {
                     Session::start_with_pack(&lease, &pack, Some(8u64 << 30), 8u64 << 30, None, &[]),
                     Err(StartError::Clean(-28))
                 ));
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                assert_eq!(fixture_gp104_unmaps_count(), 0);
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
