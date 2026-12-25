@@ -753,7 +753,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             assert!(reg1.has_retained_dma_capacity());
             // 1. Clean production cold-POST exit: reserves slot during run, then releases it cleanly.
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
                     assert!(
                         guard.gp104_slot_owned(),
                         "production with_gp104_cold_post_dma must reserve recovery slot before DMA work"
@@ -770,7 +770,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
 
             // 2. First retained-DMA exit: reserves slot via production path and occupies slot 1 (capacity still true).
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
                     assert!(guard.gp104_slot_owned());
                     guard
                         .devinit_progress()
@@ -804,7 +804,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
 
             // 3. Second retained-DMA exit fills slot 2 -> capacity exhausted -> 3rd call fails closed with -EBUSY (-16).
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(pci1, true, |guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, |guard, _dma| {
                     guard
                         .devinit_progress()
                         .set(kernel_gpu::DevinitProgress::DmaRetained);
@@ -818,7 +818,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
             );
             let mut ran_when_full = false;
             assert_eq!(
-                reg1.with_gp104_cold_post_dma(pci1, true, |_guard, _dma| {
+                reg1.with_gp104_cold_post_dma(true, |_guard, _dma| {
                     ran_when_full = true;
                     Ok(())
                 }),
@@ -884,6 +884,86 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
         fixture_pci_remove(pci2);
         kernel_gpu::nv_rs_gpu_release_driver(gpu2);
         assert_eq!(fixture_pci_close(pci2), 0);
+        fixture_gp104_disable();
+    }
+}
+
+#[test]
+fn gp104_cold_post_close_failure_retains_dma_and_preserves_reset_evidence() {
+    use core::mem::MaybeUninit;
+    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
+
+    let _guard = OS_MOCK_LOCK.lock().unwrap();
+    let _table = kernel_gpu::gp104_recovery_table();
+    let info = kernel_gpu::ProbeInfo {
+        vendor: 0x10de,
+        device: 0x1bb3,
+        subvendor: 0x10de,
+        subdevice: 0x11d8,
+        boot0: 0x1340_00a1,
+        boot1: 0,
+        boot42: 0x1340_0000,
+    };
+    // SAFETY: host dma-mock test allocates isolated `KernelGpu` storage and mock PCI token.
+    unsafe {
+        fixture_gp104_enable(0x1340_00a1, 0x0, 0x5566_7788, true);
+        fixture_set_dma_pending(true);
+        let pci = fixture_pci_create();
+        let mut storage = MaybeUninit::<kernel_gpu::KernelGpu>::uninit();
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_prepare_owned(
+                pci,
+                &info,
+                storage.as_mut_ptr(),
+                pci,
+                Some(noop_destroy),
+                Some(noop_retry),
+                Some(ok_lock),
+                Some(noop_unlock),
+            ),
+            0
+        );
+        let gpu = storage.as_mut_ptr();
+        let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
+        {
+            let mut reg = lease.lock_register_io().unwrap();
+            // Fresh binding: allocate a live DMA page without freeing it so
+            // `dma.close_in_place()` fails naturally while `devinit_progress`
+            // is untouched (not manually forced to `DmaRetained`).
+            assert_eq!(
+                reg.with_gp104_cold_post_dma(true, |_guard, dma| {
+                    let _ = dma.allocate(4096, 4096).unwrap();
+                    Err(-5)
+                }),
+                kernel_gpu::ColdPostDmaExit::Retained
+            );
+            assert!(reg.gp104_slot_owned());
+            assert!(reg.gp104_pmu_i2c_recovery().dma_retained());
+            assert!(
+                reg.gp104_pmu_i2c_recovery().requires_reset_evidence(),
+                "first-attempt cold-POST DMA retention must set RESET_EVIDENCE_REQUIRED"
+            );
+            // Subsequent same-owner check with clear DEVINIT read must keep both markers
+            // and the recovery slot reserved.
+            assert_eq!(reg.check_or_claim_gp104_recovery(), Ok(()));
+            assert!(reg.gp104_slot_owned());
+            assert!(reg.gp104_pmu_i2c_recovery().dma_retained());
+            assert!(
+                reg.gp104_pmu_i2c_recovery().requires_reset_evidence(),
+                "RESET_EVIDENCE_REQUIRED must survive a subsequent clear DEVINIT read"
+            );
+        }
+        drop(lease);
+        fixture_set_dma_pending(false);
+        kernel_gpu::nv_rs_gpu_mark_removed(gpu);
+        fixture_pci_remove(pci);
+        kernel_gpu::nv_rs_gpu_release_driver(gpu);
+        assert_eq!(fixture_pci_close(pci), 0);
         fixture_gp104_disable();
     }
 }

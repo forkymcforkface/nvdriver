@@ -1186,7 +1186,7 @@ fn gp104_cold_post(
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
     let track_recovery = matches!(chip, PascalDevinitChip::Gp104 | PascalDevinitChip::Gp106);
-    match guard.with_gp104_cold_post_dma(pci, track_recovery, |guard, dma| {
+    match guard.with_gp104_cold_post_dma(track_recovery, |guard, dma| {
         let mut code_dma = None;
         let mut data_dma = None;
         let result = (|| {

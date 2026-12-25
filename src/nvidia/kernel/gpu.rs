@@ -1244,7 +1244,6 @@ impl LockedGpuRegisters {
     /// publication, clean-exit slot release, and durable DMA retention on incomplete teardown.
     pub(crate) fn with_gp104_cold_post_dma<F>(
         &mut self,
-        pci: *mut c_void,
         track_recovery: bool,
         run: F,
     ) -> ColdPostDmaExit
@@ -1259,7 +1258,8 @@ impl LockedGpuRegisters {
                 return ColdPostDmaExit::Precondition(err);
             }
         }
-        // SAFETY: `pci` is a live bus-master-capable PCI token owned by `self`.
+        let pci = self.registers.gpu.pci_token();
+        // SAFETY: `pci` is derived from `self.registers.gpu`, a live bus-master-capable PCI token owned by `self`.
         let mut dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
             Ok(dma) => dma,
             Err(error) => {
@@ -1473,7 +1473,11 @@ impl LockedGpuRegisters {
                 if view.other_reserved {
                     return Err(-16);
                 }
-                let unproven = !view.retired && view.requires_reset_evidence;
+                let local_unproven = {
+                    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+                    unsafe { (*gpu).gp104_pmu_i2c_recovery.get().requires_reset_evidence() }
+                };
+                let unproven = (!view.retired && view.requires_reset_evidence) || local_unproven;
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
                 unsafe { (*gpu).gp104_reset_checked.set(true) };
                 if !unproven {
@@ -1481,12 +1485,14 @@ impl LockedGpuRegisters {
                         let _guard = Gp104RetentionGuard::lock();
                         // SAFETY: caller holds `RETAINED_GP104_LOCK` via `_guard` and `gpu` is live for `&mut self`.
                         unsafe {
+                            let prev = (*gpu).gp104_pmu_i2c_recovery.get();
                             let dma_retained =
                                 (*gpu).devinit_progress.get() == DevinitProgress::DmaRetained
-                                    || (*gpu).gp104_pmu_i2c_recovery.get().dma_retained();
+                                    || prev.dma_retained();
                             if dma_retained {
                                 let mut rec = Gp104PmuI2cRecovery::default();
                                 rec.set_dma_retained(true);
+                                rec.set_reset_evidence_required(prev.requires_reset_evidence());
                                 (*gpu).gp104_pmu_i2c_recovery.set(rec);
                                 if (*gpu).gp104_slot_owned.get() {
                                     update_gp104_recovery_for_owner_locked(owner_gen, rec);
