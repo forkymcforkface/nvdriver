@@ -2018,18 +2018,11 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
     if active_subp_mask == 0 {
         return logical_p.min(15);
     }
-    let mut seen = 0usize;
-    let mut phys = 0usize;
-    while phys < 16 {
-        if (active_subp_mask & (0b11u32 << (phys * 2))) != 0 {
-            if seen == logical_p {
-                return phys;
-            }
-            seen += 1;
-        }
-        phys += 1;
-    }
-    logical_p.min(15)
+    let fbpa_mask = u32::from(super::gpu::GpuFacts::subp_mask_to_fbpa_mask(
+        active_subp_mask,
+    ));
+    crate::gpu::gr_init::nth_set_bit(fbpa_mask, logical_p as u32)
+        .map_or_else(|| logical_p.min(15), |bit| (bit as usize).min(15))
 }
 
 /// 0xc0e10101 `_nv029276rm` -> `_nv044860rm` (`NVC0E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1040 = 0x410 B).
@@ -2190,7 +2183,6 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
     if params.len() < 1544 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[..1544]);
     if !geo.geometry_valid || !live_ecc_valid {
         return status::NOT_SUPPORTED;
     }
@@ -2211,6 +2203,7 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
         }
         p += 1;
     }
+    zero_slice(&mut params[..1544]);
     status::OK
 }
 
@@ -14366,5 +14359,40 @@ mod tests {
         assert_eq!(get(&fbpa, 0x08 + 24 + 8), 20);
         assert_eq!(get(&fbpa, 0x08 + 2 * 24 + 8), 21);
         assert_eq!(get(&fbpa, 0x08 + 3 * 24 + 8), 30);
+    }
+
+    #[test]
+    fn c0e1_latest_ecc_addresses_preserves_caller_buffer_on_not_supported() {
+        let geo = C0e1EccGeometry {
+            partition_count: 1,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid: true,
+        };
+        let zero = [[0u64; 2]; 16];
+        let mut sbe = [[0u64; 2]; 16];
+        sbe[0][0] = 1;
+
+        let mut buf = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, false, &zero, &zero, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &sbe, &zero, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &zero, &zero, &mut buf),
+            status::OK
+        );
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

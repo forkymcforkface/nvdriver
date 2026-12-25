@@ -2622,13 +2622,16 @@ impl FbGeometry {
         let mut active_subp_mask = 0u32;
         for i in 0..num_fbpas {
             if (fbio_mask & (1u32 << i)) != 0 {
+                if i >= 16 {
+                    // Active FBPA indices >= 16 cannot be represented in the 32-bit
+                    // subpartition completeness mask (`i * 2 + s`); fail closed.
+                    return None;
+                }
                 let is_half = ((opt_half_fbpa >> i) & 1) != 0;
                 active_subpartitions += if is_half { 1 } else { 2 };
-                if i < 16 {
-                    active_subp_mask |= 1u32 << (i * 2);
-                    if !is_half {
-                        active_subp_mask |= 1u32 << (i * 2 + 1);
-                    }
+                active_subp_mask |= 1u32 << (i * 2);
+                if !is_half {
+                    active_subp_mask |= 1u32 << (i * 2 + 1);
                 }
             }
         }
@@ -2951,7 +2954,7 @@ impl LiveEccState {
     /// `dram_*` totals from the remaining subpartitions.
     #[inline(never)]
     pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
-        if expected_subp_mask == 0 || expected_subp_mask == u32::MAX {
+        if expected_subp_mask == 0 {
             return;
         }
         self.established_subp_mask &= expected_subp_mask;

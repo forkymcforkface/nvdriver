@@ -36302,7 +36302,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         ),
         status::NOT_SUPPORTED.0
     );
-    assert!(latest.iter().all(|&b| b == 0));
+    assert!(latest.iter().all(|&b| b == 0xAA));
 
     // Zero-error `(0, 0)` on 0xc0e10103 returns OK (`addressCount = 0`), while `(2, 0)` with
     // nonzero SBE returns NOT_SUPPORTED because fault addresses are not tracked.
@@ -37106,5 +37106,37 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     assert_eq!(
         alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
         status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn reconcile_expected_mask_invalidates_partial_sample_on_u32_max_widening() {
+    let mut ecc = super::gpu::LiveEccState::new();
+    let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap.valid_subp_mask = 0xff;
+    // Establish a complete sample for 4 FBPAs (8 subpartitions: 0xff).
+    ecc.update_from_snapshot(&snap, 0xff);
+    assert!(ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+
+    // Widening to a full 16-FBPA / 32-subpartition mask (`u32::MAX`) leaves 24 subpartitions
+    // unsampled and must invalidate `ecc.valid`.
+    ecc.reconcile_expected_mask(u32::MAX);
+    assert!(!ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+}
+
+#[test]
+fn active_fbpa_subp_mask_from_fuses_rejects_unrepresentable_fbpa_ge_16() {
+    // GP104 boot0 with 17 FBPAs and bit 16 active (`opt_fbio = 0`) cannot fit in the 32-bit
+    // subpartition completeness mask and must fail closed (`None`).
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 17, 0, 0),
+        None
+    );
+    // 16 active FBPAs (`0..=15`) remain representable as `u32::MAX`.
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 16, 0, 0),
+        Some(u32::MAX)
     );
 }
