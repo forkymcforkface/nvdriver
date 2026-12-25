@@ -671,17 +671,54 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
         return rc < 0 ? rc : -EIO;
     return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
+/*
+ * Checked PCIe Device Serial Number reader. Unlike pci_get_dsn(), verify both
+ * config-space dword reads and reject all-ones (0xffffffff_ffffffff) link-down
+ * / surprise-removal responses so a failed read is never treated as a valid
+ * nonzero identifier. Returns 0 with *dsn_out = 0 when the device has no DSN
+ * capability, 0 with *dsn_out = dsn on a valid read, or -EIO on read failure.
+ */
+static int nv_rs_pci_read_dsn_checked(struct pci_dev *pdev, u64 *dsn_out)
+{
+    int pos;
+    u32 lo = 0, hi = 0;
+    u64 dsn;
+
+    if (!pdev || !dsn_out)
+        return -EINVAL;
+    *dsn_out = 0;
+    if (!pci_is_pcie(pdev))
+        return 0;
+    pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_DSN);
+    if (!pos)
+        return 0;
+    if (pci_read_config_dword(pdev, pos + 4, &lo) != 0 ||
+        pci_read_config_dword(pdev, pos + 8, &hi) != 0)
+        return -EIO;
+    dsn = ((u64)hi << 32) | (u64)lo;
+    if (dsn == ~0ULL)
+        return -EIO;
+    *dsn_out = dsn;
+    return 0;
+}
+
 static int nv_rs_pci_bridge_identity(struct pci_dev *bridge, u64 *bdf_key_out,
                                      u32 *vid_did_out, u64 *dsn_out)
 {
+    u64 dsn = 0;
+    int rc;
+
     if (!bridge || !pci_is_pcie(bridge) || !bridge->bus)
         return -ENODEV;
+    rc = nv_rs_pci_read_dsn_checked(bridge, &dsn);
+    if (rc != 0)
+        return rc;
     *bdf_key_out = (1ULL << 63) |
                    ((u64)(u32)pci_domain_nr(bridge->bus) << 16) |
                    ((u64)bridge->bus->number << 8) |
                    (u64)bridge->devfn;
     *vid_did_out = ((u32)bridge->vendor << 16) | (u32)bridge->device;
-    *dsn_out = pci_get_dsn(bridge);
+    *dsn_out = dsn;
     return 0;
 }
 
@@ -1590,9 +1627,12 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    u64 dsn = 0;
     if (!device)
         return 0;
-    return pci_get_dsn(to_pci_dev(device));
+    if (nv_rs_pci_read_dsn_checked(to_pci_dev(device), &dsn) != 0)
+        return 0;
+    return dsn;
 }
 
 static int runtime_kthread_fn(void *data)
