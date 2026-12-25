@@ -2051,6 +2051,7 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
 fn apply_opt_in_legacy_bif_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     bif_chip: nv_rs_core::gpu::pcie_bif::LegacyBifChip,
+    pending_restore: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Result<
@@ -2067,7 +2068,7 @@ fn apply_opt_in_legacy_bif_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     }
     // SAFETY: `pci` is the active device handle from `GpuLease` during pre-GSP bring-up.
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream(
+    nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
         bif_chip,
         req_gen,
         upstream_raw,
@@ -2075,6 +2076,7 @@ fn apply_opt_in_legacy_bif_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        Some(pending_restore),
         io,
         delay_us,
     )
@@ -3337,14 +3339,35 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     );
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
+    // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
+    // before running a new override or continuing into later init stages (even if the link
+    // already reached target or `force_pcie_gen=0`).
+    let mut pending_pcie_restore = lease.pending_legacy_pcie_restore();
+    if !pending_pcie_restore.is_empty() {
+        let restore_res = pending_pcie_restore.try_restore(&mut guard);
+        lease.set_pending_legacy_pcie_restore(pending_pcie_restore);
+        if let Err(err) = restore_res {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN,
+                    0x8100_0000 | (err.0 & 0x00ff_ffff),
+                );
+            }
+            return Err(-5);
+        }
+    }
     // Opt-in PCIe link-speed override (#168); default `force_pcie_gen=0` remains untouched
     // in this PR. Maxwell/Pascal route opt-in overrides through the audited XP BIF state
-    // machine. Unrecovered cleanup failures fail closed before later init stages run.
+    // machine. Unrecovered cleanup failures persist on `KernelGpu` and fail closed before
+    // later init stages run.
     let outcome =
         if let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(profile.id) {
             apply_opt_in_legacy_bif_pcie_gen_override(
                 pci,
                 bif_chip,
+                &mut pending_pcie_restore,
                 &mut guard,
                 // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
                 |us| unsafe { nv_rs_os_busy_us(us) },
@@ -3358,6 +3381,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 |us| unsafe { nv_rs_os_busy_us(us) },
             )
         };
+    if let Err(ref err) = outcome {
+        if err.cleanup_status.is_some() && pending_pcie_restore.is_empty() {
+            pending_pcie_restore.other_unrecovered = true;
+        }
+    }
+    if !pending_pcie_restore.is_empty() {
+        lease.record_pending_legacy_pcie_restore(pending_pcie_restore);
+    }
     record_legacy_pcie_gen_outcome(pci, outcome)?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`

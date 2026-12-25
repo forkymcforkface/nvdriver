@@ -366,6 +366,11 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Unrecovered temporary PCIe control baselines from a failed legacy BIF link-speed
+    // cleanup: bit 32 set means bits [31:0] hold the saved baseline.
+    legacy_pcie_unrecovered_dl_mgr_0: AtomicU64,
+    legacy_pcie_unrecovered_priv_xv_0: AtomicU64,
+    legacy_pcie_unrecovered_other: AtomicBool,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -871,6 +876,70 @@ impl GpuLease {
             if let Some(id) = (*self.raw.as_ptr()).pci_identity {
                 clear_retained_gp100_baseline(id);
             }
+        }
+    }
+    /// Returns any unrecovered legacy PCIe control baselines persisted from an earlier failed open.
+    pub(crate) fn pending_legacy_pcie_restore(
+        &self,
+    ) -> nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+        let decode = |v: u64| ((v & (1u64 << 32)) != 0).then_some(v as u32);
+        // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+                xp_dl_mgr_0: decode(gpu.legacy_pcie_unrecovered_dl_mgr_0.load(Ordering::Acquire)),
+                xve_priv_xv_0: decode(
+                    gpu.legacy_pcie_unrecovered_priv_xv_0.load(Ordering::Acquire),
+                ),
+                other_unrecovered: gpu.legacy_pcie_unrecovered_other.load(Ordering::Acquire),
+            }
+        }
+    }
+    /// Persists unrecovered legacy PCIe control baselines without overwriting earlier saved baselines.
+    pub(crate) fn record_pending_legacy_pcie_restore(
+        &self,
+        pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    ) {
+        // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            if let Some(v) = pending.xp_dl_mgr_0 {
+                let _ = gpu.legacy_pcie_unrecovered_dl_mgr_0.compare_exchange(
+                    0,
+                    (1u64 << 32) | u64::from(v),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            if let Some(v) = pending.xve_priv_xv_0 {
+                let _ = gpu.legacy_pcie_unrecovered_priv_xv_0.compare_exchange(
+                    0,
+                    (1u64 << 32) | u64::from(v),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            if pending.other_unrecovered {
+                gpu.legacy_pcie_unrecovered_other
+                    .store(true, Ordering::Release);
+            }
+        }
+    }
+    /// Replaces the persisted legacy PCIe pending-restore state after a recovery attempt.
+    pub(crate) fn set_pending_legacy_pcie_restore(
+        &self,
+        pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    ) {
+        let encode = |opt: Option<u32>| opt.map_or(0, |v| (1u64 << 32) | u64::from(v));
+        // SAFETY: `self.raw` is a live `KernelGpu` pinned for the duration of this lease.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            gpu.legacy_pcie_unrecovered_dl_mgr_0
+                .store(encode(pending.xp_dl_mgr_0), Ordering::Release);
+            gpu.legacy_pcie_unrecovered_priv_xv_0
+                .store(encode(pending.xve_priv_xv_0), Ordering::Release);
+            gpu.legacy_pcie_unrecovered_other
+                .store(pending.other_unrecovered, Ordering::Release);
         }
     }
     /// # Safety
@@ -1894,6 +1963,7 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        // SAFETY: Caller guarantees `pci` is an owning Linux `nv_rs_pci` lease with probe/remove serialized.
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -1945,6 +2015,9 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                legacy_pcie_unrecovered_dl_mgr_0: AtomicU64::new(0),
+                legacy_pcie_unrecovered_priv_xv_0: AtomicU64::new(0),
+                legacy_pcie_unrecovered_other: AtomicBool::new(false),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -2074,6 +2147,7 @@ impl KernelGpu {
     /// Writes `self` field-by-field into uninitialized `storage` so LLVM never
     /// synthesizes a bulk `memcpy` call (forbidden by the kernel module gate).
     unsafe fn write_into(self, storage: *mut Self) {
+        // SAFETY: Caller guarantees `storage` is valid, properly aligned, and uninitialized for `Self`.
         unsafe {
             ptr::write(ptr::addr_of_mut!((*storage).lifetime), self.lifetime);
             ptr::write(ptr::addr_of_mut!((*storage).pm), self.pm);
@@ -2132,6 +2206,18 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_dl_mgr_0),
+                self.legacy_pcie_unrecovered_dl_mgr_0,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_priv_xv_0),
+                self.legacy_pcie_unrecovered_priv_xv_0,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).legacy_pcie_unrecovered_other),
+                self.legacy_pcie_unrecovered_other,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
