@@ -220,10 +220,44 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     device_max: PcieSpeed,
     upstream_raw: u32,
     get_upstream_tls: impl FnOnce() -> i32,
+    set_upstream_tls: impl FnMut(u32) -> i32,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+    apply_pcie_gen_override_with_upstream_and_pending(
+        req_gen,
+        device_max,
+        upstream_raw,
+        get_upstream_tls,
+        set_upstream_tls,
+        None,
+        io,
+        delay_us,
+    )
+}
+
+/// Like [`apply_pcie_gen_override_with_upstream`], but also flushes any previously unrecovered
+/// PCIe rollback obligations in `pending_restore` before returning early or proceeding, and
+/// persists any unresolved bridge TLS / endpoint `LNKCTL2` / generic recovery retrain
+/// obligations if inline rollback fails.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
+    req_gen: u32,
+    device_max: PcieSpeed,
+    upstream_raw: u32,
+    get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
+    mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+    flush_pending_restore(
+        &mut pending_restore,
+        io,
+        &mut set_upstream_tls,
+        &mut delay_us,
+    )?;
     let Some(requested) = PcieSpeed::from_u32(req_gen) else {
         return Ok(None);
     };
@@ -250,6 +284,11 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
             // Restore both saved targets (bridge TLS + endpoint LCS2) independently before
             // requesting a single recovery retrain and waiting for training to settle.
             upstream_tls.restore(&mut set_upstream_tls, &mut cleanup_status);
+            if let Some(prev_tls) = upstream_tls.prev_tls {
+                if let Some(pending) = pending_restore.as_deref_mut() {
+                    pending.upstream_tls = pending.upstream_tls.or(Some(prev_tls as u8));
+                }
+            }
             if let Some((orig_lcs2, retrain_triggered)) = endpoint_rollback {
                 if let Err(err) = PcieBifState::rollback_endpoint_target(
                     io,
@@ -260,6 +299,13 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                     &mut delay_us,
                 ) {
                     update_cleanup_err(&mut cleanup_status, err);
+                    if let Some(pending) = pending_restore {
+                        pending.xve_lcs2 = pending.xve_lcs2.or(Some(orig_lcs2));
+                        if retrain_triggered {
+                            pending.generic_retrain_to =
+                                pending.generic_retrain_to.or(Some(before));
+                        }
+                    }
                 }
             }
             Err(LegacyBifError {
@@ -462,6 +508,12 @@ pub struct PendingLegacyPcieRestore {
     /// Original `NV_XP_PL_LINK_CONFIG_0` width bits (`[22:20]`) saved alongside
     /// `recovery_retrain_to` so deferred recovery restores the pre-mutation width field.
     pub recovery_cfg0_width: Option<u32>,
+    /// Original `NV_XP_PL_LINK_CONFIG_0` rate bits (`[19:18]`) saved when prerequisite
+    /// rollback could not restore `CFG0` because a directive was still busy.
+    pub prereq_cfg0_rate: Option<u32>,
+    /// Original link speed to retrain back to via generic `PCI_EXP_LNKCTL` retrain when
+    /// `apply_pcie_gen_override_with_upstream_and_pending` could not finish rollback inline.
+    pub generic_retrain_to: Option<PcieSpeed>,
     /// Bitmask of entries in `prereq_vals` (`PENDING_PREREQ_REGS`) awaiting restore.
     pub prereq_mask: u16,
     /// Saved original values indexed by [`PENDING_PREREQ_REGS`].
@@ -479,6 +531,8 @@ impl PendingLegacyPcieRestore {
             && self.upstream_tls.is_none()
             && self.recovery_retrain_to.is_none()
             && self.recovery_cfg0_width.is_none()
+            && self.prereq_cfg0_rate.is_none()
+            && self.generic_retrain_to.is_none()
             && self.prereq_mask == 0
     }
 
@@ -525,6 +579,12 @@ impl PendingLegacyPcieRestore {
         }
         if self.recovery_cfg0_width.is_none() {
             self.recovery_cfg0_width = newer.recovery_cfg0_width;
+        }
+        if self.prereq_cfg0_rate.is_none() {
+            self.prereq_cfg0_rate = newer.prereq_cfg0_rate;
+        }
+        if self.generic_retrain_to.is_none() {
+            self.generic_retrain_to = newer.generic_retrain_to;
         }
         let mut i = 0;
         while i < PENDING_PREREQ_REGS.len() {
@@ -634,6 +694,46 @@ impl PendingLegacyPcieRestore {
                     retry_recovery_retrain_to_before(io, target_before, self, &mut delay_us)
                 {
                     update_cleanup_err(&mut last_err, err);
+                }
+            }
+            if self.recovery_retrain_to.is_none() {
+                if let Some(orig_rate_bits) = self.prereq_cfg0_rate {
+                    match write_xp_cfg0_rmw_idle(
+                        io,
+                        0x000c_0000,
+                        orig_rate_bits & 0x000c_0000,
+                        true,
+                        &mut delay_us,
+                    ) {
+                        Ok(_) => self.prereq_cfg0_rate = None,
+                        Err(err) => update_cleanup_err(&mut last_err, err),
+                    }
+                }
+                if let Some(target_before) = self.generic_retrain_to {
+                    match poll_settled_link_speed(io, &mut delay_us) {
+                        Ok(cur) if cur == target_before => {
+                            self.generic_retrain_to = None;
+                        }
+                        Ok(_) => {
+                            match PcieBifState::wait_for_link_training_clear(io, &mut delay_us)
+                                .and_then(|cur_lcs| {
+                                    PcieBifState::strobe_retrain_and_wait_settled(
+                                        io,
+                                        cur_lcs,
+                                        None,
+                                        &mut delay_us,
+                                    )
+                                }) {
+                                Ok(Some(after)) if after == target_before => {
+                                    self.generic_retrain_to = None;
+                                }
+                                Ok(Some(_)) => update_cleanup_err(&mut last_err, NvStatus(0x65)),
+                                Ok(None) => update_cleanup_err(&mut last_err, NvStatus(0x56)),
+                                Err(err) => update_cleanup_err(&mut last_err, err),
+                            }
+                        }
+                        Err(err) => update_cleanup_err(&mut last_err, err),
+                    }
                 }
             }
         }
@@ -1198,6 +1298,25 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream<R: RegisterIo>(
     )
 }
 
+fn flush_pending_restore<R: RegisterIo>(
+    pending_restore: &mut Option<&mut PendingLegacyPcieRestore>,
+    io: &mut R,
+    set_upstream_tls: &mut impl FnMut(u32) -> i32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), LegacyBifError> {
+    if let Some(pending) = pending_restore.as_deref_mut() {
+        if !pending.is_empty() {
+            if let Err(err) = pending.try_restore_with_upstream(io, set_upstream_tls, delay_us) {
+                return Err(LegacyBifError {
+                    status: err,
+                    cleanup_status: Some(err),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Like [`apply_legacy_bif_pcie_gen_override_with_upstream`], but also restores any
 /// previously unrecovered temporary PCIe control baselines before returning early or
 /// proceeding, and records any newly unrecovered `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0`
@@ -1213,18 +1332,12 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    if let Some(pending) = pending_restore.as_deref_mut() {
-        if !pending.is_empty() {
-            if let Err(err) =
-                pending.try_restore_with_upstream(io, &mut set_upstream_tls, &mut delay_us)
-            {
-                return Err(LegacyBifError {
-                    status: err,
-                    cleanup_status: Some(err),
-                });
-            }
-        }
-    }
+    flush_pending_restore(
+        &mut pending_restore,
+        io,
+        &mut set_upstream_tls,
+        &mut delay_us,
+    )?;
     let Some(requested) = PcieSpeed::from_u32(req_gen) else {
         return Ok(None);
     };
@@ -1255,18 +1368,12 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    if let Some(pending) = pending_restore.as_deref_mut() {
-        if !pending.is_empty() {
-            if let Err(err) =
-                pending.try_restore_with_upstream(io, &mut set_upstream_tls, &mut delay_us)
-            {
-                return Err(LegacyBifError {
-                    status: err,
-                    cleanup_status: Some(err),
-                });
-            }
-        }
-    }
+    flush_pending_restore(
+        &mut pending_restore,
+        io,
+        &mut set_upstream_tls,
+        &mut delay_us,
+    )?;
     let max_target =
         resolve_legacy_bif_max_speed(io, upstream_raw).map_err(LegacyBifError::primary)?;
     let target = match requested_cap {
@@ -1433,7 +1540,8 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
                     ) {
                         update_cleanup_err($cleanup_err, err);
                         if let Some(p) = $pending.as_deref_mut() {
-                            p.recovery_retrain_to = p.recovery_retrain_to.or(Some(before));
+                            p.prereq_cfg0_rate =
+                                p.prereq_cfg0_rate.or(Some(orig_cfg0 & 0x000c_0000));
                         }
                     }
                 }
@@ -5499,7 +5607,9 @@ mod tests {
             }
         }
 
-        // Case 1: CFG0 stays busy during rollback -> must not clobber CFG0, propagates timeout.
+        // Case 1: CFG0 stays busy during rollback -> must not clobber CFG0, propagates timeout,
+        // records original CFG0 rate bits (`0x0000_0000` Gen3) in `pending.prereq_cfg0_rate`,
+        // and restores them on a subsequent `force_pcie_gen=0` retry once CFG0 goes idle.
         let mut busy_mock = PrereqRollbackCfg0Mock {
             cfg0: 0x0030_0000, // Gen3 rate over Gen1 settled link -> prereq writes Gen1 (0x0038_0000)
             stay_busy_on_rollback: true,
@@ -5507,21 +5617,46 @@ mod tests {
             cfg0_write_count: 0,
             saw_prereq_write: false,
         };
-        let err = apply_legacy_bif_link_speed_with_upstream(
+        let mut pending = PendingLegacyPcieRestore::default();
+        let err = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
             LegacyBifChip::Gp102ToGp104,
+            3,
             3,
             || 3,
             |_| 0,
+            Some(&mut pending),
             &mut busy_mock,
             |_| {},
         )
         .unwrap_err();
         assert_eq!(err.status, NvStatus(0x56));
         assert_eq!(err.cleanup_status, Some(NvStatus(0x65)));
+        assert_eq!(pending.prereq_cfg0_rate, Some(0x0000_0000));
+        assert_eq!(pending.recovery_retrain_to, None);
         assert_eq!(
             &busy_mock.cfg0_writes[..busy_mock.cfg0_write_count],
             &[0x0038_0000],
             "busy CFG0 must not be written during prereq rollback"
+        );
+        // Subsequent open while CFG0 is idle restores the original Gen3 rate bits (`0x0000_0000`)
+        // rather than treating `before == Gen1` as already restored.
+        busy_mock.stay_busy_on_rollback = false;
+        let retry = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            0,
+            3,
+            || 3,
+            |_| 0,
+            Some(&mut pending),
+            &mut busy_mock,
+            |_| {},
+        );
+        assert_eq!(retry, Ok(None));
+        assert!(pending.is_empty());
+        assert_eq!(
+            &busy_mock.cfg0_writes[..busy_mock.cfg0_write_count],
+            &[0x0038_0000, 0x0030_0800],
+            "deferred prereq CFG0 retry must restore original Gen3 rate bits and preserve unrelated bits"
         );
 
         // Case 2: CFG0 goes idle with unrelated bit 0x800 set -> rollback restores only rate bits.
@@ -6390,5 +6525,118 @@ mod tests {
         assert_eq!(pending_width.try_restore(&mut mock, |_| {}), Ok(()));
         assert!(pending_width.is_empty());
         assert_eq!(mock.cfg0 & 0x0070_0000, 0x0040_0000);
+    }
+
+    #[test]
+    fn generic_override_persists_unresolved_bridge_and_endpoint_rollback_across_opens() {
+        struct GenericRollbackMock {
+            lcs: u32,
+            lcs2: u32,
+            fail_lcs2_restore: bool,
+            retrains: u32,
+        }
+        impl RegisterIo for GenericRollbackMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if self.fail_lcs2_restore && (value & 0xf) == 1 {
+                            return Err(NvStatus(0x56));
+                        }
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        let target = self.lcs2 & 0xf;
+                        // Gen3 request partially settles at Gen2 (shortfall); Gen1 recovery succeeds.
+                        let settled = if target >= 3 { 2 } else { target };
+                        self.lcs = (16 << 20) | (settled << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = GenericRollbackMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            fail_lcs2_restore: true,
+            retrains: 0,
+        };
+        let mut bridge_tls = 1u32;
+        let mut pending = PendingLegacyPcieRestore::default();
+
+        // Open #1: Gen1 -> Gen3 shortfall (Gen2), and both bridge TLS and endpoint LCS2 rollbacks fail.
+        let initial_bridge_tls = bridge_tls as i32;
+        let err1 = apply_pcie_gen_override_with_upstream_and_pending(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || initial_bridge_tls,
+            |tls| {
+                if tls == 1 {
+                    return -5;
+                }
+                bridge_tls = tls;
+                0
+            },
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err1.cleanup_status.is_some());
+        assert_eq!(bridge_tls, 3);
+        assert_eq!(mock.lcs2 & 0xf, 3);
+        assert_eq!((mock.lcs >> 16) & 0xf, 2);
+        assert_eq!(pending.upstream_tls, Some(1));
+        assert_eq!(pending.xve_lcs2, Some(1));
+        assert_eq!(pending.generic_retrain_to, Some(PcieSpeed::Gen1));
+
+        // Open #2 (`force_pcie_gen=0`) while rollback still fails: must fail closed and keep obligations.
+        let err2 = apply_pcie_gen_override_with_upstream_and_pending(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || bridge_tls as i32,
+            |_| -5,
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err2.cleanup_status.is_some());
+        assert!(!pending.is_empty());
+
+        // Open #3 (`force_pcie_gen=0`) once transient faults clear: restores bridge TLS, endpoint LCS2,
+        // retrains link back to Gen1, clears `pending`, and returns `Ok(None)`.
+        mock.fail_lcs2_restore = false;
+        let cur_bridge_tls = bridge_tls as i32;
+        let res3 = apply_pcie_gen_override_with_upstream_and_pending(
+            0,
+            PcieSpeed::Gen3,
+            3,
+            || cur_bridge_tls,
+            |tls| {
+                bridge_tls = tls;
+                0
+            },
+            Some(&mut pending),
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(res3, Ok(None));
+        assert!(pending.is_empty());
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(mock.lcs2 & 0xf, 1);
+        assert_eq!((mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(mock.retrains, 2);
     }
 }

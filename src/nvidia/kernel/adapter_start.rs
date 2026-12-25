@@ -2016,6 +2016,7 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     req_gen: u32,
+    pending_restore: Option<&mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore>,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     delay_us: impl FnMut(u32),
@@ -2030,7 +2031,7 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
     // SAFETY: `pci` is the valid `struct pci_dev *` (or null in unit tests, which the C helper
     // handles by returning 0) passed by the active adapter start path.
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream_and_pending(
         req_gen,
         device_max,
         upstream_raw,
@@ -2042,6 +2043,7 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
             // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
             unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) }
         },
+        pending_restore,
         io,
         delay_us,
     )
@@ -2099,6 +2101,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     apply_opt_in_pcie_gen_override_with_req_gen(
         pci,
         effective_force_pcie_gen(pci),
+        None,
         io,
         device_max,
         delay_us,
@@ -2210,11 +2213,11 @@ fn run_legacy_pcie_gen_stage(
     if req_gen < 2 {
         return Ok(());
     }
+    if !lease.reserve_legacy_pcie_slot() {
+        return Ok(());
+    }
     let outcome =
         if let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id) {
-            if !lease.reserve_legacy_pcie_slot() {
-                return Ok(());
-            }
             apply_opt_in_legacy_bif_pcie_gen_override(
                 pci,
                 bif_chip,
@@ -2224,8 +2227,10 @@ fn run_legacy_pcie_gen_stage(
                 |us| unsafe { nv_rs_os_busy_us(us) },
             )
         } else {
-            apply_opt_in_pcie_gen_override(
+            apply_opt_in_pcie_gen_override_with_req_gen(
                 pci,
+                req_gen,
+                Some(&mut pending_pcie_restore),
                 guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
@@ -2258,16 +2263,25 @@ fn run_first_open_stages(
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         let pci = lease.pci_token();
+        // SAFETY: `lease` is active for this first-open sequence.
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        let mut pending_pcie_restore = try_restore_pending_legacy_pcie(lease, pci, &mut guard)?;
         let req_gen = effective_force_pcie_gen(pci);
-        if req_gen >= 2 {
-            let mut guard = unsafe { lease.lock_register_io() }?;
+        if req_gen >= 2 && lease.reserve_legacy_pcie_slot() {
             let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
                 pci,
                 req_gen,
+                Some(&mut pending_pcie_restore),
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
+            if !pending_pcie_restore.is_empty() {
+                lease.record_pending_legacy_pcie_restore(&pending_pcie_restore);
+            } else {
+                lease.release_unused_legacy_pcie_slot();
+            }
             record_legacy_pcie_gen_outcome(pci, outcome)?;
         }
     }

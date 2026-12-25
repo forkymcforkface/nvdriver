@@ -2763,9 +2763,26 @@ const EMPTY_PENDING_LEGACY_PCIE: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRes
         upstream_tls: None,
         recovery_retrain_to: None,
         recovery_cfg0_width: None,
+        prereq_cfg0_rate: None,
+        generic_retrain_to: None,
         prereq_mask: 0,
         prereq_vals: [0; 9],
     };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedLegacyPcieMatch {
+    /// Verified same physical GPU (matching nonzero PCIe DSN and `PMC_BOOT_0`).
+    SameVerified,
+    /// Same DSN-less `(bdf_key, boot0)` binding: valid for the active binding's own
+    /// reservation/updates, but never sufficient to replay saved hardware baselines
+    /// across a PCI remove/reprobe.
+    SameDsnless,
+    /// Verified different physical GPU (mismatched nonzero DSNs, or mismatched `PMC_BOOT_0`
+    /// when both sides are DSN-less).
+    DifferentDevice,
+    /// Mixed DSN presence (`(slot.dsn == 0) != (dsn == 0)`): identity cannot be proven.
+    Unverified,
+}
 
 #[derive(Clone, Copy)]
 struct RetainedLegacyPcieSlot {
@@ -2775,6 +2792,43 @@ struct RetainedLegacyPcieSlot {
     reserved: bool,
     module_pinned: bool,
     pending: nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+}
+
+impl RetainedLegacyPcieSlot {
+    fn match_identity(&self, dsn: u64, boot0: u32) -> RetainedLegacyPcieMatch {
+        match (self.dsn != 0, dsn != 0) {
+            (true, true) => {
+                if self.dsn == dsn && self.boot0 == boot0 {
+                    RetainedLegacyPcieMatch::SameVerified
+                } else {
+                    RetainedLegacyPcieMatch::DifferentDevice
+                }
+            }
+            (false, false) => {
+                if self.boot0 == boot0 {
+                    RetainedLegacyPcieMatch::SameDsnless
+                } else {
+                    RetainedLegacyPcieMatch::DifferentDevice
+                }
+            }
+            (true, false) | (false, true) => RetainedLegacyPcieMatch::Unverified,
+        }
+    }
+
+    fn accepts_active_owner(&self, dsn: u64, boot0: u32) -> bool {
+        matches!(
+            self.match_identity(dsn, boot0),
+            RetainedLegacyPcieMatch::SameVerified | RetainedLegacyPcieMatch::SameDsnless
+        )
+    }
+
+    fn accepts_reservation(&self, dsn: u64, boot0: u32) -> bool {
+        match self.match_identity(dsn, boot0) {
+            RetainedLegacyPcieMatch::SameVerified => true,
+            RetainedLegacyPcieMatch::SameDsnless => self.reserved,
+            RetainedLegacyPcieMatch::DifferentDevice | RetainedLegacyPcieMatch::Unverified => false,
+        }
+    }
 }
 
 const EMPTY_RETAINED_LEGACY_PCIE: RetainedLegacyPcieSlot = RetainedLegacyPcieSlot {
@@ -2843,6 +2897,8 @@ fn copy_pending_legacy_pcie(
     dst.upstream_tls = src.upstream_tls;
     dst.recovery_retrain_to = src.recovery_retrain_to;
     dst.recovery_cfg0_width = src.recovery_cfg0_width;
+    dst.prereq_cfg0_rate = src.prereq_cfg0_rate;
+    dst.generic_retrain_to = src.generic_retrain_to;
     dst.prereq_mask = src.prereq_mask;
     let mut i = 0;
     while i < dst.prereq_vals.len() {
@@ -2978,18 +3034,14 @@ fn merge_retained_legacy_pcie_slot(
     boot0: u32,
     pending: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
 ) -> bool {
-    let same_verified =
-        slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
-    let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
-    if !same_verified && !same_unidentified {
+    if !slot.accepts_active_owner(dsn, boot0) {
         // Never assign a successor's DSN/boot0 to an unidentified (`slot.dsn == 0`) slot,
         // and never clobber an identified baseline from an unverified or mismatched binding.
         return false;
     }
-    // An accepted exclusive BAR0 owner (either matching nonzero DSN + `PMC_BOOT_0`, or
-    // matching DSN-less BDF + `PMC_BOOT_0`) already imported the retained record on
-    // probe/revalidation, so its current `pending` state is the authoritative remaining
-    // work; replace the snapshot rather than resurrecting already-completed restores.
+    // An accepted exclusive BAR0 owner already owns the live restoration state for this
+    // binding, so its current `pending` state is the authoritative remaining work; replace
+    // the snapshot rather than resurrecting already-completed restores.
     copy_pending_legacy_pcie(&mut slot.pending, pending);
     slot.reserved = false;
     true
@@ -3009,10 +3061,7 @@ fn reserve_legacy_pcie_slot_with_hooks(
         let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
         for slot in slots.iter() {
             if slot.bdf_key == key {
-                let same_verified =
-                    slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
-                let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
-                return same_verified || same_unidentified;
+                return slot.accepts_reservation(dsn, boot0);
             }
         }
     }
@@ -3026,10 +3075,7 @@ fn reserve_legacy_pcie_slot_with_hooks(
         let mut existing = None;
         for slot in slots.iter() {
             if slot.bdf_key == key {
-                let same_verified =
-                    slot.dsn != 0 && dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0;
-                let same_unidentified = slot.dsn == 0 && dsn == 0 && slot.boot0 == boot0;
-                existing = Some((same_verified || same_unidentified, true));
+                existing = Some((slot.accepts_reservation(dsn, boot0), true));
                 break;
             }
         }
@@ -3204,26 +3250,30 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
             if slot.bdf_key == key {
                 if slot.reserved && slot.pending.is_empty() {
                     out = (RetainedLegacyPcieLoad::None, false);
-                } else if (dsn != 0 && slot.dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0)
-                    || (dsn == 0 && slot.dsn == 0 && slot.boot0 == boot0)
-                {
-                    // Verified same physical GPU (matching non-zero DSN + `PMC_BOOT_0`, or
-                    // matching BDF + `PMC_BOOT_0` on DSN-less environments such as VFIO):
-                    // import the saved baseline for restoration.
-                    let mut copy = EMPTY_PENDING_LEGACY_PCIE;
-                    copy_pending_legacy_pcie(&mut copy, &slot.pending);
-                    out = (RetainedLegacyPcieLoad::Verified(copy), false);
-                } else if (dsn != 0 && slot.dsn != 0) || (dsn == 0 && slot.dsn == 0) {
-                    // Verified different physical GPU at this BDF: retire the old slot and
-                    // release its module pin.
-                    let pinned = retire_retained_legacy_pcie_slot(slot);
-                    out = (RetainedLegacyPcieLoad::None, pinned);
                 } else {
-                    // One side has a non-zero DSN and the other has `0` (e.g. transient DSN
-                    // read failure or mixed DSN/DSN-less swap): preserve the retained slot and
-                    // module pin, mark identity uncertainty, and do NOT copy stored register
-                    // baselines to an unverified binding.
-                    out = (RetainedLegacyPcieLoad::UnverifiedIdentity, false);
+                    match slot.match_identity(dsn, boot0) {
+                        RetainedLegacyPcieMatch::SameVerified => {
+                            // Verified same physical GPU (matching non-zero DSN + `PMC_BOOT_0`):
+                            // import the saved baseline for restoration.
+                            let mut copy = EMPTY_PENDING_LEGACY_PCIE;
+                            copy_pending_legacy_pcie(&mut copy, &slot.pending);
+                            out = (RetainedLegacyPcieLoad::Verified(copy), false);
+                        }
+                        RetainedLegacyPcieMatch::DifferentDevice => {
+                            // Verified different physical GPU at this BDF: retire the old slot
+                            // and release its module pin.
+                            let pinned = retire_retained_legacy_pcie_slot(slot);
+                            out = (RetainedLegacyPcieLoad::None, pinned);
+                        }
+                        RetainedLegacyPcieMatch::SameDsnless
+                        | RetainedLegacyPcieMatch::Unverified => {
+                            // Without a matching non-zero PCIe DSN we cannot distinguish a
+                            // re-probed GPU from a hot-swapped card of the same revision in
+                            // the same slot; preserve the retained slot/pin, mark identity
+                            // uncertainty, and refuse replaying saved hardware baselines.
+                            out = (RetainedLegacyPcieLoad::UnverifiedIdentity, false);
+                        }
+                    }
                 }
                 break;
             }
@@ -6321,18 +6371,21 @@ mod pm_tests {
         clear_retained_legacy_pcie_restore_with_hooks(id, pin_put);
         assert_eq!(PINS.load(Ordering::Acquire), 0);
 
-        // DSN-less baseline (`stored_dsn == 0`, e.g. VFIO): a matching DSN-less rebind with the
-        // same BDF + `PMC_BOOT_0` adopts the pending restore cleanly, replaces the snapshot on
-        // partial restoration progress (without resurrecting completed register restores), and
-        // rejects any successor with a nonzero DSN.
+        // DSN-less baseline (`stored_dsn == 0`, e.g. VFIO): active owner can retain and update
+        // its own slot, but across a PCI remove/reprobe we refuse to replay saved hardware
+        // baselines without a matching nonzero DSN (`UnverifiedIdentity`) and refuse new
+        // reservations until cleared or replaced by a verified different chip revision (`boot0`).
         assert!(retain_legacy_pcie_restore_with_hooks(
             id, 0, boot0, &pending, pin_get, pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
         assert_eq!(
             load_retained_legacy_pcie_restore_verified_with_hooks(id, 0, boot0, pin_put),
-            RetainedLegacyPcieLoad::Verified(pending)
+            RetainedLegacyPcieLoad::UnverifiedIdentity
         );
+        assert!(!reserve_legacy_pcie_slot_with_hooks(
+            id, 0, boot0, pin_get, pin_put,
+        ));
         let dsnless_partial = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
             xve_aspm: pending.xve_aspm,
             ..EMPTY_PENDING_LEGACY_PCIE
@@ -6346,10 +6399,6 @@ mod pm_tests {
             pin_put,
         ));
         assert_eq!(PINS.load(Ordering::Acquire), 1);
-        assert_eq!(
-            load_retained_legacy_pcie_restore_verified_with_hooks(id, 0, boot0, pin_put),
-            RetainedLegacyPcieLoad::Verified(dsnless_partial)
-        );
         assert!(!retain_legacy_pcie_restore_with_hooks(
             id,
             dsn,
@@ -6370,7 +6419,11 @@ mod pm_tests {
             load_retained_legacy_pcie_restore_verified_with_hooks(id, dsn, boot0, pin_put),
             RetainedLegacyPcieLoad::UnverifiedIdentity
         );
-        clear_retained_legacy_pcie_restore_with_hooks(id, pin_put);
+        // Different chip revision (`boot0 ^ 1`) on DSN-less slot retires the old slot and drops pin.
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(id, 0, boot0 ^ 1, pin_put),
+            RetainedLegacyPcieLoad::None
+        );
         assert_eq!(PINS.load(Ordering::Acquire), 0);
 
         // Verified different GPU (different nonzero DSN) retires the slot and releases its pin.
