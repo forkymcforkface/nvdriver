@@ -3584,9 +3584,7 @@ pub fn reset_vbios_thermal_channel(out: &mut VbiosThermalChannel) {
 #[inline(never)]
 pub fn copy_vbios_thermal_channel(dst: &mut VbiosThermalChannel, src: &VbiosThermalChannel) {
     dst.channel_mask = src.channel_mask;
-    for (d, s) in dst.pri_ch_idx.iter_mut().zip(src.pri_ch_idx.iter()) {
-        *d = *s;
-    }
+    crate::le::idx::copy(&mut dst.pri_ch_idx, &src.pri_ch_idx);
     for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
         d.ch_type = s.ch_type;
         d.rel_loc = s.rel_loc;
