@@ -17376,8 +17376,24 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
                 (facts.clocks, facts.pwr_limits, [false; 2])
             } else {
                 let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa1);
-                let (_, limits) = read_vbios_facts(ptr::null_mut(), &mut facts, rd, |at| Some(rd(at)), false, None, None);
-                (facts.vbios_clocks, limits, [facts.vbios_max_clocks.is_some(), facts.vbios_no_customer_boost])
+                let (_, limits) = read_vbios_facts(
+                    ptr::null_mut(),
+                    &mut facts,
+                    rd,
+                    |at| Some(rd(at)),
+                    false,
+                    None,
+                    None,
+                    None,
+                );
+                (
+                    facts.vbios_clocks,
+                    limits,
+                    [
+                        facts.vbios_max_clocks.is_some(),
+                        facts.vbios_no_customer_boost,
+                    ],
+                )
             };
             nv_rs_test_rom_acpi_stats(&mut calls, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             nv_rs_test_rom_acpi_reset();
