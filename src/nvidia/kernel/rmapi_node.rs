@@ -8592,10 +8592,24 @@ unsafe fn live_ecc_gen_entry_locked(gpu_id: u32, claim: bool) -> Option<usize> {
         victim?
     };
     // SAFETY: Caller holds `nv_rs_live_ecc_lock`; initializing claimed/evicted entry.
+    // Seed `LIVE_ECC_RETIRED_GENS[idx]` from any secondary evicted record for `gpu_id` so a
+    // reprobe cannot shadow an earlier retirement record with `0`.
     unsafe {
+        let evicted = &mut *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_ENTRIES);
+        let mut seeded_retired = 0u64;
+        let mut e_idx = 0usize;
+        while e_idx < LIVE_ECC_RETIRED_SLOTS {
+            if evicted[e_idx].0 == gpu_id {
+                if evicted[e_idx].1 > seeded_retired {
+                    seeded_retired = evicted[e_idx].1;
+                }
+                evicted[e_idx] = (u32::MAX, 0);
+            }
+            e_idx += 1;
+        }
         (*ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS))[idx] = gpu_id;
         (*ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS))[idx] = 0;
-        (*ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS))[idx] = 0;
+        (*ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS))[idx] = seeded_retired;
     }
     Some(idx)
 }
@@ -8630,8 +8644,15 @@ unsafe fn live_ecc_retired_gen_locked(gpu_id: u32, generation_live_in_registry: 
         // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
         return unsafe { *ptr::addr_of!(LIVE_ECC_EVICTED_RETIRED_FLOOR) };
     };
-    // SAFETY: Caller holds `nv_rs_live_ecc_lock`.
-    unsafe { (*ptr::addr_of!(LIVE_ECC_RETIRED_GENS))[idx] }
+    // SAFETY: Caller holds `nv_rs_live_ecc_lock`. Any generation strictly older than the pinned
+    // active generation for `gpu_id` is also retired.
+    let (retired, active) = unsafe {
+        (
+            (*ptr::addr_of!(LIVE_ECC_RETIRED_GENS))[idx],
+            (*ptr::addr_of!(LIVE_ECC_ACTIVE_GENS))[idx],
+        )
+    };
+    retired.max(active.saturating_sub(1))
 }
 
 /// Records `active_gen` as seen for `gpu_id` without retiring it (suspend/resume preserves the
@@ -19369,7 +19390,10 @@ mod live_ecc_tests {
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_RETIRED_FLOOR) = 100;
             *ptr::addr_of_mut!(LIVE_ECC_EVICTED_OVERFLOW_FLOOR) = 100;
             nv_rs_live_ecc_lock_acquire();
-            assert_eq!(live_ecc_retired_gen_locked(unopened_gpu, true), 0);
+            assert_eq!(
+                live_ecc_retired_gen_locked(unopened_gpu, true),
+                unopened_gen - 1
+            );
             // Unlisted GPUs stay blocked by the overflow/retired floors (100).
             assert_eq!(live_ecc_retired_gen_locked(0x9998, true), 100);
             assert_eq!(live_ecc_retired_gen_locked(0x9998, false), 100);
@@ -19377,6 +19401,31 @@ mod live_ecc_tests {
             set_live_ecc_expected_mask(unopened_gpu, unopened_gen, Some(0x3ff));
             assert!(live_ecc_slot_for(unopened_gpu, false).is_some());
             release_live_ecc_slot(unopened_gpu);
+
+            // Remove -> evict into secondary table -> reprobe as newer gen -> delayed older-gen
+            // publication must still be rejected while the newer reprobed gen is admitted.
+            let reprobe_gpu = 0x9997u32;
+            let old_gen = 10u64;
+            let new_gen = 200u64;
+            nv_rs_live_ecc_lock_acquire();
+            live_ecc_record_evicted_retired_locked(reprobe_gpu, old_gen);
+            nv_rs_live_ecc_lock_release();
+            record_live_ecc_active_generation(reprobe_gpu, new_gen);
+            nv_rs_live_ecc_lock_acquire();
+            assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) >= old_gen);
+            assert!(live_ecc_retired_gen_locked(reprobe_gpu, true) < new_gen);
+            nv_rs_live_ecc_lock_release();
+            set_live_ecc_expected_mask(reprobe_gpu, old_gen, Some(0x3ff));
+            assert!(
+                live_ecc_slot_for(reprobe_gpu, false).is_none(),
+                "delayed publication from evicted old generation must be rejected after reprobe"
+            );
+            set_live_ecc_expected_mask(reprobe_gpu, new_gen, Some(0x3ff));
+            assert!(
+                live_ecc_slot_for(reprobe_gpu, false).is_some(),
+                "reprobed active generation must still be admitted"
+            );
+            release_live_ecc_slot(reprobe_gpu);
             *ptr::addr_of_mut!(LIVE_ECC_RETIRED_OWNERS) = saved_owners;
             *ptr::addr_of_mut!(LIVE_ECC_ACTIVE_GENS) = saved_active;
             *ptr::addr_of_mut!(LIVE_ECC_RETIRED_GENS) = saved_gens;

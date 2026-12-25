@@ -1926,7 +1926,7 @@ pub fn ecc_detailed_error_counts_with_dram(
     let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
         .map(|bit| bit as usize)
         .filter(|&bit| bit < per_fbpa_sbe.len());
-    if ecc_enabled && unit == 9 && partition.is_some() && !live_ecc_valid {
+    if ecc_enabled && unit == 9 && subloc == 0 && partition.is_some() && !live_ecc_valid {
         return status::NOT_SUPPORTED;
     }
     zero_slice(params);
@@ -2009,11 +2009,6 @@ pub struct C0e1EccGeometry {
     pub geometry_valid: bool,
 }
 
-fn write_u64_le(params: &mut [u8], off: usize, val: u64) {
-    put(params, off, val as u32);
-    put(params, off + 4, (val >> 32) as u32);
-}
-
 #[inline]
 const fn is_subp_active(active_subp_mask: u32, phys: usize, subp: usize) -> bool {
     active_subp_mask == 0 || (active_subp_mask & (1u32 << (phys * 2 + subp))) != 0
@@ -2080,12 +2075,12 @@ pub fn fb_c0e1_get_ecc_counts(
             let phys = nth_active_phys_fbpa(active_subp_mask, p);
             let entry = 0x10 + p * 0x40;
             if is_subp_active(active_subp_mask, phys, 0) {
-                write_u64_le(params, entry + 0x20, per_subp_sbe[phys][0]);
-                write_u64_le(params, entry + 0x28, per_subp_dbe[phys][0]);
+                crate::le::idx::put_u64(params, entry + 0x20, per_subp_sbe[phys][0]);
+                crate::le::idx::put_u64(params, entry + 0x28, per_subp_dbe[phys][0]);
             }
             if subp >= 2 && is_subp_active(active_subp_mask, phys, 1) {
-                write_u64_le(params, entry + 0x30, per_subp_sbe[phys][1]);
-                write_u64_le(params, entry + 0x38, per_subp_dbe[phys][1]);
+                crate::le::idx::put_u64(params, entry + 0x30, per_subp_sbe[phys][1]);
+                crate::le::idx::put_u64(params, entry + 0x38, per_subp_dbe[phys][1]);
             }
             p += 1;
         }
@@ -2160,20 +2155,20 @@ pub fn fb_c0e1_get_aggregate_ecc_counts(
     while p < parts {
         let base = p * 0x60;
         if slices >= 1 {
-            write_u64_le(params, base, u64::from(inforom_ecc_v41[p][0]));
-            write_u64_le(params, base + 0x08, u64::from(inforom_ecc_v41[p][1]));
+            crate::le::idx::put_u64(params, base, u64::from(inforom_ecc_v41[p][0]));
+            crate::le::idx::put_u64(params, base + 0x08, u64::from(inforom_ecc_v41[p][1]));
         }
         if slices >= 2 {
-            write_u64_le(params, base + 0x10, u64::from(inforom_ecc_v41[p][2]));
-            write_u64_le(params, base + 0x18, u64::from(inforom_ecc_v41[p][3]));
+            crate::le::idx::put_u64(params, base + 0x10, u64::from(inforom_ecc_v41[p][2]));
+            crate::le::idx::put_u64(params, base + 0x18, u64::from(inforom_ecc_v41[p][3]));
         }
         if subps >= 1 {
-            write_u64_le(params, base + 0x40, u64::from(inforom_ecc_v41[p][4]));
-            write_u64_le(params, base + 0x48, u64::from(inforom_ecc_v41[p][5]));
+            crate::le::idx::put_u64(params, base + 0x40, u64::from(inforom_ecc_v41[p][4]));
+            crate::le::idx::put_u64(params, base + 0x48, u64::from(inforom_ecc_v41[p][5]));
         }
         if subps >= 2 {
-            write_u64_le(params, base + 0x50, u64::from(inforom_ecc_v41[p][6]));
-            write_u64_le(params, base + 0x58, u64::from(inforom_ecc_v41[p][7]));
+            crate::le::idx::put_u64(params, base + 0x50, u64::from(inforom_ecc_v41[p][6]));
+            crate::le::idx::put_u64(params, base + 0x58, u64::from(inforom_ecc_v41[p][7]));
         }
         p += 1;
     }
@@ -2290,8 +2285,8 @@ pub fn fb_c0e1_get_fbpa_ecc_counts(
                     let off = 0x08 + count * 24;
                     put(params, off, p as u32);
                     put(params, off + 4, s as u32);
-                    write_u64_le(params, off + 8, sbe);
-                    write_u64_le(params, off + 16, dbe);
+                    crate::le::idx::put_u64(params, off + 8, sbe);
+                    crate::le::idx::put_u64(params, off + 16, dbe);
                     count += 1;
                 } else {
                     overflow = 2;
@@ -14296,6 +14291,27 @@ mod tests {
         assert_eq!(get(&dram_past_end, 0x10), 0x1);
         assert_eq!(crate::le::idx::u64(&dram_past_end, 0x18), 0);
         assert_eq!(crate::le::idx::u64(&dram_past_end, 0x28), 0);
+
+        // Nonzero sublocation (`subloc = 1`) does not consume live DRAM counters and must still
+        // return an empty `OK` response even when `live_ecc_valid` is false.
+        let mut dram_subloc1 = [0u8; 56];
+        put(&mut dram_subloc1, 0, 9);
+        put(&mut dram_subloc1, 4, 0);
+        put(&mut dram_subloc1, 8, 1);
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(
+                true,
+                false,
+                0xffff,
+                &[0; 16],
+                &[0; 16],
+                &mut dram_subloc1,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&dram_subloc1, 0x10), 0x1);
+        assert_eq!(crate::le::idx::u64(&dram_subloc1, 0x18), 0);
+        assert_eq!(crate::le::idx::u64(&dram_subloc1, 0x28), 0);
     }
 
     #[test]
