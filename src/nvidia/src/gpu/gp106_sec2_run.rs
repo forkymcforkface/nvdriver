@@ -100,6 +100,8 @@ impl State {
             }
             if self.saved_irq.is_some() && !self.irq_restored {
                 self.restore_irq(io)?;
+                self.completion = Some(NvStatus::OK);
+                return Ok(NvStatus::OK);
             }
             return Err(Error::State);
         }

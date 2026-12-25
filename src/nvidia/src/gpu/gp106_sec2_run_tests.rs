@@ -474,11 +474,21 @@ fn create_space_failure_finish_restores_irq_and_returns_state_error() {
     assert!(!state.irq_restored);
     assert_eq!(bus.registers[&(boot::BASE + 4)], 0);
 
-    // `create_space` may retain untracked partial allocations; `finish` restores the saved IRQ
-    // mask but must still return `Error::State` instead of claiming successful teardown.
-    assert_eq!(state.finish(&mut bus), Err(Error::State));
+    // If restoring the saved IRQ mask fails on the first recovery attempt, `finish` returns
+    // the service error and keeps the state pending; once the IRQ write succeeds, `finish`
+    // transitions into a completed terminal state so retained recovery can cleanly release.
+    bus.fail = Some(bus.events.len() + 1);
+    assert_eq!(state.finish(&mut bus), Err(Error::Service(NvStatus(0x40))));
+    assert!(!state.irq_restored);
+    assert!(state.completion.is_none());
+
+    bus.fail = None;
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
     assert!(state.irq_restored);
+    assert_eq!(state.completion, Some(NvStatus::OK));
     assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+    // Subsequent recovery call is idempotent and does not loop on `Error::State`.
+    assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
 }
 
 #[test]

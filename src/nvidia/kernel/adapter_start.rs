@@ -2622,9 +2622,8 @@ fn poll_legacy_ina3221(
     probe_override: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
-        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
-        OVERRIDE_SIGNALS_ENABLE,
+        ina3221_read_board_power_fxp8_8, port_reg, I2cError, OFF_OVERRIDE, OVERRIDE_SCL_OUT,
+        OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -2647,7 +2646,7 @@ fn poll_legacy_ina3221(
         |us| unsafe { nv_rs_os_busy_us(us) },
     ) {
         Ok(reading) => {
-            if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+            if !reading.is_ti_3221() {
                 return LegacyIna3221Poll::Unavailable {
                     code: 7,
                     override_rb: 0,

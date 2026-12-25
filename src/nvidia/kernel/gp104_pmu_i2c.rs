@@ -1342,8 +1342,7 @@ impl Session {
         }
         match res {
             Ok(reading) => {
-                use nv_rs_core::gpu::pmgr_i2c::{INA3221_DIE_ID_3221, INA3221_MFG_ID_TI};
-                if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+                if !reading.is_ti_3221() {
                     // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                     unsafe {
                         nv_rs_bringup_note(

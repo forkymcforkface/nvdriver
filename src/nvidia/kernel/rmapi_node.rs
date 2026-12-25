@@ -6325,7 +6325,13 @@ fn collect_legacy_pmu_i2c_carve_constraints(
         return false;
     }
     if let Some(video) = facts.video {
-        let bytes = video.last.saturating_sub(video.base).saturating_add(1);
+        let Some(bytes) = video
+            .last
+            .checked_sub(video.base)
+            .and_then(|span| span.checked_add(1))
+        else {
+            return false;
+        };
         if reserved_ranges
             .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
                 base: video.base,
@@ -6442,6 +6448,30 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         ));
         assert_eq!(retired2.0.as_slice(), &[0x1_ffc0_0000]);
         assert_eq!(reserved2.0.as_slice().len(), 1);
+
+        // Malformed video bounds (`last < base` or full-range overflow) must fail closed.
+        for bad_video in [
+            nv_rs_core::rmapi::memory::VideoRegion {
+                base: 0x1_fe00_0000,
+                last: 0x1_fdff_ffff,
+            },
+            nv_rs_core::rmapi::memory::VideoRegion {
+                base: 0,
+                last: u64::MAX,
+            },
+        ] {
+            node.gpus.facts_mut(gpu_id).unwrap().video = Some(bad_video);
+            let mut retired_bad =
+                crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+            let mut reserved_bad =
+                crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+            assert!(!collect_legacy_pmu_i2c_carve_constraints(
+                node,
+                gpu_id,
+                &mut retired_bad.0,
+                &mut reserved_bad.0,
+            ));
+        }
     }
 }
 

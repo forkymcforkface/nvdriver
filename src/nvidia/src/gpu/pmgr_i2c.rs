@@ -570,6 +570,18 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
+/// Returns whether `(mfg_id, die_id)` matches a Texas Instruments INA3221 power monitor.
+pub const fn is_ina3221_id(mfg_id: u16, die_id: u16) -> bool {
+    mfg_id == INA3221_MFG_ID_TI && die_id == INA3221_DIE_ID_3221
+}
+
+impl Ina3221Reading {
+    /// Returns whether this reading's ID registers match a TI INA3221.
+    pub const fn is_ti_3221(&self) -> bool {
+        is_ina3221_id(self.mfg_id, self.die_id)
+    }
+}
+
 /// Shared INA3221 probe and 3-channel power summation over an arbitrary 16-bit register reader.
 pub fn ina3221_read_board_power_with<F>(
     shunt_fxp8_8: [u32; 3],
@@ -580,7 +592,7 @@ where
 {
     let mfg_id = read_reg16(INA3221_REG_MFG_ID)?;
     let die_id = read_reg16(INA3221_REG_DIE_ID)?;
-    if mfg_id != INA3221_MFG_ID_TI || die_id != INA3221_DIE_ID_3221 {
+    if !is_ina3221_id(mfg_id, die_id) {
         return Ok(Ina3221Reading {
             mfg_id,
             die_id,
