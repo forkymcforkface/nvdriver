@@ -654,20 +654,22 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
         return 0;
     return lnkcap & PCI_EXP_LNKCAP_SLS;
 }
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
+int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device)
         return 0;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
         return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
+    return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
@@ -675,21 +677,25 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
     u16 lnkctl2 = 0;
+    int rc;
     if (!device || target_gen < 1 || target_gen > 5)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+    rc = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
     if (max_gen == 0 || target_gen > max_gen)
         return -EINVAL;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+    rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
+    if (rc != 0)
+        return rc < 0 ? rc : -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    rc = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    return rc <= 0 ? rc : -EIO;
 }
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
