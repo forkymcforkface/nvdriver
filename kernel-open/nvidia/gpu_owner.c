@@ -672,34 +672,55 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
     return (int)(lnkctl2 & PCI_EXP_LNKCTL2_TLS);
 }
 /*
- * Checked PCIe Device Serial Number reader. Unlike pci_get_dsn(), verify both
- * config-space dword reads and reject all-ones (0xffffffff_ffffffff) link-down
- * / surprise-removal responses so a failed read is never treated as a valid
- * nonzero identifier. Returns 0 with *dsn_out = 0 when the device has no DSN
- * capability, 0 with *dsn_out = dsn on a valid read, or -EIO on read failure.
+ * Checked PCIe Device Serial Number reader. Walks the PCIe extended capability
+ * list with checked config-space dword reads instead of pci_find_ext_capability()
+ * so a transient header read error or all-ones (0xffffffff) link-down response
+ * returns -EIO rather than masquerading as genuine DSN absence. Returns 0 with
+ * *dsn_out = 0 when the device genuinely has no DSN capability, 0 with
+ * *dsn_out = dsn on a valid read, or -EIO on any config read failure.
  */
 static int nv_rs_pci_read_dsn_checked(struct pci_dev *pdev, u64 *dsn_out)
 {
-    int pos;
-    u32 lo = 0, hi = 0;
+    int pos = PCI_CFG_SPACE_SIZE;
+    int ttl = (PCI_CFG_SPACE_EXP_SIZE - PCI_CFG_SPACE_SIZE) / 8;
+    u32 header = 0, lo = 0, hi = 0;
     u64 dsn;
 
     if (!pdev || !dsn_out)
         return -EINVAL;
     *dsn_out = 0;
-    if (!pci_is_pcie(pdev))
+    if (!pci_is_pcie(pdev) || pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
         return 0;
-    pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_DSN);
-    if (!pos)
-        return 0;
-    if (pci_read_config_dword(pdev, pos + 4, &lo) != 0 ||
-        pci_read_config_dword(pdev, pos + 8, &hi) != 0)
-        return -EIO;
-    dsn = ((u64)hi << 32) | (u64)lo;
-    if (dsn == ~0ULL)
-        return -EIO;
-    *dsn_out = dsn;
-    return 0;
+
+    while (ttl-- > 0) {
+        int next;
+
+        if (pos > pdev->cfg_size - 4)
+            return 0;
+        if (pci_read_config_dword(pdev, pos, &header) != 0 || header == ~0U)
+            return -EIO;
+        if (header == 0)
+            return 0;
+        if (PCI_EXT_CAP_ID(header) == PCI_EXT_CAP_ID_DSN) {
+            if (pos > pdev->cfg_size - 12)
+                return -EIO;
+            if (pci_read_config_dword(pdev, pos + 4, &lo) != 0 ||
+                pci_read_config_dword(pdev, pos + 8, &hi) != 0)
+                return -EIO;
+            dsn = ((u64)hi << 32) | (u64)lo;
+            if (dsn == ~0ULL)
+                return -EIO;
+            *dsn_out = dsn;
+            return 0;
+        }
+        next = PCI_EXT_CAP_NEXT(header);
+        if (next == 0)
+            return 0;
+        if (next < PCI_CFG_SPACE_SIZE || (next & 3) != 0)
+            return -EIO;
+        pos = next;
+    }
+    return -EIO;
 }
 
 static int nv_rs_pci_bridge_identity(struct pci_dev *bridge, u64 *bdf_key_out,
