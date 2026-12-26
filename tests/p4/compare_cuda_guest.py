@@ -23,9 +23,18 @@ def unique(matches, description):
     return values[0]
 
 
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def workload_json(lines, label):
     line = unique((line for line in lines if line.startswith("{")), f"{label} JSON result")
-    data = json.loads(line)
+    data = json.loads(line, object_pairs_hook=reject_duplicate_keys)
     if not isinstance(data, dict) or data.get("passed") is not True:
         raise ValueError(f"{label} did not report success")
     return data
@@ -54,7 +63,10 @@ def parse_arm(path, arm):
     mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f:.]+)", unique(modes, "guest identity"))
     if not mode or mode[1] != "5.15.0-204-generic":
         raise ValueError(f"Unexpected {arm} guest identity or kernel")
-    unique((line for line in lines if line == "P4_WORKLOAD_SET=cuda"), "P4_WORKLOAD_SET=cuda")
+    workload_set = unique((line.removeprefix("P4_WORKLOAD_SET=") for line in lines
+                           if line.startswith("P4_WORKLOAD_SET=")), "P4_WORKLOAD_SET=")
+    if workload_set != "cuda":
+        raise ValueError(f"Unexpected workload set: {workload_set}")
     terminal = {}
     for marker in ("P4_CUDA_PASS", "P4_TEARDOWN_EXIT=0", "P4_GUEST_EXIT=0"):
         terminal[marker] = unique((i for i, line in enumerate(lines) if line == marker), marker)
@@ -65,13 +77,17 @@ def parse_arm(path, arm):
     if not re.fullmatch(r"[0-9a-f]{64}", manifest):
         raise ValueError("Invalid input manifest digest")
 
+    step_markers = [(i, line) for i, line in enumerate(lines)
+                    if line.startswith(("P4_STEP_BEGIN", "P4_STEP_END"))]
+    if len(step_markers) != len(STEPS) * 2:
+        raise ValueError(f"Expected {len(STEPS) * 2} step markers, found {len(step_markers)}")
     outputs = {}
     position = -1
-    for label in STEPS:
-        begin = unique((i for i, line in enumerate(lines) if line == f"P4_STEP_BEGIN {label}"), label)
-        end = unique((i for i, line in enumerate(lines) if line.startswith(f"P4_STEP_END {label} ")), f"{label} completion")
-        if not position < begin < end or lines[end] != f"P4_STEP_END {label} rc=0":
-            raise ValueError(f"Failed or out-of-order step {label}")
+    for index, label in enumerate(STEPS):
+        begin, begin_line = step_markers[index * 2]
+        end, end_line = step_markers[index * 2 + 1]
+        if begin_line != f"P4_STEP_BEGIN {label}" or end_line != f"P4_STEP_END {label} rc=0" or not position < begin < end:
+            raise ValueError(f"Failed, unexpected, or out-of-order step {label}")
         outputs[label] = lines[begin + 1:end]
         position = end
     if not (position < terminal["P4_CUDA_PASS"] < terminal["P4_TEARDOWN_EXIT=0"] < terminal["P4_GUEST_EXIT=0"]):
