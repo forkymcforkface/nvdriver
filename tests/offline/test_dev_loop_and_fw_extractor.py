@@ -2117,18 +2117,25 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("invalid record count", proc.stderr)
 
-            # gv100 family passes with required bundles, direct descriptors, and ACR tags.
+            # gv100 family passes with required bundles, direct descriptors, and ACR/NVDEC tags.
             gv_pack = Path(td) / "gv100.fw"
             gv_tags = {
                 0x11430c8: (0x26, 0x1a, 0x24, 0x19, 0x3b, 0x3a, 0x39, 0x3d),
                 0x11401d8: (0x12, 0x23),
                 0x1141350: (0x26, 0x1a, 0x24, 0x19),
                 0x1141058: (0x3b, 0x3a, 0x39, 0x3d),
+                0x1146eb0: (0x31, 0x32, 0x0d, 0x0e),
+                0x1146be8: (0x31, 0x32, 0x0d, 0x0e),
             }
+            gv_all_tags = [
+                *((b, t) for b, tags in gv_tags.items() for t in tags),
+                (0x1146eb0, 0x23), (0x1146eb0, 0x18),
+                (0x1146be8, 0x23), (0x1146be8, 0x18),
+            ]
             gv_recs = make_recs(
                 mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
                 mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
-                ((b, t) for b, tags in gv_tags.items() for t in tags),
+                gv_all_tags,
             )
             gv_pack.write_bytes(mod.pack_container(gv_recs))
             proc = subprocess.run(

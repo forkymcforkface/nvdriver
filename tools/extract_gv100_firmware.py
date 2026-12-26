@@ -129,7 +129,8 @@ FAMILY_DESCRIPTORS = {
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }
 # Required (bundle, tag) pairs checked by runtime bring-up
-# (gp106_acr::records_present / prepare_loader, acr_load and acr_unload::records_present).
+# (gp106_acr::records_present / prepare_loader, acr_load, acr_unload::records_present,
+# and nvdec_hs_run::prepare_tagged).
 FAMILY_REQUIRED_TAGS = {
     "gv100": (
         (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
@@ -137,6 +138,8 @@ FAMILY_REQUIRED_TAGS = {
         (0x1141350, 0x26), (0x1141350, 0x1a), (0x1141350, 0x24), (0x1141350, 0x19),
         (0x1141058, 0x3b), (0x1141058, 0x3a), (0x1141058, 0x39), (0x1141058, 0x3d),
         (0x11401d8, 0x12), (0x11401d8, 0x23),
+        (0x1146eb0, 0x31), (0x1146eb0, 0x32), (0x1146eb0, 0x0d), (0x1146eb0, 0x0e),
+        (0x1146be8, 0x31), (0x1146be8, 0x32), (0x1146be8, 0x0d), (0x1146be8, 0x0e),
     ),
     "gp104-runtime": (
         (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
