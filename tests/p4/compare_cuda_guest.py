@@ -13,6 +13,7 @@ STEPS = ("nvidia-smi", *(f"native-hello-{seed}" for seed in SEEDS),
 CUDA_CHECKS = ("h2d_d2h_ok", "d2d_16m_ok", "cublas_ok", "cublaslt_ok", "cufft_ok",
                "curand_ok", "nvrtc_ok", "cusparse_ok", "cusolver_ok", "mp_ipc_ok", "ipc_event_ok")
 LLM_DIGESTS = ("prefill_logits_digest", "decode_logits_digest", "kv_cache_digest", "mp_allreduce_digest")
+LLM_TOKEN_COUNT = 32
 
 
 def unique(matches, description):
@@ -48,13 +49,15 @@ def smoke_result(lines):
 
 
 def parse_arm(path, arm):
-    lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = Path(path).read_text(encoding="utf-8", errors="strict").splitlines()
     modes = [line for line in lines if line.startswith("P4_MODE=")]
     mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f:.]+)", unique(modes, "guest identity"))
     if not mode or mode[1] != "5.15.0-204-generic":
         raise ValueError(f"Unexpected {arm} guest identity or kernel")
-    for marker in ("P4_WORKLOAD_SET=cuda", "P4_CUDA_PASS", "P4_GUEST_EXIT=0", "P4_TEARDOWN_EXIT=0"):
-        unique((line for line in lines if line == marker), marker)
+    unique((line for line in lines if line == "P4_WORKLOAD_SET=cuda"), "P4_WORKLOAD_SET=cuda")
+    terminal = {}
+    for marker in ("P4_CUDA_PASS", "P4_TEARDOWN_EXIT=0", "P4_GUEST_EXIT=0"):
+        terminal[marker] = unique((i for i, line in enumerate(lines) if line == marker), marker)
     for field in ("P4_GUEST_EXIT=", "P4_TEARDOWN_EXIT="):
         unique((line for line in lines if line.startswith(field)), field)
     manifest = unique((line.removeprefix("P4_INPUTS_SHA256=") for line in lines
@@ -71,6 +74,8 @@ def parse_arm(path, arm):
             raise ValueError(f"Failed or out-of-order step {label}")
         outputs[label] = lines[begin + 1:end]
         position = end
+    if not (position < terminal["P4_CUDA_PASS"] < terminal["P4_TEARDOWN_EXIT=0"] < terminal["P4_GUEST_EXIT=0"]):
+        raise ValueError("Terminal markers must follow all workload steps in order")
 
     nvml = unique((m.groups() for line in outputs["nvidia-smi"]
                    if (m := re.fullmatch(r"(Tesla P4), (580\.178\.04), (\d+) MiB", line))), "NVML CSV query")
@@ -92,9 +97,11 @@ def parse_arm(path, arm):
     if type(total) is not int or total <= 0:
         raise ValueError("Invalid CUDA total memory")
     llm = workload_json(outputs["cuda-llm"], "cuda-llm")
+    tokens = llm.get("generated_tokens")
     if (llm.get("workload") != "nvcc_llama_4layer_llm_engine_parity" or llm.get("device_count") != 1
             or llm.get("tp_gpus") != 1 or llm.get("mp_all_gpus_synced") is not True
-            or not llm.get("generated_tokens")
+            or not isinstance(tokens, list) or len(tokens) != LLM_TOKEN_COUNT
+            or any(type(token) is not int for token in tokens)
             or any(not re.fullmatch(r"0x[0-9a-f]{16}", str(llm.get(key))) for key in LLM_DIGESTS)):
         raise ValueError("Missing single-GPU LLM output or synchronization")
     return {"guest_bdf": mode[2], "input_manifest_sha256": manifest, "nvml_identity": nvml[:2],

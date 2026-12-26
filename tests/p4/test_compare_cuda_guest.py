@@ -34,7 +34,7 @@ def serial(arm, memory):
                                    **dict.fromkeys(CUDA_CHECKS, True)}))
     step("cuda-llm", json.dumps({"passed": True, "device_count": 1, "tp_gpus": 1,
                                 "workload": "nvcc_llama_4layer_llm_engine_parity",
-                                "mp_all_gpus_synced": True, "generated_tokens": [1974],
+                                "mp_all_gpus_synced": True, "generated_tokens": [1974] * 32,
                                 **dict.fromkeys(LLM_DIGESTS, "0x123456789abcdef0")}))
     return "\r\n".join((*lines, "P4_CUDA_PASS", "P4_TEARDOWN_EXIT=0", "P4_GUEST_EXIT=0", ""))
 
@@ -63,11 +63,43 @@ class ComparisonTest(unittest.TestCase):
         self.assertTrue(report["capacity_match"])
         self.assertIn("cuda_parity", report["differences"])
 
+    def compare_bytes(self, rust_bytes):
+        with tempfile.TemporaryDirectory() as temporary:
+            stock_path, rust_path = (Path(temporary) / arm for arm in ("stock", "rust"))
+            stock_path.write_text(serial("stock", 7599), encoding="utf-8")
+            rust_path.write_bytes(rust_bytes)
+            with patch("sys.argv", ["compare_cuda_guest.py", str(stock_path), str(rust_path)]), contextlib.redirect_stdout(io.StringIO()) as output:
+                result = main()
+        return result, json.loads(output.getvalue())
+
     def test_invalid_ipc_or_teardown_rejected(self):
         for before, after in (("P4_TEARDOWN_EXIT=0", "P4_TEARDOWN_EXIT=1"),
                               ('"ipc_event_ok": true', '"ipc_event_ok": false')):
-            with self.subTest(field=before), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            with self.subTest(field=before), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 self.compare(serial("rust", 7599).replace(before, after))
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_invalid_utf8_rejected(self):
+        bad = serial("rust", 7599).encode("utf-8").replace(b"0x123456789abcdef0", b"0x\xff", 1)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            self.compare_bytes(bad)
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_out_of_order_terminal_markers_rejected(self):
+        text = serial("rust", 7599)
+        early = text.replace("P4_CUDA_PASS\r\n", "", 1).replace("P4_WORKLOAD_SET=cuda\r\n", "P4_WORKLOAD_SET=cuda\r\nP4_CUDA_PASS\r\n", 1)
+        early_teardown = text.replace("P4_TEARDOWN_EXIT=0\r\n", "", 1).replace("P4_CUDA_PASS\r\n", "P4_TEARDOWN_EXIT=0\r\nP4_CUDA_PASS\r\n", 1)
+        for label, bad in (("pass_before_steps", early), ("teardown_before_pass", early_teardown)):
+            with self.subTest(case=label), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                self.compare(bad)
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_malformed_generated_tokens_rejected(self):
+        good = json.dumps([1974] * 32)
+        for bad in ("[1974]", json.dumps([True] * 32), '"bad"'):
+            with self.subTest(tokens=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                self.compare(serial("rust", 7599).replace(good, bad))
+            self.assertEqual(ctx.exception.code, 1)
 
 
 if __name__ == "__main__":
