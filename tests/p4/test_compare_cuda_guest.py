@@ -34,7 +34,7 @@ def serial(arm, memory):
                                    **dict.fromkeys(CUDA_CHECKS, True)}))
     step("cuda-llm", json.dumps({"passed": True, "device_count": 1, "tp_gpus": 1,
                                 "workload": "nvcc_llama_4layer_llm_engine_parity",
-                                "mp_all_gpus_synced": True, "generated_tokens": [1974] * 32,
+                                "mp_all_gpus_synced": True, "generated_tokens": [0, 2047] + [1974] * 30,
                                 **dict.fromkeys(LLM_DIGESTS, "0x123456789abcdef0")}))
     return "\r\n".join((*lines, "P4_CUDA_PASS", "P4_TEARDOWN_EXIT=0", "P4_GUEST_EXIT=0", ""))
 
@@ -124,8 +124,8 @@ class ComparisonTest(unittest.TestCase):
                 self.assert_rejected(bad)
 
     def test_malformed_generated_tokens_rejected(self):
-        good = json.dumps([1974] * 32)
-        for bad in ("[1974]", json.dumps([True] * 32), '"bad"'):
+        good = json.dumps([0, 2047] + [1974] * 30)
+        for bad in ("[1974]", json.dumps([True] * 32), json.dumps([-1] * 32), json.dumps([2048] * 32), '"bad"'):
             with self.subTest(tokens=bad):
                 self.assert_rejected(serial("rust", 7599).replace(good, bad))
 

@@ -14,6 +14,7 @@ CUDA_CHECKS = ("h2d_d2h_ok", "d2d_16m_ok", "cublas_ok", "cublaslt_ok", "cufft_ok
                "curand_ok", "nvrtc_ok", "cusparse_ok", "cusolver_ok", "mp_ipc_ok", "ipc_event_ok")
 LLM_DIGESTS = ("prefill_logits_digest", "decode_logits_digest", "kv_cache_digest", "mp_allreduce_digest")
 LLM_TOKEN_COUNT = 32
+LLM_VOCAB_SIZE = 2048
 
 
 def unique(matches, description):
@@ -119,7 +120,7 @@ def parse_arm(path, arm):
             or type(llm.get("tp_gpus")) is not int or llm.get("tp_gpus") != 1
             or llm.get("mp_all_gpus_synced") is not True
             or not isinstance(tokens, list) or len(tokens) != LLM_TOKEN_COUNT
-            or any(type(token) is not int for token in tokens)
+            or any(type(token) is not int or not 0 <= token < LLM_VOCAB_SIZE for token in tokens)
             or any(not re.fullmatch(r"0x[0-9a-f]{16}", str(llm.get(key))) for key in LLM_DIGESTS)):
         raise ValueError("Missing single-GPU LLM output or synchronization")
     return {"guest_bdf": mode[2], "input_manifest_sha256": manifest, "nvml_identity": nvml[:2],
