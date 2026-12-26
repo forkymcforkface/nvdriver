@@ -62,6 +62,14 @@ impl<'a> Published<'a> {
         self.records.len() - 1
     }
 }
+
+const fn profile_tag(profile: Profile) -> u8 {
+    match profile {
+        Profile::Gv100 => 1,
+        Profile::Gp104 => 2,
+    }
+}
+
 /// Caller supplies storage for this fixed-capacity owner, preferably directly in
 /// its allocated GPU object. No second allocator or raw consumer pointer exists.
 /// Safe borrowed publication prevents clear/rebuild while a consumer holds a view.
@@ -70,13 +78,6 @@ impl<'a> Published<'a> {
 /// pattern is a valid cache in state `Empty` with no owner identity, including
 /// when a zeroing OS allocator supplies it. `adopt` then gives it an owner.
 /// Keep that initialization contract when extending this type.
-const fn profile_tag(profile: Profile) -> u8 {
-    match profile {
-        Profile::Gv100 => 1,
-        Profile::Gp104 => 2,
-    }
-}
-
 pub struct EngineCache<const N: usize> {
     owner: Owner,
     state: State,
