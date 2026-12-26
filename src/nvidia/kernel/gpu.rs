@@ -3289,8 +3289,22 @@ fn revalidate_legacy_pcie_identity_with_hooks(
             unverified.store(false, Ordering::Release);
             true
         }
-        RetainedLegacyPcieLoad::UnverifiedIdentity => false,
+        RetainedLegacyPcieLoad::UnverifiedIdentity => {
+            unverified.store(true, Ordering::Release);
+            false
+        }
     }
+}
+
+fn legacy_pcie_needs_recheck(
+    unverified: bool,
+    latched: LegacyPcieIdentity,
+    local_pending_empty: bool,
+) -> bool {
+    unverified
+        || (has_any_retained_legacy_pcie_slot()
+            && (latched.dsn == 0 || nv_rs_core::le::idx::eq(&latched.silicon_uuid, &[0u8; 16]))
+            && local_pending_empty)
 }
 
 /// Revalidates an unverified binding's identity against `RETAINED_LEGACY_PCIE_RESTORE` before
@@ -3300,10 +3314,11 @@ fn revalidate_legacy_pcie_identity_with_hooks(
 /// # Safety
 /// `gpu` must be a live `KernelGpu` with a valid PCI handle.
 unsafe fn try_revalidate_legacy_pcie_identity(gpu: &KernelGpu) -> bool {
-    let needs_recheck = gpu.legacy_pcie_identity_unverified.load(Ordering::Acquire)
-        || (has_any_retained_legacy_pcie_slot()
-            && !latched_legacy_pcie_identity(gpu).is_verifiable()
-            && load_gpu_pending_legacy_pcie_restore(gpu).is_empty());
+    let needs_recheck = legacy_pcie_needs_recheck(
+        gpu.legacy_pcie_identity_unverified.load(Ordering::Acquire),
+        latched_legacy_pcie_identity(gpu),
+        load_gpu_pending_legacy_pcie_restore(gpu).is_empty(),
+    );
     if !needs_recheck {
         return true;
     }
@@ -7859,6 +7874,88 @@ mod pm_tests {
             );
             clear_retained_legacy_pcie_restore_with_hooks(filler_bdf, owner_gen, pin_put);
         }
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+
+        // Failed late revalidation (`UnverifiedIdentity`, e.g. upstream DSN read failure after
+        // endpoint identity refreshes) must persist `unverified = true` so subsequent retries still
+        // trigger recheck and import the retained baseline once the upstream port is readable.
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            id_vfio_a,
+            400,
+            true,
+            &endpoint_and_bridge,
+            pin_get,
+            pin_put,
+        ));
+        // Partial identity (DSN latched, silicon UUID still unset — or vice versa) must keep
+        // `legacy_pcie_needs_recheck` true while a retained slot exists and local pending is empty.
+        let dsn_only_ident = LegacyPcieIdentity {
+            dsn: 0x0011_2233_4455_6677,
+            silicon_uuid: [0u8; 16],
+            boot0,
+        };
+        assert!(legacy_pcie_needs_recheck(false, dsn_only_ident, true));
+        assert!(legacy_pcie_needs_recheck(false, id_vfio_a, true));
+        let full_ident = LegacyPcieIdentity {
+            dsn: 0x0011_2233_4455_6677,
+            silicon_uuid: uuid_a,
+            boot0,
+        };
+        assert!(!legacy_pcie_needs_recheck(false, full_ident, true));
+        let reval_dsn = AtomicU64::new(full_ident.dsn);
+        let reval_uuid = UnsafeCell::new(full_ident.silicon_uuid);
+        let reval_pending = UnsafeCell::new(EMPTY_PENDING_LEGACY_PCIE);
+        let reval_unverified = AtomicBool::new(false);
+        assert!(!revalidate_legacy_pcie_identity_with_hooks(
+            id_other_bdf,
+            full_ident,
+            UpstreamPortProbe::ReadFailed {
+                bdf_key: Some(other_bridge_port.bdf_key),
+            },
+            401,
+            &reval_dsn,
+            &reval_uuid,
+            &reval_pending,
+            &reval_unverified,
+            pin_get,
+            pin_put,
+        ));
+        assert!(reval_unverified.load(Ordering::Acquire));
+        assert!(legacy_pcie_needs_recheck(
+            reval_unverified.load(Ordering::Acquire),
+            full_ident,
+            true,
+        ));
+        assert!(revalidate_legacy_pcie_identity_with_hooks(
+            id_other_bdf,
+            full_ident,
+            UpstreamPortProbe::Verified(other_bridge_port),
+            401,
+            &reval_dsn,
+            &reval_uuid,
+            &reval_pending,
+            &reval_unverified,
+            pin_get,
+            pin_put,
+        ));
+        assert!(!reval_unverified.load(Ordering::Acquire));
+        // SAFETY: Test-local UnsafeCell with exclusive access.
+        assert_eq!(unsafe { *reval_pending.get() }, endpoint_only);
+        clear_retained_legacy_pcie_restore_with_hooks(id_other_bdf, 401, pin_put);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                id_vfio_b,
+                UpstreamPortProbe::Verified(bridge_port),
+                402,
+                pin_get,
+                pin_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(bridge_only)
+        );
+        clear_retained_legacy_pcie_restore_with_hooks(id, 402, pin_put);
+        assert!(!legacy_pcie_needs_recheck(false, dsn_only_ident, true));
         assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 }
