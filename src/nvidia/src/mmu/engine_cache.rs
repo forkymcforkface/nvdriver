@@ -217,11 +217,11 @@ impl<const N: usize> EngineCache<N> {
             retained_records: count,
         };
         self.verify(owner).map_err(|e| error(e, self.count))?;
-        if self.check_build_entry(profile)? {
-            return Ok(());
-        }
         if matches!(profile, Profile::Gp104) && topology.fault_id_base != 0 {
             return Err(error(Error::State, self.count));
+        }
+        if self.check_build_entry(profile)? {
+            return Ok(());
         }
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
@@ -679,6 +679,18 @@ mod tests {
         cache
             .construct_for(owner, &topology, Profile::Gp104)
             .unwrap();
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
+        // Once published, a GP104 snapshot with a nonzero fault_id_base is still rejected.
+        assert_eq!(
+            cache.construct_for(owner, &gp104_test_topology(7), Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: expected.len() + 1,
+            })
+        );
         assert_eq!(
             published_record_bytes(&cache, owner, Some(expected.len())),
             expected
