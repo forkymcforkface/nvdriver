@@ -262,11 +262,13 @@ def _expected_family_spec(family: str):
             set(FAMILY_REQUIRED_TAGS["gv100"]),
         )
     if family in LEGACY_FAMILY_BUNDLES:
-        return (
-            set(LEGACY_FAMILY_BUNDLES[family]),
-            set(FAMILY_DESCRIPTORS.get(family, ())),
-            set(FAMILY_REQUIRED_TAGS.get(family, ())),
-        )
+        bundles = set(LEGACY_FAMILY_BUNDLES[family])
+        direct = set(FAMILY_DESCRIPTORS.get(family, ()))
+        if 0x11432e0 in bundles:
+            # acr_unload::loader_scratch_bytes / prepare_loader look up the PMU HS
+            # boot loader header (0x114fb00) and code (0x114fb18) by descriptor ID.
+            direct.update((0x114fb00, 0x114fb18))
+        return (bundles, direct, set(FAMILY_REQUIRED_TAGS.get(family, ())))
     raise SystemExit(f"--verify-pack requires a single family, got {family!r}")
 
 

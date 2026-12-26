@@ -2042,9 +2042,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / "gp104-runtime.fw"
-            bundles = mod.LEGACY_FAMILY_BUNDLES["gp104-runtime"]
-            directs = mod.FAMILY_DESCRIPTORS["gp104-runtime"]
-            req_tags = mod.FAMILY_REQUIRED_TAGS["gp104-runtime"]
+            bundles, directs, req_tags = mod._expected_family_spec("gp104-runtime")
             valid_recs = make_recs(bundles, directs, req_tags)
             valid_blob = mod.pack_container(valid_recs)
             pack.write_bytes(valid_blob)
@@ -2170,6 +2168,21 @@ class TestExtractGv100Firmware(unittest.TestCase):
             proc = run_verify(pack, "gp104-runtime", "--check")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("not allowed with argument", proc.stderr)
+
+            # Missing PMU HS boot loader header/code descriptor fails even when bundle 0x11432e0 is present.
+            for fam in ("gp10x", "gp104-runtime"):
+                fam_bundles, fam_directs, fam_tags = mod._expected_family_spec(fam)
+                fam_pack = Path(td) / f"{fam}.fw"
+                fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
+                fam_pack.write_bytes(mod.pack_container(fam_recs))
+                mod.verify_pack(fam_pack, fam)
+                for missing_desc in (0x114fb00, 0x114fb18):
+                    with self.subTest(family=fam, missing_desc=hex(missing_desc)):
+                        fam_pack.write_bytes(mod.pack_container([
+                            r for r in fam_recs if r["descriptor"] != missing_desc
+                        ]))
+                        with self.assertRaisesRegex(SystemExit, hex(missing_desc)):
+                            mod.verify_pack(fam_pack, fam)
 
             # Missing required direct descriptor fails and names the missing ID.
             stale_blob = mod.pack_container(make_recs(bundles, (), req_tags))
