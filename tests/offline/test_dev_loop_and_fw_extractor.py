@@ -1877,8 +1877,10 @@ class TestExtractGv100Firmware(unittest.TestCase):
             pointers[address + 8] = address + 0x18000
             return address
 
-        # Bundle entries: the boot loader and PMU pairs as the tool names them, one record elsewhere.
+        # Two GM20x bundles share a descriptor; the second retains its own record.
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
+                   0x11432b8: ((0x23, 0x1157000),),
+                   0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
                    0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
@@ -1913,6 +1915,9 @@ class TestExtractGv100Firmware(unittest.TestCase):
                                       return_value=({0: (base, bytes(data))}, pointers)), \
                     mock.patch("builtins.print"):
                 self.assertEqual(mod.main(arguments), 0)
+                for family in ("gm20x", "gp100", "gp10x"):
+                    with self.subTest(family=family):
+                        mod.verify_pack(root / f"{family}.fw", family)
                 gp100 = table(root / "gp100.fw")
                 gp104 = table(root / "gp104-runtime.fw")
                 gp10x = table(root / "gp10x.fw")
@@ -2054,6 +2059,14 @@ class TestExtractGv100Firmware(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+            for flags, decoded, stored in ((0, 0, b""), (1, 0, b"abcd"), (1, 4, b"")):
+                with self.subTest(flags=flags, decoded=decoded, stored=stored):
+                    empty = dict(valid_recs[0], flags=flags, decoded_size=decoded,
+                                 stored=stored, stored_bytes=len(stored))
+                    pack.write_bytes(mod.pack_container([empty, *valid_recs[1:]]))
+                    with self.assertRaisesRegex(SystemExit, "empty record"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
             # Stored-only record (flags & 1 == 0) with decoded_size != stored_bytes is rejected.
             bad_size_recs = [dict(r) for r in valid_recs]
             bad_size_recs[0]["decoded_size"] = 8
@@ -2106,10 +2119,16 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
             # gv100 family passes with required bundles, direct descriptors, and ACR tags.
             gv_pack = Path(td) / "gv100.fw"
+            gv_tags = {
+                0x11430c8: (0x26, 0x1a, 0x24, 0x19, 0x3b, 0x3a, 0x39, 0x3d),
+                0x11401d8: (0x12, 0x23),
+                0x1141350: (0x26, 0x1a, 0x24, 0x19),
+                0x1141058: (0x3b, 0x3a, 0x39, 0x3d),
+            }
             gv_recs = make_recs(
                 mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
                 mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
-                mod.FAMILY_REQUIRED_TAGS["gv100"],
+                ((b, t) for b, tags in gv_tags.items() for t in tags),
             )
             gv_pack.write_bytes(mod.pack_container(gv_recs))
             proc = subprocess.run(
@@ -2119,17 +2138,16 @@ class TestExtractGv100Firmware(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
-            # Missing required GV100 ACR tag 0x26 in bundle 0x11430c8 is rejected.
-            gv_pack.write_bytes(mod.pack_container([
-                r for r in gv_recs if not (r["bundle"] == 0x11430c8 and r["tag"] == 0x26)
-            ]))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(gv_pack), "--family", "gv100"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("0x26", proc.stderr)
+            # Keep each bundle present while removing one runtime prerequisite.
+            for bundle, tags in gv_tags.items():
+                for tag in tags:
+                    with self.subTest(bundle=hex(bundle), tag=hex(tag)):
+                        gv_pack.write_bytes(mod.pack_container([
+                            r for r in gv_recs if (r["bundle"], r["tag"]) != (bundle, tag)
+                        ]))
+                        with self.assertRaises(SystemExit) as error:
+                            mod.main(["--verify-pack", str(gv_pack), "--family", "gv100"])
+                        self.assertIn(str((hex(bundle), hex(tag))), str(error.exception))
 
             # --family all is refused by --verify-pack.
             proc = subprocess.run(

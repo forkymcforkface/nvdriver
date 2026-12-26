@@ -36,10 +36,6 @@ DEFAULT_OBJECT_CANDIDATES = (
     Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary"),
     Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"),
 )
-DEFAULT_OBJECT = next(
-    (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()),
-    DEFAULT_OBJECT_CANDIDATES[0],
-)
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 # Upper bound enforced by src/nvidia/src/gpu/firmware_pack.rs (Pack::parse).
@@ -133,11 +129,13 @@ FAMILY_DESCRIPTORS = {
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }
 # Required (bundle, tag) pairs checked by runtime bring-up
-# (gp106_acr::records_present / prepare_loader, acr_load::records_present).
+# (gp106_acr::records_present / prepare_loader, acr_load and acr_unload::records_present).
 FAMILY_REQUIRED_TAGS = {
     "gv100": (
         (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
         (0x11430c8, 0x3b), (0x11430c8, 0x3a), (0x11430c8, 0x39), (0x11430c8, 0x3d),
+        (0x1141350, 0x26), (0x1141350, 0x1a), (0x1141350, 0x24), (0x1141350, 0x19),
+        (0x1141058, 0x3b), (0x1141058, 0x3a), (0x1141058, 0x39), (0x1141058, 0x3d),
         (0x11401d8, 0x12), (0x11401d8, 0x23),
     ),
     "gp104-runtime": (
@@ -233,7 +231,7 @@ def pack_container(recs):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
+    parser.add_argument("--rm-object", type=Path)
     parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                         default="gv100",
                         help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
@@ -300,6 +298,8 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(f"firmware pack invalid record header at {index}: {pack_path}")
         if pay_off + stored_bytes > len(blob):
             raise SystemExit(f"firmware pack payload overflow at {index}: {pack_path}")
+        if decoded_size == 0 or stored_bytes == 0:
+            raise SystemExit(f"firmware pack empty record at {index}: {pack_path}")
         if (flags & 1) == 0 and decoded_size != stored_bytes:
             raise SystemExit(
                 f"firmware pack stored-only size mismatch at {index} "
@@ -333,6 +333,10 @@ def main(argv=None) -> int:
     if arguments.verify_pack is not None:
         verify_pack(arguments.verify_pack, arguments.family)
         return 0
+    if arguments.rm_object is None:
+        arguments.rm_object = next(
+            (p for p in DEFAULT_OBJECT_CANDIDATES if p.exists()), DEFAULT_OBJECT_CANDIDATES[0]
+        )
     legacy_outputs = {
         family: arguments.out.parent / f"{family}.fw"
         for family in LEGACY_FAMILY_BUNDLES
