@@ -1996,18 +1996,24 @@ class TestExtractGv100Firmware(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        def make_recs(bundles, directs):
+        def make_recs(bundles, directs, required_tags=()):
             recs = []
-            for idx, b in enumerate(bundles):
-                recs.append({
-                    "descriptor": 0x1000 + idx,
-                    "bundle": b,
-                    "tag": 1,
-                    "decoded_size": 4,
-                    "stored_bytes": 4,
-                    "flags": 0,
-                    "stored": b"abcd",
-                })
+            next_desc = 0x1000
+            tags_by_bundle = {}
+            for b, t in required_tags:
+                tags_by_bundle.setdefault(b, []).append(t)
+            for b in bundles:
+                for tag in tags_by_bundle.get(b, (1,)):
+                    recs.append({
+                        "descriptor": next_desc,
+                        "bundle": b,
+                        "tag": tag,
+                        "decoded_size": 4,
+                        "stored_bytes": 4,
+                        "flags": 0,
+                        "stored": b"abcd",
+                    })
+                    next_desc += 1
             for d in directs:
                 recs.append({
                     "descriptor": d,
@@ -2025,7 +2031,9 @@ class TestExtractGv100Firmware(unittest.TestCase):
             pack = Path(td) / "gp104-runtime.fw"
             bundles = mod.LEGACY_FAMILY_BUNDLES["gp104-runtime"]
             directs = mod.FAMILY_DESCRIPTORS["gp104-runtime"]
-            valid_blob = mod.pack_container(make_recs(bundles, directs))
+            req_tags = mod.FAMILY_REQUIRED_TAGS["gp104-runtime"]
+            valid_recs = make_recs(bundles, directs, req_tags)
+            valid_blob = mod.pack_container(valid_recs)
             pack.write_bytes(valid_blob)
             proc = subprocess.run(
                 [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
@@ -2033,6 +2041,66 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Compressed record (flags & 1 != 0) may have decoded_size != stored_bytes.
+            comp_recs = [dict(r) for r in valid_recs]
+            comp_recs[0]["flags"] = 1
+            comp_recs[0]["decoded_size"] = 16
+            pack.write_bytes(mod.pack_container(comp_recs))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Stored-only record (flags & 1 == 0) with decoded_size != stored_bytes is rejected.
+            bad_size_recs = [dict(r) for r in valid_recs]
+            bad_size_recs[0]["decoded_size"] = 8
+            pack.write_bytes(mod.pack_container(bad_size_recs))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("stored-only size mismatch", proc.stderr)
+
+            # Missing one required tag in bundle 0x1143150 fails even when other records remain.
+            missing_tag_recs = [
+                r for r in valid_recs if not (r["bundle"] == 0x1143150 and r["tag"] == 0x3a)
+            ]
+            pack.write_bytes(mod.pack_container(missing_tag_recs))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("0x3a", proc.stderr)
+
+            # Record count above runtime MAX_RECORDS (4096) is rejected.
+            too_many_recs = [dict(r) for r in valid_recs]
+            extra_desc = 0x20000
+            while len(too_many_recs) <= mod.MAX_RECORDS:
+                too_many_recs.append({
+                    "descriptor": extra_desc,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": 0,
+                    "stored_bytes": 0,
+                    "flags": 0,
+                    "stored": b"",
+                })
+                extra_desc += 1
+            pack.write_bytes(mod.pack_container(too_many_recs))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("invalid record count", proc.stderr)
 
             # gv100 family passes with all required bundles and direct descriptors.
             gv_pack = Path(td) / "gv100.fw"
@@ -2061,7 +2129,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertIn("single family", proc.stderr)
 
             # Missing required direct descriptor fails and names the missing ID.
-            stale_blob = mod.pack_container(make_recs(bundles, ()))
+            stale_blob = mod.pack_container(make_recs(bundles, (), req_tags))
             pack.write_bytes(stale_blob)
             proc = subprocess.run(
                 [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
@@ -2072,7 +2140,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertIn("0x114b120", proc.stderr)
 
             # Duplicate descriptor ID is rejected.
-            dup_recs = make_recs(bundles, directs)
+            dup_recs = [dict(r) for r in valid_recs]
             dup_recs.append(dict(dup_recs[-1]))
             pack.write_bytes(mod.pack_container(dup_recs))
             proc = subprocess.run(

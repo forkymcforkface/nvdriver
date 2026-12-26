@@ -42,6 +42,8 @@ DEFAULT_OBJECT = next(
 )
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
+# Upper bound enforced by src/nvidia/src/gpu/firmware_pack.rs (Pack::parse).
+MAX_RECORDS = 4096
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -129,6 +131,17 @@ FAMILY_DESCRIPTORS = {
     "gm20x": GM107_GR_DESCRIPTORS,
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
+}
+# Required (bundle, tag) pairs checked by runtime bring-up (gp106_acr::records_present).
+FAMILY_REQUIRED_TAGS = {
+    "gp104-runtime": (
+        (0x1143150, 0x23),
+        (0x1143150, 0x18),
+        (0x1143150, 0x3d),
+        (0x1143150, 0x39),
+        (0x1143150, 0x3b),
+        (0x1143150, 0x3a),
+    ),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -242,17 +255,19 @@ def _expected_family_spec(family: str):
         return (
             set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
             set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT),
+            set(),
         )
     if family in LEGACY_FAMILY_BUNDLES:
         return (
             set(LEGACY_FAMILY_BUNDLES[family]),
             set(FAMILY_DESCRIPTORS.get(family, ())),
+            set(FAMILY_REQUIRED_TAGS.get(family, ())),
         )
     raise SystemExit(f"--verify-pack requires a single family, got {family!r}")
 
 
 def verify_pack(pack_path: Path, family: str) -> None:
-    expected_bundles, expected_direct = _expected_family_spec(family)
+    expected_bundles, expected_direct, expected_tagged = _expected_family_spec(family)
     if not pack_path.is_file():
         raise SystemExit(f"firmware pack not found: {pack_path}")
     blob = pack_path.read_bytes()
@@ -263,14 +278,19 @@ def verify_pack(pack_path: Path, family: str) -> None:
     version, count = struct.unpack_from("<II", blob, 8)
     if version != 1 or blob[16:48] != bytes.fromhex(DIGEST):
         raise SystemExit(f"firmware pack version or source digest mismatch: {pack_path}")
+    if count == 0 or count > MAX_RECORDS:
+        raise SystemExit(
+            f"firmware pack invalid record count {count} (expected 1..={MAX_RECORDS}): {pack_path}"
+        )
     table_end = 48 + 64 * count
-    if count == 0 or table_end > len(blob):
+    if table_end > len(blob):
         raise SystemExit(f"firmware pack truncated record table: {pack_path}")
     seen_bundles = set()
+    seen_tagged = set()
     seen_descriptors = set()
     for index in range(count):
         off = 48 + 64 * index
-        descriptor_id, bundle, _tag, _decoded_size, stored_bytes, _flags, pay_off, reserved = (
+        descriptor_id, bundle, tag, decoded_size, stored_bytes, flags, pay_off, reserved = (
             struct.unpack_from("<8I", blob, off)
         )
         stored_sha256 = blob[off + 32 : off + 64]
@@ -278,6 +298,11 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(f"firmware pack invalid record header at {index}: {pack_path}")
         if pay_off + stored_bytes > len(blob):
             raise SystemExit(f"firmware pack payload overflow at {index}: {pack_path}")
+        if (flags & 1) == 0 and decoded_size != stored_bytes:
+            raise SystemExit(
+                f"firmware pack stored-only size mismatch at {index} "
+                f"(decoded={decoded_size}, stored={stored_bytes}): {pack_path}"
+            )
         if descriptor_id in seen_descriptors:
             raise SystemExit(
                 f"firmware pack duplicate descriptor {descriptor_id:#x} at {index}: {pack_path}"
@@ -287,13 +312,17 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
         if bundle != 0:
             seen_bundles.add(bundle)
+            seen_tagged.add((bundle, tag))
         seen_descriptors.add(descriptor_id)
     missing_bundles = sorted(expected_bundles - seen_bundles)
     missing_direct = sorted(expected_direct - seen_descriptors)
-    if missing_bundles or missing_direct:
+    missing_tagged = sorted(expected_tagged - seen_tagged)
+    if missing_bundles or missing_direct or missing_tagged:
         raise SystemExit(
             f"firmware pack {pack_path} missing required {family} records "
-            f"(bundles={[hex(x) for x in missing_bundles]}, direct={[hex(x) for x in missing_direct]})"
+            f"(bundles={[hex(x) for x in missing_bundles]}, "
+            f"direct={[hex(x) for x in missing_direct]}, "
+            f"tagged={[(hex(b), hex(t)) for b, t in missing_tagged]})"
         )
 
 
