@@ -150,6 +150,26 @@ impl<const N: usize> EngineCache<N> {
         self.discover_for(owner, io, variant, Profile::Gv100, scratch)
     }
 
+    /// Checks whether the cache is already published for `profile` (`Ok(true)`),
+    /// empty and ready to build (`Ok(false)`), or in a conflicting state/profile (`Err`).
+    fn check_build_entry(&self, profile: Profile) -> Result<bool, BuildFailure> {
+        let state_err = || BuildFailure {
+            error: Error::State,
+            retained_records: self.count,
+        };
+        match self.state {
+            State::Published => {
+                if self.published_profile == profile_tag(profile) {
+                    Ok(true)
+                } else {
+                    Err(state_err())
+                }
+            }
+            State::Empty => Ok(false),
+            _ => Err(state_err()),
+        }
+    }
+
     /// Run lazy discovery using the requested chip `profile` (`GV100` or `GP104`).
     pub fn discover_for(
         &mut self,
@@ -167,16 +187,8 @@ impl<const N: usize> EngineCache<N> {
         if variant != RuntimeVariant::PfMonolithic {
             return Err(error(Error::Discovery(engine_discovery::Error::Runtime)));
         }
-        match self.state {
-            State::Published => {
-                return if self.published_profile == profile_tag(profile) {
-                    Ok(())
-                } else {
-                    Err(error(Error::State))
-                };
-            }
-            State::Empty => (),
-            _ => return Err(error(Error::State)),
+        if self.check_build_entry(profile)? {
+            return Ok(());
         }
         scratch
             .read_into_for(io, variant, profile)
@@ -202,15 +214,8 @@ impl<const N: usize> EngineCache<N> {
             retained_records: count,
         };
         self.verify(owner).map_err(|e| error(e, self.count))?;
-        if self.state == State::Published {
-            return if self.published_profile == profile_tag(profile) {
-                Ok(())
-            } else {
-                Err(error(Error::State, self.count))
-            };
-        }
-        if self.state != State::Empty {
-            return Err(error(Error::State, self.count));
+        if self.check_build_entry(profile)? {
+            return Ok(());
         }
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
@@ -670,7 +675,7 @@ mod tests {
         };
         let mut scratch = Topology {
             pbdma_count: 0,
-            fault_id_base: 0,
+            fault_id_base: 0x55,
             runlist_masks: [0; 16],
             device_words: [0; 64],
             skip_unknown_devices: false,
