@@ -70,9 +70,18 @@ impl<'a> Published<'a> {
 /// pattern is a valid cache in state `Empty` with no owner identity, including
 /// when a zeroing OS allocator supplies it. `adopt` then gives it an owner.
 /// Keep that initialization contract when extending this type.
+const fn profile_tag(profile: Profile) -> u8 {
+    match profile {
+        Profile::Gv100 => 1,
+        Profile::Gp104 => 2,
+    }
+}
+
 pub struct EngineCache<const N: usize> {
     owner: Owner,
     state: State,
+    /// Zero when unpublished so the all-zero bit pattern stays valid `Empty`.
+    published_profile: u8,
     records: [EngineRecord; N],
     count: usize,
     software_source: Option<NonZeroU32>,
@@ -89,6 +98,7 @@ impl<const N: usize> EngineCache<N> {
         Ok(Self {
             owner: Owner { identity, gpu },
             state: State::Empty,
+            published_profile: 0,
             records: [EngineRecord::EMPTY; N],
             count: 0,
             software_source: None,
@@ -101,7 +111,11 @@ impl<const N: usize> EngineCache<N> {
         if N == 0 {
             return Err(Error::Capacity);
         }
-        if self.state != State::Empty || self.count != 0 || self.software_source.is_some() {
+        if self.state != State::Empty
+            || self.published_profile != 0
+            || self.count != 0
+            || self.software_source.is_some()
+        {
             return Err(Error::State);
         }
         let identity = NEXT_OWNER
@@ -154,7 +168,13 @@ impl<const N: usize> EngineCache<N> {
             return Err(error(Error::Discovery(engine_discovery::Error::Runtime)));
         }
         match self.state {
-            State::Published => return Ok(()),
+            State::Published => {
+                return if self.published_profile == profile_tag(profile) {
+                    Ok(())
+                } else {
+                    Err(error(Error::State))
+                };
+            }
             State::Empty => (),
             _ => return Err(error(Error::State)),
         }
@@ -183,7 +203,11 @@ impl<const N: usize> EngineCache<N> {
         };
         self.verify(owner).map_err(|e| error(e, self.count))?;
         if self.state == State::Published {
-            return Ok(());
+            return if self.published_profile == profile_tag(profile) {
+                Ok(())
+            } else {
+                Err(error(Error::State, self.count))
+            };
         }
         if self.state != State::Empty {
             return Err(error(Error::State, self.count));
@@ -220,6 +244,7 @@ impl<const N: usize> EngineCache<N> {
         })();
         match built {
             Ok(()) => {
+                self.published_profile = profile_tag(profile);
                 self.state = State::Published;
                 Ok(())
             }
@@ -269,6 +294,7 @@ impl<const N: usize> EngineCache<N> {
         self.records.fill(EngineRecord::EMPTY);
         self.count = 0;
         self.software_source = None;
+        self.published_profile = 0;
         self.state = State::Empty;
     }
 }
@@ -677,5 +703,89 @@ mod tests {
             .map(|r| r.to_bytes())
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn published_cache_rejects_mismatched_profile_and_stays_idempotent_for_same_profile() {
+        let topo = gp104_test_topology(0);
+        let mut cache = EngineCache::<8>::new(GpuId(11)).unwrap();
+        let owner = cache.owner();
+        cache.construct_for(owner, &topo, Profile::Gp104).unwrap();
+        let before: Vec<[u8; 100]> = cache
+            .published(owner)
+            .unwrap()
+            .records()
+            .iter()
+            .map(|r| r.to_bytes())
+            .collect();
+        let mut io = DiscoveryRegisters {
+            topology: gp104_test_topology(7),
+            reads: 0,
+            fail: false,
+        };
+        let mut scratch = Topology {
+            pbdma_count: 0,
+            fault_id_base: 0,
+            runlist_masks: [0; 16],
+            device_words: [0; 64],
+            skip_unknown_devices: false,
+        };
+
+        // Matching profile stays idempotent with zero MMIO reads.
+        assert_eq!(cache.construct_for(owner, &topo, Profile::Gp104), Ok(()));
+        assert_eq!(
+            cache.discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gp104,
+                &mut scratch,
+            ),
+            Ok(())
+        );
+        assert_eq!(io.reads, 0);
+
+        // Mismatched profile fails closed with Error::State and preserves published records.
+        let retained = before.len();
+        assert_eq!(
+            cache.construct_for(owner, &topo, Profile::Gv100),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
+        );
+        assert_eq!(
+            cache.discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gv100,
+                &mut scratch,
+            ),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
+        );
+        assert_eq!(io.reads, 0);
+        let after: Vec<[u8; 100]> = cache
+            .published(owner)
+            .unwrap()
+            .records()
+            .iter()
+            .map(|r| r.to_bytes())
+            .collect();
+        assert_eq!(after, before);
+
+        // clear() resets published_profile so the other profile can be built cleanly.
+        cache.clear(owner).unwrap();
+        assert_eq!(cache.construct_for(owner, &topo, Profile::Gv100), Ok(()));
+        assert_eq!(
+            cache.construct_for(owner, &topo, Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: retained,
+            })
+        );
     }
 }
