@@ -1989,6 +1989,112 @@ class TestExtractGv100Firmware(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
 
+    def test_verify_pack_checks_family_requirements_and_digests_without_rm_object(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_recs(bundles, directs):
+            recs = []
+            for idx, b in enumerate(bundles):
+                recs.append({
+                    "descriptor": 0x1000 + idx,
+                    "bundle": b,
+                    "tag": 1,
+                    "decoded_size": 4,
+                    "stored_bytes": 4,
+                    "flags": 0,
+                    "stored": b"abcd",
+                })
+            for d in directs:
+                recs.append({
+                    "descriptor": d,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": 4,
+                    "stored_bytes": 4,
+                    "flags": 0,
+                    "stored": b"efgh",
+                })
+            return recs
+
+        script = str(REPO / "tools/extract_gv100_firmware.py")
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "gp104-runtime.fw"
+            bundles = mod.LEGACY_FAMILY_BUNDLES["gp104-runtime"]
+            directs = mod.FAMILY_DESCRIPTORS["gp104-runtime"]
+            valid_blob = mod.pack_container(make_recs(bundles, directs))
+            pack.write_bytes(valid_blob)
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # gv100 family passes with all required bundles and direct descriptors.
+            gv_pack = Path(td) / "gv100.fw"
+            gv_pack.write_bytes(
+                mod.pack_container(
+                    make_recs(
+                        mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
+                        mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
+                    )
+                )
+            )
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(gv_pack), "--family", "gv100"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # --family all is refused by --verify-pack.
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "all"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("single family", proc.stderr)
+
+            # Missing required direct descriptor fails and names the missing ID.
+            stale_blob = mod.pack_container(make_recs(bundles, ()))
+            pack.write_bytes(stale_blob)
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("0x114b120", proc.stderr)
+
+            # Duplicate descriptor ID is rejected.
+            dup_recs = make_recs(bundles, directs)
+            dup_recs.append(dict(dup_recs[-1]))
+            pack.write_bytes(mod.pack_container(dup_recs))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("duplicate descriptor", proc.stderr)
+
+            # Corrupted payload byte fails SHA-256 verification.
+            corrupt = bytearray(valid_blob)
+            corrupt[-1] ^= 0xff
+            pack.write_bytes(bytes(corrupt))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("digest mismatch", proc.stderr)
+
 
 # TestDevLoopScripts mostly waits on the one-second polls of the scripts it runs, and each test has its own temporary tree, so its tests run in a thread pool.
 # The slowest are submitted first, so that a free worker always takes the longest one left; a stale list only costs time.
