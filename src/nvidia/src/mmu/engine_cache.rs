@@ -204,6 +204,8 @@ impl<const N: usize> EngineCache<N> {
     }
 
     /// Build immutable records from `topology` using the requested chip `profile`.
+    /// A `GP104` snapshot carries no fault ID base, so a nonzero one (read with the
+    /// `GV100` reader) is rejected with `Error::State` before anything is staged.
     pub fn construct_for(
         &mut self,
         owner: Owner,
@@ -217,6 +219,9 @@ impl<const N: usize> EngineCache<N> {
         self.verify(owner).map_err(|e| error(e, self.count))?;
         if self.check_build_entry(profile)? {
             return Ok(());
+        }
+        if matches!(profile, Profile::Gp104) && topology.fault_id_base != 0 {
+            return Err(error(Error::State, self.count));
         }
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
@@ -664,6 +669,13 @@ mod tests {
 
         let mut cache = EngineCache::<8>::new(GpuId(9)).unwrap();
         let owner = cache.owner();
+        assert_eq!(
+            cache.construct_for(owner, &gp104_test_topology(7), Profile::Gp104),
+            Err(BuildFailure {
+                error: Error::State,
+                retained_records: 0,
+            })
+        );
         cache
             .construct_for(owner, &topology, Profile::Gp104)
             .unwrap();
