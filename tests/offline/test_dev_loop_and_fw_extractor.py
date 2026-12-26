@@ -2066,18 +2066,20 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("stored-only size mismatch", proc.stderr)
 
-            # Missing one required tag in bundle 0x1143150 fails even when other records remain.
-            missing_tag_recs = [
-                r for r in valid_recs if not (r["bundle"] == 0x1143150 and r["tag"] == 0x3a)
-            ]
-            pack.write_bytes(mod.pack_container(missing_tag_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("0x3a", proc.stderr)
+            # Missing a required runtime tag (ACR 0x1143150 or SEC2 loader 0x11401d8) fails.
+            for missing_bundle, missing_tag in ((0x1143150, 0x3a), (0x11401d8, 0x12)):
+                missing_tag_recs = [
+                    r for r in valid_recs
+                    if not (r["bundle"] == missing_bundle and r["tag"] == missing_tag)
+                ]
+                pack.write_bytes(mod.pack_container(missing_tag_recs))
+                proc = subprocess.run(
+                    [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(hex(missing_tag), proc.stderr)
 
             # Record count above runtime MAX_RECORDS (4096) is rejected.
             too_many_recs = [dict(r) for r in valid_recs]
@@ -2102,22 +2104,32 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("invalid record count", proc.stderr)
 
-            # gv100 family passes with all required bundles and direct descriptors.
+            # gv100 family passes with required bundles, direct descriptors, and ACR tags.
             gv_pack = Path(td) / "gv100.fw"
-            gv_pack.write_bytes(
-                mod.pack_container(
-                    make_recs(
-                        mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
-                        mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
-                    )
-                )
+            gv_recs = make_recs(
+                mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
+                mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
+                mod.FAMILY_REQUIRED_TAGS["gv100"],
             )
+            gv_pack.write_bytes(mod.pack_container(gv_recs))
             proc = subprocess.run(
                 [sys.executable, script, "--verify-pack", str(gv_pack), "--family", "gv100"],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # Missing required GV100 ACR tag 0x26 in bundle 0x11430c8 is rejected.
+            gv_pack.write_bytes(mod.pack_container([
+                r for r in gv_recs if not (r["bundle"] == 0x11430c8 and r["tag"] == 0x26)
+            ]))
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(gv_pack), "--family", "gv100"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("0x26", proc.stderr)
 
             # --family all is refused by --verify-pack.
             proc = subprocess.run(

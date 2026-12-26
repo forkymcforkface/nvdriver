@@ -132,15 +132,17 @@ FAMILY_DESCRIPTORS = {
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }
-# Required (bundle, tag) pairs checked by runtime bring-up (gp106_acr::records_present).
+# Required (bundle, tag) pairs checked by runtime bring-up
+# (gp106_acr::records_present / prepare_loader, acr_load::records_present).
 FAMILY_REQUIRED_TAGS = {
+    "gv100": (
+        (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
+        (0x11430c8, 0x3b), (0x11430c8, 0x3a), (0x11430c8, 0x39), (0x11430c8, 0x3d),
+        (0x11401d8, 0x12), (0x11401d8, 0x23),
+    ),
     "gp104-runtime": (
-        (0x1143150, 0x23),
-        (0x1143150, 0x18),
-        (0x1143150, 0x3d),
-        (0x1143150, 0x39),
-        (0x1143150, 0x3b),
-        (0x1143150, 0x3a),
+        (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
+        (0x1143150, 0x3b), (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11401d8, 0x23),
     ),
 }
 
@@ -255,7 +257,7 @@ def _expected_family_spec(family: str):
         return (
             set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
             set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT),
-            set(),
+            set(FAMILY_REQUIRED_TAGS["gv100"]),
         )
     if family in LEGACY_FAMILY_BUNDLES:
         return (
