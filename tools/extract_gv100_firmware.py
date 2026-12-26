@@ -59,7 +59,8 @@ DIRECT = (0x1148528, 0x1148cd8, 0x1148e10, 0x1149410, 0x1149e90, 0x114a568, 0x11
 #              _nv018167rm); the traced V100 reads 7 and uses 0x1146eb0
 #   0x1143718  PMU LS image (0x23) and its descriptor (0x12)
 #   0x1140490  SEC2 LS image (0x23), descriptor (0x12) and signature (0x27)
-LATER_BUNDLES = (0x1146eb0, 0x1143718, 0x1140490, 0x1146be8)
+NVDEC_HS_BUNDLES = (0x1146eb0, 0x1146be8)
+LATER_BUNDLES = (NVDEC_HS_BUNDLES[0], 0x1143718, 0x1140490, NVDEC_HS_BUNDLES[1])
 #   0x1147220  OBJBSP+0x288: NVDEC LS image
 # The three records the WPR image builder reads besides the images
 # (tools/check_gpu_wpr_blob_binary.py): the Falcon fields +0x490 and +0x4b0 the
@@ -138,8 +139,7 @@ FAMILY_REQUIRED_TAGS = {
         (0x1141350, 0x26), (0x1141350, 0x1a), (0x1141350, 0x24), (0x1141350, 0x19),
         (0x1141058, 0x3b), (0x1141058, 0x3a), (0x1141058, 0x39), (0x1141058, 0x3d),
         (0x11401d8, 0x12), (0x11401d8, 0x23),
-        (0x1146eb0, 0x31), (0x1146eb0, 0x32), (0x1146eb0, 0x0d), (0x1146eb0, 0x0e),
-        (0x1146be8, 0x31), (0x1146be8, 0x32), (0x1146be8, 0x0d), (0x1146be8, 0x0e),
+        *((bundle, tag) for bundle in NVDEC_HS_BUNDLES for tag in (0x31, 0x32, 0x0d, 0x0e)),
     ),
     "gp104-runtime": (
         (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
@@ -324,6 +324,15 @@ def verify_pack(pack_path: Path, family: str) -> None:
     # Match Pack::descriptor(), which looks up by descriptor ID regardless of
     # whether the extractor emitted it via a bundle (e.g. gp100 0x114f6b0/0x114f6c8).
     missing_direct = sorted(expected_direct - seen_descriptors)
+    if family == "gv100":
+        # nvdec_hs_run::image_tags selects by image alone for each REG_21644 state.
+        # A missing layout for a selected image never triggers fallback.
+        for bundle in NVDEC_HS_BUNDLES:
+            for image, layout in ((0x24, 0x19), (0x26, 0x1a)):
+                if (bundle, image) not in seen_tagged:
+                    image, layout = 0x23, 0x18
+                expected_tagged.add((bundle, image))
+                expected_tagged.add((bundle, layout))
     missing_tagged = sorted(expected_tagged - seen_tagged)
     if missing_bundles or missing_direct or missing_tagged:
         raise SystemExit(

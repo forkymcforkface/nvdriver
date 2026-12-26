@@ -2107,27 +2107,32 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
             # gv100 family passes with required bundles, direct descriptors, and ACR/NVDEC tags.
             gv_pack = Path(td) / "gv100.fw"
+            nvdec = (0x1146eb0, 0x1146be8)
+            fallback = (0x23, 0x18)
             gv_tags = {
                 0x11430c8: (0x26, 0x1a, 0x24, 0x19, 0x3b, 0x3a, 0x39, 0x3d),
                 0x11401d8: (0x12, 0x23),
                 0x1141350: (0x26, 0x1a, 0x24, 0x19),
                 0x1141058: (0x3b, 0x3a, 0x39, 0x3d),
-                0x1146eb0: (0x31, 0x32, 0x0d, 0x0e),
-                0x1146be8: (0x31, 0x32, 0x0d, 0x0e),
+                **dict.fromkeys(nvdec, (0x31, 0x32, 0x0d, 0x0e)),
             }
-            gv_all_tags = [
-                *((b, t) for b, tags in gv_tags.items() for t in tags),
-                (0x1146eb0, 0x23), (0x1146eb0, 0x18),
-                (0x1146be8, 0x23), (0x1146be8, 0x18),
-            ]
-            gv_recs = make_recs(
-                mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
-                mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
-                gv_all_tags,
-            )
+
+            def gv_records(images):
+                return make_recs(
+                    mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
+                    mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
+                    ((b, t) for b, tags in gv_tags.items() for t in tags + images.get(b, ())),
+                )
+
+            gv_recs = gv_records(dict.fromkeys(nvdec, fallback))
             gv_pack.write_bytes(mod.pack_container(gv_recs))
             proc = run_verify(gv_pack, "gv100")
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            def assert_missing_tag(bundle, tag):
+                with self.assertRaises(SystemExit) as error:
+                    mod.main(["--verify-pack", str(gv_pack), "--family", "gv100"])
+                self.assertIn(str((hex(bundle), hex(tag))), str(error.exception))
 
             # Keep each bundle present while removing one runtime prerequisite.
             for bundle, tags in gv_tags.items():
@@ -2136,9 +2141,25 @@ class TestExtractGv100Firmware(unittest.TestCase):
                         gv_pack.write_bytes(mod.pack_container([
                             r for r in gv_recs if (r["bundle"], r["tag"]) != (bundle, tag)
                         ]))
-                        with self.assertRaises(SystemExit) as error:
-                            mod.main(["--verify-pack", str(gv_pack), "--family", "gv100"])
-                        self.assertIn(str((hex(bundle), hex(tag))), str(error.exception))
+                        assert_missing_tag(bundle, tag)
+
+            # Vary just one bundle; the other cannot supply its image or layout.
+            for bundle in nvdec:
+                images = dict.fromkeys(nvdec, fallback)
+                for tags, missing in (
+                    ((0x24, 0x19, 0x26, 0x1a), None),
+                    ((0x24, 0x19) + fallback, None), ((0x26, 0x1a) + fallback, None),
+                    ((), 0x23), ((0x23,), 0x18), ((0x18,), 0x23),
+                    ((0x24, 0x19), 0x23), ((0x26, 0x1a), 0x23),
+                    ((0x24,) + fallback, 0x19), ((0x26,) + fallback, 0x1a),
+                ):
+                    with self.subTest(bundle=hex(bundle), images=tags):
+                        images[bundle] = tags
+                        gv_pack.write_bytes(mod.pack_container(gv_records(images)))
+                        if missing is None:
+                            mod.verify_pack(gv_pack, "gv100")
+                        else:
+                            assert_missing_tag(bundle, missing)
 
             # --family all is refused by --verify-pack.
             proc = run_verify(pack, "all")
