@@ -80,10 +80,17 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 1)
 
     def test_invalid_utf8_rejected(self):
-        bad = serial("rust", 7599).encode("utf-8").replace(b"0x123456789abcdef0", b"0x\xff", 1)
+        bad = b"guest-log: \xff\r\n" + serial("rust", 7599).encode("utf-8")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             self.compare_bytes(bad)
         self.assertEqual(ctx.exception.code, 1)
+
+    def test_boolean_llm_counts_rejected(self):
+        for before, after in (('"device_count": 1', '"device_count": true'),
+                              ('"tp_gpus": 1', '"tp_gpus": true')):
+            with self.subTest(field=before), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                self.compare(serial("rust", 7599).replace(before, after))
+            self.assertEqual(ctx.exception.code, 1)
 
     def test_out_of_order_terminal_markers_rejected(self):
         text = serial("rust", 7599)
