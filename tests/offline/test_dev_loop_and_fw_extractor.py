@@ -2032,6 +2032,14 @@ class TestExtractGv100Firmware(unittest.TestCase):
             return recs
 
         script = str(REPO / "tools/extract_gv100_firmware.py")
+
+        def run_verify(target_pack, family, *extra):
+            return subprocess.run(
+                [sys.executable, script, "--verify-pack", str(target_pack), "--family", family, *extra],
+                capture_output=True,
+                text=True,
+            )
+
         with tempfile.TemporaryDirectory() as td:
             pack = Path(td) / "gp104-runtime.fw"
             bundles = mod.LEGACY_FAMILY_BUNDLES["gp104-runtime"]
@@ -2040,11 +2048,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             valid_recs = make_recs(bundles, directs, req_tags)
             valid_blob = mod.pack_container(valid_recs)
             pack.write_bytes(valid_blob)
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
             # Compressed record (flags & 1 != 0) may have decoded_size != stored_bytes.
@@ -2052,11 +2056,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             comp_recs[0]["flags"] = 1
             comp_recs[0]["decoded_size"] = 16
             pack.write_bytes(mod.pack_container(comp_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
             for flags, decoded, stored in ((0, 0, b""), (1, 0, b"abcd"), (1, 4, b"")):
@@ -2071,11 +2071,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             bad_size_recs = [dict(r) for r in valid_recs]
             bad_size_recs[0]["decoded_size"] = 8
             pack.write_bytes(mod.pack_container(bad_size_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("stored-only size mismatch", proc.stderr)
 
@@ -2086,11 +2082,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     if not (r["bundle"] == missing_bundle and r["tag"] == missing_tag)
                 ]
                 pack.write_bytes(mod.pack_container(missing_tag_recs))
-                proc = subprocess.run(
-                    [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                    capture_output=True,
-                    text=True,
-                )
+                proc = run_verify(pack, "gp104-runtime")
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(hex(missing_tag), proc.stderr)
 
@@ -2109,11 +2101,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 })
                 extra_desc += 1
             pack.write_bytes(mod.pack_container(too_many_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("invalid record count", proc.stderr)
 
@@ -2138,11 +2126,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 gv_all_tags,
             )
             gv_pack.write_bytes(mod.pack_container(gv_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(gv_pack), "--family", "gv100"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(gv_pack, "gv100")
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
             # Keep each bundle present while removing one runtime prerequisite.
@@ -2157,32 +2141,19 @@ class TestExtractGv100Firmware(unittest.TestCase):
                         self.assertIn(str((hex(bundle), hex(tag))), str(error.exception))
 
             # --family all is refused by --verify-pack.
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "all"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "all")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("single family", proc.stderr)
 
             # --verify-pack and --check are mutually exclusive.
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--check",
-                 "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime", "--check")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("not allowed with argument", proc.stderr)
 
             # Missing required direct descriptor fails and names the missing ID.
             stale_blob = mod.pack_container(make_recs(bundles, (), req_tags))
             pack.write_bytes(stale_blob)
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("0x114b120", proc.stderr)
 
@@ -2190,11 +2161,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             dup_recs = [dict(r) for r in valid_recs]
             dup_recs.append(dict(dup_recs[-1]))
             pack.write_bytes(mod.pack_container(dup_recs))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("duplicate descriptor", proc.stderr)
 
@@ -2202,11 +2169,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             corrupt = bytearray(valid_blob)
             corrupt[-1] ^= 0xff
             pack.write_bytes(bytes(corrupt))
-            proc = subprocess.run(
-                [sys.executable, script, "--verify-pack", str(pack), "--family", "gp104-runtime"],
-                capture_output=True,
-                text=True,
-            )
+            proc = run_verify(pack, "gp104-runtime")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("digest mismatch", proc.stderr)
 
