@@ -633,21 +633,31 @@ mod tests {
         }
     }
 
+    fn expected_hardware_records(topology: &Topology, profile: Profile) -> Vec<[u8; 100]> {
+        let mut records: Vec<EngineRecord> = topology
+            .engines_for(profile)
+            .map(|r| EngineRecord::from_hardware(r.unwrap()))
+            .collect();
+        engine_discovery::normalize_copy_pbdmas(&mut records).unwrap();
+        records.iter().map(|r| r.to_bytes()).collect()
+    }
+
+    fn published_record_bytes<const CAP: usize>(
+        cache: &EngineCache<CAP>,
+        owner: Owner,
+        limit: Option<usize>,
+    ) -> Vec<[u8; 100]> {
+        let view = cache.published(owner).unwrap();
+        let records = view.records();
+        let take = limit.unwrap_or(records.len());
+        records.iter().take(take).map(|r| r.to_bytes()).collect()
+    }
+
     #[test]
     fn construct_for_gp104_uses_profile_specific_engine_decoding() {
         let topology = gp104_test_topology(0);
-        let mut expected_records: Vec<EngineRecord> = topology
-            .engines_for(Profile::Gp104)
-            .map(|r| EngineRecord::from_hardware(r.unwrap()))
-            .collect();
-        engine_discovery::normalize_copy_pbdmas(&mut expected_records).unwrap();
-        let expected: Vec<[u8; 100]> = expected_records.iter().map(|r| r.to_bytes()).collect();
-        let mut gv100_records: Vec<EngineRecord> = topology
-            .engines()
-            .map(|r| EngineRecord::from_hardware(r.unwrap()))
-            .collect();
-        engine_discovery::normalize_copy_pbdmas(&mut gv100_records).unwrap();
-        let gv100: Vec<[u8; 100]> = gv100_records.iter().map(|r| r.to_bytes()).collect();
+        let expected = expected_hardware_records(&topology, Profile::Gp104);
+        let gv100 = expected_hardware_records(&topology, Profile::Gv100);
         assert_eq!(expected.len(), 2);
         assert_ne!(expected, gv100);
 
@@ -656,14 +666,10 @@ mod tests {
         cache
             .construct_for(owner, &topology, Profile::Gp104)
             .unwrap();
-        let view = cache.published(owner).unwrap();
-        let actual: Vec<[u8; 100]> = view
-            .records()
-            .iter()
-            .take(expected.len())
-            .map(|r| r.to_bytes())
-            .collect();
-        assert_eq!(actual, expected);
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
     }
 
     #[test]
@@ -692,22 +698,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scratch.fault_id_base, 0);
-        let expected: Vec<[u8; 100]> = {
-            let mut records: Vec<EngineRecord> = gp104_test_topology(0)
-                .engines_for(Profile::Gp104)
-                .map(|r| EngineRecord::from_hardware(r.unwrap()))
-                .collect();
-            engine_discovery::normalize_copy_pbdmas(&mut records).unwrap();
-            records.iter().map(|r| r.to_bytes()).collect()
-        };
-        let view = cache.published(owner).unwrap();
-        let actual: Vec<[u8; 100]> = view
-            .records()
-            .iter()
-            .take(expected.len())
-            .map(|r| r.to_bytes())
-            .collect();
-        assert_eq!(actual, expected);
+        let expected = expected_hardware_records(&gp104_test_topology(0), Profile::Gp104);
+        assert_eq!(
+            published_record_bytes(&cache, owner, Some(expected.len())),
+            expected
+        );
     }
 
     #[test]
@@ -716,13 +711,7 @@ mod tests {
         let mut cache = EngineCache::<8>::new(GpuId(11)).unwrap();
         let owner = cache.owner();
         cache.construct_for(owner, &topo, Profile::Gp104).unwrap();
-        let before: Vec<[u8; 100]> = cache
-            .published(owner)
-            .unwrap()
-            .records()
-            .iter()
-            .map(|r| r.to_bytes())
-            .collect();
+        let before = published_record_bytes(&cache, owner, None);
         let mut io = DiscoveryRegisters {
             topology: gp104_test_topology(7),
             reads: 0,
@@ -773,17 +762,11 @@ mod tests {
             })
         );
         assert_eq!(io.reads, 0);
-        let after: Vec<[u8; 100]> = cache
-            .published(owner)
-            .unwrap()
-            .records()
-            .iter()
-            .map(|r| r.to_bytes())
-            .collect();
-        assert_eq!(after, before);
+        assert_eq!(published_record_bytes(&cache, owner, None), before);
 
         // clear() resets published_profile so the other profile can be built cleanly.
         cache.clear(owner).unwrap();
+        assert_eq!(cache.published_profile, 0);
         assert_eq!(cache.construct_for(owner, &topo, Profile::Gv100), Ok(()));
         assert_eq!(
             cache.construct_for(owner, &topo, Profile::Gp104),
