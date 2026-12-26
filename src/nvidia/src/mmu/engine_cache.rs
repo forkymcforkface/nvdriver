@@ -1,6 +1,6 @@
-//! Owned CPU engine cache built from a validated GV100 topology snapshot.
+//! Owned CPU engine cache built from a validated GV100/GP104 topology snapshot.
 //! Publication means immutable software records, never GPU/channel readiness.
-use super::engine_discovery::{self, EngineRecord, Topology};
+use super::engine_discovery::{self, EngineRecord, Profile, Topology};
 use crate::gpu::{registers::RegisterIo, timeout::GpuId, RuntimeVariant};
 use core::{
     num::NonZeroU32,
@@ -133,6 +133,18 @@ impl<const N: usize> EngineCache<N> {
         variant: RuntimeVariant,
         scratch: &mut Topology,
     ) -> Result<(), BuildFailure> {
+        self.discover_for(owner, io, variant, Profile::Gv100, scratch)
+    }
+
+    /// Run lazy discovery using the requested chip `profile` (`GV100` or `GP104`).
+    pub fn discover_for(
+        &mut self,
+        owner: Owner,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        profile: Profile,
+        scratch: &mut Topology,
+    ) -> Result<(), BuildFailure> {
         let error = |error| BuildFailure {
             error,
             retained_records: self.count,
@@ -147,14 +159,24 @@ impl<const N: usize> EngineCache<N> {
             _ => return Err(error(Error::State)),
         }
         scratch
-            .read_into(io, variant)
+            .read_into_for(io, variant, profile)
             .map_err(|e| error(Error::Discovery(e)))?;
-        self.construct(owner, scratch)
+        self.construct_for(owner, scratch, profile)
     }
 
     /// Idempotent when published, like the original non-NULL cache fast path.
     /// Failed staging stays owned and hidden from consumers until discarded.
     pub fn construct(&mut self, owner: Owner, topology: &Topology) -> Result<(), BuildFailure> {
+        self.construct_for(owner, topology, Profile::Gv100)
+    }
+
+    /// Build immutable records from `topology` using the requested chip `profile`.
+    pub fn construct_for(
+        &mut self,
+        owner: Owner,
+        topology: &Topology,
+        profile: Profile,
+    ) -> Result<(), BuildFailure> {
         let error = |error, count| BuildFailure {
             error,
             retained_records: count,
@@ -169,7 +191,7 @@ impl<const N: usize> EngineCache<N> {
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
             let mut highest = None;
-            let mut engines = topology.engines();
+            let mut engines = topology.engines_for(profile);
             for engine in engines.by_ref() {
                 let engine = engine.map_err(Error::Discovery)?;
                 if self.count + 1 >= N {
@@ -556,5 +578,104 @@ mod tests {
             strict.construct(owner, &topology).unwrap_err().error,
             Error::Discovery(engine_discovery::Error::UnknownEngine)
         );
+    }
+
+    fn gp104_test_topology(fault_id_base: u8) -> Topology {
+        let mut device_words = [0; 64];
+        device_words[..6].copy_from_slice(&[
+            0x8000_003e | (2 << 21) | (1 << 9) | (2 << 15),
+            0x8000_0003,
+            5 | (0x10 << 3),
+            0x8000_003e | (2 << 26) | (3 << 21) | (7 << 9) | (8 << 15),
+            0x8000_0003 | (19 << 2),
+            5 | (2 << 26) | (0x20 << 3),
+        ]);
+        let mut runlist_masks = [0; 16];
+        runlist_masks[0] = (1 << 2) | (1 << 3);
+        runlist_masks[1] = 1 << 3;
+        Topology {
+            pbdma_count: 2,
+            fault_id_base,
+            runlist_masks,
+            device_words,
+            skip_unknown_devices: false,
+        }
+    }
+
+    #[test]
+    fn construct_for_gp104_uses_profile_specific_engine_decoding() {
+        let topology = gp104_test_topology(0);
+        let mut expected_records: Vec<EngineRecord> = topology
+            .engines_for(Profile::Gp104)
+            .map(|r| EngineRecord::from_hardware(r.unwrap()))
+            .collect();
+        engine_discovery::normalize_copy_pbdmas(&mut expected_records).unwrap();
+        let expected: Vec<[u8; 100]> = expected_records.iter().map(|r| r.to_bytes()).collect();
+        let mut gv100_records: Vec<EngineRecord> = topology
+            .engines()
+            .map(|r| EngineRecord::from_hardware(r.unwrap()))
+            .collect();
+        engine_discovery::normalize_copy_pbdmas(&mut gv100_records).unwrap();
+        let gv100: Vec<[u8; 100]> = gv100_records.iter().map(|r| r.to_bytes()).collect();
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected, gv100);
+
+        let mut cache = EngineCache::<8>::new(GpuId(9)).unwrap();
+        let owner = cache.owner();
+        cache
+            .construct_for(owner, &topology, Profile::Gp104)
+            .unwrap();
+        let view = cache.published(owner).unwrap();
+        let actual: Vec<[u8; 100]> = view
+            .records()
+            .iter()
+            .take(expected.len())
+            .map(|r| r.to_bytes())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn discover_for_gp104_uses_gp104_profile_and_zero_fault_id_base() {
+        let mut io = DiscoveryRegisters {
+            topology: gp104_test_topology(7),
+            reads: 0,
+            fail: false,
+        };
+        let mut scratch = Topology {
+            pbdma_count: 0,
+            fault_id_base: 0,
+            runlist_masks: [0; 16],
+            device_words: [0; 64],
+            skip_unknown_devices: false,
+        };
+        let mut cache = EngineCache::<8>::new(GpuId(10)).unwrap();
+        let owner = cache.owner();
+        cache
+            .discover_for(
+                owner,
+                &mut io,
+                RuntimeVariant::PfMonolithic,
+                Profile::Gp104,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(scratch.fault_id_base, 0);
+        let expected: Vec<[u8; 100]> = {
+            let mut records: Vec<EngineRecord> = gp104_test_topology(0)
+                .engines_for(Profile::Gp104)
+                .map(|r| EngineRecord::from_hardware(r.unwrap()))
+                .collect();
+            engine_discovery::normalize_copy_pbdmas(&mut records).unwrap();
+            records.iter().map(|r| r.to_bytes()).collect()
+        };
+        let view = cache.published(owner).unwrap();
+        let actual: Vec<[u8; 100]> = view
+            .records()
+            .iter()
+            .take(expected.len())
+            .map(|r| r.to_bytes())
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
