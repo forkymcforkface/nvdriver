@@ -137,8 +137,8 @@ GV100_BUNDLE_DIRECT = (
     0x114f3e0, 0x114f3f8,  # MINION (bundle 0x1143968)
 )
 # Required (bundle, tag) pairs checked by runtime bring-up
-# (gp106_acr::records_present / prepare_loader, acr_load, acr_unload::records_present,
-# gp104_pmu_i2c, wpr_blob, nvlink_gv100, and nvdec_hs_run::prepare_tagged).
+# (run_legacy_acr_hs_falcon, gp106_acr::records_present / prepare_loader, acr_load,
+# acr_unload::records_present, gp104_pmu_i2c, wpr_blob, nvlink_gv100, and nvdec_hs_run::prepare_tagged).
 FAMILY_REQUIRED_TAGS = {
     "gv100": (
         (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
@@ -151,6 +151,9 @@ FAMILY_REQUIRED_TAGS = {
         (0x1143968, 0x23), (0x1143968, 0x18),
         *((bundle, tag) for bundle in NVDEC_HS_BUNDLES for tag in (0x31, 0x32, 0x0d, 0x0e)),
     ),
+    "gm20x": ((0x11432b8, 0x23), (0x11432b8, 0x18)),
+    "gp100": ((0x1143290, 0x23), (0x1143290, 0x18)),
+    "gp10x": ((0x1143150, 0x23), (0x1143150, 0x18)),
     "gp104-runtime": (
         (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
         (0x1143150, 0x3b), (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11401d8, 0x23),

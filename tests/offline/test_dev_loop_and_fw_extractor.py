@@ -1879,8 +1879,10 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
         # Two GM20x bundles share a descriptor; the second retains its own record.
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
-                   0x11432b8: ((0x23, 0x1157000),),
+                   0x11432b8: ((0x23, 0x1157000), (0x18, 0x1157030)),
                    0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
+                   0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
+                   0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
                    0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
@@ -2183,6 +2185,27 @@ class TestExtractGv100Firmware(unittest.TestCase):
             proc = run_verify(pack, "gp104-runtime", "--check")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("not allowed with argument", proc.stderr)
+
+            # Legacy ACR image (0x23) and layout (0x18) tags are required while keeping the bundle present;
+            # shared GP100 descriptors emitted under bundle 0x1143740 still satisfy descriptor checks.
+            for fam, acr_bundle in (("gm20x", 0x11432b8), ("gp100", 0x1143290), ("gp10x", 0x1143150)):
+                fam_bundles, fam_directs, fam_tags = mod._expected_family_spec(fam)
+                fam_pack = Path(td) / f"{fam}-acr.fw"
+                fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
+                if fam == "gp100":
+                    for r in fam_recs:
+                        if r["descriptor"] in (0x114f6b0, 0x114f6c8):
+                            r["bundle"] = 0x1143740
+                fam_pack.write_bytes(mod.pack_container(fam_recs))
+                mod.verify_pack(fam_pack, fam)
+                for missing_tag in (0x23, 0x18):
+                    with self.subTest(family=fam, acr_bundle=hex(acr_bundle), missing_tag=hex(missing_tag)):
+                        fam_pack.write_bytes(mod.pack_container([
+                            r for r in fam_recs if (r["bundle"], r["tag"]) != (acr_bundle, missing_tag)
+                        ]))
+                        with self.assertRaises(SystemExit) as error:
+                            mod.verify_pack(fam_pack, fam)
+                        self.assertIn(str((hex(acr_bundle), hex(missing_tag))), str(error.exception))
 
             # Missing PMU HS boot loader header/code descriptor fails even when bundle 0x11432e0 is present.
             for fam in ("gp10x", "gp104-runtime"):
