@@ -129,9 +129,16 @@ FAMILY_DESCRIPTORS = {
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }
+# Bundle-carried descriptors looked up directly by Pack::descriptor() on GV100
+# (wpr_blob.rs / pmu_level.rs for PMU+SEC2 LS, pmu_bringup.rs for MINION).
+GV100_BUNDLE_DIRECT = (
+    0x114f6e0, 0x114f6f8,  # PMU LS (bundle 0x1143718)
+    0x1153b38, 0x1153b50, 0x1153b68,  # SEC2 LS (bundle 0x1140490)
+    0x114f3e0, 0x114f3f8,  # MINION (bundle 0x1143968)
+)
 # Required (bundle, tag) pairs checked by runtime bring-up
 # (gp106_acr::records_present / prepare_loader, acr_load, acr_unload::records_present,
-# and nvdec_hs_run::prepare_tagged).
+# gp104_pmu_i2c, wpr_blob, nvlink_gv100, and nvdec_hs_run::prepare_tagged).
 FAMILY_REQUIRED_TAGS = {
     "gv100": (
         (0x11430c8, 0x26), (0x11430c8, 0x1a), (0x11430c8, 0x24), (0x11430c8, 0x19),
@@ -139,11 +146,16 @@ FAMILY_REQUIRED_TAGS = {
         (0x1141350, 0x26), (0x1141350, 0x1a), (0x1141350, 0x24), (0x1141350, 0x19),
         (0x1141058, 0x3b), (0x1141058, 0x3a), (0x1141058, 0x39), (0x1141058, 0x3d),
         (0x11401d8, 0x12), (0x11401d8, 0x23),
+        (0x1143718, 0x12), (0x1143718, 0x23),
+        (0x1140490, 0x23), (0x1140490, 0x12), (0x1140490, 0x27),
+        (0x1143968, 0x23), (0x1143968, 0x18),
         *((bundle, tag) for bundle in NVDEC_HS_BUNDLES for tag in (0x31, 0x32, 0x0d, 0x0e)),
     ),
     "gp104-runtime": (
         (0x1143150, 0x23), (0x1143150, 0x18), (0x1143150, 0x3d), (0x1143150, 0x39),
         (0x1143150, 0x3b), (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11401d8, 0x23),
+        (0x11413c0, 0x23), (0x11413c0, 0x18),
+        (0x11410e8, 0x3d), (0x11410e8, 0x39), (0x11410e8, 0x3b), (0x11410e8, 0x3a),
     ),
 }
 
@@ -258,7 +270,8 @@ def _expected_family_spec(family: str):
     if family == "gv100":
         return (
             set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
-            set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT),
+            set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT)
+            | set(GV100_BUNDLE_DIRECT),
             set(FAMILY_REQUIRED_TAGS["gv100"]),
         )
     if family in LEGACY_FAMILY_BUNDLES:

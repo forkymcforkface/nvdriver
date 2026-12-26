@@ -2073,8 +2073,10 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("stored-only size mismatch", proc.stderr)
 
-            # Missing a required runtime tag (ACR 0x1143150 or SEC2 loader 0x11401d8) fails.
-            for missing_bundle, missing_tag in ((0x1143150, 0x3a), (0x11401d8, 0x12)):
+            # Missing a required runtime tag (ACR load/unload or SEC2 loader) fails.
+            for missing_bundle, missing_tag in (
+                (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11413c0, 0x23), (0x11410e8, 0x3b),
+            ):
                 missing_tag_recs = [
                     r for r in valid_recs
                     if not (r["bundle"] == missing_bundle and r["tag"] == missing_tag)
@@ -2103,22 +2105,26 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("invalid record count", proc.stderr)
 
-            # gv100 family passes with required bundles, direct descriptors, and ACR/NVDEC tags.
+            # gv100 family passes with required bundles, direct descriptors, and ACR/LS/MINION/NVDEC tags.
             gv_pack = Path(td) / "gv100.fw"
             nvdec = (0x1146eb0, 0x1146be8)
             fallback = (0x23, 0x18)
+            gv_bundles, gv_directs, _ = mod._expected_family_spec("gv100")
             gv_tags = {
                 0x11430c8: (0x26, 0x1a, 0x24, 0x19, 0x3b, 0x3a, 0x39, 0x3d),
                 0x11401d8: (0x12, 0x23),
                 0x1141350: (0x26, 0x1a, 0x24, 0x19),
                 0x1141058: (0x3b, 0x3a, 0x39, 0x3d),
+                0x1143718: (0x12, 0x23),
+                0x1140490: (0x23, 0x12, 0x27),
+                0x1143968: (0x23, 0x18),
                 **dict.fromkeys(nvdec, (0x31, 0x32, 0x0d, 0x0e)),
             }
 
             def gv_records(images):
                 return make_recs(
-                    mod.BUNDLES + mod.LATER_BUNDLES + mod.MINION_BUNDLES,
-                    mod.DIRECT + mod.LATER_DIRECT + mod.UNLOAD_DIRECT + mod.MSENC_DIRECT,
+                    gv_bundles,
+                    gv_directs,
                     ((b, t) for b, tags in gv_tags.items() for t in tags + images.get(b, ())),
                 )
 
@@ -2140,6 +2146,15 @@ class TestExtractGv100Firmware(unittest.TestCase):
                             r for r in gv_recs if (r["bundle"], r["tag"]) != (bundle, tag)
                         ]))
                         assert_missing_tag(bundle, tag)
+
+            # Missing bundle-carried GV100 direct descriptors (PMU/SEC2 LS, MINION) fail by ID.
+            for missing_desc in (0x114f6e0, 0x1153b38, 0x114f3e0, 0x114f3f8):
+                with self.subTest(gv100_missing_desc=hex(missing_desc)):
+                    gv_pack.write_bytes(mod.pack_container([
+                        r for r in gv_recs if r["descriptor"] != missing_desc
+                    ]))
+                    with self.assertRaisesRegex(SystemExit, hex(missing_desc)):
+                        mod.verify_pack(gv_pack, "gv100")
 
             # Vary just one bundle; the other cannot supply its image or layout.
             for bundle in nvdec:
