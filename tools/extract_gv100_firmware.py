@@ -239,9 +239,10 @@ def parse_args(argv=None):
                         default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
     parser.add_argument("--manifest", type=Path,
                         default=ROOT / "reports/gv100-firmware-pack.json")
-    parser.add_argument("--check", action="store_true",
-                        help="fail if the existing container or manifest would change")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true",
+                      help="fail if the existing container or manifest would change")
+    mode.add_argument(
         "--verify-pack",
         type=Path,
         default=None,
@@ -317,6 +318,8 @@ def verify_pack(pack_path: Path, family: str) -> None:
             seen_tagged.add((bundle, tag))
         seen_descriptors.add(descriptor_id)
     missing_bundles = sorted(expected_bundles - seen_bundles)
+    # Match Pack::descriptor(), which looks up by descriptor ID regardless of
+    # whether the extractor emitted it via a bundle (e.g. gp100 0x114f6b0/0x114f6c8).
     missing_direct = sorted(expected_direct - seen_descriptors)
     missing_tagged = sorted(expected_tagged - seen_tagged)
     if missing_bundles or missing_direct or missing_tagged:

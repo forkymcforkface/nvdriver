@@ -2158,6 +2158,16 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("single family", proc.stderr)
 
+            # --verify-pack and --check are mutually exclusive.
+            proc = subprocess.run(
+                [sys.executable, script, "--verify-pack", str(pack), "--check",
+                 "--family", "gp104-runtime"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not allowed with argument", proc.stderr)
+
             # Missing required direct descriptor fails and names the missing ID.
             stale_blob = mod.pack_container(make_recs(bundles, (), req_tags))
             pack.write_bytes(stale_blob)
