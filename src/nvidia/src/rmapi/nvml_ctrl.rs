@@ -8432,31 +8432,29 @@ pub const MAX_VBIOS_VOLT_POLICIES: usize = 32;
 pub struct VbiosVoltPolicies {
     pub obj_mask: u32,
     pub policy_type: [u8; MAX_VBIOS_VOLT_POLICIES],
-    pub words: [[u32; 3]; MAX_VBIOS_VOLT_POLICIES],
+    pub words_le: [u8; MAX_VBIOS_VOLT_POLICIES * 12],
 }
 
 impl VbiosVoltPolicies {
     pub const EMPTY: Self = Self {
         obj_mask: 0,
         policy_type: [0; MAX_VBIOS_VOLT_POLICIES],
-        words: [[0; 3]; MAX_VBIOS_VOLT_POLICIES],
+        words_le: [0; MAX_VBIOS_VOLT_POLICIES * 12],
     };
 }
 
+#[inline(never)]
 pub fn reset_vbios_volt_policies(out: &mut VbiosVoltPolicies) {
     out.obj_mask = 0;
-    for i in 0..MAX_VBIOS_VOLT_POLICIES {
-        out.policy_type[i] = 0;
-        out.words[i] = [0; 3];
-    }
+    crate::le::idx::zero(&mut out.policy_type);
+    crate::le::idx::zero(&mut out.words_le);
 }
 
+#[inline(never)]
 pub fn copy_vbios_volt_policies(dst: &mut VbiosVoltPolicies, src: &VbiosVoltPolicies) {
     dst.obj_mask = src.obj_mask;
-    for i in 0..MAX_VBIOS_VOLT_POLICIES {
-        dst.policy_type[i] = src.policy_type[i];
-        dst.words[i] = src.words[i];
-    }
+    crate::le::idx::copy(&mut dst.policy_type, &src.policy_type);
+    crate::le::idx::copy(&mut dst.words_le, &src.words_le);
 }
 
 /// Decodes VBIOS Voltage Policy Table 1.0 (`_nv000276rm` + `_nv060945rm`) after verifying the
@@ -8503,7 +8501,7 @@ pub fn try_read_prom_vbios_volt_policies_into(
                 return false;
             }
             let p0 = prom_u32(&mut r, off + 1);
-            out.words[idx] = match raw_type {
+            let w = match raw_type {
                 1 => [p0 & 0xff, 0, 0],
                 2 | 3 => {
                     let (lo0, lo1) = ((p0 >> 16) & 0xff, (p0 >> 24) & 0xff);
@@ -8511,10 +8509,8 @@ pub fn try_read_prom_vbios_volt_policies_into(
                         let e = u32::from(prom_u16(&mut r, off + 17));
                         (lo0 | ((e & 0xff) << 8), lo1 | (e & 0xff00))
                     } else {
-                        (
-                            if lo0 == 0xff { 0xffff } else { lo0 },
-                            if lo1 == 0xff { 0xffff } else { lo1 },
-                        )
+                        let x = |v| if v == 0xff { 0xffff } else { v };
+                        (x(lo0), x(lo1))
                     };
                     [(p0 & 0xffff) | (dmin << 16), dmax, 0]
                 }
@@ -8526,6 +8522,9 @@ pub fn try_read_prom_vbios_volt_policies_into(
                 4 => [p0 & 0xff, 0, 0],
                 _ => [p0, 0, 0],
             };
+            for (j, &val) in w.iter().enumerate() {
+                put(&mut out.words_le, idx * 12 + j * 4, val);
+            }
             out.policy_type[idx] = raw_type;
             out.obj_mask |= 1u32 << idx;
         }
@@ -8560,9 +8559,8 @@ pub fn volt_policies_get_info(policies: Option<&VbiosVoltPolicies>, params: &mut
             let base = 0x0c + idx * 0x10;
             params[base] = p.policy_type[idx];
             params[base + 1] = p.policy_type[idx];
-            for (w, &val) in p.words[idx].iter().enumerate() {
-                put(params, base + 4 + w * 4, val);
-            }
+            let b = idx * 12;
+            crate::le::idx::copy(&mut params[base + 4..base + 16], &p.words_le[b..b + 12]);
         }
     }
     status::OK

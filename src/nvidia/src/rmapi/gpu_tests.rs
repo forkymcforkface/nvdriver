@@ -44325,9 +44325,12 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     let (multi_rom, mut multi) = (build_prom(&tbl, true), VbiosVoltPolicies::EMPTY);
     assert!(decode(&multi_rom, &mut multi) && multi.obj_mask == 0b11101);
     assert_eq!(multi.policy_type[..5], [1, 0, 2, 4, 5]);
-    assert_eq!((multi.words[0], multi.words[4]), ([2, 0, 0], [3, 0, 0]));
-    assert_eq!(multi.words[2], [0x0312_0100, 0x0434, 0]);
-    assert_eq!(multi.words[3], [1, 25_000, 12_500]);
+    let pw = |p: &VbiosVoltPolicies, i: usize| {
+        core::array::from_fn::<u32, 3, _>(|j| word(&p.words_le, i * 12 + j * 4))
+    };
+    assert_eq!((pw(&multi, 0), pw(&multi, 4)), ([2, 0, 0], [3, 0, 0]));
+    assert_eq!(pw(&multi, 2), [0x0312_0100, 0x0434, 0]);
+    assert_eq!(pw(&multi, 3), [1, 25_000, 12_500]);
     let (mut sub_out, mut bad_m) = ([0u8; 0x20c], [0x55u8; 0x20c]);
     put_u32(&mut sub_out, 4, 0x5);
     assert_eq!(info(Some(&multi), &mut sub_out), status::OK);
@@ -44340,7 +44343,7 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     let mut tmp = VbiosVoltPolicies::EMPTY;
     let s9 = build_prom(&[0x10, 4, 9, 1, 2, 0, 1, 0xff, 0xff, 0, 0, 0, 0], true);
     for fault in [None, Some(0xbadf_0100)] {
-        assert!(decode(&s9, &mut tmp) && tmp.words[0] == [0xffff_0100, 0xffff, 0]);
+        assert!(decode(&s9, &mut tmp) && pw(&tmp, 0) == [0xffff_0100, 0xffff, 0]);
         let rd = |a| {
             if a < 0x30_0418 {
                 read_at(&multi_rom, a)
