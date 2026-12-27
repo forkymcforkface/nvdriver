@@ -8392,9 +8392,12 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// 580.196.07 answers the VOLT 3.x rail and device controls `0x2080b202`/`0x2080b205` on a
 /// V100, so it built these groups there (`HANDOFF.md`, section 0-Z).
 /// Shared `_nv060808rm` VOLT 3.x 3-group chain (`BIT 'P'` v2 dwords 26..=28).
-fn volt3x_policy_table(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PerfGroupTable>> {
+fn volt3x_policy_table_in(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+) -> Option<Option<PerfGroupTable>> {
     // `_nv037435rm` reads BIT 'P' v2 dwords 26.. only with its `29d` format (token > 0x73 bytes).
-    let Some(loc) = prom_bit_perf_group(rd32, 0x74)? else {
+    let Some(loc) = prom_bit_perf_group_in(rd32, header, 0x74)? else {
         return Some(None);
     };
     let Some(rails) = PerfGroupTable::at_slot(rd32, loc, 26 * 4)? else {
@@ -8414,7 +8417,8 @@ fn volt3x_policy_table(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PerfG
 
 #[inline(never)]
 pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
-    match volt3x_policy_table(&mut rd32)? {
+    let header = prom_bit_scan(&mut rd32, true)?;
+    match volt3x_policy_table_in(&mut rd32, header)? {
         Some(policies) => policies.policies_built(&mut rd32),
         None => Some(false),
     }
@@ -8465,9 +8469,12 @@ pub fn try_read_prom_vbios_volt_policies_into(
 ) -> bool {
     reset_vbios_volt_policies(out);
     let mut s = PromReadStatus::default();
+    let Some(header) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
     {
         let mut r = s.pri(pri, &mut rd);
-        let Some(Some(t)) = volt3x_policy_table(&mut r) else {
+        let Some(Some(t)) = volt3x_policy_table_in(&mut r, header) else {
             return false;
         };
         let fits = crate::gpu::rom_bit::table_extent_fits(
