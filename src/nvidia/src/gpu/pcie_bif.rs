@@ -245,7 +245,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
-    apply_pcie_gen_override_with_upstream_and_pending(
+    apply_pcie_gen_override_with_upstream_inner(
         req_gen,
         device_max,
         upstream_raw,
@@ -253,6 +253,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         get_upstream_tls,
         set_upstream_tls,
         None,
+        false,
         io,
         delay_us,
     )
@@ -261,9 +262,10 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
 }
 
 /// Like [`apply_pcie_gen_override_with_upstream`], but also flushes any previously unrecovered
-/// PCIe rollback obligations in `pending_restore` before returning early or proceeding, and
-/// persists any unresolved bridge TLS (bound to `upstream_port`) / endpoint `LNKCTL2` /
-/// generic recovery retrain obligations if inline rollback fails.
+/// PCIe rollback obligations in `pending_restore` before returning early or proceeding, rolls
+/// back on settled link-speed shortfall, and persists any unresolved bridge TLS (bound to
+/// `upstream_port`) / endpoint `LNKCTL2` / generic recovery retrain obligations if inline
+/// rollback fails.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
@@ -272,8 +274,36 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     upstream_raw: u32,
     upstream_port: Option<UpstreamPortId>,
     get_upstream_tls: impl FnOnce() -> i32,
+    set_upstream_tls: impl FnMut(u32) -> i32,
+    pending_restore: Option<&mut PendingLegacyPcieRestore>,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+    apply_pcie_gen_override_with_upstream_inner(
+        req_gen,
+        device_max,
+        upstream_raw,
+        upstream_port,
+        get_upstream_tls,
+        set_upstream_tls,
+        pending_restore,
+        true,
+        io,
+        delay_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
+    req_gen: u32,
+    device_max: PcieSpeed,
+    upstream_raw: u32,
+    upstream_port: Option<UpstreamPortId>,
+    get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
+    rollback_on_shortfall: bool,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
@@ -308,7 +338,13 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
         &mut set_upstream_tls,
     )
     .map_err(LegacyBifError::primary)?;
-    match bif.retrain_to_effective_speed_deferred(io, before, effective, true, &mut delay_us) {
+    match bif.retrain_to_effective_speed_deferred(
+        io,
+        before,
+        effective,
+        rollback_on_shortfall,
+        &mut delay_us,
+    ) {
         Ok((before, after)) => Ok(Some((before, effective, after))),
         Err((status, endpoint_rollback)) => {
             let mut cleanup_status = None;
@@ -6931,9 +6967,9 @@ mod tests {
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.retrains, 2);
 
-        // Production entry point `apply_pcie_gen_override_with_upstream` delegates through the
-        // same recovery core: on shortfall it restores bridge TLS, endpoint LCS2, and retrains
-        // back to Gen1 before returning `None`.
+        // Legacy non-pending wrapper `apply_pcie_gen_override_with_upstream` delegates through
+        // the shared core with `rollback_on_shortfall = false` so a settled shortfall returns the
+        // achieved speed without attempting a rollback whose failed obligations cannot be retained.
         let mut prod_mock = GenericRollbackMock {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
@@ -6954,11 +6990,14 @@ mod tests {
             &mut prod_mock,
             |_| {},
         );
-        assert_eq!(res_prod, None);
-        assert_eq!(prod_bridge_tls, 1);
-        assert_eq!(prod_mock.lcs2 & 0xf, 1);
-        assert_eq!((prod_mock.lcs >> 16) & 0xf, 1);
-        assert_eq!(prod_mock.retrains, 2);
+        assert_eq!(
+            res_prod,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen2))
+        );
+        assert_eq!(prod_bridge_tls, 3);
+        assert_eq!(prod_mock.lcs2 & 0xf, 3);
+        assert_eq!((prod_mock.lcs >> 16) & 0xf, 2);
+        assert_eq!(prod_mock.retrains, 1);
 
         // Negative upstream TLS read errors abort before touching the bridge or endpoint.
         let mut err_mock = GenericRollbackMock {
