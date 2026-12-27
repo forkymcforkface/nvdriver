@@ -1,0 +1,200 @@
+#!/bin/bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+accept=${P4_ACCEPT_DIR:-"$repo/target/p4-acceptance"}
+legacy=${P4_LEGACY_DIR:-"$repo/target/p4-validation"}
+guest=${P4_GUEST_DIR:-"$accept/guest"}
+hold_dir=${P4_HOLD_DIR:-"$guest/hold"}
+
+valid_bdf() { [[ ${1:-} =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; }
+
+hold_path_for_bdf() {
+    local bdf=$1
+    valid_bdf "$bdf" || { printf 'Invalid PCI BDF: %s\n' "$bdf" >&2; return 1; }
+    printf '%s/%s.hold' "$hold_dir" "$bdf"
+}
+
+require_gpu_not_held() {
+    local bdf=$1 hold_file
+    hold_file=$(hold_path_for_bdf "$bdf")
+    if [ -e "$hold_file" ]; then
+        printf 'ABORT: GPU %s is on hold for recovery (%s):\n' "$bdf" "$hold_file" >&2
+        cat "$hold_file" >&2
+        return 1
+    fi
+}
+
+write_gpu_hold() {
+    local hold_file=$1 bdf=$2 mode=$3 reason=$4 qemu_rc=$5 tee_rc=$6 log=$7 tmp
+    mkdir -p "$hold_dir"
+    tmp=$(mktemp "$hold_dir/.${bdf}.hold.XXXXXX")
+    printf 'status=incomplete\nbdf=%s\nmode=%s\nreason=%s\nqemu_exit=%s\nserial_exit=%s\nlog=%s\n' \
+        "$bdf" "$mode" "$reason" "$qemu_rc" "$tee_rc" "$log" > "$tmp"
+    mv -f "$tmp" "$hold_file"
+}
+
+acquire_gpu_hold() {
+    local bdf=$1 mode=$2 log=$3 hold_file
+    hold_file=$(hold_path_for_bdf "$bdf")
+    require_gpu_not_held "$bdf"
+    mkdir -p "$hold_dir"
+    if ! (
+        set -C
+        printf 'status=incomplete\nbdf=%s\nmode=%s\nreason=run_in_progress\nqemu_exit=pending\nserial_exit=pending\nlog=%s\n' \
+            "$bdf" "$mode" "$log" > "$hold_file"
+    ) 2>/dev/null; then
+        printf 'ABORT: GPU %s is already on hold for recovery (%s)\n' "$bdf" "$hold_file" >&2
+        return 1
+    fi
+}
+
+release_gpu_hold() {
+    local bdf=$1 hold_file
+    [ -n "$bdf" ] || return 0
+    hold_file=$(hold_path_for_bdf "$bdf")
+    rm -f -- "$hold_file"
+}
+
+manifest_digest() {
+    local manifest=$1 path=$2 digest
+    digest=$(awk -v path="$path" 'NF == 2 && $2 == path {print $1}' "$manifest")
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || { printf 'Expected one SHA-256 for %s in %s\n' "$path" "$manifest" >&2; return 1; }
+    printf '%s' "$digest"
+}
+
+check_serial_evidence() {
+    local mode=$1 log=$2 pass_pattern
+    case "$mode" in
+        cuda-preflight-*) pass_pattern='^P4_PREFLIGHT_PASS$' ;;
+        cuda-stock|cuda-rust) pass_pattern='^P4_CUDA_PASS$' ;;
+        *) printf 'invalid_mode'; return 1 ;;
+    esac
+    awk -v pass_pat="$pass_pattern" '
+        { sub(/\r$/, "") }
+        $0 ~ pass_pat { pass_n++; if (!pass_l) pass_l = NR }
+        /^P4_TEARDOWN_EXIT=0$/ { td_n++; td_l = NR; next }
+        /^P4_TEARDOWN_EXIT=/ { td_bad++ }
+        /^P4_GUEST_EXIT=0$/ { ge_n++; ge_l = NR; next }
+        /^P4_GUEST_EXIT=/ { ge_bad++ }
+        /^(\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]+)?reboot: Power down$/ { pd_n++; pd_l = NR }
+        END {
+            if (td_bad > 0 || td_n != 1) { print "missing_teardown_receipt"; exit 1 }
+            if (ge_bad > 0 || ge_n != 1) { print "missing_guest_receipt"; exit 1 }
+            if (pd_n != 1) { print "missing_guest_shutdown"; exit 1 }
+            if (pass_n != 1) { print "missing_pass_marker"; exit 1 }
+            if (!(pass_l < td_l && td_l < ge_l && ge_l < pd_l)) { print "out_of_order_shutdown_evidence"; exit 1 }
+        }
+    ' "$log"
+}
+
+verify_matched_guest_run() {
+    local mode=$1 log=$2 qemu_rc=$3 tee_rc=$4 bdf=${5:-} reason="" hold_file=""
+    printf 'P4_QEMU_EXIT=%s\n' "$qemu_rc" >> "$log"
+    if [ "$qemu_rc" -eq 124 ] || [ "$qemu_rc" -eq 137 ]; then
+        reason=qemu_timeout
+    elif [ "$qemu_rc" -ne 0 ]; then
+        reason=qemu_nonzero_exit
+    elif [ "$tee_rc" -ne 0 ]; then
+        reason=serial_recorder_failed
+    elif ! reason=$(check_serial_evidence "$mode" "$log"); then
+        :
+    fi
+    if [ -n "$reason" ]; then
+        if [ -n "$bdf" ]; then
+            hold_file=$(hold_path_for_bdf "$bdf")
+            write_gpu_hold "$hold_file" "$bdf" "$mode" "$reason" "$qemu_rc" "$tee_rc" "$log"
+            printf 'Incomplete run (%s); GPU %s left on hold for recovery at %s (QEMU=%s serial=%s, log=%s)\n' \
+                "$reason" "$bdf" "$hold_file" "$qemu_rc" "$tee_rc" "$log" >&2
+        else
+            printf 'Incomplete run (%s); QEMU=%s serial=%s, see %s\n' "$reason" "$qemu_rc" "$tee_rc" "$log" >&2
+        fi
+        grep -E '^P4_(MODE|STEP|TEARDOWN_EXIT|GUEST_EXIT|QEMU_EXIT)|reboot: Power down' "$log" | tail -12 >&2 || true
+        return 1
+    fi
+    release_gpu_hold "$bdf"
+}
+
+run_matched_guest_main() {
+    local mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
+    local guest_mode accel cpu bdf="" p rust_digest devinit_digest rust_args="" param_types trace log
+    local -a vfio=() results=()
+    case "$mode" in
+        cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
+        *) exit 2 ;;
+    esac
+    if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256"; then
+        echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2
+        exit 1
+    fi
+    rust_digest=$(manifest_digest "$accept/guest/rust-module.sha256" target/p4-acceptance/guest/modules/nvidia_rs.ko)
+    devinit_digest=$(manifest_digest "$guest/inputs.sha256" target/p4-validation/guest-share/firmware/gp10x.fw)
+    case "$guest_mode" in
+        preflight-stock|preflight-rust)
+            test "$#" -eq 1
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm cpu=host; else accel=tcg cpu=max; fi
+            ;;
+        stock|rust)
+            test "$#" -eq 2
+            bdf=$2
+            valid_bdf "$bdf"
+            require_gpu_not_held "$bdf"
+            p=/sys/bus/pci/devices/$bdf
+            test "$(cat "$p/vendor")" = 0x10de
+            test "$(cat "$p/device")" = 0x1bb3
+            test "$(basename "$(readlink "$p/driver")")" = vfio-pci
+            test -c /dev/kvm
+            PYTHONDONTWRITEBYTECODE=1 python3 - "$repo/tools/vm" "$bdf" <<'PYTHON'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from run_vfio_guest import bindable_members, validate_iommu_group
+bdf = sys.argv[2]
+members = [e.name for e in (Path("/sys/bus/pci/devices") / bdf / "iommu_group/devices").iterdir()]
+transfer = bindable_members(bdf, validate_iommu_group(bdf, members))
+if transfer != [bdf]:
+    raise SystemExit(f"Expected one GPU endpoint for this run, would transfer {transfer}")
+print(f"IOMMU members {sorted(members)}; transferring {transfer}")
+PYTHON
+            test "$(( $(cat /proc/sys/kernel/tainted) & 128 ))" -eq 0
+            if ps -eLo stat,comm | grep -Eq '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)'; then
+                echo 'ABORT: blocked NVIDIA kernel thread' >&2
+                exit 1
+            fi
+            ulimit -l 8388608
+            accel=kvm cpu=host
+            vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1")
+            ;;
+        *) exit 2 ;;
+    esac
+    case "$guest_mode" in
+        preflight-rust|rust)
+            param_types=$(modinfo -F parmtype "$accept/guest/modules/nvidia_rs.ko")
+            trace=0
+            if grep -Fxq 'open_trace:bool' <<<"$param_types"; then trace=1; fi
+            rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest"
+            ;;
+    esac
+    mkdir -p "$guest/log"
+    log=$(mktemp "$guest/log/$mode.XXXXXX.log")
+    printf 'Serial log %s\n' "$log"
+    printf 'P4_INPUTS_SHA256=%s\n' "$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)" >> "$log"
+    (cd "$repo" && sha256sum -c "$guest/inputs.sha256" "$accept/guest/rust-module.sha256") | tee -a "$log"
+    if [ -n "$bdf" ]; then acquire_gpu_hold "$bdf" "$mode" "$log"; fi
+    set +e
+    timeout -k 5 "${P4_QEMU_TIMEOUT_S:-330}" "${P4_QEMU_BIN:-$legacy/qemu-root/usr/bin/qemu-system-x86_64}" \
+        -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 \
+        -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none \
+        -bios "$legacy/qemu-root/usr/share/seabios/bios-256k.bin" \
+        -kernel "$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" \
+        -initrd "$guest/initramfs.cpio.gz" \
+        -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args" \
+        -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" \
+        -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" \
+        "${vfio[@]}" 2>&1 | tee -a "$log"
+    results=("${PIPESTATUS[@]}")
+    set -e
+    verify_matched_guest_run "$mode" "$log" "${results[0]}" "${results[1]}" "$bdf"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then run_matched_guest_main "$@"; fi
