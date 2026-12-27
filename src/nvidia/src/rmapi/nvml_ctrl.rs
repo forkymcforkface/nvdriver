@@ -4751,25 +4751,55 @@ pub fn thermal_channel_info_gp100(regs: Option<&ThermalEventRegs>, params: &mut 
     status::OK
 }
 
-/// The `0x20808542` event mask of a GM107 board (`chip` as for [`read_prom_max_clocks`]) from
-/// `NV_THERM_USE_A` (0x20798), which the VBIOS scripts set. Stock 580.178.04 (`_nv059319rm`, `_nv059384rm`, `_nv016236rm`) reports the
-/// events 0 to 8 whose bit is set there; its PMU flag removes event 9. `None` for another chip and
-/// for a failed or bad (`0xbad.....`) register read.
-pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -> Option<u32> {
-    if chip != GM107 {
+/// The `0x20808542` event mask of a Maxwell, Pascal, or GV100 board (`chip` as for
+/// [`read_prom_max_clocks`]) from `NV_THERM_USE_A` (0x20798), which the VBIOS devinit scripts set.
+/// Matches stock 580.178.04 (`_nv058650rm`, `_nv016236rm`, `_nv059319rm`, `_nv059382rm`,
+/// `_nv059384rm`, HAL init `_nv058844rm`..`_nv058847rm`, event mappers `_nv059346rm`..`_nv059348rm`,
+/// and PMU feature flag `pPmu+0x99f` set only in `_nv052499rm`):
+/// - GM107/GM108 (`0x110`): `use_a & 0x1ff` (`pPmu+0x99f = 1` clears bit 9).
+/// - GM200/GM204/GM206 (`0x120`): `use_a & 0x3ff` (`pPmu+0x99f = 0` keeps bit 9).
+/// - GP100..GP108 (`0x130`): `hw = (use_a & 0x7fff) | 0x1800` mapped via `0..=2 -> 0..=2`,
+///   `3..=14 -> 10..=21`, plus unconditional bit 22 (`0x16 -> 0x11`).
+/// - GV100 (`[0x140, 0]`): same mapping plus unconditional bit 23 (`0x17 -> 0x13`).
+///
+/// Returns `None` for other chips (without reading BAR0) and for a failed or PRI-fault
+/// (`0xbad.....`) register read.
+#[inline(never)]
+pub fn pre_gsp_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -> Option<u32> {
+    let [arch, implementation] = chip;
+    let is_supported = matches!(
+        (arch, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0)
+    );
+    if !is_supported {
         return None;
     }
-    rd32(EVENT_USE)
-        .filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value))
-        .map(|value| value & 0x1ff)
+    let use_a =
+        rd32(EVENT_USE).filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value))?;
+    let mask = match arch {
+        0x110 => use_a & 0x1ff,
+        0x120 => use_a & 0x3ff,
+        0x130 | 0x140 => {
+            let hw = (use_a & 0x7fff) | 0x1800;
+            let extra = if arch == 0x140 {
+                (1 << 22) | (1 << 23)
+            } else {
+                1 << 22
+            };
+            (hw & 0x7) | (((hw >> 3) & 0x0fff) << 10) | extra
+        }
+        _ => return None,
+    };
+    Some(mask)
 }
 
-/// The `0x20808542` event mask of GP100: the answer of stock 580.178.04 on a Tesla P100 PCIe [O].
-pub const GP100_THERMAL_EVENTS: u32 = 0x004c_3406;
+/// Fallback `0x20808542` event mask for Pascal when `NV_THERM_USE_A` was not read: the answer of
+/// stock 580.178.04 on both Tesla P100 PCIe and Tesla P4 (`NV_THERM_USE_A = 0x186e`) [O].
+pub const PASCAL_THERMAL_EVENTS: u32 = 0x004c_3406;
 
 /// 0x20808542 `_nv058650rm` (504 bytes): the mask of the supported thermal events. `events` is
-/// [`gm107_thermal_events`] or [`GP100_THERMAL_EVENTS`]; without it the GV100 mask. No event record is
-/// filled: stock divergence SD-188.
+/// [`pre_gsp_thermal_events`] or [`PASCAL_THERMAL_EVENTS`]; without it the GV100 mask. No event
+/// record is filled: stock divergence SD-188.
 #[inline(never)]
 pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {
@@ -11305,13 +11335,26 @@ mod tests {
         assert_eq!(points(&long), Some(0x1f));
 
         let events = |chip, value| {
-            gm107_thermal_events(chip, |at| (at == EVENT_USE).then_some(value).flatten())
+            pre_gsp_thermal_events(chip, |at| (at == EVENT_USE).then_some(value).flatten())
         };
         assert_eq!(events(GM107, Some(0x268)), Some(0x68));
+        assert_eq!(events([0x110, 8], Some(0x268)), Some(0x68));
+        assert_eq!(events([0x120, 4], Some(0x268)), Some(0x268));
+        assert_eq!(events([0x130, 0], Some(0x186e)), Some(0x004c_3406));
+        assert_eq!(events([0x130, 4], Some(0x186e)), Some(0x004c_3406));
+        assert_eq!(events([0x130, 4], Some(0x0000)), Some(0x004c_0000));
+        assert_eq!(events([0x140, 0], Some(0x186c)), Some(0x00cc_3404));
+        assert_eq!(events([0x140, 0], Some(0x186e)), Some(0x00cc_3406));
         for bad in [None, Some(u32::MAX), Some(0xbadf_1100)] {
             assert_eq!(events(GM107, bad), None);
+            assert_eq!(events([0x130, 4], bad), None);
         }
-        assert_eq!(events([0x140, 0], Some(0x186c)), None);
+        assert_eq!(
+            pre_gsp_thermal_events([0x160, 2], |_| panic!(
+                "unsupported chip must not read BAR0"
+            )),
+            None
+        );
 
         let mut params = [0xa5u8; 504];
         assert_eq!(thermal_event_stats(Some(0x68), &mut params), status::OK);

@@ -208,14 +208,15 @@ Existing entries keep their original numbers.
 
 - **Stock:** 580.178.04 `_nv058650rm` asks the PMU for its thermal event records, and puts in the reply the mask of
   the supported events and 16 bytes for each of them.
-- **nvdriver:** gives the mask, and zeros for the records. On GM107 the mask comes from `NV_THERM_USE_A`
-  (`gm107_thermal_events`). GP100 gives the word that stock gave on a Tesla P100, `0x004c3406`. Other GPUs get the
-  GV100 word `0x00cc3404`.
-- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti has zeros in every
-  record. The masks of the other chips have other event numbers and other PMU flags, which were not derived.
+- **nvdriver:** gives the mask, and zeros for the records. On Maxwell, Pascal, and GV100 the mask comes from
+  `NV_THERM_USE_A` (`pre_gsp_thermal_events`), matching stock's chip-specific HAL mapping and PMU bit-9 flag.
+  When `NV_THERM_USE_A` is unread, Pascal falls back to `0x004c3406` (observed on Tesla P100 and Tesla P4) and
+  GV100/other GPUs fall back to `0x00cc3404`.
+- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti and Tesla P4 has
+  zeros in every record.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or a GPU other than GM107, GP100
-  or GV100 shows a thermal slowdown reason as supported that stock shows as N/A.
+- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or `NV_THERM_USE_A` could
+  not be read so the architecture fallback mask was used instead of the board's live mask.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_event_stats`, comment `stock divergence SD-188`).
 - **Status:** open.
 

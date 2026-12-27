@@ -7365,7 +7365,7 @@ unsafe fn read_vbios_facts(
         facts.vbios_perf_points = acpi_perf_points.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points([arch, implementation], try_rd)
         });
-        facts.thermal_events = nv_rs_core::rmapi::nvml_ctrl::gm107_thermal_events(
+        facts.thermal_events = nv_rs_core::rmapi::nvml_ctrl::pre_gsp_thermal_events(
             [arch, implementation],
             try_rd,
         );
@@ -20867,7 +20867,10 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
             nv_rs_test_rom_acpi_reset();
         }
         assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
-        assert_eq!(facts.thermal_events, (boot0 == 0x1170_00a2).then_some(0x1a8));
+        assert_eq!(
+            facts.thermal_events,
+            matches!(boot0, 0x1170_00a2 | 0x1240_00a1).then_some(0x1a8)
+        );
         // The image's table names a row with a P-state for none of the header bytes.
         assert_eq!(facts.vbios_perf_points, (boot0 == 0x1170_00a2).then_some(1));
         (

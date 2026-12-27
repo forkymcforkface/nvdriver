@@ -21586,6 +21586,23 @@ fn gm107_throttle_reason_words_come_from_the_board() {
         status::OK.0
     );
     assert_eq!(params[..4], [0x68, 0, 0, 0]);
+
+    // Pascal (GP104/GP100) prefers live `thermal_events` and falls back to `0x004c_3406`
+    // (never GV100's bit 23 `0x00cc_3404`).
+    for (boot0, pci_id) in [(0x1340_00a1, 0x1bb3_10de), (0x1300_00a1, 0x15f8_10de)] {
+        let mut p = Gp100Subdevice::with_chip(boot0, pci_id);
+        assert_eq!(
+            p.control(CMD_THERMAL_EVENT_STATS, &mut params),
+            status::OK.0
+        );
+        assert_eq!(params[..4], 0x004c_3406u32.to_le_bytes());
+        p.facts().thermal_events = Some(0x004c_0006);
+        assert_eq!(
+            p.control(CMD_THERMAL_EVENT_STATS, &mut params),
+            status::OK.0
+        );
+        assert_eq!(params[..4], 0x004c_0006u32.to_le_bytes());
+    }
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
