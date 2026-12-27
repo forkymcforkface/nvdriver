@@ -231,12 +231,7 @@ impl UpstreamTlsState {
 
     fn record_pending(&self, pending: Option<&mut PendingLegacyPcieRestore>) {
         if let (Some(prev_tls), Some(pending)) = (self.prev_tls, pending) {
-            if pending.upstream_tls.is_none() {
-                pending.upstream_tls = Some(prev_tls as u8);
-                pending.upstream_port = self.port;
-            } else if pending.upstream_port.is_none() {
-                pending.upstream_port = self.port;
-            }
+            pending.record_upstream_tls(Some(prev_tls as u8), self.port);
         }
     }
 }
@@ -675,6 +670,15 @@ impl PendingLegacyPcieRestore {
         }
     }
 
+    /// Records an upstream bridge `(tls, port)` baseline as an inseparable pair when no
+    /// earlier upstream TLS baseline is already pending.
+    fn record_upstream_tls(&mut self, tls: Option<u8>, port: Option<UpstreamPortId>) {
+        if self.upstream_tls.is_none() {
+            self.upstream_tls = tls;
+            self.upstream_port = port;
+        }
+    }
+
     /// Merges any newly unrecovered fields from `newer` into `self` without overwriting
     /// earlier saved baselines already present in `self`.
     pub fn merge_from(&mut self, newer: &Self) {
@@ -693,10 +697,7 @@ impl PendingLegacyPcieRestore {
         if self.xve_dev_ctrl.is_none() {
             self.xve_dev_ctrl = newer.xve_dev_ctrl;
         }
-        if self.upstream_tls.is_none() {
-            self.upstream_tls = newer.upstream_tls;
-            self.upstream_port = newer.upstream_port;
-        }
+        self.record_upstream_tls(newer.upstream_tls, newer.upstream_port);
         if self.recovery_retrain_to.is_none() {
             self.recovery_retrain_to = newer.recovery_retrain_to;
         }
@@ -784,18 +785,47 @@ impl PendingLegacyPcieRestore {
                 update_cleanup_err(&mut last_err, NvStatus(0x56));
             }
         }
-        if let Some(orig_lcs2) = self.xve_lcs2 {
-            match write_xve_link_ctrl2(io, orig_lcs2) {
-                Ok(()) => self.xve_lcs2 = None,
-                Err(err) => update_cleanup_err(&mut last_err, err),
+        fn restore_xve_field<R: RegisterIo>(
+            io: &mut R,
+            reg: u32,
+            mask: u32,
+            saved: &mut Option<u32>,
+            write_fn: fn(&mut R, u32) -> Result<(), NvStatus>,
+            last_err: &mut Option<NvStatus>,
+        ) {
+            if let Some(orig) = *saved {
+                let target_bits = orig & mask;
+                match read_valid_bar0(io, reg) {
+                    Ok(cur) => {
+                        if (cur & mask) == target_bits {
+                            *saved = None;
+                        } else {
+                            match write_fn(io, (cur & !mask) | target_bits) {
+                                Ok(()) => *saved = None,
+                                Err(err) => update_cleanup_err(last_err, err),
+                            }
+                        }
+                    }
+                    Err(err) => update_cleanup_err(last_err, err),
+                }
             }
         }
-        if let Some(orig_dev_ctrl) = self.xve_dev_ctrl {
-            match write_xve_dev_ctrl(io, orig_dev_ctrl) {
-                Ok(()) => self.xve_dev_ctrl = None,
-                Err(err) => update_cleanup_err(&mut last_err, err),
-            }
-        }
+        restore_xve_field(
+            io,
+            NV_XVE_LINK_CONTROL_STATUS_2,
+            0xf,
+            &mut self.xve_lcs2,
+            write_xve_link_ctrl2,
+            &mut last_err,
+        );
+        restore_xve_field(
+            io,
+            NV_XVE_DEVICE_CONTROL_STATUS,
+            0x100,
+            &mut self.xve_dev_ctrl,
+            write_xve_dev_ctrl,
+            &mut last_err,
+        );
         let mut i = 0;
         while i < PENDING_PREREQ_REGS.len() {
             let bit = 1u16 << i;
@@ -7328,5 +7358,80 @@ mod tests {
         );
         assert_eq!(set_calls, 0);
         assert!(mock.writes >= 2);
+    }
+
+    #[test]
+    fn deferred_xve_restore_preserves_unrelated_bits_and_anonymous_upstream_pair() {
+        // 1. `record_pending` must not attach a newer port identity to an existing anonymous
+        // `upstream_tls` baseline (matching `merge_from`).
+        let mut pending = PendingLegacyPcieRestore {
+            upstream_tls: Some(1),
+            upstream_port: None,
+            ..PendingLegacyPcieRestore::default()
+        };
+        let state = UpstreamTlsState {
+            prev_tls: Some(2),
+            port: Some(UpstreamPortId {
+                bdf_key: 0x0000_0008,
+                vid_did: 0x8086_1901,
+                dsn: 1,
+            }),
+        };
+        state.record_pending(Some(&mut pending));
+        assert_eq!(pending.upstream_tls, Some(1));
+        assert_eq!(pending.upstream_port, None);
+
+        // 2. Deferred `xve_lcs2` and `xve_dev_ctrl` restoration must RMW only TLS[3:0] and
+        // Extended Tag bit 8 while preserving intervening unrelated control bits and masking RW1C.
+        struct XveRmwMock {
+            lcs2: u32,
+            dev_ctrl: u32,
+            wrote_lcs2: Option<u32>,
+            wrote_dev_ctrl: Option<u32>,
+        }
+        impl RegisterIo for XveRmwMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    NV_XVE_DEVICE_CONTROL_STATUS => Ok(self.dev_ctrl),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.wrote_lcs2 = Some(value);
+                        self.lcs2 = value;
+                        Ok(())
+                    }
+                    NV_XVE_DEVICE_CONTROL_STATUS => {
+                        self.wrote_dev_ctrl = Some(value);
+                        self.dev_ctrl = value;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        // Saved snapshots had TLS=1 (bit 4=0) and ExtTag=0 (MRRS/MPS bits=0x2000), while hardware
+        // later gained unrelated control bits (bit 4=0x10 in LCS2, bit 12=0x1000 + RW1C in DEV_CTRL).
+        let mut mock = XveRmwMock {
+            lcs2: LINK_STATUS2_RW1C_MASK | 0x0010 | 3,
+            dev_ctrl: DEV_STATUS_RW1C_MASK | 0x1000 | 0x100,
+            wrote_lcs2: None,
+            wrote_dev_ctrl: None,
+        };
+        let mut restore = PendingLegacyPcieRestore {
+            xve_lcs2: Some(1),
+            xve_dev_ctrl: Some(0x2000),
+            ..PendingLegacyPcieRestore::default()
+        };
+        restore
+            .try_restore_with_upstream(&mut mock, None, |_| 0, |_| {})
+            .unwrap();
+        assert!(restore.is_empty());
+        assert_eq!(mock.wrote_lcs2, Some(0x0010 | 1));
+        assert_eq!(mock.wrote_dev_ctrl, Some(0x1000));
     }
 }
