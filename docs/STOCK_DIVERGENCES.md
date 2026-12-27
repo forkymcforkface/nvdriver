@@ -4364,7 +4364,7 @@ Existing entries keep their original numbers.
   list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
   them. `nvidia-smi` shows `Tesla` on both.
 - **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`; `gpuFlags` bit 4 in
-  `rmapi/system.rs` (`GpuTable::attached`).
+  `rmapi/system.rs` (`GpuTable::attached`); `GR_GET_INFO` `MAXCLIPS` in `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::gr_max_clips`).
 - **Status:** open.
 
 ### SD-136: the clock event reasons and the power capping time come from nvdriver's own clock governor

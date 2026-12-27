@@ -3949,6 +3949,8 @@ impl GpuFacts {
     /// `NV0080_CTRL_GR_INFO_INDEX_MAXCLIPS` (`0x00`): stock `_nv033663rm` sets `0x1604` to 8 when
     /// `OBJGPU+0x541b` (`brand_caps::QUADRO`, `_nv030821rm`) is set and 1 otherwise.
     /// Synthetic GV100 nodes before any attach-register attempt (`!attach_regs_attempted`) keep 8.
+    /// After attach, PRI-faulting brand/fuse reads intentionally leave `QUADRO` clear (stock
+    /// divergence SD-165), matching `0x00800294` and `gpuFlags` bit 4 until a later open succeeds.
     pub(super) fn gr_max_clips(&self) -> u32 {
         if self.brand_caps & super::brand_caps::QUADRO != 0
             || (self.is_gv100() && !self.attach_regs_attempted)
