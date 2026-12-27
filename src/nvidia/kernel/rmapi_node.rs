@@ -6921,6 +6921,7 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 /// into it at the same points the inline legacy reads did, and `facts` keeps an earlier one until
 /// the caller publishes. The runtime path does that for GV100 only, and only if one was read.
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 unsafe fn read_vbios_facts(
     pci: *mut core::ffi::c_void,
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
@@ -7248,8 +7249,10 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
-        if facts.is_gv100() {
+        if facts.has_nvenc_engine() {
             facts.read_vbios_nvenc_flags(try_rd);
+        }
+        if facts.is_gv100() {
             facts.gv100_nvlink_caps = nv_rs_core::rmapi::nvml_ctrl::read_gv100_nvlink_caps(try_rd);
         }
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
@@ -20492,7 +20495,14 @@ fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
         let at = addr.checked_sub(0x30_0000)? as usize;
         Some(u32::from_le_bytes(prom.get(at..at + 4)?.try_into().unwrap()))
     };
-    for (boot0, expected) in [(0x1400_00a1, Some(0x4112)), (0x1320_00a1, None)] {
+    for (boot0, expected) in [
+        (0x1400_00a1, Some(0x4112)),
+        (0x1340_00a1, Some(0x4112)),
+        (0x1320_00a1, Some(0x4112)),
+        (0x1240_00a1, Some(0x4112)),
+        (0x1180_00a1, None),
+        (0x1380_00a1, None),
+    ] {
         let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1db5_10de, 0, 0xa1);
         // SAFETY: no PCI handle is used.
         unsafe {

@@ -3058,9 +3058,9 @@ pub struct GpuFacts {
     pub is_vgx: bool,
     /// The attach has read the VGX branding fuse, so a false `is_vgx` is a clear fuse.
     pub vgx_fuse_read: bool,
-    /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a GV100 read them.
+    /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a pre-GSP GPU with NVENC read them.
     pub nvenc_caps_words: Option<[u32; 2]>,
-    /// The NVENC capability bits of the VBIOS of a GV100 (`nvml_ctrl::read_prom_nvenc_flags`).
+    /// The NVENC capability bits of the VBIOS of a pre-GSP GPU with NVENC (`nvml_ctrl::read_prom_nvenc_flags`).
     pub vbios_nvenc_flags: Option<u32>,
     /// A PROM read of those bits failed and none has given them since: the next open reads again.
     pub vbios_nvenc_flags_failed: bool,
@@ -4370,6 +4370,7 @@ impl GpuFacts {
         );
     }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
+    #[inline(never)]
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
         match crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(rd32) {
             Some(flags) => {
@@ -4379,13 +4380,49 @@ impl GpuFacts {
             None => self.vbios_nvenc_flags_failed = self.vbios_nvenc_flags.is_none(),
         }
     }
+    /// Whether this pre-GSP GPU has at least one MSENC/NVENC engine (`_nv022247rm`).
+    /// `GM108` and `GP108` have none and return `NOT_SUPPORTED`.
+    pub fn has_nvenc_engine(&self) -> bool {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        self.is_gv100()
+            || matches!(
+                self.maxwell_pascal_chip().map(|profile| profile.id),
+                Some(
+                    ChipId::Gm107
+                        | ChipId::Gm200
+                        | ChipId::Gm204
+                        | ChipId::Gm206
+                        | ChipId::Gp100
+                        | ChipId::Gp102
+                        | ChipId::Gp104
+                        | ChipId::Gp106
+                        | ChipId::Gp107
+                )
+            )
+    }
+    /// Whether stock's `gpu+0x608` strap HAL reads `0x22408` bits 29 and 31 for NVENC caps:
+    /// Pascal (`_nv031120rm`) and Volta (`_nv031121rm`) do; Maxwell (`_nv031119rm`) returns 0.
+    pub fn has_nvenc_strap_bits(&self) -> bool {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        self.is_gv100()
+            || matches!(
+                self.maxwell_pascal_chip().map(|profile| profile.id),
+                Some(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
+            )
+    }
     /// Whether this chip has attach register `index` (`node::ATTACH_REGISTERS`): Maxwell, Pascal and GV100 have the
-    /// branding registers, and only GV100 the Titan fuse and the NVENC words after it.
+    /// branding registers, only GV100 the Titan fuse, pre-GSP NVENC chips the `0x21610` fuse, and Pascal/GV100 the
+    /// `0x22408` strap word.
     pub(super) fn has_attach_register(&self, index: usize) -> bool {
         use super::node::{ATTACH_NVENC, ATTACH_VGX_FUSE};
-        index < ATTACH_VGX_FUSE
-            || self.is_gv100()
-            || index < ATTACH_NVENC - 1 && self.maxwell_pascal_chip().is_some()
+        match index {
+            0..ATTACH_VGX_FUSE => true,
+            ATTACH_VGX_FUSE..=43 => self.is_gv100() || self.maxwell_pascal_chip().is_some(),
+            44 => self.is_gv100(),
+            ATTACH_NVENC => self.has_nvenc_engine(),
+            46 => self.has_nvenc_strap_bits(),
+            _ => false,
+        }
     }
     /// Whether the next open reads attach register `index`: what it gives is not there, or it came unread. A
     /// value that needs more than one register reads all of them again. The registers without a fact of their own
@@ -4412,7 +4449,7 @@ impl GpuFacts {
             ATTACH_VGX_FUSE..ATTACH_NVENC => {
                 (!self.vgx_fuse_read || unread) && self.has_attach_register(index)
             }
-            ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.is_gv100(),
+            ATTACH_NVENC..47 => self.nvenc_caps_words.is_none() && self.has_attach_register(index),
             _ => display || ce || floorsweeping || unread,
         }
     }
@@ -6600,19 +6637,35 @@ fn pre_gsp_gr_caps(
     caps
 }
 
-/// The NVENC capability table `_nv046437rm` builds on a GV100, byte 0 to 4. Bit 0 of byte 1 is
-/// fuse id `0xff000026`; of byte 2, VBIOS flag 3 or bit 31 of 0x22408; of byte 3, VBIOS flag 1 or
-/// bit 29 of 0x22408 (`_nv037435rm` adds the register bits of `_nv031121rm`); of byte 4, VBIOS flag
-/// 14. Fuse id `0xff000091`, one more source of byte 2, does not exist on GV100 (`_nv029006rm`).
-fn nvenc_caps_gv100([fuse, strap]: [u32; 2], flags: u32) -> [u8; 5] {
+/// The NVENC capability table `_nv046437rm` builds on Maxwell, Pascal and GV100, byte 0 to 4.
+/// Bit 0 of byte 1 is fuse id `0xff000026` (`0x21610` bit 0 in `_nv029002rm`..`_nv029006rm`);
+/// of byte 2, VBIOS flag 3 or (on Pascal `_nv031120rm` / GV100 `_nv031121rm`) bit 31 of `0x22408`;
+/// of byte 3, VBIOS flag 1 or (on Pascal / GV100) bit 29 of `0x22408`; of byte 4, VBIOS flag 14.
+/// Maxwell's `_nv031119rm` returns 0 for `0x22408` bits 29/31 (`use_strap = false`). Fuse id
+/// `0xff000091`, one more source of byte 2, exists only on Turing and later.
+#[inline(never)]
+fn msenc_get_caps_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if !(gpu.is_gv100() || gpu.maxwell_pascal_chip().is_some()) {
+        clear(params);
+        return status::OK;
+    }
+    if !gpu.has_nvenc_engine() {
+        return status::NOT_SUPPORTED;
+    }
+    let (Some([fuse, strap]), Some(flags)) = (gpu.nvenc_caps_words, gpu.vbios_nvenc_flags) else {
+        return status::NOT_SUPPORTED;
+    };
     let bit = |word: u32, at: u32| (word >> at & 1) as u8;
-    [
+    let strap = if gpu.has_nvenc_strap_bits() { strap } else { 0 };
+    let caps = [
         0,
         bit(fuse, 0),
         bit(flags, 3) | bit(strap, 31),
         bit(flags, 1) | bit(strap, 29),
         bit(flags, 14),
-    ]
+    ];
+    crate::le::idx::copy(params, &caps);
+    status::OK
 }
 
 /// Per-bit rule of the stock merge `_nv013959rm` [A] (580.196.07): the GET_CAPS handlers merge a
@@ -17753,16 +17806,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // `_nv022246rm` -> `_nv022247rm` (`MSENC_GET_CAPS_V2`, 12 bytes): 5 capability bytes of
             // the first NVENC engine, the other 7 as sent. `_nv046437rm` makes them from a fuse and
-            // the VBIOS; refused here while one of the inputs is not read (stock divergence SD-194).
-            ctrl_ext5::CMD_DEV_GR1B_1B02 if gpu.is_gv100() && params.len() == 12 => {
-                match (gpu.nvenc_caps_words, gpu.vbios_nvenc_flags) {
-                    (Some(words), Some(flags)) => {
-                        crate::le::idx::copy(params, &nvenc_caps_gv100(words, flags));
-                        status::OK
-                    }
-                    _ => status::NOT_SUPPORTED,
-                }
-            }
+            // the VBIOS; chips without MSENC (`GM108`/`GP108`) or with unread inputs return
+            // `NOT_SUPPORTED` (stock divergence SD-194).
+            ctrl_ext5::CMD_DEV_GR1B_1B02 if params.len() == 12 => msenc_get_caps_v2(gpu, params),
             0x80_1b01 => {
                 clear(self.nested);
                 status::OK
