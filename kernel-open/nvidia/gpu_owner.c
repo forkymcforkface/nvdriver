@@ -696,7 +696,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
+        return -ENODEV;
     rc = pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap);
     if (rc != 0)
         return rc < 0 ? rc : -EIO;

@@ -168,11 +168,13 @@ pub fn effective_pcie_gen_for_bdf(
 /// (including Gen4..Gen6 bridges) are already sufficient and preserved untouched.
 struct UpstreamTlsState {
     prev_tls: Option<u32>,
+    port: Option<UpstreamPortId>,
 }
 
 impl UpstreamTlsState {
     fn raise(
         target: PcieSpeed,
+        upstream_port: Option<UpstreamPortId>,
         get_upstream_tls: impl FnOnce() -> i32,
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
     ) -> Result<Self, NvStatus> {
@@ -187,9 +189,13 @@ impl UpstreamTlsState {
             }
             Ok(Self {
                 prev_tls: Some(prev),
+                port: upstream_port,
             })
         } else {
-            Ok(Self { prev_tls: None })
+            Ok(Self {
+                prev_tls: None,
+                port: None,
+            })
         }
     }
 
@@ -203,6 +209,18 @@ impl UpstreamTlsState {
                 update_cleanup_err(cleanup_status, NvStatus(0x56));
             } else {
                 self.prev_tls = None;
+                self.port = None;
+            }
+        }
+    }
+
+    fn record_pending(&self, pending: Option<&mut PendingLegacyPcieRestore>) {
+        if let (Some(prev_tls), Some(pending)) = (self.prev_tls, pending) {
+            if pending.upstream_tls.is_none() {
+                pending.upstream_tls = Some(prev_tls as u8);
+                pending.upstream_port = self.port;
+            } else if pending.upstream_port.is_none() {
+                pending.upstream_port = self.port;
             }
         }
     }
@@ -212,54 +230,43 @@ impl UpstreamTlsState {
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
 /// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
-///   restores the saved upstream target if link retraining fails.
+///   restores the saved upstream target, endpoint `LNKCTL2`, and prior link speed if
+///   link retraining fails.
 pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
     upstream_raw: u32,
     get_upstream_tls: impl FnOnce() -> u32,
-    mut set_upstream_tls: impl FnMut(u32) -> i32,
+    set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
-    let requested = PcieSpeed::from_u32(req_gen)?;
-    if requested < PcieSpeed::Gen2 {
-        return None;
-    }
-    let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
-    let effective = requested.min(device_max).min(upstream_max);
-    if effective < PcieSpeed::Gen2 {
-        return None;
-    }
-    let bif = PcieBifState::new(device_max);
-    let before = bif.read_link_status(io).ok()?.speed;
-    if before >= effective {
-        return Some((before, effective, before));
-    }
-    let prev_upstream = get_upstream_tls();
-    let set_rc = set_upstream_tls(effective as u32);
-    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) => Some((before, effective, after)),
-        Err(_) => {
-            if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
-            {
-                let _ = set_upstream_tls(prev_upstream);
-            }
-            None
-        }
-    }
+    apply_pcie_gen_override_with_upstream_and_pending(
+        req_gen,
+        device_max,
+        upstream_raw,
+        None,
+        || i32::try_from(get_upstream_tls()).unwrap_or(-1),
+        set_upstream_tls,
+        None,
+        io,
+        delay_us,
+    )
+    .ok()
+    .flatten()
 }
 
 /// Like [`apply_pcie_gen_override_with_upstream`], but also flushes any previously unrecovered
 /// PCIe rollback obligations in `pending_restore` before returning early or proceeding, and
-/// persists any unresolved bridge TLS / endpoint `LNKCTL2` / generic recovery retrain
-/// obligations if inline rollback fails.
+/// persists any unresolved bridge TLS (bound to `upstream_port`) / endpoint `LNKCTL2` /
+/// generic recovery retrain obligations if inline rollback fails.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
     upstream_raw: u32,
+    upstream_port: Option<UpstreamPortId>,
     get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
@@ -269,6 +276,7 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     flush_pending_restore(
         &mut pending_restore,
         io,
+        upstream_port,
         &mut set_upstream_tls,
         &mut delay_us,
     )?;
@@ -288,9 +296,13 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     if before >= effective {
         return Ok(Some((before, effective, before)));
     }
-    let mut upstream_tls =
-        UpstreamTlsState::raise(effective, get_upstream_tls, &mut set_upstream_tls)
-            .map_err(LegacyBifError::primary)?;
+    let mut upstream_tls = UpstreamTlsState::raise(
+        effective,
+        upstream_port,
+        get_upstream_tls,
+        &mut set_upstream_tls,
+    )
+    .map_err(LegacyBifError::primary)?;
     match bif.retrain_to_effective_speed_deferred(io, before, effective, true, &mut delay_us) {
         Ok((before, after)) => Ok(Some((before, effective, after))),
         Err((status, endpoint_rollback)) => {
@@ -298,11 +310,7 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
             // Restore both saved targets (bridge TLS + endpoint LCS2) independently before
             // requesting a single recovery retrain and waiting for training to settle.
             upstream_tls.restore(&mut set_upstream_tls, &mut cleanup_status);
-            if let Some(prev_tls) = upstream_tls.prev_tls {
-                if let Some(pending) = pending_restore.as_deref_mut() {
-                    pending.upstream_tls = pending.upstream_tls.or(Some(prev_tls as u8));
-                }
-            }
+            upstream_tls.record_pending(pending_restore.as_deref_mut());
             if let Some((orig_lcs2, retrain_triggered)) = endpoint_rollback {
                 if let Err(err) = PcieBifState::rollback_endpoint_target(
                     io,
@@ -672,6 +680,7 @@ impl PendingLegacyPcieRestore {
     pub fn try_restore_with_upstream<R: RegisterIo>(
         &mut self,
         io: &mut R,
+        current_upstream_port: Option<UpstreamPortId>,
         mut set_upstream_tls: impl FnMut(u32) -> i32,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(), NvStatus> {
@@ -716,7 +725,12 @@ impl PendingLegacyPcieRestore {
             }
         }
         if let Some(prev_tls) = self.upstream_tls {
-            if set_upstream_tls(u32::from(prev_tls)) == 0 {
+            let port_matches = match (self.upstream_port, current_upstream_port) {
+                (Some(saved), Some(cur)) => saved == cur,
+                (None, None) => true,
+                _ => false,
+            };
+            if port_matches && set_upstream_tls(u32::from(prev_tls)) == 0 {
                 self.upstream_tls = None;
                 self.upstream_port = None;
             } else {
@@ -852,7 +866,7 @@ impl PendingLegacyPcieRestore {
         io: &mut R,
         delay_us: impl FnMut(u32),
     ) -> Result<(), NvStatus> {
-        self.try_restore_with_upstream(io, |_| -19, delay_us)
+        self.try_restore_with_upstream(io, None, |_| -19, delay_us)
     }
 }
 
@@ -1364,6 +1378,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         chip,
         None,
         upstream_raw,
+        None,
         get_upstream_tls,
         set_upstream_tls,
         None,
@@ -1392,6 +1407,7 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream<R: RegisterIo>(
         chip,
         req_gen,
         upstream_raw,
+        None,
         get_upstream_tls,
         set_upstream_tls,
         None,
@@ -1403,12 +1419,18 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream<R: RegisterIo>(
 fn flush_pending_restore<R: RegisterIo>(
     pending_restore: &mut Option<&mut PendingLegacyPcieRestore>,
     io: &mut R,
+    current_upstream_port: Option<UpstreamPortId>,
     set_upstream_tls: &mut impl FnMut(u32) -> i32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), LegacyBifError> {
     if let Some(pending) = pending_restore.as_deref_mut() {
         if !pending.is_empty() {
-            if let Err(err) = pending.try_restore_with_upstream(io, set_upstream_tls, delay_us) {
+            if let Err(err) = pending.try_restore_with_upstream(
+                io,
+                current_upstream_port,
+                set_upstream_tls,
+                delay_us,
+            ) {
                 return Err(LegacyBifError {
                     status: err,
                     cleanup_status: Some(err),
@@ -1421,13 +1443,15 @@ fn flush_pending_restore<R: RegisterIo>(
 
 /// Like [`apply_legacy_bif_pcie_gen_override_with_upstream`], but also restores any
 /// previously unrecovered temporary PCIe control baselines before returning early or
-/// proceeding, and records any newly unrecovered `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0`
-/// baselines in `pending_restore` so subsequent opens cannot bypass cleanup failures.
+/// proceeding, and records any newly unrecovered `NV_XP_DL_MGR_0` / `NV_XVE_PRIV_XV_0` /
+/// upstream bridge TLS baselines in `pending_restore` so subsequent opens cannot bypass
+/// cleanup failures.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     chip: LegacyBifChip,
     req_gen: u32,
     upstream_raw: u32,
+    upstream_port: Option<UpstreamPortId>,
     get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
@@ -1437,6 +1461,7 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     flush_pending_restore(
         &mut pending_restore,
         io,
+        upstream_port,
         &mut set_upstream_tls,
         &mut delay_us,
     )?;
@@ -1451,6 +1476,7 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
         chip,
         Some(cap),
         upstream_raw,
+        upstream_port,
         get_upstream_tls,
         set_upstream_tls,
         pending_restore,
@@ -1464,6 +1490,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     chip: LegacyBifChip,
     requested_cap: Option<PcieSpeed>,
     upstream_raw: u32,
+    upstream_port: Option<UpstreamPortId>,
     get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
@@ -1473,6 +1500,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     flush_pending_restore(
         &mut pending_restore,
         io,
+        upstream_port,
         &mut set_upstream_tls,
         &mut delay_us,
     )?;
@@ -1706,18 +1734,22 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         return Ok(Some((before, target, before)));
     }
 
-    let mut upstream_tls =
-        match UpstreamTlsState::raise(target, get_upstream_tls, &mut set_upstream_tls) {
-            Ok(state) => state,
-            Err(status) => {
-                let mut cleanup_status = None;
-                rollback_prereqs!(io, true, &mut cleanup_status, pending_restore);
-                return Err(LegacyBifError {
-                    status,
-                    cleanup_status,
-                });
-            }
-        };
+    let mut upstream_tls = match UpstreamTlsState::raise(
+        target,
+        upstream_port,
+        get_upstream_tls,
+        &mut set_upstream_tls,
+    ) {
+        Ok(state) => state,
+        Err(status) => {
+            let mut cleanup_status = None;
+            rollback_prereqs!(io, true, &mut cleanup_status, pending_restore);
+            return Err(LegacyBifError {
+                status,
+                cleanup_status,
+            });
+        }
+    };
 
     match trigger_pascal_xp_link_change(
         io,
@@ -1737,11 +1769,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
             if !promoted {
                 let mut outer_only = None;
                 upstream_tls.restore(&mut set_upstream_tls, &mut outer_only);
-                if let Some(prev_tls) = upstream_tls.prev_tls {
-                    if let Some(pending) = pending_restore.as_deref_mut() {
-                        pending.upstream_tls = pending.upstream_tls.or(Some(prev_tls as u8));
-                    }
-                }
+                upstream_tls.record_pending(pending_restore.as_deref_mut());
                 // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
                 // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
                 rollback_prereqs!(io, false, &mut outer_only, pending_restore);
@@ -2066,6 +2094,7 @@ mod tests {
             req_gen,
             device_max,
             upstream_raw,
+            None,
             get_upstream_tls,
             set_upstream_tls,
             None,
@@ -5758,6 +5787,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -5781,6 +5811,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             0,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6271,6 +6302,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6294,6 +6326,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6315,6 +6348,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6410,6 +6444,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6429,6 +6464,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             0,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6444,6 +6480,7 @@ mod tests {
             LegacyBifChip::Gp102ToGp104,
             0,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
@@ -6551,7 +6588,7 @@ mod tests {
 
         // First attempt fails while hardware/bridge reject writes; state remains pending.
         assert!(pending
-            .try_restore_with_upstream(&mut mock, |_| -5, |_| {})
+            .try_restore_with_upstream(&mut mock, None, |_| -5, |_| {})
             .is_err());
         assert!(!pending.is_empty());
 
@@ -6560,6 +6597,7 @@ mod tests {
         assert_eq!(
             pending.try_restore_with_upstream(
                 &mut mock,
+                None,
                 |tls| {
                     bridge_tls = tls;
                     0
@@ -6709,12 +6747,24 @@ mod tests {
         let mut bridge_tls = 1u32;
         let mut pending = PendingLegacyPcieRestore::default();
 
+        let port_a = UpstreamPortId {
+            bdf_key: 0x0000_0001_0000,
+            vid_did: 0x8086_2f02,
+            dsn: 0x1122_3344_5566_7788,
+        };
+        let port_b = UpstreamPortId {
+            bdf_key: 0x0000_0002_0000,
+            vid_did: 0x8086_2f04,
+            dsn: 0x8877_6655_4433_2211,
+        };
+
         // Open #1: Gen1 -> Gen3 shortfall (Gen2), and both bridge TLS and endpoint LCS2 rollbacks fail.
         let initial_bridge_tls = bridge_tls as i32;
         let err1 = apply_pcie_gen_override_with_upstream_and_pending(
             3,
             PcieSpeed::Gen3,
             3,
+            Some(port_a),
             || initial_bridge_tls,
             |tls| {
                 if tls == 1 {
@@ -6733,6 +6783,7 @@ mod tests {
         assert_eq!(mock.lcs2 & 0xf, 3);
         assert_eq!((mock.lcs >> 16) & 0xf, 2);
         assert_eq!(pending.upstream_tls, Some(1));
+        assert_eq!(pending.upstream_port, Some(port_a));
         assert_eq!(pending.xve_lcs2, Some(1));
         assert_eq!(pending.generic_retrain_to, Some(PcieSpeed::Gen1));
 
@@ -6741,6 +6792,7 @@ mod tests {
             0,
             PcieSpeed::Gen3,
             3,
+            Some(port_a),
             || bridge_tls as i32,
             |_| -5,
             Some(&mut pending),
@@ -6751,14 +6803,40 @@ mod tests {
         assert!(err2.cleanup_status.is_some());
         assert!(!pending.is_empty());
 
-        // Open #3 (`force_pcie_gen=0`) once transient faults clear: restores bridge TLS, endpoint LCS2,
-        // retrains link back to Gen1, clears `pending`, and returns `Ok(None)`.
+        // Replacement upstream bridge (different `UpstreamPortId`) or missing identity (`None`)
+        // must never receive the previous bridge's saved TLS write.
         mock.fail_lcs2_restore = false;
+        let mut wrong_port_writes = 0u32;
+        for wrong_port in [Some(port_b), None] {
+            let err_wrong = apply_pcie_gen_override_with_upstream_and_pending(
+                0,
+                PcieSpeed::Gen3,
+                3,
+                wrong_port,
+                || bridge_tls as i32,
+                |_| {
+                    wrong_port_writes += 1;
+                    0
+                },
+                Some(&mut pending),
+                &mut mock,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err_wrong.cleanup_status, Some(NvStatus(0x56)));
+            assert_eq!(wrong_port_writes, 0);
+            assert_eq!(pending.upstream_tls, Some(1));
+            assert_eq!(pending.upstream_port, Some(port_a));
+        }
+
+        // Open #3 (`force_pcie_gen=0`) once original bridge returns and faults clear: restores bridge TLS,
+        // retrains link back to Gen1, clears `pending`, and returns `Ok(None)`.
         let cur_bridge_tls = bridge_tls as i32;
         let res3 = apply_pcie_gen_override_with_upstream_and_pending(
             0,
             PcieSpeed::Gen3,
             3,
+            Some(port_a),
             || cur_bridge_tls,
             |tls| {
                 bridge_tls = tls;
@@ -6770,10 +6848,40 @@ mod tests {
         );
         assert_eq!(res3, Ok(None));
         assert!(pending.is_empty());
+        assert_eq!(pending.upstream_port, None);
         assert_eq!(bridge_tls, 1);
         assert_eq!(mock.lcs2 & 0xf, 1);
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.retrains, 2);
+
+        // Production entry point `apply_pcie_gen_override_with_upstream` delegates through the
+        // same recovery core: on shortfall it restores bridge TLS, endpoint LCS2, and retrains
+        // back to Gen1 before returning `None`.
+        let mut prod_mock = GenericRollbackMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            fail_lcs2_restore: false,
+            retrains: 0,
+        };
+        let mut prod_bridge_tls = 1u32;
+        let initial_prod_bridge_tls = prod_bridge_tls;
+        let res_prod = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || initial_prod_bridge_tls,
+            |tls| {
+                prod_bridge_tls = tls;
+                0
+            },
+            &mut prod_mock,
+            |_| {},
+        );
+        assert_eq!(res_prod, None);
+        assert_eq!(prod_bridge_tls, 1);
+        assert_eq!(prod_mock.lcs2 & 0xf, 1);
+        assert_eq!((prod_mock.lcs >> 16) & 0xf, 1);
+        assert_eq!(prod_mock.retrains, 2);
     }
 
     #[test]
@@ -6870,6 +6978,7 @@ mod tests {
             3,
             PcieSpeed::Gen3,
             3,
+            None,
             || 3,
             |_| 0,
             Some(&mut pending),
