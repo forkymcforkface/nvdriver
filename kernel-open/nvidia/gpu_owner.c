@@ -676,11 +676,11 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
     u16 lnkctl2 = 0;
     int rc;
     if (!device)
-        return 0;
+        return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
+        return -ENODEV;
     rc = pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2);
     if (rc != 0)
         return rc < 0 ? rc : -EIO;

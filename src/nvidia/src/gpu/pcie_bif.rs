@@ -596,13 +596,12 @@ pub struct PendingLegacyPcieRestore {
 
 impl PendingLegacyPcieRestore {
     #[inline]
-    pub const fn is_empty(&self) -> bool {
+    const fn endpoint_is_empty(&self) -> bool {
         self.xp_dl_mgr_0.is_none()
             && self.xve_priv_xv_0.is_none()
             && self.xve_aspm.is_none()
             && self.xve_lcs2.is_none()
             && self.xve_dev_ctrl.is_none()
-            && self.upstream_tls.is_none()
             && self.recovery_retrain_to.is_none()
             && self.recovery_cfg0_width.is_none()
             && self.prereq_cfg0_rate.is_none()
@@ -610,21 +609,16 @@ impl PendingLegacyPcieRestore {
             && self.prereq_mask == 0
     }
 
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.upstream_tls.is_none() && self.endpoint_is_empty()
+    }
+
     /// Returns `true` when the only remaining restoration obligation is the upstream
     /// bridge `Target Link Speed` (no endpoint BAR0 state remains pending).
     #[inline]
     pub const fn is_upstream_only(&self) -> bool {
-        self.upstream_tls.is_some()
-            && self.xp_dl_mgr_0.is_none()
-            && self.xve_priv_xv_0.is_none()
-            && self.xve_aspm.is_none()
-            && self.xve_lcs2.is_none()
-            && self.xve_dev_ctrl.is_none()
-            && self.recovery_retrain_to.is_none()
-            && self.recovery_cfg0_width.is_none()
-            && self.prereq_cfg0_rate.is_none()
-            && self.generic_retrain_to.is_none()
-            && self.prereq_mask == 0
+        self.upstream_tls.is_some() && self.endpoint_is_empty()
     }
 
     /// Strips all endpoint-specific BAR0 baselines while keeping any pending upstream
@@ -1879,10 +1873,10 @@ impl PcieBifState {
         if target > self.max_speed {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
-        let cur2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
+        let cur2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2)?;
+        let cur1 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
         let next2 = (cur2 & !0xf) | (target as u32);
         write_xve_link_ctrl2(io, next2)?;
-        let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         write_xve_link_ctrl(io, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
@@ -2096,7 +2090,7 @@ impl PcieBifState {
         if (self.disable_aspm_flags & 0x1) != 0 {
             bits &= !0x1; // mask L0s
         }
-        let cur = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        let cur = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
         write_xve_link_ctrl(io, (cur & !LINK_CTRL_ASPM_MASK) | bits)?;
         Ok(match bits {
             1 => AspmMode::L0s,
@@ -7132,5 +7126,142 @@ mod tests {
         assert_eq!((mock.lcs >> 16) & 0xf, 1);
         assert_eq!(mock.lcs2 & 0xf, 3);
         assert_eq!(mock.retrains, 2);
+    }
+
+    #[test]
+    fn set_target_speed_and_configure_aspm_reject_bar0_sentinels_without_writes() {
+        struct SentinelMock {
+            lcs: u32,
+            lcs2: u32,
+            writes: u32,
+        }
+        impl RegisterIo for SentinelMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for &(lcs, lcs2) in &[
+            (u32::MAX, 1),
+            (1u32 << 16, u32::MAX),
+            (0xbadf_1234, 1),
+            (1u32 << 16, 0xbadf_5678),
+        ] {
+            let mut mock = SentinelMock {
+                lcs,
+                lcs2,
+                writes: 0,
+            };
+            assert_eq!(
+                bif.set_target_speed(&mut mock, PcieSpeed::Gen3),
+                Err(NvStatus(0x56))
+            );
+            assert_eq!(mock.writes, 0);
+        }
+        for &lcs in &[u32::MAX, 0xbadf_1234] {
+            let mut mock = SentinelMock {
+                lcs,
+                lcs2: 1,
+                writes: 0,
+            };
+            assert_eq!(
+                bif.configure_aspm(&mut mock, AspmMode::L0sL1),
+                Err(NvStatus(0x56))
+            );
+            assert_eq!(mock.writes, 0);
+        }
+    }
+
+    #[test]
+    fn upstream_getter_absent_bridge_aborts_while_zero_tls_retrains_endpoint() {
+        struct CountingMock {
+            lcs: u32,
+            lcs2: u32,
+            writes: u32,
+        }
+        impl RegisterIo for CountingMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value & !0x8020_0000,
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        let target = self.lcs2 & 0xf;
+                        self.lcs = (self.lcs & !(0xf << 16)) | (target << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Absent/non-PCIe bridge (-ENODEV = -19) and missing device (-EINVAL = -22) must abort
+        // before calling set_upstream_tls or writing any endpoint register.
+        for &err_rc in &[-19i32, -22i32] {
+            let mut mock = CountingMock {
+                lcs: 1u32 << 16,
+                lcs2: 1,
+                writes: 0,
+            };
+            let mut set_calls = 0u32;
+            let err = apply_pcie_gen_override_checked(
+                3,
+                PcieSpeed::Gen3,
+                3,
+                || err_rc,
+                |_| {
+                    set_calls += 1;
+                    0
+                },
+                &mut mock,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(err.status, NvStatus(0x56));
+            assert_eq!(set_calls, 0);
+            assert_eq!(mock.writes, 0);
+        }
+
+        // Legitimate unprogrammed 0 TLS baseline skips set_upstream_tls and still retrains endpoint.
+        let mut mock = CountingMock {
+            lcs: 1u32 << 16,
+            lcs2: 1,
+            writes: 0,
+        };
+        let mut set_calls = 0u32;
+        let ok = apply_pcie_gen_override_checked(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 0,
+            |_| {
+                set_calls += 1;
+                0
+            },
+            &mut mock,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(set_calls, 0);
+        assert!(mock.writes >= 2);
     }
 }
