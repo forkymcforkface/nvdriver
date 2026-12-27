@@ -72,18 +72,20 @@ else
     printf '%s  %s\n' "$initramfs_sha" "$initramfs_path" >> "$manifest_tmp"
 fi
 manifest_path="$guest/inputs.sha256"
-for dst in "$initramfs_path" "$manifest_path"; do
-    if [[ ( -e $dst || -L $dst ) && ( ! -f $dst || -L $dst ) ]]; then
-        echo "Refusing to overwrite non-regular destination: $dst" >&2; exit 1
+backup_tmp="$guest/.initramfs.backup.$$"
+(
+    flock 9
+    for dst in "$initramfs_path" "$manifest_path"; do
+        if [[ ( -e $dst || -L $dst ) && ( ! -f $dst || -L $dst ) ]]; then
+            echo "Refusing to overwrite non-regular destination: $dst" >&2; exit 1
+        fi
+    done
+    if [[ -f $initramfs_path ]]; then ln -f "$initramfs_path" "$backup_tmp"; fi
+    mv -f -T "$initramfs_tmp" "$initramfs_path"
+    if ! mv -f -T "$manifest_tmp" "$manifest_path"; then
+        if [[ -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path"
+        else rm -f -- "$initramfs_path"; fi
+        exit 1
     fi
-done
-if [[ -f $initramfs_path ]]; then
-    backup_tmp="$guest/.initramfs.backup.$$"
-    ln -f "$initramfs_path" "$backup_tmp"
-fi
-mv -f -T "$initramfs_tmp" "$initramfs_path"
-if ! mv -f -T "$manifest_tmp" "$manifest_path"; then
-    if [[ -n $backup_tmp && -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path"
-    else rm -f -- "$initramfs_path"; fi
-    exit 1
-fi
+    rm -f -- "$backup_tmp"
+) 9< "$guest"

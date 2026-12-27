@@ -2,42 +2,22 @@
 """Host-side unit tests for tests/p4/build_matched_guest.sh."""
 
 from __future__ import annotations
-import gzip, hashlib, os, subprocess, tempfile, unittest
+import fcntl, gzip, hashlib, os, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 BUILDER = REPO / "tests/p4/build_matched_guest.sh"
 
 LEGACY_FILES = (
-    "guest-sys/boot/vmlinuz-5.15.0-204-generic",
-    "qemu-root/usr/bin/qemu-system-x86_64",
-    "qemu-root/usr/share/seabios/bios-256k.bin",
-    "guest-share/modules/drm.ko",
-    "guest-share/modules/nvidia.ko",
-    "guest-share/modules/nvidia-uvm.ko",
-    "guest-share/firmware/gp10x.fw",
-    "guest-share/bin/nvidia-smi",
-    "guest-share/bin/native-hello",
-    "guest-share/lib/libc.so.6",
-    "guest-share/lib/libcuda.so.1",
-    "guest-share/lib/libnvidia-ml.so.1",
-    "guest-share/lib/libnvidia-gpucomp.so.1",
-    "guest-share/lib/libnvidia-ptxjitcompiler.so.1",
-    "guest-share/cuda11/libcublas.so.11",
-    "guest-share/cuda11/libcublasLt.so.11",
-    "guest-share/cuda11/libcufft.so.10",
-    "guest-share/cuda11/libcurand.so.10",
-    "guest-share/cuda11/libnvrtc.so.11.2",
-    "guest-share/cuda11/libnvrtc-builtins.so.11.8",
-    "guest-share/cuda11/libcusparse.so.11",
-    "guest-share/cuda11/libcusolver.so.11",
+    "guest-sys/boot/vmlinuz-5.15.0-204-generic", "qemu-root/usr/bin/qemu-system-x86_64", "qemu-root/usr/share/seabios/bios-256k.bin",
+    "guest-share/modules/drm.ko", "guest-share/modules/nvidia.ko", "guest-share/modules/nvidia-uvm.ko", "guest-share/firmware/gp10x.fw",
+    "guest-share/bin/nvidia-smi", "guest-share/bin/native-hello", "guest-share/lib/libc.so.6", "guest-share/lib/libcuda.so.1",
+    "guest-share/lib/libnvidia-ml.so.1", "guest-share/lib/libnvidia-gpucomp.so.1", "guest-share/lib/libnvidia-ptxjitcompiler.so.1",
+    "guest-share/cuda11/libcublas.so.11", "guest-share/cuda11/libcublasLt.so.11", "guest-share/cuda11/libcufft.so.10",
+    "guest-share/cuda11/libcurand.so.10", "guest-share/cuda11/libnvrtc.so.11.2", "guest-share/cuda11/libnvrtc-builtins.so.11.8",
+    "guest-share/cuda11/libcusparse.so.11", "guest-share/cuda11/libcusolver.so.11",
 )
-ACCEPT_FILES = (
-    "bin/p4_smoke",
-    "bin/native_hello.sm61.cubin",
-    "bin/cuda_parity_suite",
-    "bin/cuda_llm_engine_parity",
-)
+ACCEPT_FILES = ("bin/p4_smoke", "bin/native_hello.sm61.cubin", "bin/cuda_parity_suite", "bin/cuda_llm_engine_parity")
 
 
 def _run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path = REPO, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -124,16 +104,34 @@ class BuildMatchedGuestTests(unittest.TestCase):
                 (guest / "initramfs.cpio.gz").write_bytes(b"corrupted")
                 self.assertNotEqual(_run(["sha256sum", "--strict", "-c", str(manifest)]).returncode, 0)
 
-    def test_rejects_dir_destination_and_rolls_back_first_build(self) -> None:
+    def test_rejects_dir_destination_rollback_and_publish_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); env, _legacy, guest = _stage_tree(root)
+            root = Path(tmp); env, legacy, guest = _stage_tree(root)
             self.assertEqual(_run(["bash", str(BUILDER)], env=env).returncode, 0)
-            prior = (guest / "initramfs.cpio.gz").read_bytes()
+            prior, prior_m = (guest / "initramfs.cpio.gz").read_bytes(), (guest / "inputs.sha256").read_bytes()
             (guest / "inputs.sha256").unlink(); (guest / "inputs.sha256").mkdir()
             res = _run(["bash", str(BUILDER)], env=env)
             self.assertNotEqual(res.returncode, 0); self.assertIn(b"non-regular destination", res.stderr)
             self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
             self.assertEqual(list((guest / "inputs.sha256").iterdir()), [])
+            (guest / "inputs.sha256").rmdir(); (guest / "inputs.sha256").write_bytes(prior_m)
+            fake_bin = root / "bin"; fake_bin.mkdir(); mv_wrap = fake_bin / "mv"
+            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
+            mv_wrap.chmod(0o755); fail_env = dict(env, PATH=f"{fake_bin}:{env['PATH']}")
+            (legacy / "matched-vmfs/bin/busybox").write_text("changed\n", encoding="utf-8")
+            self.assertNotEqual(_run(["bash", str(BUILDER)], env=fail_env).returncode, 0)
+            self.assertEqual(((guest / "initramfs.cpio.gz").read_bytes(), (guest / "inputs.sha256").read_bytes()), (prior, prior_m))
+            self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
+            fd = os.open(guest, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                proc = subprocess.Popen(["bash", str(BUILDER)], cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                time.sleep(0.4); self.assertIsNone(proc.poll())
+                self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            _out, err = proc.communicate(timeout=30); self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(_run(["sha256sum", "--strict", "-c", str(guest / "inputs.sha256")]).returncode, 0)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); env, _legacy, guest = _stage_tree(root)
             fake_bin = root / "bin"; fake_bin.mkdir(); mv_wrap = fake_bin / "mv"
