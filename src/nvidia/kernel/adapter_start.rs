@@ -2011,13 +2011,11 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         req_gen,
         device_max,
         upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) as i32 },
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         io,
         delay_us,
     )
-    .ok()
-    .flatten()
 }
 
 #[inline(never)]

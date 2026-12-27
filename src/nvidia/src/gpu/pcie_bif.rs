@@ -211,29 +211,43 @@ impl UpstreamTlsState {
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
-/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it.
-/// - On training failure or settled shortfall, restores both bridge and endpoint targets before
-///   issuing and waiting for a recovery retrain, reporting any rollback/settle failure via
-///   `LegacyBifError::cleanup_status`.
+/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
+///   restores the saved upstream target if link retraining fails.
 pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
     upstream_raw: u32,
-    get_upstream_tls: impl FnOnce() -> i32,
-    set_upstream_tls: impl FnMut(u32) -> i32,
+    get_upstream_tls: impl FnOnce() -> u32,
+    mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     delay_us: impl FnMut(u32),
-) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    apply_pcie_gen_override_with_upstream_and_pending(
-        req_gen,
-        device_max,
-        upstream_raw,
-        get_upstream_tls,
-        set_upstream_tls,
-        None,
-        io,
-        delay_us,
-    )
+) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
+    let requested = PcieSpeed::from_u32(req_gen)?;
+    if requested < PcieSpeed::Gen2 {
+        return None;
+    }
+    let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
+    let effective = requested.min(device_max).min(upstream_max);
+    if effective < PcieSpeed::Gen2 {
+        return None;
+    }
+    let bif = PcieBifState::new(device_max);
+    let before = bif.read_link_status(io).ok()?.speed;
+    if before >= effective {
+        return Some((before, effective, before));
+    }
+    let prev_upstream = get_upstream_tls();
+    let set_rc = set_upstream_tls(effective as u32);
+    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
+        Ok((before, after)) => Some((before, effective, after)),
+        Err(_) => {
+            if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
+            {
+                let _ = set_upstream_tls(prev_upstream);
+            }
+            None
+        }
+    }
 }
 
 /// Like [`apply_pcie_gen_override_with_upstream`], but also flushes any previously unrecovered
@@ -2039,6 +2053,27 @@ impl PcieBifState {
 mod tests {
     use super::*;
 
+    fn apply_pcie_gen_override_checked<R: RegisterIo>(
+        req_gen: u32,
+        device_max: PcieSpeed,
+        upstream_raw: u32,
+        get_upstream_tls: impl FnOnce() -> i32,
+        set_upstream_tls: impl FnMut(u32) -> i32,
+        io: &mut R,
+        delay_us: impl FnMut(u32),
+    ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+        apply_pcie_gen_override_with_upstream_and_pending(
+            req_gen,
+            device_max,
+            upstream_raw,
+            get_upstream_tls,
+            set_upstream_tls,
+            None,
+            io,
+            delay_us,
+        )
+    }
+
     #[test]
     fn transfer_rates_preserve_gen1_precision_and_whole_gts() {
         for (speed, mt_s, gt_s) in [
@@ -2184,7 +2219,7 @@ mod tests {
     fn retrain_register_failure_restores_endpoint_and_bridge_targets() {
         let mut regs = FaultBifRegs::new(6);
         let mut bridge_tls = 1u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -2294,7 +2329,7 @@ mod tests {
         let mut upstream_tls = 1u32;
         let mut writes = 0u32;
         let init_tls = upstream_tls as i32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             258,
             PcieSpeed::Gen3,
             3,
@@ -2320,7 +2355,7 @@ mod tests {
         };
         let mut gen5_upstream_tls = 5u32;
         let mut gen5_writes = 0u32;
-        let gen5_res = apply_pcie_gen_override_with_upstream(
+        let gen5_res = apply_pcie_gen_override_checked(
             5,
             PcieSpeed::Gen4,
             5,
@@ -2382,7 +2417,7 @@ mod tests {
         };
         let mut bridge_tls = 1u32;
         let init_bridge = bridge_tls as i32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -2415,7 +2450,7 @@ mod tests {
         };
         let mut ok_bridge_tls = 1u32;
         let init_ok_bridge = ok_bridge_tls as i32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -3614,7 +3649,7 @@ mod tests {
             lcs2: 1,
         };
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3761,7 +3796,7 @@ mod tests {
             lcs2: 1,
         };
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3842,7 +3877,7 @@ mod tests {
         let mut tls_history = [0u32; 4];
         let mut tls_count = 0usize;
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3882,7 +3917,7 @@ mod tests {
         let mut ep_tls_history = [0u32; 4];
         let mut ep_tls_count = 0usize;
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3918,7 +3953,7 @@ mod tests {
             fail_endpoint_restore: false,
         };
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3968,7 +4003,7 @@ mod tests {
             polls: 0,
         };
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -3988,7 +4023,7 @@ mod tests {
             polls: 0,
         };
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 4,
@@ -4040,7 +4075,7 @@ mod tests {
         let init_tls = upstream_tls as i32;
         let mut upstream_writes = 0u32;
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 6,
@@ -4160,7 +4195,7 @@ mod tests {
         let mut upstream_tls = 1u32;
         let init_tls = upstream_tls as i32;
         assert_eq!(
-            apply_pcie_gen_override_with_upstream(
+            apply_pcie_gen_override_checked(
                 3,
                 PcieSpeed::Gen3,
                 3,
@@ -4207,7 +4242,7 @@ mod tests {
             lcs2: 1,
         };
         let mut writes = 0u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -4288,7 +4323,7 @@ mod tests {
             strobed_while_busy: false,
         };
         let mut bridge_tls = 1u32;
-        let res2 = apply_pcie_gen_override_with_upstream(
+        let res2 = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -4708,7 +4743,7 @@ mod tests {
             retrains: 0,
         };
         let mut bridge_tls = 1u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -4767,7 +4802,7 @@ mod tests {
             retrains: 0,
         };
         let mut bridge_tls = 2u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -4847,7 +4882,7 @@ mod tests {
             retrains: 0,
         };
         let mut bridge_tls = 1u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -4922,7 +4957,7 @@ mod tests {
             retrains: 0,
         };
         let mut bridge_tls = 1u32;
-        let res = apply_pcie_gen_override_with_upstream(
+        let res = apply_pcie_gen_override_checked(
             3,
             PcieSpeed::Gen3,
             3,
@@ -5391,9 +5426,9 @@ mod tests {
                     NV_XP_PL_LINK_CONFIG_0 => Ok(self.cfg0),
                     NV_XVE_LINK_CONTROL_STATUS => {
                         self.lcs_reads += 1;
-                        // Attempt 1 settled check still sees Gen1; the pre-retry check on
-                        // attempt 2 sees that hardware finished promoting to Gen3 during backoff.
-                        if self.lcs_reads >= 2 {
+                        // Read 2 (attempt 0 post-trigger settled check) still sees Gen1;
+                        // read 3 (attempt 1 pre-retry check after backoff) sees Gen3.
+                        if self.lcs_reads >= 3 {
                             self.lcs = (16 << 20) | (3 << 16);
                         }
                         Ok(self.lcs)
@@ -5420,16 +5455,21 @@ mod tests {
             triggers: 0,
             lcs_reads: 0,
         };
+        let mut delays = 0usize;
         let res = run_pascal_xp_link_change_attempts(
             &mut mock,
             PcieSpeed::Gen3,
             pascal_lane_width_bits(16),
             3,
             None,
-            &mut |_| {},
+            &mut |_| {
+                delays += 1;
+            },
         );
         assert_eq!(res, Ok(PcieSpeed::Gen3));
-        // Must return immediately on the retry's settled-speed check without re-triggering.
+        // Must have reached the inter-attempt backoff and returned on attempt 1's pre-check
+        // without firing a second trigger.
+        assert!(delays >= 1);
         assert_eq!(mock.triggers, 1);
     }
 
