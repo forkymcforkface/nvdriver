@@ -2882,10 +2882,10 @@ Existing entries keep their original numbers.
   and, on Pascal `_nv031120rm` / GV100 `_nv031121rm`, `0x22408` bits 28 and 30; fuse ids `0xff000090`/`0x99..=0x9c`
   exist only on Turing and later). It stores the codec register word as it is: `0xbadf1201` on a GTX 750 Ti whose
   decoder was still held in reset.
-- **nvdriver:** reads the fuses, VBIOS BIT `'B'` v2 flags, `0x22408` strap (Pascal/GV100), and the decoder register for
-  each request. A PRI fault word (`0xbadXXXXX` or all ones), an unrecovered VBIOS PROM read failure, or no running
-  engine gives `NOT_SUPPORTED`. nvdriver does not release the decoder of a GM107 from reset, so this can be the only
-  answer there.
+- **nvdriver:** reads the fuses, the `0x22408` strap (Pascal/GV100), and the decoder register for each request. It uses
+  the VBIOS BIT `'B'` v2 flags cached at activation (and retried only in the attach-time PROM retry, not per request).
+  A PRI fault word (`0xbadXXXXX` or all ones), an unrecovered VBIOS PROM read failure, or no running engine gives
+  `NOT_SUPPORTED`. nvdriver does not release the decoder of a GM107 from reset, so this can be the only answer there.
 - **Why:** the low bits of a PRI fault word look like codecs, and partial VBIOS flags after a failed PROM read should
   not be reported as capabilities.
 - **Stock's likely reason:** guess: its next start of the decoder builds the table from good reads.

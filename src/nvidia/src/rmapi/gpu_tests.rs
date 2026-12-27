@@ -15606,7 +15606,13 @@ fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
     assert_eq!(nested.map(|n| n.len), Some(8));
     // the reads of a Tesla V100
     let mut nvdec = super::channel_tests::RecordingEngine::default();
-    nvdec.bar0 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)].into();
+    nvdec.bar0 = [
+        (0x2_1500, 0),
+        (0x2_1644, 1),
+        (0x2_2408, 0),
+        (0x8_5304, 0x16),
+    ]
+    .into();
     let mut caps_buf = [0xffu8; 8];
     let mut writes = UserWrites::new();
     let rc = node.execute_full(
@@ -37033,14 +37039,32 @@ fn nvdec_caps_bytes_1_to_3_follow_vbios_flags_and_22408_strap() {
         );
     }
 
-    // Maxwell (_nv031119rm) ignores 0x22408 (even bits 28/30 or a PRI fault) while keeping VBIOS bits.
-    let gm107_bar0 = [
-        (0x2_1500, 1),
-        (0x2_1218, 0),
-        (0x8_4644, 2),
-        (0x2_2408, 0xbadf_1100 | (1 << 30) | (1 << 28)),
-    ];
-    let got = run(GM107.0, GM107.1, Some(0x3115), false, &gm107_bar0).unwrap();
+    // Maxwell (_nv031119rm) ignores 0x22408 (both strap bits 28/30 and PRI faults) while keeping VBIOS bits.
+    let gm107_bar0 = |strap: u32| {
+        [
+            (0x2_1500, 1),
+            (0x2_1218, 0),
+            (0x8_4644, 2),
+            (0x2_2408, strap),
+        ]
+    };
+    let got = run(
+        GM107.0,
+        GM107.1,
+        Some(0x2110),
+        false,
+        &gm107_bar0((1 << 30) | (1 << 28)),
+    )
+    .unwrap();
+    assert_eq!(got, [0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00]);
+    let got = run(
+        GM107.0,
+        GM107.1,
+        Some(0x3115),
+        false,
+        &gm107_bar0(0xbadf_1100),
+    )
+    .unwrap();
     assert_eq!(got, [0x01, 0x01, 0x01, 0x03, 0x02, 0x00, 0x00, 0x00]);
 
     // Unrecovered VBIOS PROM read failure fails closed without mutating params.
