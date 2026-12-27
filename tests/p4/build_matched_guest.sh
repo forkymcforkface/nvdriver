@@ -17,16 +17,23 @@ if [[ -z $timeout_program || ! -x $timeout_program ]] || [[ $("$timeout_program"
     exit 1
 fi
 test -d "$base" || { echo "Missing base VM filesystem: $base" >&2; exit 1; }
-test -f "$init_script" || { echo "Missing guest init script: $init_script" >&2; exit 1; }
+test -f "$init_script" || { echo "Missing guest init script: $init_script (requires PR #3293 or P4_INIT_SCRIPT)" >&2; exit 1; }
 test -f "$shm_probe_src" || { echo "Missing shm probe source: $shm_probe_src" >&2; exit 1; }
 
 # Stage in a fresh directory so BusyBox links or probes from a previous build
 # cannot survive into the image. Publish only after all inputs validate.
 mkdir -p "$guest"
+stage=""
+initramfs_tmp=""
+manifest_tmp=""
+backup_tmp=""
+cleanup() {
+    rm -rf -- ${stage:+"$stage"} ${initramfs_tmp:+"$initramfs_tmp"} ${manifest_tmp:+"$manifest_tmp"} ${backup_tmp:+"$backup_tmp"}
+}
+trap cleanup EXIT
 stage=$(mktemp -d "$guest/.stage.XXXXXX")
 initramfs_tmp=$(mktemp "$guest/.initramfs.cpio.gz.XXXXXX")
 manifest_tmp=$(mktemp "$guest/.inputs.sha256.XXXXXX")
-trap 'rm -rf -- "$stage" "$initramfs_tmp" "$manifest_tmp"' EXIT
 
 cp -a "$base/." "$stage/"
 mkdir -p "$stage/accept" "$stage/bin"
@@ -54,6 +61,14 @@ sha256sum \
     "$accept"/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity} \
     > "$manifest_tmp"
 
+initramfs_sha=$(sha256sum "$initramfs_tmp" | awk '{print $1}')
+printf '%s  %s\n' "$initramfs_sha" "$guest/initramfs.cpio.gz" >> "$manifest_tmp"
+if [[ -f "$guest/initramfs.cpio.gz" ]]; then
+    backup_tmp="$guest/.initramfs.backup.$$"
+    ln -f "$guest/initramfs.cpio.gz" "$backup_tmp"
+fi
 mv -f "$initramfs_tmp" "$guest/initramfs.cpio.gz"
-sha256sum "$guest/initramfs.cpio.gz" >> "$manifest_tmp"
-mv -f "$manifest_tmp" "$guest/inputs.sha256"
+if ! mv -f "$manifest_tmp" "$guest/inputs.sha256"; then
+    [[ -n $backup_tmp && -f $backup_tmp ]] && mv -f "$backup_tmp" "$guest/initramfs.cpio.gz"
+    exit 1
+fi

@@ -31,6 +31,12 @@ as `target/p4-acceptance/guest/modules/nvidia_rs.ko` and create
 `target/p4-acceptance/guest/rust-module.sha256` with `sha256sum` from the repo
 root.
 
+The end-to-end build and launch commands below require the companion guest init
+(`tests/p4/matched_guest_init.sh`, PR `#3293`) and launcher
+(`tests/p4/run_matched_guest.sh`, PR `#3466`) scripts to be present alongside
+`tests/p4/build_matched_guest.sh` (or pass `P4_INIT_SCRIPT` when testing the
+builder standalone).
+
 ```bash
 export P4_GUEST_DIR="$PWD/target/p4-acceptance/guest/cuda-candidate"
 tests/p4/build_matched_guest.sh
