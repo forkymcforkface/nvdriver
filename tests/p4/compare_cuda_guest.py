@@ -42,16 +42,20 @@ def workload_json(lines, label):
 
 
 def smoke_result(lines):
-    def match(pattern):
-        return unique((m.groups() for line in lines if (m := re.fullmatch(pattern, line))), pattern)
+    def match(prefix, pattern):
+        line = unique((line for line in lines if line.startswith(prefix)), prefix)
+        found = re.fullmatch(pattern, line)
+        if not found:
+            raise ValueError(f"Malformed {prefix} line: {line}")
+        return found.groups()
 
     unique((line for line in lines if line == "SMOKE: PASS"), "smoke success")
-    (devices,) = match(r"SMOKE: devices=(\d+)")
-    gpu = match(r'SMOKE: gpu="([^"]+)" cc=(\d+\.\d+) smem_per_block=(\d+) memclock=(\d+(?:\.\d+)?) MHz buswidth=(\d+)')
-    (capacity,) = match(r"SMOKE: totalGlobalMem=(\d+) MiB")
-    versions = match(r"SMOKE: driver_api=(\d+) runtime=(\d+)")
-    size, mismatches = match(r"SMOKE: vadd n=(\d+) mismatches=(\d+) time=.+")
-    rows, cols, expected, actual = match(r"SMOKE: sgemm (\d+)x(\d+) time=.* expect=(-?\d+(?:\.\d+)?) got=(-?\d+(?:\.\d+)?)")
+    (devices,) = match("SMOKE: devices=", r"SMOKE: devices=(\d+)")
+    gpu = match("SMOKE: gpu=", r'SMOKE: gpu="([^"]+)" cc=(\d+\.\d+) smem_per_block=(\d+) memclock=(\d+(?:\.\d+)?) MHz buswidth=(\d+)')
+    (capacity,) = match("SMOKE: totalGlobalMem=", r"SMOKE: totalGlobalMem=(\d+) MiB")
+    versions = match("SMOKE: driver_api=", r"SMOKE: driver_api=(\d+) runtime=(\d+)")
+    size, mismatches = match("SMOKE: vadd ", r"SMOKE: vadd n=(\d+) mismatches=(\d+) time=.+")
+    rows, cols, expected, actual = match("SMOKE: sgemm ", r"SMOKE: sgemm (\d+)x(\d+) time=.* expect=(-?\d+(?:\.\d+)?) got=(-?\d+(?:\.\d+)?)")
     if devices != "1" or gpu[:2] != ("Tesla P4", "6.1") or mismatches != "0" or expected != actual:
         raise ValueError("Smoke workload reported unexpected identity or results")
     return {"gpu": gpu, "versions": versions, "vadd_elements": int(size),
@@ -61,7 +65,7 @@ def smoke_result(lines):
 def parse_arm(path, arm):
     lines = Path(path).read_text(encoding="utf-8", errors="strict").splitlines()
     modes = [line for line in lines if line.startswith("P4_MODE=")]
-    mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f:.]+)", unique(modes, "guest identity"))
+    mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f]{{4}}:[0-9a-f]{{2}}:[0-9a-f]{{2}}\.[0-7])", unique(modes, "guest identity"))
     if not mode or mode[1] != "5.15.0-204-generic":
         raise ValueError(f"Unexpected {arm} guest identity or kernel")
     workload_set = unique((line.removeprefix("P4_WORKLOAD_SET=") for line in lines

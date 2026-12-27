@@ -60,9 +60,7 @@ class ComparisonTest(unittest.TestCase):
 
     def test_capacity_delta_separate_from_workload_match(self):
         status, report = self.compare(serial("rust", 7168))
-        self.assertFalse(status)
-        self.assertTrue(report["compute_match"])
-        self.assertFalse(report["full_match"])
+        self.assertEqual((status, report["compute_match"], report["full_match"]), (0, True, False))
         self.assertEqual(report["memory"]["cuda_driver_bytes"]["rust_minus_stock"], -431 << 20)
 
     def test_distinct_deterministic_result_fails(self):
@@ -91,22 +89,16 @@ class ComparisonTest(unittest.TestCase):
         self.assert_rejected(b"guest-log: \xff\r\n" + serial("rust", 7599).encode("utf-8"))
 
     def test_boolean_llm_counts_rejected(self):
-        for before, after in (('"device_count": 1', '"device_count": true'),
-                              ('"tp_gpus": 1', '"tp_gpus": true')):
+        for before, after in (('"device_count": 1', '"device_count": true'), ('"tp_gpus": 1', '"tp_gpus": true')):
             with self.subTest(field=before):
                 self.assert_rejected(serial("rust", 7599).replace(before, after))
 
     def test_step_sequence_anomalies_rejected(self):
         text = serial("rust", 7599)
-        extra_step = text.replace(
-            "P4_STEP_BEGIN cuda-llm\r\n",
-            "P4_STEP_BEGIN unexpected\r\nP4_STEP_END unexpected rc=1\r\nP4_STEP_BEGIN cuda-llm\r\n",
-            1,
-        )
+        extra_step = text.replace("P4_STEP_BEGIN cuda-llm\r\n",
+                                  "P4_STEP_BEGIN unexpected\r\nP4_STEP_END unexpected rc=1\r\nP4_STEP_BEGIN cuda-llm\r\n", 1)
         missing_step = text[:text.index("P4_STEP_BEGIN cuda-llm\r\n")] + text[text.index("P4_CUDA_PASS\r\n"):]
-        parity_start = text.index("P4_STEP_BEGIN cuda-parity\r\n")
-        llm_start = text.index("P4_STEP_BEGIN cuda-llm\r\n")
-        pass_start = text.index("P4_CUDA_PASS\r\n")
+        parity_start, llm_start, pass_start = (text.index(m) for m in ("P4_STEP_BEGIN cuda-parity\r\n", "P4_STEP_BEGIN cuda-llm\r\n", "P4_CUDA_PASS\r\n"))
         reordered = text[:parity_start] + text[llm_start:pass_start] + text[parity_start:llm_start] + text[pass_start:]
         for label, bad in (("extra_failed_step", extra_step), ("missing_step", missing_step), ("reordered_steps", reordered)):
             with self.subTest(case=label):
@@ -132,6 +124,9 @@ class ComparisonTest(unittest.TestCase):
             ("leading_ws_extra_json", "P4_STEP_END cuda-parity rc=0", ' {"passed": false}\r\nP4_STEP_END cuda-parity rc=0'),
             ("sgemm_dots", "expect=256 got=256", "expect=. got=."),
             ("sgemm_multi_dot", "expect=256 got=256", "expect=1.2.3 got=1.2.3"),
+            ("sgemm_valid_plus_bad", "expect=256 got=256", "expect=256 got=256\r\nSMOKE: sgemm 256x256 time=1.0 ms 1 GFLOPS expect=. got=."),
+            ("memclock_valid_plus_bad", "memclock=3003 MHz", 'memclock=3003 MHz\r\nSMOKE: gpu="Tesla P4" cc=6.1 smem_per_block=49152 memclock=. MHz'),
+            ("malformed_bdf", "BDF=0000:01:00.0", "BDF=."),
             ("extra_nvml_device", "Tesla P4, 580.178.04, 7599 MiB", "Tesla P4, 580.178.04, 7599 MiB\r\nTesla V100, 580.178.04, 16384 MiB"),
         ):
             with self.subTest(case=label):
