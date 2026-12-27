@@ -3648,6 +3648,12 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`), comment `stock divergence SD-3222`.
 - **Status:** open.
 
+### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
+
+- **Stock:** 580.178.04 `_nv029045rm` logs an assertion (`0x8e`) when `0x1373a0` bit 3 is clear (JTAG asserted) during fuse reads and continues reading the fuse.
+- **nvdriver:** `DevinitIo::jtag_asserted` returns `Ok(())` without emitting a diagnostic note because `DevinitIo` wraps only `LockedGpuRegisters` and carries no `Notes` sink. **Why:** Keeps `DevinitIo` lightweight across all devinit/PMU callers while preserving stock's non-fatal fuse-read continuation. **Suspect it when:** a GP104 with JTAG asserted boots through `gp104_framebuffer_facts` without logging a `0x8e` diagnostic note.
+- **Code:** `src/nvidia/kernel/devinit_bringup.rs` (`DevinitIo::jtag_asserted`), comment `stock divergence SD-3368`. **Status:** open.
+
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv037435rm` (`0x262690..0x2626a8`) passes a token's raw `data_ptr` straight to `_nv060179rm` -> `_nv000068rm` (`0x24d519..0x24d54e`), which checks `data_ptr + packed_size <= image_size` without testing `data_ptr == 0`.

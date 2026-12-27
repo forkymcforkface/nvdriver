@@ -168,7 +168,7 @@ impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
 }
 
 impl<R: RegisterIo> nv_rs_core::gpu::gr_level::FuseDiagnostics for DevinitIo<'_, R> {
-    /// Stock only logs an assertion here (`_nv029045rm`).
+    // stock divergence SD-3368: DevinitIo has no Notes sink; omit stock's `_nv029045rm` JTAG assertion log.
     fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
@@ -2201,6 +2201,10 @@ mod tests {
         assert_eq!(facts.geometry.l2_bytes, 2 * 1024 * 1024);
         assert_eq!(facts.geometry.ltc_count, 8);
         assert_eq!(facts.geometry.lts_count, 16);
+
+        // JTAG asserted (0x1373a0 bit 3 clear) invokes `DevinitIo::jtag_asserted` and still decodes (SD-3368).
+        io.guard.0.insert(0x0013_73a0, 0);
+        assert_eq!(gp104_framebuffer_facts_with(&rom, &mut io), Ok(facts));
 
         // PRI fault on a geometry register fails closed with -5.
         io.guard.0.insert(0x0012_006c, 0xbad0_1234);
