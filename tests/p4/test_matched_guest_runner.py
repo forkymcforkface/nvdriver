@@ -20,7 +20,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                               capture_output=True, text=True, env=env, pass_fds=pass_fds, check=False)
 
     def _run_verify_case(
-        self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int = 0, tee_rc: int = 0, bdf: str = TEST_BDF, prelude: str = ""
+        self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int | str = 0, tee_rc: int | str = 0, bdf: str = TEST_BDF, prelude: str = ""
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         hold_dir, log_path = tmp / "hold", tmp / "guest.log"
@@ -77,6 +77,15 @@ class MatchedGuestRunnerTest(unittest.TestCase):
     def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
         proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
         self.assertNotEqual(proc.returncode, 0); self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
+        for bad_q, bad_t, exp in (("", "0", "qemu_nonzero_exit"), ("0", "", "serial_recorder_failed")):
+            p_m, h_m, _ = self._run_verify_case(CLEAN_CUDA_LOG, qemu_rc=bad_q, tee_rc=bad_t)
+            self.assertNotEqual(p_m.returncode, 0); self.assertIn(f"reason={exp}\n", h_m.read_text(encoding="utf-8"))
+        for label, stub in (("trunc_status", 'timeout() { printf "0\\n" > "$7"; return 0; }'), ("wrap_fail_00", 'timeout() { printf "0 0\\n" > "$7"; return 9; }')):
+            tmp_w = Path(self.enterContext(tempfile.TemporaryDirectory())); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
+            pw = self._run_bash(f'{stub}\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 1 "$2" true\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', tmp_w / "hold", TEST_BDF, str(lg))
+            self.assertNotEqual(pw.returncode, 0, label); self.assertTrue((tmp_w / "hold" / f"{TEST_BDF}.hold").exists(), label)
+        for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)):
+            self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
         for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400):
             self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
@@ -87,23 +96,17 @@ class MatchedGuestRunnerTest(unittest.TestCase):
             with self.subTest(label):
                 tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
                 r_fd, w_fd = os.pipe(); self.addCleanup(os.close, r_fd)
-                slow_tee.write_text(body.replace("$FD", str(w_fd)), encoding="utf-8"); slow_tee.chmod(0o755)
-                t0 = time.monotonic()
+                slow_tee.write_text(body.replace("$FD", str(w_fd)), encoding="utf-8"); slow_tee.chmod(0o755); t0 = time.monotonic()
                 try:
                     p = self._run_bash(
                         'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_QEMU_KILL_AFTER_S=0.2 P4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
                         'printf "PIPE=%s,%s\\n" "$PIPE_QEMU_RC" "$PIPE_TEE_RC"\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
                         tmp / "hold", TEST_BDF, str(log_path), str(slow_tee), pass_fds=(w_fd,),
                     )
-                finally:
-                    os.close(w_fd)
-                self.assertLess(time.monotonic() - t0, 2.0); self.assertNotEqual(p.returncode, 0)
-                self.assertIn(f"PIPE={expect_rc},{expect_rc}\n", p.stdout)
+                finally: os.close(w_fd)
+                self.assertLess(time.monotonic() - t0, 2.0); self.assertNotEqual(p.returncode, 0); self.assertIn(f"PIPE={expect_rc},{expect_rc}\n", p.stdout)
                 self.assertIn("reason=qemu_timeout\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
                 if label == "ignore_term":
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b"x"))
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
-
-
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == "__main__": unittest.main()

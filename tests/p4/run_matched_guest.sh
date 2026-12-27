@@ -8,19 +8,16 @@ guest=${P4_GUEST_DIR:-"$accept/guest"}
 hold_dir=${P4_HOLD_DIR:-"$repo/target/p4-holds"}
 
 valid_bdf() { [[ ${1:-} =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; }
-
 hold_path_for_bdf() {
     valid_bdf "$1" || { printf 'Invalid PCI BDF: %s\n' "$1" >&2; return 1; }
     printf '%s/%s.hold' "$hold_dir" "$1"
 }
-
 require_gpu_not_held() {
     local hold_file; hold_file=$(hold_path_for_bdf "$1")
     if [ -e "$hold_file" ]; then
         printf 'ABORT: GPU %s is on hold for recovery (%s):\n' "$1" "$hold_file" >&2; cat "$hold_file" >&2; return 1
     fi
 }
-
 write_gpu_hold() {
     local hold_file=$1 bdf=$2 mode=$3 reason=$4 qemu_rc=$5 tee_rc=$6 log=$7 tmp
     mkdir -p "$hold_dir"; tmp=$(mktemp "$hold_dir/.${bdf}.hold.XXXXXX")
@@ -28,7 +25,6 @@ write_gpu_hold() {
         "$bdf" "$mode" "$reason" "$qemu_rc" "$tee_rc" "$log" > "$tmp"
     mv -f "$tmp" "$hold_file"
 }
-
 acquire_gpu_hold() {
     local bdf=$1 mode=$2 log=$3 hold_file; hold_file=$(hold_path_for_bdf "$bdf")
     require_gpu_not_held "$bdf"; mkdir -p "$hold_dir"
@@ -36,15 +32,12 @@ acquire_gpu_hold() {
         printf 'ABORT: GPU %s is already on hold for recovery (%s)\n' "$bdf" "$hold_file" >&2; return 1
     fi
 }
-
 release_gpu_hold() { [ -n "$1" ] || return 0; rm -f -- "$(hold_path_for_bdf "$1")"; }
-
 validate_timeout_s() {
     [[ $1 =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] && awk -v v="$1" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= 86400) }' || {
         printf 'Invalid %s (expected positive finite <= 86400): %s\n' "${2:-P4_QEMU_TIMEOUT_S}" "$1" >&2; return 1
     }
 }
-
 manifest_digest() {
     local digest; digest=$(awk -v path="$2" 'NF == 2 && $2 == path {print $1}' "$1")
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || { printf 'Expected one SHA-256 for %s in %s\n' "$2" "$1" >&2; return 1; }
@@ -82,34 +75,39 @@ check_serial_evidence() {
 }
 
 run_bounded_pipeline() {
-    local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0
+    local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0 extra=""
     shift 2
     validate_timeout_s "$timeout_s" P4_QEMU_TIMEOUT_S; validate_timeout_s "$kill_after" P4_QEMU_KILL_AFTER_S
     status_file=$(mktemp)
     set +e
     timeout -k "$kill_after" "$timeout_s" bash -c '
-        log=$1 status_file=$2; shift 2
-        trap ":" TERM
-        set +e
+        log=$1 status_file=$2; shift 2; trap ":" TERM; set +e
         "$@" 2>&1 | "${P4_TEE_BIN:-tee}" -a "$log"
         printf "%s %s\n" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "$status_file"
     ' _ "$log" "$status_file" "$@"
     wrap_rc=$?
     set -e
+    PIPE_QEMU_RC="" PIPE_TEE_RC=""
     if [ "$wrap_rc" -eq 124 ] || [ "$wrap_rc" -eq 137 ]; then
         PIPE_QEMU_RC=$wrap_rc PIPE_TEE_RC=$wrap_rc
-    elif ! read -r PIPE_QEMU_RC PIPE_TEE_RC < "$status_file" 2>/dev/null; then
-        PIPE_QEMU_RC=${wrap_rc:-1} PIPE_TEE_RC=1
+    elif [ "$wrap_rc" -ne 0 ] || ! read -r PIPE_QEMU_RC PIPE_TEE_RC extra < "$status_file" 2>/dev/null ||
+        [ -n "$extra" ] || [[ ! $PIPE_QEMU_RC =~ ^[0-9]+$ || ! $PIPE_TEE_RC =~ ^[0-9]+$ ]]; then
+        PIPE_QEMU_RC=${wrap_rc:-1}; [ "$PIPE_QEMU_RC" -ne 0 ] || PIPE_QEMU_RC=1; PIPE_TEE_RC=1
     fi
     rm -f -- "$status_file"
 }
-
+check_host_nvidia_threads() {
+    local ps_out grep_rc=0
+    ps_out=$(ps -eLo stat,comm) || { echo 'ABORT: host thread inspection failed' >&2; return 1; }
+    grep -E '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)' <<<"$ps_out" >/dev/null || grep_rc=$?
+    [ "$grep_rc" -eq 1 ] || { echo 'ABORT: blocked NVIDIA kernel thread or filter error' >&2; return 1; }
+}
 verify_matched_guest_run() {
     local mode=$1 log=$2 qemu_rc=$3 tee_rc=$4 bdf=${5:-} reason="" hold_file=""
     printf 'P4_QEMU_EXIT=%s\n' "$qemu_rc" >> "$log"
-    if [ "$qemu_rc" -eq 124 ] || [ "$qemu_rc" -eq 137 ]; then reason=qemu_timeout
-    elif [ "$qemu_rc" -ne 0 ]; then reason=qemu_nonzero_exit
-    elif [ "$tee_rc" -ne 0 ]; then reason=serial_recorder_failed
+    if [[ ! $qemu_rc =~ ^[0-9]+$ ]] || [ "$qemu_rc" -ne 0 ]; then
+        if [[ $qemu_rc =~ ^(124|137)$ ]]; then reason=qemu_timeout; else reason=qemu_nonzero_exit; fi
+    elif [[ ! $tee_rc =~ ^[0-9]+$ ]] || [ "$tee_rc" -ne 0 ]; then reason=serial_recorder_failed
     elif ! reason=$(check_serial_evidence "$mode" "$log"); then reason=${reason:-serial_validation_failed}
     fi
     if [ -n "$reason" ]; then
@@ -129,7 +127,7 @@ verify_matched_guest_run() {
 
 run_matched_guest_main() {
     local mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
-    local guest_mode accel cpu bdf="" p ps_out rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330}
+    local guest_mode accel cpu bdf="" p rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330}
     local -a vfio=()
     case "$mode" in
         cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
@@ -161,8 +159,7 @@ if transfer != [bdf]: raise SystemExit(f"Expected one GPU endpoint for this run,
 print(f"IOMMU members {sorted(members)}; transferring {transfer}")
 PYTHON
             test "$(( $(cat /proc/sys/kernel/tainted) & 128 ))" -eq 0
-            ps_out=$(ps -eLo stat,comm) || { echo 'ABORT: host thread inspection failed' >&2; exit 1; }
-            ! grep -E '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)' <<<"$ps_out" >/dev/null || { echo 'ABORT: blocked NVIDIA kernel thread' >&2; exit 1; }
+            check_host_nvidia_threads
             ulimit -l 8388608; accel=kvm cpu=host
             vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1") ;;
         *) exit 2 ;;
