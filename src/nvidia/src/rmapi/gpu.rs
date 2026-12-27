@@ -6655,7 +6655,6 @@ fn msenc_get_caps_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         return status::NOT_SUPPORTED;
     };
     let bit = |word: u32, at: u32| (word >> at & 1) as u8;
-    let strap = if gpu.has_nvenc_strap_bits() { strap } else { 0 };
     let caps = [
         0,
         bit(fuse, 0),
