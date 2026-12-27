@@ -743,7 +743,7 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 /// BIT `'C'` / `'P'` table pointers shared by the clock decoders.
 struct PromPerfTables {
     clocks_table_raw: u32,
-    clk_prog_table_raw: u32,
+    clk_prog_ptr_offset: Option<u32>,
     perf_table_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
@@ -767,9 +767,9 @@ fn prom_perf_tables_in(
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
     let clock_token = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 12);
     let clocks_table_raw = clock_token.map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
-    let clk_prog_table_raw = clock_token
+    let clk_prog_ptr_offset = clock_token
         .filter(|&(_, size)| size >= 16)
-        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x0c));
+        .map(|(ptr, _)| ptr + 0x0c);
     let perf = prom_token_in_header(rd32, header, PERF_V2, perf_min);
     let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
     let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
@@ -778,7 +778,7 @@ fn prom_perf_tables_in(
 
     Some(PromPerfTables {
         clocks_table_raw,
-        clk_prog_table_raw,
+        clk_prog_ptr_offset,
         perf_table_raw,
         vpstate_raw,
         perf_token_ptr,
@@ -7648,11 +7648,9 @@ pub fn read_prom_vbios_tesla_clocks(
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;
-        prog_tables = Some((
-            tables.clk_prog_table_raw,
-            tables.image0_end,
-            tables.expansion_delta,
-        ));
+        prog_tables = tables
+            .clk_prog_ptr_offset
+            .map(|off| (off, tables.image0_end, tables.expansion_delta));
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -7769,10 +7767,8 @@ pub fn read_prom_vbios_tesla_clocks(
     drop(rd32);
     out.read = filled && !failed;
     if out.read {
-        if let Some((raw, image0_end, expansion_delta)) = prog_tables {
-            if raw != 0 {
-                read_tesla_clock_prog_steps(&mut try_rd32, raw, image0_end, expansion_delta, out);
-            }
+        if let Some((ptr, img_end, delta)) = prog_tables {
+            read_tesla_clock_prog_steps(&mut try_rd32, ptr, img_end, delta, out);
         }
     }
 }
@@ -7783,7 +7779,7 @@ pub fn read_prom_vbios_tesla_clocks(
 #[inline(never)]
 fn read_tesla_clock_prog_steps(
     try_rd32: &mut impl FnMut(u64) -> Option<u32>,
-    clk_prog_table_raw: u32,
+    clk_prog_ptr_offset: u32,
     image0_end: u32,
     expansion_delta: u32,
     out: &mut VbiosTeslaClocks,
@@ -7797,6 +7793,10 @@ fn read_tesla_clock_prog_steps(
         }
     };
     let mut parse = || -> Option<()> {
+        let clk_prog_table_raw = prom_u32(&mut rd32, clk_prog_ptr_offset);
+        if clk_prog_table_raw == 0 {
+            return None;
+        }
         let base = adjust_prom_ptr(clk_prog_table_raw, image0_end, expansion_delta)
             .filter(|&at| at <= PROM_BYTES - 8)?;
         if prom_u8(&mut rd32, base) != 0x10 {

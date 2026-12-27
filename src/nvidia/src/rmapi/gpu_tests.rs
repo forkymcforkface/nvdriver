@@ -38607,9 +38607,16 @@ fn tesla_p4_clock_steps_match_stock() {
         assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
     }
     assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
-    // Missing Clock Programming Table leaves `read` true and `clock_steps_read` false.
+    // Missing or faulting Clock Programming Table pointer keeps `read` true and `clock_steps_read` false.
     let no_prog = tesla_tables(&P4_ROM.prom());
     assert!(no_prog.read && !no_prog.clock_steps_read);
+    let mut reader = tesla_try_reader(&rom);
+    let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |addr| (addr != 0x30_020c).then(|| reader(addr)).flatten(),
+        &mut faulted,
+    );
+    assert!(faulted.read && !faulted.clock_steps_read);
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
