@@ -7486,6 +7486,12 @@ impl TeslaDomainSteps {
     pub fn value(&self, index: usize) -> u16 {
         crate::le::idx::u16(&self.values_le, index * 2)
     }
+
+    pub fn clear(&mut self) {
+        self.kind = 0;
+        self.len = 0;
+        crate::le::idx::zero(&mut self.values_le);
+    }
 }
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
@@ -7561,9 +7567,7 @@ impl VbiosTeslaClocks {
         }
         self.rail_mask = 0;
         for step in &mut self.clock_steps {
-            step.kind = 0;
-            step.len = 0;
-            crate::le::idx::zero(&mut step.values_le);
+            step.clear();
         }
     }
 }
@@ -7633,14 +7637,8 @@ pub fn read_prom_vbios_tesla_clocks(
     out.read = false;
     out.clock_steps_read = false;
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
-    let mut failed = false;
-    let mut rd32 = |address: u64| match clock_prom_word(try_rd32(address)) {
-        Some(word) => word,
-        None => {
-            failed = true;
-            0
-        }
-    };
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.pri(true, &mut try_rd32);
     let mut prog_tables = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
@@ -7762,10 +7760,10 @@ pub fn read_prom_vbios_tesla_clocks(
         out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
-    let filled = fill().is_some();
+    let filled = fill();
     drop(fill);
     drop(rd32);
-    out.read = filled && !failed;
+    out.read = status.finish(filled).is_some();
     if out.read {
         if let Some((ptr, img_end, delta)) = prog_tables {
             read_tesla_clock_prog_steps(&mut try_rd32, ptr, img_end, delta, out);
@@ -7784,14 +7782,8 @@ fn read_tesla_clock_prog_steps(
     expansion_delta: u32,
     out: &mut VbiosTeslaClocks,
 ) {
-    let mut failed = false;
-    let mut rd32 = |address: u64| match clock_prom_word(try_rd32(address)) {
-        Some(word) => word,
-        None => {
-            failed = true;
-            0
-        }
-    };
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.pri(true, try_rd32);
     let mut parse = || -> Option<()> {
         let clk_prog_table_raw = prom_u32(&mut rd32, clk_prog_ptr_offset);
         if clk_prog_table_raw == 0 {
@@ -7820,9 +7812,7 @@ fn read_tesla_clock_prog_steps(
             return None;
         }
         for (domain, step) in out.clock_steps.iter_mut().enumerate() {
-            step.kind = 0;
-            step.len = 0;
-            crate::le::idx::zero(&mut step.values_le);
+            step.clear();
             if domain == 5 || domain == 6 {
                 continue;
             }
@@ -7871,10 +7861,10 @@ fn read_tesla_clock_prog_steps(
         }
         Some(())
     };
-    let ok = parse().is_some();
+    let ok = parse();
     drop(parse);
     drop(rd32);
-    out.clock_steps_read = ok && !failed;
+    out.clock_steps_read = status.finish(ok).is_some();
 }
 
 /// VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`, regulator mode `3` = PWM)
