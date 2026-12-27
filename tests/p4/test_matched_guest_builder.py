@@ -41,38 +41,28 @@ class BuildMatchedGuestTests(unittest.TestCase):
             env, _legacy, guest = _stage_tree(Path(tmp))
             first = _run(["bash", str(BUILDER)], env=env)
             self.assertEqual(first.returncode, 0, first.stderr)
-            initramfs = guest / "initramfs.cpio.gz"
-            manifest = guest / "inputs.sha256"
-            self.assertTrue(initramfs.is_file())
-            self.assertTrue(manifest.is_file())
-
+            initramfs, manifest = guest / "initramfs.cpio.gz", guest / "inputs.sha256"
+            self.assertTrue(initramfs.is_file() and manifest.is_file())
             first_sha = hashlib.sha256(initramfs.read_bytes()).hexdigest()
             verify = _run(["sha256sum", "-c", str(manifest)])
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-
             listing = _run(["cpio", "-t", "--quiet"], input_bytes=gzip.decompress(initramfs.read_bytes()))
             self.assertEqual(listing.returncode, 0, listing.stderr)
             entries = {line.removeprefix("./") for line in listing.stdout.decode("utf-8").splitlines()}
             self.assertTrue({"init", "bin/p4-timeout", "bin/p4-shm-probe", "accept"}.issubset(entries), entries)
-
             second = _run(["bash", str(BUILDER)], env=env)
             self.assertEqual(second.returncode, 0, second.stderr)
-            second_sha = hashlib.sha256(initramfs.read_bytes()).hexdigest()
-            self.assertEqual(first_sha, second_sha)
+            self.assertEqual(first_sha, hashlib.sha256(initramfs.read_bytes()).hexdigest())
             self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
 
     def test_rejects_non_gnu_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env, _legacy, guest = _stage_tree(root)
+            root = Path(tmp); env, _legacy, guest = _stage_tree(root)
             fake_timeout = root / "busybox-timeout"
-            fake_timeout.write_text("#!/bin/sh\necho 'BusyBox v1.36.1'\n", encoding="utf-8")
-            fake_timeout.chmod(0o755)
+            fake_timeout.write_text("#!/bin/sh\necho 'BusyBox v1.36.1'\n", encoding="utf-8"); fake_timeout.chmod(0o755)
             env["P4_TIMEOUT_BIN"] = str(fake_timeout)
-
             res = _run(["bash", str(BUILDER)], env=env)
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn(b"GNU coreutils timeout is required", res.stderr)
+            self.assertNotEqual(res.returncode, 0); self.assertIn(b"GNU coreutils timeout is required", res.stderr)
             self.assertFalse(guest.exists())
 
     def test_missing_input_preserves_prior_image_and_cleans_temps(self) -> None:
@@ -122,6 +112,12 @@ class BuildMatchedGuestTests(unittest.TestCase):
             self.assertNotEqual(_run(["bash", str(BUILDER)], env=fail_env).returncode, 0)
             self.assertEqual(((guest / "initramfs.cpio.gz").read_bytes(), (guest / "inputs.sha256").read_bytes()), (prior, prior_m))
             self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
+            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256|*.initramfs.backup.*) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
+            rb_fail = _run(["bash", str(BUILDER)], env=fail_env)
+            self.assertNotEqual(rb_fail.returncode, 0); self.assertIn(b"Rollback failed; preserved backup at:", rb_fail.stderr)
+            backups = [p for p in guest.iterdir() if p.name.startswith(".initramfs.backup.")]
+            self.assertEqual(len(backups), 1); self.assertEqual(backups[0].read_bytes(), prior)
+            (guest / "initramfs.cpio.gz").write_bytes(prior); backups[0].unlink()
             flock_bin = root / "flock_bin"; flock_bin.mkdir(); hit = root / "flock.hit"; fw = flock_bin / "flock"
             fw.write_text(f'#!/bin/sh\n: > "{hit}"\nexec "{shutil.which("flock")}" "$@"\n', encoding="utf-8")
             fw.chmod(0o755); lock_env = dict(env, PATH=f"{flock_bin}:{env['PATH']}")

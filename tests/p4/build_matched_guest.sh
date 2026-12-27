@@ -72,7 +72,10 @@ manifest_path="$guest/inputs.sha256"
     rollback_pub() {
         trap '' INT TERM HUP
         if [ "$pub_state" -eq 1 ]; then
-            if [[ -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path" || true
+            if [[ -f $backup_tmp ]]; then
+                if ! mv -f -T "$backup_tmp" "$initramfs_path"; then
+                    echo "Rollback failed; preserved backup at: $backup_tmp" >&2; return
+                fi
             else rm -f -- "$initramfs_path" || true; fi
         fi
         rm -f -- "$backup_tmp"
