@@ -1144,7 +1144,6 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32
     Ok(rom)
 }
 
-#[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gp104FramebufferFacts {
     pub(crate) ram_type: u32,

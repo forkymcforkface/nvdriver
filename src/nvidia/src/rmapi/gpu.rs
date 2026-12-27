@@ -4354,18 +4354,20 @@ impl GpuFacts {
                     .then(|| u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask)))
             })
             .unwrap_or(0);
-        self.fb_geo = Some(FbGeometry {
-            bus_width: geometry.bus_width_bits,
-            ram_type,
-            fbp_count: geometry.fbp_count,
-            fbp_mask: geometry.fbp_mask,
-            partition_mask,
-            l2_cache_bytes: geometry.l2_bytes,
-            ltc_count: geometry.ltc_count,
-            lts_count: geometry.lts_count,
-            active_subp_mask,
-        });
-        self.props.l2_cache.total_l2_bytes = geometry.l2_bytes;
+        self.publish_fb_geo(
+            FbGeometry {
+                bus_width: geometry.bus_width_bits,
+                ram_type,
+                fbp_count: geometry.fbp_count,
+                fbp_mask: geometry.fbp_mask,
+                partition_mask,
+                l2_cache_bytes: geometry.l2_bytes,
+                ltc_count: geometry.ltc_count,
+                lts_count: geometry.lts_count,
+                active_subp_mask,
+            },
+            self.fb_words,
+        );
     }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
