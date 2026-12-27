@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for tests/p4/run_matched_guest.sh shutdown and GPU-hold checks."""
 
-import os, subprocess, tempfile, time, unittest
+import os, select, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 RUNNER_SH = Path(__file__).resolve().parent / "run_matched_guest.sh"
@@ -14,12 +14,10 @@ CLEAN_CUDA_LOG = (
 
 
 class MatchedGuestRunnerTest(unittest.TestCase):
-    def _run_bash(self, script: str, hold_dir: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
-        env = {k: v for k, v in os.environ.items() if k != "P4_HOLD_DIR"}
-        if hold_dir is not None:
-            env["P4_HOLD_DIR"] = str(hold_dir)
+    def _run_bash(self, script: str, hold_dir: Path | None, *args: str, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if k != "P4_HOLD_DIR"} | ({"P4_HOLD_DIR": str(hold_dir)} if hold_dir is not None else {})
         return subprocess.run(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\n{script}', "test", *args],
-                              capture_output=True, text=True, env=env, check=False)
+                              capture_output=True, text=True, env=env, pass_fds=pass_fds, check=False)
 
     def _run_verify_case(
         self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int = 0, tee_rc: int = 0, bdf: str = TEST_BDF, prelude: str = ""
@@ -79,29 +77,32 @@ class MatchedGuestRunnerTest(unittest.TestCase):
     def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
         proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
         self.assertNotEqual(proc.returncode, 0); self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
-        for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", ""):
+        for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400):
             self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
-        for label, body, expect_rc in (
-            ("term", "#!/bin/bash\nsleep 5\n", 124),
-            ("ignore_term", "#!/bin/bash\ntrap '' TERM\necho $$ > \"$1\"\nexec sleep 5\n", 137),
-        ):
+        tmp_ka = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertNotEqual(self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF).returncode, 0)
+        self.assertFalse((tmp_ka / "hold" / f"{TEST_BDF}.hold").exists())
+        for label, body, expect_rc in (("term", "#!/bin/bash\nsleep 5\n", 124), ("ignore_term", "#!/bin/bash\ntrap '' TERM\nprintf x >&$FD\nexec sleep 5\n", 137)):
             with self.subTest(label):
-                tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-                slow_tee, pid_file, log_path = tmp / "slow_tee.sh", tmp / "tee.pid", tmp / "guest.log"
-                slow_tee.write_text(body.replace("$1", str(pid_file)), encoding="utf-8"); slow_tee.chmod(0o755)
+                tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
+                r_fd, w_fd = os.pipe(); self.addCleanup(os.close, r_fd)
+                slow_tee.write_text(body.replace("$FD", str(w_fd)), encoding="utf-8"); slow_tee.chmod(0o755)
                 t0 = time.monotonic()
-                p = self._run_bash(
-                    'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_QEMU_KILL_AFTER_S=0.2 P4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
-                    'printf "PIPE=%s,%s\\n" "$PIPE_QEMU_RC" "$PIPE_TEE_RC"\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
-                    tmp / "hold", TEST_BDF, str(log_path), str(slow_tee),
-                )
+                try:
+                    p = self._run_bash(
+                        'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_QEMU_KILL_AFTER_S=0.2 P4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
+                        'printf "PIPE=%s,%s\\n" "$PIPE_QEMU_RC" "$PIPE_TEE_RC"\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
+                        tmp / "hold", TEST_BDF, str(log_path), str(slow_tee), pass_fds=(w_fd,),
+                    )
+                finally:
+                    os.close(w_fd)
                 self.assertLess(time.monotonic() - t0, 2.0); self.assertNotEqual(p.returncode, 0)
                 self.assertIn(f"PIPE={expect_rc},{expect_rc}\n", p.stdout)
                 self.assertIn("reason=qemu_timeout\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
                 if label == "ignore_term":
-                    self.assertTrue(pid_file.exists())
-                    with self.assertRaises(ProcessLookupError): os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
+                    self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b"x"))
+                    self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
 
 
 if __name__ == "__main__":

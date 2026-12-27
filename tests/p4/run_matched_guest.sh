@@ -40,8 +40,8 @@ acquire_gpu_hold() {
 release_gpu_hold() { [ -n "$1" ] || return 0; rm -f -- "$(hold_path_for_bdf "$1")"; }
 
 validate_timeout_s() {
-    [[ $1 =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] && awk -v v="$1" 'BEGIN { exit !(v + 0 > 0) }' || {
-        printf 'Invalid P4_QEMU_TIMEOUT_S (expected positive finite number): %s\n' "$1" >&2; return 1
+    [[ $1 =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] && awk -v v="$1" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= 86400) }' || {
+        printf 'Invalid %s (expected positive finite <= 86400): %s\n' "${2:-P4_QEMU_TIMEOUT_S}" "$1" >&2; return 1
     }
 }
 
@@ -84,7 +84,7 @@ check_serial_evidence() {
 run_bounded_pipeline() {
     local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0
     shift 2
-    validate_timeout_s "$timeout_s"; validate_timeout_s "$kill_after"
+    validate_timeout_s "$timeout_s" P4_QEMU_TIMEOUT_S; validate_timeout_s "$kill_after" P4_QEMU_KILL_AFTER_S
     status_file=$(mktemp)
     set +e
     timeout -k "$kill_after" "$timeout_s" bash -c '
@@ -135,7 +135,7 @@ run_matched_guest_main() {
         cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
         *) exit 2 ;;
     esac
-    validate_timeout_s "$timeout_s"
+    validate_timeout_s "$timeout_s" P4_QEMU_TIMEOUT_S; validate_timeout_s "${P4_QEMU_KILL_AFTER_S:-5}" P4_QEMU_KILL_AFTER_S
     if ! grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256"; then
         echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2; exit 1
     fi
