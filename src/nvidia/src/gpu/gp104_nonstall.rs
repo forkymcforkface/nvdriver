@@ -31,6 +31,9 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Precondition: `Ok(Some(descriptor))` assumes every included P4 hardware row already has a
+    /// registered, identity-mapped `IntrService` notification provider; PFIFO validity and an
+    /// allowed engine ID do not establish registration, so live callers must gate rows at init.
     pub fn from_fifo(cache: &Published<'_>) -> Result<Self, NvStatus> {
         let mut entries = [Route::EMPTY; MAX_GP104_SOURCES];
         let count = cache.hardware_count();
