@@ -175,6 +175,7 @@ impl UpstreamTlsState {
     fn raise(
         target: PcieSpeed,
         upstream_port: Option<UpstreamPortId>,
+        require_port_identity: bool,
         get_upstream_tls: impl FnOnce() -> i32,
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
     ) -> Result<Self, NvStatus> {
@@ -184,6 +185,9 @@ impl UpstreamTlsState {
         }
         let prev = prev_raw as u32;
         if (1..=0xf).contains(&prev) && prev < target as u32 {
+            if require_port_identity && upstream_port.is_none() {
+                return Err(NvStatus(0x56));
+            }
             if set_upstream_tls(target as u32) != 0 {
                 return Err(NvStatus(0x56));
             }
@@ -299,6 +303,7 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
     let mut upstream_tls = UpstreamTlsState::raise(
         effective,
         upstream_port,
+        pending_restore.is_some(),
         get_upstream_tls,
         &mut set_upstream_tls,
     )
@@ -725,11 +730,10 @@ impl PendingLegacyPcieRestore {
             }
         }
         if let Some(prev_tls) = self.upstream_tls {
-            let port_matches = match (self.upstream_port, current_upstream_port) {
-                (Some(saved), Some(cur)) => saved == cur,
-                (None, None) => true,
-                _ => false,
-            };
+            let port_matches = matches!(
+                (self.upstream_port, current_upstream_port),
+                (Some(saved), Some(cur)) if saved == cur
+            );
             if port_matches && set_upstream_tls(u32::from(prev_tls)) == 0 {
                 self.upstream_tls = None;
                 self.upstream_port = None;
@@ -1737,6 +1741,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     let mut upstream_tls = match UpstreamTlsState::raise(
         target,
         upstream_port,
+        pending_restore.is_some(),
         get_upstream_tls,
         &mut set_upstream_tls,
     ) {
@@ -6577,10 +6582,16 @@ mod tests {
             cya0: 0x0003_0000,
             fail_writes: true,
         };
+        let port = UpstreamPortId {
+            bdf_key: 0x0000_0008,
+            vid_did: 0x1901_8086,
+            dsn: 0,
+        };
         let mut pending = PendingLegacyPcieRestore {
             xve_aspm: Some(0x3),
             xve_lcs2: Some(1),
             upstream_tls: Some(1),
+            upstream_port: Some(port),
             ..PendingLegacyPcieRestore::default()
         };
         pending.record_prereq_reg(NV_XP_PL_CYA_0, 0x0001_0000);
@@ -6588,7 +6599,7 @@ mod tests {
 
         // First attempt fails while hardware/bridge reject writes; state remains pending.
         assert!(pending
-            .try_restore_with_upstream(&mut mock, None, |_| -5, |_| {})
+            .try_restore_with_upstream(&mut mock, Some(port), |_| -5, |_| {})
             .is_err());
         assert!(!pending.is_empty());
 
@@ -6597,7 +6608,7 @@ mod tests {
         assert_eq!(
             pending.try_restore_with_upstream(
                 &mut mock,
-                None,
+                Some(port),
                 |tls| {
                     bridge_tls = tls;
                     0
@@ -6611,6 +6622,49 @@ mod tests {
         assert_eq!(mock.lcs2, 1);
         assert_eq!(mock.cya0, 0x0001_0000);
         assert_eq!(bridge_tls, 1);
+
+        // Two missing identities `(None, None)` must never clear deferred bridge TLS, and
+        // pending-aware promotion rejects `upstream_port = None` before raising bridge TLS.
+        let mut anon_pending = PendingLegacyPcieRestore {
+            upstream_tls: Some(1),
+            upstream_port: None,
+            ..PendingLegacyPcieRestore::default()
+        };
+        let mut anon_writes = 0u32;
+        assert!(anon_pending
+            .try_restore_with_upstream(
+                &mut mock,
+                None,
+                |_| {
+                    anon_writes += 1;
+                    0
+                },
+                |_| {},
+            )
+            .is_err());
+        assert_eq!(anon_writes, 0);
+        assert_eq!(anon_pending.upstream_tls, Some(1));
+
+        let mut raise_writes = 0u32;
+        let mut empty_pending = PendingLegacyPcieRestore::default();
+        let err = apply_pcie_gen_override_with_upstream_and_pending(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            None,
+            || 1,
+            |_| {
+                raise_writes += 1;
+                0
+            },
+            Some(&mut empty_pending),
+            &mut mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.status, NvStatus(0x56));
+        assert_eq!(raise_writes, 0);
+        assert!(empty_pending.is_empty());
     }
 
     #[test]
