@@ -5159,6 +5159,219 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`).
+/// `masks = [ch, tgp, rel]`, `hdr_idx = [tgp, e02..=e06]`, `ch_meta = [rm_type, rail, mode]`,
+/// `ch_words = [volt_uv, slope, off, p0, p1]`, `rel_meta = [rm_type, ch_idx]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosPowerTopology {
+    pub masks: [u32; 3],
+    pub hdr_idx: [u8; 6],
+    pub ch_meta: [[u8; 3]; 32],
+    pub ch_words: [[u32; 5]; 32],
+    pub rel_meta: [[u8; 2]; 32],
+    pub rel_param0: [u32; 32],
+}
+
+impl VbiosPowerTopology {
+    pub const EMPTY: Self = Self {
+        masks: [0; 3],
+        hdr_idx: [0xff; 6],
+        ch_meta: [[0; 3]; 32],
+        ch_words: [[0, 0x1000, 0, 0, 0]; 32],
+        rel_meta: [[0xff, 0]; 32],
+        rel_param0: [0; 32],
+    };
+}
+
+/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) into `out`.
+#[inline(never)]
+pub fn read_prom_vbios_power_topology_into(
+    mut rd32: impl FnMut(u64) -> u32,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    out.masks = [0; 3];
+    crate::le::idx::copy(&mut out.hdr_idx, &[0xff; 6]);
+    let Some(t) = prom_perf_tables(&mut rd32, 0x40) else {
+        return false;
+    };
+    let ptr = prom_u32(&mut rd32, t.perf_token_ptr + 0x3c);
+    let Some(base) = adjust_prom_ptr(ptr, t.image0_end, t.expansion_delta) else {
+        return false;
+    };
+    if base.saturating_add(6) > PROM_BYTES {
+        return false;
+    }
+    let h: [u8; 6] = core::array::from_fn(|k| prom_u8(&mut rd32, base + k as u32));
+    let (hsz, esz, ecnt) = (h[1] as u32, h[2] as u32, h[3] as usize);
+    let (resz, recnt) = (h[4] as u32, h[5] as usize);
+    let ch_bytes = (ecnt as u32) * esz;
+    let end = base.checked_add(hsz + ch_bytes + (recnt as u32) * resz);
+    if (h[0] & 0xf0) != 0x20 || hsz < 6 || esz < 22 || ecnt > 32 || recnt > 32 {
+        return false;
+    }
+    if (recnt > 0 && resz < 6) || end.is_none_or(|e| e > PROM_BYTES) {
+        return false;
+    }
+    if hsz >= 0x0e {
+        for k in 0..4usize {
+            out.hdr_idx[1 + k] = prom_u8(&mut rd32, base + 6 + k as u32);
+        }
+        let tgp = prom_u8(&mut rd32, base + 0x0d);
+        if tgp != 0xff {
+            if tgp >= 32 {
+                return false;
+            }
+            (out.hdr_idx[0], out.hdr_idx[5], out.masks[1]) = (tgp, tgp, 1u32 << tgp);
+        }
+    }
+    let ch_base = base + hsz;
+    for i in 0..ecnt {
+        let e = ch_base + (i as u32) * esz;
+        let b0 = prom_u8(&mut rd32, e);
+        let cls = b0 & 0x0f;
+        if cls == 0 {
+            continue;
+        }
+        let (mode, rail) = ((b0 >> 4) & 0x03, prom_u8(&mut rd32, e + 1));
+        let p2 = if esz >= 26 {
+            prom_u32(&mut rd32, e + 22)
+        } else {
+            0
+        };
+        let rm_type = match cls {
+            1 if mode <= 1 => 3,
+            2 if mode <= 1 => 1,
+            3 if mode <= 1 => 2,
+            4 if (p2 & 1) == 0 => 4,
+            5 if mode <= 1 => 5,
+            _ => {
+                out.masks[0] = 0;
+                return false;
+            }
+        };
+        if hsz < 0x0e && rail == 0xf5 && out.masks[1] == 0 {
+            (out.hdr_idx[0], out.masks[1]) = (i as u8, 1u32 << i);
+        }
+        out.ch_meta[i] = [rm_type, rail, mode];
+        out.ch_words[i] = [
+            if matches!(cls, 3 | 4) {
+                prom_u32(&mut rd32, e + 2)
+            } else {
+                0
+            },
+            prom_u32(&mut rd32, e + 6),
+            prom_u32(&mut rd32, e + 10),
+            prom_u32(&mut rd32, e + 14),
+            prom_u32(&mut rd32, e + 18),
+        ];
+        out.masks[0] |= 1u32 << i;
+    }
+    for i in 0..recnt {
+        let r = ch_base + ch_bytes + (i as u32) * resz;
+        let cls = prom_u8(&mut rd32, r);
+        if cls == 0 {
+            continue;
+        }
+        if !(1..=3).contains(&cls) {
+            out.masks[0] = 0;
+            return false;
+        }
+        out.rel_meta[i] = [cls - 1, prom_u8(&mut rd32, r + 1)];
+        out.rel_param0[i] = prom_u32(&mut rd32, r + 2);
+        out.masks[2] |= 1u32 << i;
+    }
+    out.masks[0] != 0
+}
+
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes):
+/// encodes a decoded VBIOS Power Topology Table 2.0 when available, otherwise falls back to
+/// [`pmgr_pwr_monitor_info`] (stock divergence SD-268).
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_with_topology(
+    topo: Option<&VbiosPowerTopology>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 11680 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(t) = topo.filter(|t| t.masks[0] != 0) else {
+        return pmgr_pwr_monitor_info(params);
+    };
+    zero_slice(params);
+    (params[0], params[0x10], params[0x11]) = (1, t.hdr_idx[0], t.hdr_idx[3]);
+    let w = |p: &mut [u8], o: usize, v: u32| put(p, o, v);
+    w(params, 0x08, t.masks[0]);
+    w(params, 0x0c, t.masks[1]);
+    w(params, 0x18, 0x64);
+    w(params, 0x279c, t.masks[2]);
+    crate::le::idx::copy(&mut params[0x12..0x17], &t.hdr_idx[1..6]);
+    for i in 0..32 {
+        if (t.masks[0] & (1u32 << i)) != 0 {
+            let off = 0x1c + i * 0x13c;
+            let ([rm_type, rail, mode], [volt_uv, slope, offset, p0, p1]) =
+                (t.ch_meta[i], t.ch_words[i]);
+            (params[off], params[off + 1], params[off + 0x08]) = (rm_type, rail, mode);
+            let (ps, po, cs, co) = match (rm_type, mode) {
+                (1 | 3 | 5, 0) => (0x1000, 0, slope, offset),
+                (1..=3, 1) => (slope, offset, 0x1000, 0),
+                (2, 0) => (0x1000, 0, 0x1000, offset),
+                _ => (0x1000, 0, 0x1000, 0),
+            };
+            put(params, off + 4, volt_uv);
+            put(params, off + 0x0c, ps);
+            put(params, off + 0x10, po);
+            put(params, off + 0x14, po);
+            put(params, off + 0x18, cs);
+            put(params, off + 0x1c, co);
+            if matches!(rm_type, 1 | 3 | 5) {
+                (params[off + 0x21], params[off + 0x22]) = (p0 as u8, (p0 >> 8) as u8);
+            } else if rm_type == 4 {
+                for (k, p) in [p0, p1].into_iter().enumerate() {
+                    let vb = (p & 0xff) as u8;
+                    let pmask = if vb <= 0x0f { 1u32 << (0x0f - vb) } else { 0 };
+                    for (d, v) in [(0x24, pmask), (0x28, p >> 8), (0x30, p >> 8)] {
+                        put(params, off + d + k * 0x10, v);
+                    }
+                }
+            }
+        }
+        if (t.masks[2] & (1u32 << i)) != 0 {
+            let off = 0x27a0 + i * 0x30;
+            let ([rm_type, ch_idx], p0) = (t.rel_meta[i], t.rel_param0[i]);
+            (params[off], params[off + 1]) = (rm_type, ch_idx);
+            if rm_type == 0 {
+                put(params, off + 0x08, p0);
+            } else if rm_type == 2 {
+                (params[off + 0x08], params[off + 0x09]) = (p0 as u8, ((p0 >> 8) & 1) as u8);
+            }
+        }
+    }
+    status::OK
+}
+
+/// 0x2080a612 for an attached GPU, reading its live decoded VBIOS Power Topology Table when present.
+#[inline(never)]
+pub fn pmgr_pwr_monitor_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_pwr_topology {
+        Some(VbiosTableRef::Static(t)) => pmgr_pwr_monitor_info_with_topology(Some(t), params),
+        Some(VbiosTableRef::Live {
+            gpu_id,
+            generation,
+            with_table,
+        }) => {
+            let mut out = status::INVALID_PARAM_STRUCT;
+            with_table(gpu_id, generation, &mut |t| {
+                out = pmgr_pwr_monitor_info_with_topology(t, params);
+            });
+            out
+        }
+        None => pmgr_pwr_monitor_info(params),
+    }
+}
+
 /// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
 /// on a Tesla P100 (stock divergence SD-268).
 #[inline(never)]

@@ -44251,3 +44251,77 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
 }
+
+#[test]
+fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
+    use crate::rmapi::nvml_ctrl as nvml;
+    let mut prom = std::vec![0u8; 0x1000];
+    prom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+    let s: u8 = prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add);
+    prom[0x10b] = s.wrapping_neg();
+    prom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x40, 0, 0, 2]);
+    prom[0x23c..0x240].copy_from_slice(&0x0400u32.to_le_bytes());
+    // Exact Tesla P4 (GP104 10de:1bb3, VBIOS 86.04.55.00.01) Power Topology Table 2.0.
+    prom[0x400..0x406].copy_from_slice(&[0x20, 6, 22, 20, 27, 15]);
+    for (i, b0, rail, v, p0, p1) in [
+        (0usize, 2u8, 0xf5u8, 0x00b7_1b00u32, 0x0100u32, 0u32),
+        (1, 1, 0xf6, 0x00b7_1b00, 0x0100, 0),
+        (2, 1, 0xf0, 0x00b7_1b00, 0x0200, 0),
+        (3, 1, 0xff, 0x00b7_1b00, 0, 0),
+        (4, 4, 0xfe, 0x0032_5aa0, 0x000b_b807, 0x000b_b80f),
+        (7, 2, 0xf1, 0x00b7_1b00, 0x0604, 0),
+        (10, 1, 1, 0x00b7_1b00, 5, 0),
+        (11, 1, 1, 0x00b7_1b00, 6, 0),
+    ] {
+        let e = 0x406 + i * 22;
+        (prom[e], prom[e + 1]) = (b0, rail);
+        for (d, w) in [(2, v), (6, 0x1000), (14, p0), (18, p1)] {
+            prom[e + d..e + d + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let rels = [0u8, 3, 1, 4, 4, 1, 5, 2, 6, 3];
+    let wts = [0x1000u32, 0x1000, 0xffff_f000, 0xffff_f000, 0x1000];
+    for (k, &wt) in wts.iter().enumerate() {
+        let r = 0x406 + 20 * 22 + rels[k * 2] as usize * 27;
+        (prom[r], prom[r + 1]) = (1, rels[k * 2 + 1]);
+        prom[r + 2..r + 6].copy_from_slice(&wt.to_le_bytes());
+    }
+    let mut topo = nvml::VbiosPowerTopology::EMPTY;
+    let rd = |b: &[u8], a: u64| {
+        u32::from_le_bytes(b[(a - 0x30_0000) as usize..][..4].try_into().unwrap())
+    };
+    assert!(nvml::read_prom_vbios_power_topology_into(
+        |a| rd(&prom, a),
+        &mut topo
+    ));
+    let mut out = std::vec![0u8; 11680];
+    let rc = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
+    assert_eq!(rc, status::OK);
+    let w = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    let hdr = [0, 8, 0xc, 0x10, 0x14, 0x18, 0x279c].map(w);
+    assert_eq!(hdr, [1, 0x0c9f, 1, 0xffff_ff00, 0xff_ffff, 0x64, 0x73]);
+    let c03 = [0x1c, 0x3c, 0x158, 0x178, 0x294, 0x2b4, 0x3d0].map(w);
+    assert_eq!(
+        c03,
+        [0xf501, 0x1_0000, 0xf603, 0x1_0000, 0xf003, 0x2_0000, 0xff03]
+    );
+    let c4 = [0x50c, 0x510, 0x530, 0x534, 0x53c, 0x540, 0x54c].map(w);
+    assert_eq!(c4, [0xfe04, 0x32_5aa0, 0x100, 0xbb8, 0xbb8, 1, 0xbb8]);
+    let c7 = [0x8c0, 0x8e0, 0xc74, 0xc94, 0xdb0, 0xdd0].map(w);
+    assert_eq!(c7, [0xf101, 0x6_0400, 0x103, 0x500, 0x103, 0x600]);
+    for (k, &wt) in wts.iter().enumerate() {
+        let o = 0x27a0 + rels[k * 2] as usize * 0x30;
+        assert_eq!((w(o), w(o + 8)), (u32::from(rels[k * 2 + 1]) << 8, wt));
+    }
+    assert_eq!((0..11680).step_by(4).filter(|&o| w(o) != 0).count(), 54);
+    prom[0x406] = 0x09;
+    assert!(!nvml::read_prom_vbios_power_topology_into(
+        |a| rd(&prom, a),
+        &mut topo
+    ));
+    let rc2 = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
+    assert_eq!(
+        (rc2, u32::from_le_bytes(out[8..12].try_into().unwrap())),
+        (status::OK, 0x83)
+    );
+}
