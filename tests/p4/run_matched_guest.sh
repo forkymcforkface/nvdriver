@@ -5,7 +5,7 @@ repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 accept=${P4_ACCEPT_DIR:-"$repo/target/p4-acceptance"}
 legacy=${P4_LEGACY_DIR:-"$repo/target/p4-validation"}
 guest=${P4_GUEST_DIR:-"$accept/guest"}
-hold_dir=${P4_HOLD_DIR:-"$accept/hold"}
+hold_dir=${P4_HOLD_DIR:-"$repo/target/p4-holds"}
 
 valid_bdf() { [[ ${1:-} =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; }
 
@@ -129,7 +129,7 @@ verify_matched_guest_run() {
 
 run_matched_guest_main() {
     local mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust}
-    local guest_mode accel cpu bdf="" p rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330}
+    local guest_mode accel cpu bdf="" p ps_out rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330}
     local -a vfio=()
     case "$mode" in
         cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;;
@@ -161,9 +161,8 @@ if transfer != [bdf]: raise SystemExit(f"Expected one GPU endpoint for this run,
 print(f"IOMMU members {sorted(members)}; transferring {transfer}")
 PYTHON
             test "$(( $(cat /proc/sys/kernel/tainted) & 128 ))" -eq 0
-            if ps -eLo stat,comm | grep -E '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)' >/dev/null; then
-                echo 'ABORT: blocked NVIDIA kernel thread' >&2; exit 1
-            fi
+            ps_out=$(ps -eLo stat,comm) || { echo 'ABORT: host thread inspection failed' >&2; exit 1; }
+            ! grep -E '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)' <<<"$ps_out" >/dev/null || { echo 'ABORT: blocked NVIDIA kernel thread' >&2; exit 1; }
             ulimit -l 8388608; accel=kvm cpu=host
             vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1") ;;
         *) exit 2 ;;

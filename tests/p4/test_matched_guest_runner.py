@@ -62,9 +62,9 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         _, hold_file, _ = self._run_verify_case(MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
         proc = self._run_bash('require_gpu_not_held "$1"', hold_file.parent, TEST_BDF)
         self.assertNotEqual(proc.returncode, 0); self.assertIn("on hold for recovery", proc.stderr)
-        p_a = self._run_bash('P4_GUEST_DIR=/tmp/gA source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
-        p_b = self._run_bash('P4_GUEST_DIR=/tmp/gB source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
-        self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout)); self.assertNotIn("/tmp/g", p_a.stdout)
+        for var in ("P4_GUEST_DIR", "P4_ACCEPT_DIR"):
+            p_a, p_b = (self._run_bash(f'{var}=/tmp/d{s} source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH)) for s in ("A", "B"))
+            self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout)); self.assertNotIn("/tmp/d", p_a.stdout)
 
     def test_preflight_mode_checks_shutdown_and_mode_without_creating_hold(self) -> None:
         ok_log = "P4_MODE=preflight-rust KERNEL=5.15 BDF=none\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
@@ -81,8 +81,8 @@ class MatchedGuestRunnerTest(unittest.TestCase):
             self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
         tmp_ka = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.assertNotEqual(self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF).returncode, 0)
-        self.assertFalse((tmp_ka / "hold" / f"{TEST_BDF}.hold").exists())
+        p_ka = self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF)
+        self.assertNotEqual(p_ka.returncode, 0); self.assertIn("Invalid P4_QEMU_KILL_AFTER_S", p_ka.stderr); self.assertFalse((tmp_ka / "hold" / f"{TEST_BDF}.hold").exists())
         for label, body, expect_rc in (("term", "#!/bin/bash\nsleep 5\n", 124), ("ignore_term", "#!/bin/bash\ntrap '' TERM\nprintf x >&$FD\nexec sleep 5\n", 137)):
             with self.subTest(label):
                 tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
