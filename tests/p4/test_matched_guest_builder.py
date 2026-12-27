@@ -2,14 +2,8 @@
 """Host-side unit tests for tests/p4/build_matched_guest.sh."""
 
 from __future__ import annotations
-
-import gzip
-import hashlib
-import os
+import gzip, hashlib, os, subprocess, tempfile, unittest
 from pathlib import Path
-import subprocess
-import tempfile
-import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 BUILDER = REPO / "tests/p4/build_matched_guest.sh"
@@ -46,41 +40,18 @@ ACCEPT_FILES = (
 )
 
 
-def _run(
-    cmd: list[str],
-    *,
-    env: dict[str, str] | None = None,
-    cwd: Path = REPO,
-    input_bytes: bytes | None = None,
-) -> subprocess.CompletedProcess[bytes]:
+def _run(cmd: list[str], *, env: dict[str, str] | None = None, cwd: Path = REPO, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(cmd, cwd=cwd, env=env, input=input_bytes, capture_output=True, check=False, timeout=30)
 
-
 def _stage_tree(root: Path) -> tuple[dict[str, str], Path, Path]:
-    accept = root / "accept"
-    legacy = root / "legacy"
-    guest = root / "guest"
+    accept, legacy, guest = root / "accept", root / "legacy", root / "guest"
     (legacy / "matched-vmfs/bin").mkdir(parents=True)
     (legacy / "matched-vmfs/bin/busybox").write_text("stub\n", encoding="utf-8")
-    for rel in LEGACY_FILES:
-        path = legacy / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"fixture:{rel}\n", encoding="utf-8")
-    for rel in ACCEPT_FILES:
-        path = accept / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"fixture:{rel}\n", encoding="utf-8")
-    init_script = root / "matched_guest_init.sh"
-    init_script.write_text("#!/bin/sh\necho stub\n", encoding="utf-8")
-    env = dict(os.environ)
-    env.update(
-        {
-            "P4_ACCEPT_DIR": str(accept),
-            "P4_LEGACY_DIR": str(legacy),
-            "P4_GUEST_DIR": str(guest),
-            "P4_INIT_SCRIPT": str(init_script),
-        }
-    )
+    for base, files in ((legacy, LEGACY_FILES), (accept, ACCEPT_FILES)):
+        for rel in files:
+            path = base / rel; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(f"fixture:{rel}\n", encoding="utf-8")
+    init_script = root / "matched_guest_init.sh"; init_script.write_text("#!/bin/sh\necho stub\n", encoding="utf-8")
+    env = dict(os.environ, P4_ACCEPT_DIR=str(accept), P4_LEGACY_DIR=str(legacy), P4_GUEST_DIR=str(guest), P4_INIT_SCRIPT=str(init_script))
     return env, legacy, guest
 
 
@@ -152,4 +123,22 @@ class BuildMatchedGuestTests(unittest.TestCase):
                 self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
                 (guest / "initramfs.cpio.gz").write_bytes(b"corrupted")
                 self.assertNotEqual(_run(["sha256sum", "--strict", "-c", str(manifest)]).returncode, 0)
+
+    def test_rejects_dir_destination_and_rolls_back_first_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); env, _legacy, guest = _stage_tree(root)
+            self.assertEqual(_run(["bash", str(BUILDER)], env=env).returncode, 0)
+            prior = (guest / "initramfs.cpio.gz").read_bytes()
+            (guest / "inputs.sha256").unlink(); (guest / "inputs.sha256").mkdir()
+            res = _run(["bash", str(BUILDER)], env=env)
+            self.assertNotEqual(res.returncode, 0); self.assertIn(b"non-regular destination", res.stderr)
+            self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
+            self.assertEqual(list((guest / "inputs.sha256").iterdir()), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); env, _legacy, guest = _stage_tree(root)
+            fake_bin = root / "bin"; fake_bin.mkdir(); mv_wrap = fake_bin / "mv"
+            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
+            mv_wrap.chmod(0o755); env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            self.assertNotEqual(_run(["bash", str(BUILDER)], env=env).returncode, 0)
+            self.assertEqual(list(guest.iterdir()), [])
 if __name__ == "__main__": unittest.main()

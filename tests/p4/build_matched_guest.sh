@@ -71,12 +71,19 @@ if [[ $initramfs_path == *\\* || $initramfs_path == *$'\n'* ]]; then
 else
     printf '%s  %s\n' "$initramfs_sha" "$initramfs_path" >> "$manifest_tmp"
 fi
-if [[ -f "$guest/initramfs.cpio.gz" ]]; then
+manifest_path="$guest/inputs.sha256"
+for dst in "$initramfs_path" "$manifest_path"; do
+    if [[ ( -e $dst || -L $dst ) && ( ! -f $dst || -L $dst ) ]]; then
+        echo "Refusing to overwrite non-regular destination: $dst" >&2; exit 1
+    fi
+done
+if [[ -f $initramfs_path ]]; then
     backup_tmp="$guest/.initramfs.backup.$$"
-    ln -f "$guest/initramfs.cpio.gz" "$backup_tmp"
+    ln -f "$initramfs_path" "$backup_tmp"
 fi
-mv -f "$initramfs_tmp" "$guest/initramfs.cpio.gz"
-if ! mv -f "$manifest_tmp" "$guest/inputs.sha256"; then
-    [[ -n $backup_tmp && -f $backup_tmp ]] && mv -f "$backup_tmp" "$guest/initramfs.cpio.gz"
+mv -f -T "$initramfs_tmp" "$initramfs_path"
+if ! mv -f -T "$manifest_tmp" "$manifest_path"; then
+    if [[ -n $backup_tmp && -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path"
+    else rm -f -- "$initramfs_path"; fi
     exit 1
 fi
