@@ -178,14 +178,18 @@ struct UpstreamTlsState {
 impl UpstreamTlsState {
     fn raise(
         target: PcieSpeed,
+        upstream_raw: u32,
         upstream_port: Option<UpstreamPortId>,
         require_port_identity: bool,
-        allow_absent_bridge: bool,
         get_upstream_tls: impl FnOnce() -> i32,
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
     ) -> Result<Self, NvStatus> {
         let prev_raw = get_upstream_tls();
-        if prev_raw == ERRNO_ENODEV && allow_absent_bridge {
+        // Root-bus / VFIO topologies with no upstream PCIe bridge report `upstream_raw == 0`,
+        // `upstream_port == None`, and `-ENODEV`; proceed with endpoint-only retraining without
+        // touching upstream TLS. An `-ENODEV` when a bridge was already reported (`upstream_raw != 0`
+        // or `upstream_port.is_some()`), or any other negative errno (`-EINVAL`/`-EIO`), aborts.
+        if prev_raw == ERRNO_ENODEV && upstream_raw == 0 && upstream_port.is_none() {
             return Ok(Self {
                 prev_tls: None,
                 port: None,
@@ -260,7 +264,6 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         set_upstream_tls,
         None,
         false,
-        true,
         io,
         delay_us,
     )
@@ -295,7 +298,6 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
         set_upstream_tls,
         pending_restore,
         true,
-        false,
         io,
         delay_us,
     )
@@ -312,7 +314,6 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
     rollback_on_shortfall: bool,
-    allow_absent_bridge: bool,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
@@ -341,9 +342,9 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
     }
     let mut upstream_tls = UpstreamTlsState::raise(
         effective,
+        upstream_raw,
         upstream_port,
         pending_restore.is_some(),
-        allow_absent_bridge,
         get_upstream_tls,
         &mut set_upstream_tls,
     )
@@ -1804,9 +1805,9 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
 
     let mut upstream_tls = match UpstreamTlsState::raise(
         target,
+        upstream_raw,
         upstream_port,
         pending_restore.is_some(),
-        false,
         get_upstream_tls,
         &mut set_upstream_tls,
     ) {
@@ -7232,13 +7233,26 @@ mod tests {
         struct CountingMock {
             lcs: u32,
             lcs2: u32,
+            cfg0: u32,
             writes: u32,
+        }
+        impl CountingMock {
+            fn gen1() -> Self {
+                Self {
+                    lcs: 1u32 << 16,
+                    lcs2: 1,
+                    cfg0: 0x0038_0000,
+                    writes: 0,
+                }
+            }
         }
         impl RegisterIo for CountingMock {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 Ok(match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => 0x1001,
                     NV_XVE_LINK_CONTROL_STATUS => self.lcs,
                     NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
                     _ => 0,
                 })
             }
@@ -7250,20 +7264,27 @@ mod tests {
                         let target = self.lcs2 & 0xf;
                         self.lcs = (self.lcs & !(0xf << 16)) | (target << 16);
                     }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0 = value & !0x1f;
+                        if (value & 0x1) != 0 {
+                            let target = match (value >> 18) & 0x3 {
+                                0 => 3u32,
+                                1 => 2,
+                                _ => 1,
+                            };
+                            self.lcs = (self.lcs & !(0xf << 16)) | (target << 16);
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
             }
         }
 
-        // Absent/non-PCIe bridge (-ENODEV = -19) and missing device (-EINVAL = -22) must abort
-        // before calling set_upstream_tls or writing any endpoint register.
-        for &err_rc in &[-19i32, -22i32] {
-            let mut mock = CountingMock {
-                lcs: 1u32 << 16,
-                lcs2: 1,
-                writes: 0,
-            };
+        // Vanished bridge (-ENODEV when upstream_raw != 0) and missing device (-EINVAL = -22)
+        // must abort before calling set_upstream_tls or writing any endpoint register.
+        for &err_rc in &[ERRNO_ENODEV, -22i32] {
+            let mut mock = CountingMock::gen1();
             let mut set_calls = 0u32;
             let err = apply_pcie_gen_override_checked(
                 3,
@@ -7283,13 +7304,37 @@ mod tests {
             assert_eq!(mock.writes, 0);
         }
 
-        // Non-pending legacy wrapper preserves endpoint-only retraining on absent/non-PCIe bridge
-        // (-ENODEV = -19), while still aborting on invalid device (-EINVAL = -22).
-        let mut non_pending_mock = CountingMock {
-            lcs: 1u32 << 16,
-            lcs2: 1,
-            writes: 0,
-        };
+        // Vanished bridge (-ENODEV when upstream_port is Some even if upstream_raw == 0)
+        // must also abort fail-closed.
+        let mut vanished_mock = CountingMock::gen1();
+        let mut vanished_set_calls = 0u32;
+        let vanished_err = apply_pcie_gen_override_with_upstream_and_pending(
+            3,
+            PcieSpeed::Gen3,
+            0,
+            Some(UpstreamPortId {
+                bdf_key: 1,
+                vid_did: 0x8086_1234,
+                dsn: 0,
+            }),
+            || ERRNO_ENODEV,
+            |_| {
+                vanished_set_calls += 1;
+                0
+            },
+            None,
+            &mut vanished_mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(vanished_err.status, NvStatus(0x56));
+        assert_eq!(vanished_set_calls, 0);
+        assert_eq!(vanished_mock.writes, 0);
+
+        // Root-bus / VFIO topology (upstream_raw == 0, upstream_port == None, -ENODEV)
+        // preserves endpoint-only retraining on both generic and legacy XP BIF paths
+        // (including pending-aware callers), while -EINVAL still aborts.
+        let mut non_pending_mock = CountingMock::gen1();
         let mut non_pending_set_calls = 0u32;
         let non_pending_ok = apply_pcie_gen_override_with_upstream(
             3,
@@ -7310,16 +7355,61 @@ mod tests {
         assert_eq!(non_pending_set_calls, 0);
         assert!(non_pending_mock.writes >= 2);
 
-        let mut einval_mock = CountingMock {
-            lcs: 1u32 << 16,
-            lcs2: 1,
-            writes: 0,
-        };
+        let mut pending_mock = CountingMock::gen1();
+        let mut pending_set_calls = 0u32;
+        let mut pending = PendingLegacyPcieRestore::default();
+        let pending_ok = apply_pcie_gen_override_with_upstream_and_pending(
+            3,
+            PcieSpeed::Gen3,
+            0,
+            None,
+            || ERRNO_ENODEV,
+            |_| {
+                pending_set_calls += 1;
+                0
+            },
+            Some(&mut pending),
+            &mut pending_mock,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            pending_ok,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(pending_set_calls, 0);
+        assert!(pending.is_empty());
+
+        let mut legacy_xp_mock = CountingMock::gen1();
+        let mut legacy_xp_set_calls = 0u32;
+        let legacy_xp_ok = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            0,
+            None,
+            || ERRNO_ENODEV,
+            |_| {
+                legacy_xp_set_calls += 1;
+                0
+            },
+            Some(&mut pending),
+            &mut legacy_xp_mock,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_xp_ok,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(legacy_xp_set_calls, 0);
+        assert!(pending.is_empty());
+
+        let mut einval_mock = CountingMock::gen1();
         let mut einval_set_calls = 0u32;
         let non_pending_einval = apply_pcie_gen_override_with_upstream(
             3,
             PcieSpeed::Gen3,
-            3,
+            0,
             || -22,
             |_| {
                 einval_set_calls += 1;
@@ -7333,11 +7423,7 @@ mod tests {
         assert_eq!(einval_mock.writes, 0);
 
         // Legitimate unprogrammed 0 TLS baseline skips set_upstream_tls and still retrains endpoint.
-        let mut mock = CountingMock {
-            lcs: 1u32 << 16,
-            lcs2: 1,
-            writes: 0,
-        };
+        let mut mock = CountingMock::gen1();
         let mut set_calls = 0u32;
         let ok = apply_pcie_gen_override_checked(
             3,
