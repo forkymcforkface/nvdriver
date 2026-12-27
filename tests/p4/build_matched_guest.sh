@@ -88,6 +88,7 @@ manifest_path="$guest/inputs.sha256"
         fi
     done
     if [[ -f $initramfs_path ]]; then ln -f "$initramfs_path" "$backup_tmp"; fi
+    trap '' INT TERM HUP
     pub_state=1; mv -f -T "$initramfs_tmp" "$initramfs_path"
     mv -f -T "$manifest_tmp" "$manifest_path"; pub_state=2
 ) 9< "$guest"

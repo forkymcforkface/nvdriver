@@ -105,15 +105,16 @@ class BuildMatchedGuestTests(unittest.TestCase):
             self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
             self.assertEqual(list((guest / "inputs.sha256").iterdir()), [])
             (guest / "inputs.sha256").rmdir(); (guest / "inputs.sha256").write_bytes(prior_m)
-            fake_bin = root / "bin"; fake_bin.mkdir(); mv_wrap = fake_bin / "mv"
-            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
-            mv_wrap.chmod(0o755); fail_env = dict(env, PATH=f"{fake_bin}:{env['PATH']}")
+            def mv_fail_env(base_root: Path, base_env: dict[str, str], pat: str) -> dict[str, str]:
+                fbin = base_root / "bin"; fbin.mkdir(exist_ok=True); mw = fbin / "mv"
+                mw.write_text(f'#!/bin/sh\ncase "$*" in {pat}) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
+                mw.chmod(0o755); return dict(base_env, PATH=f"{fbin}:{base_env['PATH']}")
+            fail_env = mv_fail_env(root, env, "*inputs.sha256")
             (legacy / "matched-vmfs/bin/busybox").write_text("changed\n", encoding="utf-8")
             self.assertNotEqual(_run(["bash", str(BUILDER)], env=fail_env).returncode, 0)
             self.assertEqual(((guest / "initramfs.cpio.gz").read_bytes(), (guest / "inputs.sha256").read_bytes()), (prior, prior_m))
             self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
-            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256|*.initramfs.backup.*) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
-            rb_fail = _run(["bash", str(BUILDER)], env=fail_env)
+            rb_fail = _run(["bash", str(BUILDER)], env=mv_fail_env(root, env, "*inputs.sha256|*.initramfs.backup.*"))
             self.assertNotEqual(rb_fail.returncode, 0); self.assertIn(b"Rollback failed; preserved backup at:", rb_fail.stderr)
             backups = [p for p in guest.iterdir() if p.name.startswith(".initramfs.backup.")]
             self.assertEqual(len(backups), 1); self.assertEqual(backups[0].read_bytes(), prior)
@@ -136,9 +137,6 @@ class BuildMatchedGuestTests(unittest.TestCase):
             self.assertEqual(_run(["sha256sum", "--strict", "-c", str(guest / "inputs.sha256")]).returncode, 0)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); env, _legacy, guest = _stage_tree(root)
-            fake_bin = root / "bin"; fake_bin.mkdir(); mv_wrap = fake_bin / "mv"
-            mv_wrap.write_text('#!/bin/sh\ncase "$*" in *inputs.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n', encoding="utf-8")
-            mv_wrap.chmod(0o755); env["PATH"] = f"{fake_bin}:{env['PATH']}"
-            self.assertNotEqual(_run(["bash", str(BUILDER)], env=env).returncode, 0)
+            self.assertNotEqual(_run(["bash", str(BUILDER)], env=mv_fail_env(root, env, "*inputs.sha256")).returncode, 0)
             self.assertEqual(list(guest.iterdir()), [])
 if __name__ == "__main__": unittest.main()
