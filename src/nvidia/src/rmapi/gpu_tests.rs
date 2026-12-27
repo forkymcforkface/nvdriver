@@ -41046,4 +41046,26 @@ fn publish_gp104_fb_geometry_updates_topology_and_preserves_ecc_masks() {
     assert_eq!(merged.l2_cache_bytes, 2 * 1024 * 1024);
     assert_eq!(facts.props.l2_cache.total_l2_bytes, 2 * 1024 * 1024);
     assert_eq!(facts.fb_words, 0x3ff);
+
+    // When full fb_geo decoding failed (fb_geo is None) but fuse-only ECC decoding recorded
+    // a non-contiguous physical mask (e.g. OPT_FBIO=2 -> phys 0, 2, 3 -> subp 0xf3),
+    // publish_gp104_fb_geometry preserves both physical masks instead of publishing zeroes
+    // that would let known_live_ecc_subp_mask infer a contiguous 0x3f mask from bus_width.
+    let mut fuse_only = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    fuse_only.ecc_active_subp_mask = Some(0xf3);
+    fuse_only.publish_gp104_fb_geometry(
+        8,
+        Gp104FramebufferGeometry {
+            bus_width_bits: 192,
+            fbp_count: 3,
+            fbp_mask: 0xd,
+            l2_bytes: 1536 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+        },
+    );
+    let preserved = fuse_only.fb_geo.expect("fb_geo populated from GP104");
+    assert_eq!(preserved.active_subp_mask, 0xf3);
+    assert_eq!(preserved.partition_mask, 0xd);
+    assert_eq!(fuse_only.known_live_ecc_subp_mask(), Some(0xf3));
 }

@@ -4332,15 +4332,28 @@ impl GpuFacts {
     }
     /// Publishes GP104 framebuffer geometry decoded from [`crate::gpu::rom_bit::gp104_ram_type`]
     /// and [`crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read`], preserving any
-    /// `partition_mask` and `active_subp_mask` already decoded by [`Self::publish_fb_geo`].
+    /// `partition_mask` and `active_subp_mask` already decoded by [`Self::publish_fb_geo`] or
+    /// verified fuse-only ECC state (`ecc_active_subp_mask`).
     pub fn publish_gp104_fb_geometry(
         &mut self,
         ram_type: u32,
         geometry: crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
     ) {
-        let (partition_mask, active_subp_mask) = self
+        let active_subp_mask = self
             .fb_geo
-            .map_or((0, 0), |geo| (geo.partition_mask, geo.active_subp_mask));
+            .map(|geo| geo.active_subp_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| self.ecc_active_subp_mask.filter(|&m| m != 0))
+            .unwrap_or(0);
+        let partition_mask = self
+            .fb_geo
+            .map(|geo| geo.partition_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| {
+                (active_subp_mask != 0)
+                    .then(|| u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask)))
+            })
+            .unwrap_or(0);
         self.fb_geo = Some(FbGeometry {
             bus_width: geometry.bus_width_bits,
             ram_type,
