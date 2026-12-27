@@ -44295,7 +44295,6 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
         .facts_mut(p4.gpu_id)
         .unwrap()
         .vbios_volt_policies = Some(VbiosTableRef::Static(leaked));
-
     // Stock 580.178.04 [O] Tesla P4 0x2080b209 (524 B): verify all 131 dwords bit-for-bit.
     let mut out = std::vec![0u8; 0x20c];
     assert_eq!(p4.control(CMD, &mut out), status::OK.0);
@@ -44304,7 +44303,6 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
         let want = want_nz.iter().find(|x| x.0 == off).map_or(0, |x| x.1);
         assert_eq!(word(&out, off), want, "diff @ +0x{off:04x}");
     }
-
     // Out-of-mask bit -> INVALID_ARGUMENT untouched; short -> 0x3a.
     let mut bad = std::vec![0xaau8; 0x20c];
     put_u32(&mut bad, 4, 2);
@@ -44315,7 +44313,6 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     assert_eq!(p4.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
     let s = info(Some(&decoded), &mut short);
     assert_eq!(s, status::INVALID_PARAM_STRUCT);
-
     // All v1.0 policy types (1, 0 skipped, 2 with 19-byte extended deltas, 4 ramp, 5 mask).
     let mut tbl = [0u8; 5 + 5 * 19];
     tbl[..7].copy_from_slice(&[0x10, 5, 19, 5, 2, 1, 2]);
@@ -44354,11 +44351,13 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
         assert!(!read_pol(true, rd, &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
     }
     let no_devs = build_prom(&[0x10, 5, 9, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], false);
-    assert!(!decode(&no_devs, &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
     let mut over32 = [0u8; 4 + 33 * 9];
     over32[..5].copy_from_slice(&[0x10, 4, 9, 33, 1]);
     over32[4 + 32 * 9] = 1;
-    assert!(!decode(&build_prom(&over32, true), &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
+    for bad in [&no_devs, &build_prom(&over32, true)] {
+        tmp = multi;
+        assert!(!decode(bad, &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
+    }
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
 }
