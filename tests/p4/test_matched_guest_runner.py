@@ -62,9 +62,10 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         _, hold_file, _ = self._run_verify_case(MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
         proc = self._run_bash('require_gpu_not_held "$1"', hold_file.parent, TEST_BDF)
         self.assertNotEqual(proc.returncode, 0); self.assertIn("on hold for recovery", proc.stderr)
+        expected = str(Path(__file__).resolve().parents[2] / "target" / "p4-holds")
         for var in ("P4_GUEST_DIR", "P4_ACCEPT_DIR"):
-            p_a, p_b = (self._run_bash(f'{var}=/tmp/d{s} source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH)) for s in ("A", "B"))
-            self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout)); self.assertNotIn("/tmp/d", p_a.stdout)
+            p_a, p_b = (self._run_bash(f'cd /tmp; {var}=/tmp/d{s} source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH)) for s in ("A", "B"))
+            self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout, p_b.stdout), (0, 0, expected, expected))
 
     def test_preflight_mode_checks_shutdown_and_mode_without_creating_hold(self) -> None:
         ok_log = "P4_MODE=preflight-rust KERNEL=5.15 BDF=none\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
@@ -80,7 +81,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         for bad_q, bad_t, exp in (("", "0", "qemu_nonzero_exit"), ("0", "", "serial_recorder_failed")):
             p_m, h_m, _ = self._run_verify_case(CLEAN_CUDA_LOG, qemu_rc=bad_q, tee_rc=bad_t)
             self.assertNotEqual(p_m.returncode, 0); self.assertIn(f"reason={exp}\n", h_m.read_text(encoding="utf-8"))
-        for label, stub in (("trunc_status", 'timeout() { printf "0\\n" > "$7"; return 0; }'), ("wrap_fail_00", 'timeout() { printf "0 0\\n" > "$7"; return 9; }')):
+        for label, stub in (("trunc_status", 'timeout() { printf "0\\n" > "$9"; return 0; }'), ("wrap_fail_00", 'timeout() { printf "0 0\\n" > "$9"; return 9; }')):
             tmp_w = Path(self.enterContext(tempfile.TemporaryDirectory())); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
             pw = self._run_bash(f'{stub}\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 1 "$2" true\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', tmp_w / "hold", TEST_BDF, str(lg))
             self.assertNotEqual(pw.returncode, 0, label); self.assertTrue((tmp_w / "hold" / f"{TEST_BDF}.hold").exists(), label)

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 accept=${P4_ACCEPT_DIR:-"$repo/target/p4-acceptance"}
 legacy=${P4_LEGACY_DIR:-"$repo/target/p4-validation"}
 guest=${P4_GUEST_DIR:-"$accept/guest"}
