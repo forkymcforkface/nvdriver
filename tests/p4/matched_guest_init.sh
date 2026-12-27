@@ -85,7 +85,8 @@ cleanup() {
     if grep -q '^nvidia_rs ' "$proc_modules" 2>/dev/null; then
         if [ ! -r "$proc_mounts" ]; then status=1; else
             for node in /sys/module /proc/driver /dev/nvidia-uvm /dev/nvidia0 /dev/nvidiactl; do
-                if grep -q " $node " "$proc_mounts"; then step "umount-${node##*/}" 10 umount "$node" || status=1; fi
+                mnt_rc=0; grep -q " $node " "$proc_mounts" || mnt_rc=$?
+                if [ "$mnt_rc" -eq 0 ]; then step "umount-${node##*/}" 10 umount "$node" || status=1; elif [ "$mnt_rc" -ne 1 ]; then status=1; fi
             done
         fi
         if [ -n "$bdf" ] && [ -e "$sys_pci/drivers/nvidia_rs/$bdf" ]; then

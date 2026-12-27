@@ -25,9 +25,7 @@ step() {
 dmesg() { [ "${dmesg_rc:-0}" -eq 0 ] || return "$dmesg_rc"; printf '%s\n' "$diagnostic"; }
 
 bdf=
-P4_PROC_MODULES="$tmp/modules"
-P4_PROC_MOUNTS="$tmp/mounts"
-P4_SYS_PCI="$tmp/pci"
+P4_PROC_MODULES="$tmp/modules" P4_PROC_MOUNTS="$tmp/mounts" P4_SYS_PCI="$tmp/pci"
 export P4_PROC_MODULES P4_PROC_MOUNTS P4_SYS_PCI
 
 expect_teardown() {
@@ -66,6 +64,7 @@ P4_PROC_MODULES="$tmp/missing" expect_teardown 1 'nvidia_rs: module unloaded'
 dmesg_rc=1 expect_teardown 1 'nvidia_rs: module unloaded'
 dmesg_rc=0
 (grep() { [ "${1:-}" = "-Eiq" ] && return 2; command grep "$@"; }; expect_teardown 1 'nvidia_rs: runtime worker teardown failed (-5); GPU session quarantined')
+(printf 'nvidia_rs 16384 0 - Live 0x0\n' > "$tmp/modules"; printf 'tmpfs /sys/module tmpfs rw 0 0\n' > "$tmp/mounts"; grep() { [ "${2:-}" = " /sys/module " ] && return 2; command grep "$@"; }; rmmod() { : > "$tmp/modules"; }; expect_teardown 1 'nvidia_rs: module unloaded'; test ! -s "$tmp/modules")
 
 # A still-bound PCI device must fail teardown even when modules and dmesg look clean.
 mkdir -p "$tmp/pci/devices/0000:01:00.0"
