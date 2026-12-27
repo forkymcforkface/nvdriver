@@ -1608,16 +1608,9 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     if requested_cap.is_some() && before >= target {
         return Ok(Some((before, target, before)));
     }
-    let mut get_upstream_tls = Some(get_upstream_tls);
-    let validated_upstream_tls = if before < target {
-        let prev_raw = get_upstream_tls.take().map_or(ERRNO_ENODEV, |f| f());
-        Some(
-            UpstreamTlsState::validate_prev(prev_raw, upstream_raw, upstream_port)
-                .map_err(LegacyBifError::primary)?,
-        )
-    } else {
-        None
-    };
+    let validated_upstream_tls =
+        UpstreamTlsState::validate_prev(get_upstream_tls(), upstream_raw, upstream_port)
+            .map_err(LegacyBifError::primary)?;
 
     let (mut s_8c300, mut s_2241c, mut s_8841c, mut s_lcs2, mut s_cya0) =
         (None, None, None, None, None);
@@ -1834,26 +1827,13 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         return Ok(Some((before, target, before)));
     }
 
-    let mut upstream_tls = match match validated_upstream_tls {
-        Some(prev) => UpstreamTlsState::raise_from_validated(
-            target,
-            prev,
-            upstream_port,
-            pending_restore.is_some(),
-            &mut set_upstream_tls,
-        ),
-        None => {
-            let prev_raw = get_upstream_tls.take().map_or(ERRNO_ENODEV, |f| f());
-            UpstreamTlsState::raise(
-                target,
-                upstream_raw,
-                upstream_port,
-                pending_restore.is_some(),
-                || prev_raw,
-                &mut set_upstream_tls,
-            )
-        }
-    } {
+    let mut upstream_tls = match UpstreamTlsState::raise_from_validated(
+        target,
+        validated_upstream_tls,
+        upstream_port,
+        pending_restore.is_some(),
+        &mut set_upstream_tls,
+    ) {
         Ok(state) => state,
         Err(status) => {
             let mut cleanup_status = None;
@@ -2102,7 +2082,6 @@ impl PcieBifState {
     }
 
     fn read_settled_entry_speed(
-        &self,
         io: &mut impl RegisterIo,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<PcieSpeed, (NvStatus, Option<PcieSpeed>)> {
@@ -2112,12 +2091,11 @@ impl PcieBifState {
         if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
             // Never report a no-op match or mid-training baseline while an earlier
             // (e.g. rollback) retrain is still in flight: wait for training to settle
-            // and use the settled pre-change speed as `before`.
-            Self::wait_for_link_training_clear(io, delay_us)
+            // and decode the settled sample directly so training cannot restart
+            // between the wait and a second status read.
+            let settled = Self::wait_for_link_training_clear(io, delay_us)
                 .map_err(|st| (st, Some(entry_speed)))?;
-            self.read_link_status(io)
-                .map_err(|st| (st, Some(entry_speed)))
-                .map(|st| st.speed)
+            Ok(PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1))
         } else {
             Ok(entry_speed)
         }
@@ -2133,9 +2111,7 @@ impl PcieBifState {
         upstream_max: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let before = self
-            .read_settled_entry_speed(io, &mut delay_us)
-            .map_err(|(st, _)| st)?;
+        let before = Self::read_settled_entry_speed(io, &mut delay_us).map_err(|(st, _)| st)?;
         let effective = requested.min(self.max_speed).min(upstream_max);
         if before >= effective {
             return Ok((before, before));
@@ -2154,7 +2130,7 @@ impl PcieBifState {
         upstream_max: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
-        let before = self.read_settled_entry_speed(io, &mut delay_us)?;
+        let before = Self::read_settled_entry_speed(io, &mut delay_us)?;
         let effective = requested.min(self.max_speed).min(upstream_max);
         if before == effective {
             return Ok((before, before));
@@ -7531,6 +7507,28 @@ mod tests {
             assert!(ovr_pending.is_empty());
         }
 
+        // Automatic legacy setup must also reject getter errors before endpoint writes
+        // even when the initial settled sample already meets target (a refreshed sample
+        // after prerequisites could still fall below target).
+        let mut auto_gen3_mock = CountingMock::gen1();
+        auto_gen3_mock.lcs = (16 << 20) | (3 << 16);
+        let mut auto_gen3_set_calls = 0u32;
+        let auto_gen3_err = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || -5,
+            |_| {
+                auto_gen3_set_calls += 1;
+                0
+            },
+            &mut auto_gen3_mock,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(auto_gen3_err, LegacyBifError::primary(NvStatus(0x56)));
+        assert_eq!(auto_gen3_set_calls, 0);
+        assert_eq!(auto_gen3_mock.writes, 0);
+
         // Legitimate unprogrammed 0 TLS baseline skips set_upstream_tls and still retrains endpoint.
         let mut mock = CountingMock::gen1();
         let mut set_calls = 0u32;
@@ -7634,6 +7632,7 @@ mod tests {
     fn force_link_speed_waits_for_entry_training_before_accepting_speed() {
         struct EntryTrainingMock {
             training_polls: u32,
+            settled_seen: bool,
             lcs: u32,
             lcs2: u32,
             retrains: u32,
@@ -7645,6 +7644,13 @@ mod tests {
                         if self.training_polls > 0 {
                             self.training_polls -= 1;
                             // Transiently reports Gen3 while training is still active, then settles Gen1.
+                            Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16))
+                        } else if !self.settled_seen {
+                            self.settled_seen = true;
+                            Ok(self.lcs)
+                        } else if (self.lcs2 & 0xf) == 1 {
+                            // Any redundant second status read before `set_target_speed` writes LCS2
+                            // would observe restarted training transiently reporting Gen3.
                             Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16))
                         } else {
                             Ok(self.lcs)
@@ -7671,6 +7677,7 @@ mod tests {
         let bif = PcieBifState::new(PcieSpeed::Gen3);
         let mut regs = EntryTrainingMock {
             training_polls: 2,
+            settled_seen: false,
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
             retrains: 0,
