@@ -491,18 +491,20 @@ Existing entries keep their original numbers.
 
 ## Clocks and P0 Restore
 
-### SD-281: the clock-domain info of a GV100 names no voltage/frequency points
+### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 
 - **Stock:** `0x20809029` gives two indices per clock domain into a list of voltage/frequency points. `_nv019506rm` sets
   both to `0xff` (`0x18e813`), `_nv012322rm` replaces them when points are linked (`0x18e0b0` to `0x18e195`), and
-  `_nv012317rm` puts them into the reply (`0x18eea8`).
+  `_nv012317rm` puts them into the reply (`0x18eea8`). On a Tesla P4 (`GP104`) stock `580.178.04` reports `GPC2CLK`
+  (`0x1000`, `clkWhich=1`, indices `0x00..=0x4f`) and `MCLK` (`0x10`, `clkWhich=4`, indices `0x50..=0x51`) with
+  `[0, 0]` delta bounds.
 - **nvdriver:** both indices are always `0xff`.
-- **Why:** nvdriver has no such list for a GV100 (`0x2080902b`), and NVML's clock-offset calls do not read the indices
-  (`libnvidia-ml.so.580.178.04`, `0x104478` to `0x1044d1` and `0x105257` to `0x105305`).
+- **Why:** nvdriver has no such list for GV100 or Tesla P4/P40 (`0x2080902b`), and NVML's clock-offset calls do not
+  read the indices (`libnvidia-ml.so.580.178.04`, `0x104478` to `0x1044d1` and `0x105257` to `0x105305`).
 - **Stock's likely reason:** guess: with them a caller can look up a domain's voltage/frequency curve.
 - **Suspect it when:** a program that sends `0x20809029` itself finds no voltage/frequency points for a clock on a GV100
-  where stock names some.
-- **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`gv100_clk_domains_info`).
+  or Tesla P4/P40 where stock names some.
+- **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`pre_gsp_clk_domains_info`).
 - **Status:** open.
 
 ### SD-286: 620 userspace on GSP-RM 580 reads a clock's target as its actual clock

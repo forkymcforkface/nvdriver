@@ -42018,24 +42018,35 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     }
 }
 
-#[test]
-fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
-    use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
+fn assert_pre_gsp_clock_offset_domains(sub: &mut Gp100Subdevice, expected_gpc_domain: u32) {
+    use crate::gpu::gsp_clk_offset::{
+        parse_prog_domains, CLK_DOMAIN_GPCCLK, CLK_DOMAIN_MCLK, CONTROL_BYTES, GET_INFO_BYTES,
+    };
     use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
 
-    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
     let mut info = std::vec![0xa5; GET_INFO_BYTES];
     assert_eq!(sub.control(CMD_CLK_9029, &mut info), status::OK.0);
     assert_eq!(&info[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
-    let domains = parse_prog_domains(&info).unwrap();
-    assert_eq!(domains.prog_mask, 3);
-    for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
-        let range = range.unwrap();
-        assert_eq!(range.index as usize, index);
-        assert_eq!((range.min_khz, range.max_khz), (0, 0));
+    assert_eq!(word(&info, 4), 3);
+    if expected_gpc_domain == CLK_DOMAIN_GPCCLK {
+        let domains = parse_prog_domains(&info).unwrap();
+        assert_eq!(domains.prog_mask, 3);
+        for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
+            let range = range.unwrap();
+            assert_eq!(range.index as usize, index);
+            assert_eq!((range.min_khz, range.max_khz), (0, 0));
+        }
+    }
+    for (index, (domain, clock)) in [(expected_gpc_domain, 1u32), (CLK_DOMAIN_MCLK, 4u32)]
+        .into_iter()
+        .enumerate()
+    {
         let base = 8 + index * 28;
         assert_eq!(&info[base..base + 2], &[1, 1]);
-        assert_eq!(word(&info, base + 8), [1, 4][index]);
+        assert_eq!(word(&info, base + 4), domain);
+        assert_eq!(word(&info, base + 8), clock);
+        assert_eq!(word(&info, base + 16), 0);
+        assert_eq!(word(&info, base + 20), 0);
         assert_eq!(&info[base + 2..base + 4], &[0xa5; 2]);
         assert_eq!(&info[base + 12..base + 16], &[0xa5; 4]);
         assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
@@ -42074,11 +42085,46 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
         sub.control(CMD_CLK_9030, &mut invalid),
         status::INVALID_DATA.0
     );
-    let mut other = Gp100Subdevice::new();
-    assert_eq!(
-        other.control(CMD_CLK_9029, &mut info),
-        status::INVALID_STATE.0
-    );
+}
+
+#[test]
+fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
+    use crate::gpu::gsp_clk_offset::{
+        CLK_DOMAIN_GPC2CLK, CLK_DOMAIN_GPCCLK, CONTROL_BYTES, GET_INFO_BYTES,
+    };
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
+
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    assert_pre_gsp_clock_offset_domains(&mut gv100, CLK_DOMAIN_GPCCLK);
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    assert_pre_gsp_clock_offset_domains(&mut p4, CLK_DOMAIN_GPC2CLK);
+
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    assert_pre_gsp_clock_offset_domains(&mut p40, CLK_DOMAIN_GPC2CLK);
+
+    // Boards without verified static-zero client clock domains keep returning INVALID_STATE:
+    // GP100, GeForce Pascal (which may carry non-zero VBIOS overclock ranges), and Tesla P4 with
+    // unread VBIOS or a virtual (non-physical) device.
+    let mut info = std::vec![0xa5; GET_INFO_BYTES];
+    let mut ctrl = std::vec![0; CONTROL_BYTES];
+    for mut refused in [
+        Gp100Subdevice::new(),
+        Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de),
+        Gp100Subdevice::with_chip(P4_IDS.0, P4_IDS.1),
+    ] {
+        assert_eq!(
+            refused.control(CMD_CLK_9029, &mut info),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(
+            refused.control(CMD_CLK_9030, &mut ctrl),
+            status::INVALID_STATE.0
+        );
+    }
+    p4.facts().props.is_virtual = true;
+    assert_eq!(p4.control(CMD_CLK_9029, &mut info), status::INVALID_STATE.0);
+    assert_eq!(p4.control(CMD_CLK_9030, &mut ctrl), status::INVALID_STATE.0);
 }
 
 /// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that

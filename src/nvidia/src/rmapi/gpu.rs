@@ -16812,11 +16812,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
-            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
-                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            ctrl_ext4::CMD_CLK_9029
+                if gpu.is_physical() && (gpu.is_gv100() || gpu.tesla_clocks().is_some()) =>
+            {
+                let gpc = if gpu.is_gv100() {
+                    crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPCCLK
+                } else {
+                    crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPC2CLK
+                };
+                crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_info(gpc, params)
             }
-            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
-                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            ctrl_ext4::CMD_CLK_9030
+                if gpu.is_physical() && (gpu.is_gv100() || gpu.tesla_clocks().is_some()) =>
+            {
+                crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_control(params)
             }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
             // which NVML reads on the way to `-ac` and for the supported clocks; nothing is
