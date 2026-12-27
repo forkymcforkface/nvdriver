@@ -240,7 +240,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
     upstream_raw: u32,
-    get_upstream_tls: impl FnOnce() -> u32,
+    get_upstream_tls: impl FnOnce() -> i32,
     set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     delay_us: impl FnMut(u32),
@@ -250,7 +250,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         device_max,
         upstream_raw,
         None,
-        || i32::try_from(get_upstream_tls()).unwrap_or(-1),
+        get_upstream_tls,
         set_upstream_tls,
         None,
         io,
@@ -6941,7 +6941,7 @@ mod tests {
             retrains: 0,
         };
         let mut prod_bridge_tls = 1u32;
-        let initial_prod_bridge_tls = prod_bridge_tls;
+        let initial_prod_bridge_tls = prod_bridge_tls as i32;
         let res_prod = apply_pcie_gen_override_with_upstream(
             3,
             PcieSpeed::Gen3,
@@ -6959,6 +6959,30 @@ mod tests {
         assert_eq!(prod_mock.lcs2 & 0xf, 1);
         assert_eq!((prod_mock.lcs >> 16) & 0xf, 1);
         assert_eq!(prod_mock.retrains, 2);
+
+        // Negative upstream TLS read errors abort before touching the bridge or endpoint.
+        let mut err_mock = GenericRollbackMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            fail_lcs2_restore: false,
+            retrains: 0,
+        };
+        let mut set_called = false;
+        let res_err = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || -5,
+            |_| {
+                set_called = true;
+                0
+            },
+            &mut err_mock,
+            |_| {},
+        );
+        assert_eq!(res_err, None);
+        assert!(!set_called);
+        assert_eq!(err_mock.retrains, 0);
     }
 
     #[test]

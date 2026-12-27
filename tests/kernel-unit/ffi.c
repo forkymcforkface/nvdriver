@@ -12,7 +12,7 @@
 
 /* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
+int nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
 int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
