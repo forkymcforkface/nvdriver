@@ -166,6 +166,10 @@ pub fn effective_pcie_gen_for_bdf(
 /// Only raises (and later restores) a valid non-zero PCIe generation (`1..=0xf`) strictly below
 /// `target`. A `0` baseline is unprogrammed/unrestorable and left untouched; values `>= target`
 /// (including Gen4..Gen6 bridges) are already sufficient and preserved untouched.
+/// Linux `-ENODEV`, returned by `nv_rs_pci_upstream_get_target_gen` when the device has no
+/// PCIe upstream bridge (e.g. root-bus / VFIO topologies).
+const ERRNO_ENODEV: i32 = -19;
+
 struct UpstreamTlsState {
     prev_tls: Option<u32>,
     port: Option<UpstreamPortId>,
@@ -176,10 +180,17 @@ impl UpstreamTlsState {
         target: PcieSpeed,
         upstream_port: Option<UpstreamPortId>,
         require_port_identity: bool,
+        allow_absent_bridge: bool,
         get_upstream_tls: impl FnOnce() -> i32,
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
     ) -> Result<Self, NvStatus> {
         let prev_raw = get_upstream_tls();
+        if prev_raw == ERRNO_ENODEV && allow_absent_bridge {
+            return Ok(Self {
+                prev_tls: None,
+                port: None,
+            });
+        }
         if prev_raw < 0 {
             return Err(NvStatus(0x56));
         }
@@ -254,6 +265,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         set_upstream_tls,
         None,
         false,
+        true,
         io,
         delay_us,
     )
@@ -288,6 +300,7 @@ pub fn apply_pcie_gen_override_with_upstream_and_pending<R: RegisterIo>(
         set_upstream_tls,
         pending_restore,
         true,
+        false,
         io,
         delay_us,
     )
@@ -304,6 +317,7 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
     rollback_on_shortfall: bool,
+    allow_absent_bridge: bool,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
@@ -334,6 +348,7 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
         effective,
         upstream_port,
         pending_restore.is_some(),
+        allow_absent_bridge,
         get_upstream_tls,
         &mut set_upstream_tls,
     )
@@ -1761,6 +1776,7 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         target,
         upstream_port,
         pending_restore.is_some(),
+        false,
         get_upstream_tls,
         &mut set_upstream_tls,
     ) {
@@ -7236,6 +7252,55 @@ mod tests {
             assert_eq!(set_calls, 0);
             assert_eq!(mock.writes, 0);
         }
+
+        // Non-pending legacy wrapper preserves endpoint-only retraining on absent/non-PCIe bridge
+        // (-ENODEV = -19), while still aborting on invalid device (-EINVAL = -22).
+        let mut non_pending_mock = CountingMock {
+            lcs: 1u32 << 16,
+            lcs2: 1,
+            writes: 0,
+        };
+        let mut non_pending_set_calls = 0u32;
+        let non_pending_ok = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            0,
+            || ERRNO_ENODEV,
+            |_| {
+                non_pending_set_calls += 1;
+                0
+            },
+            &mut non_pending_mock,
+            |_| {},
+        );
+        assert_eq!(
+            non_pending_ok,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(non_pending_set_calls, 0);
+        assert!(non_pending_mock.writes >= 2);
+
+        let mut einval_mock = CountingMock {
+            lcs: 1u32 << 16,
+            lcs2: 1,
+            writes: 0,
+        };
+        let mut einval_set_calls = 0u32;
+        let non_pending_einval = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || -22,
+            |_| {
+                einval_set_calls += 1;
+                0
+            },
+            &mut einval_mock,
+            |_| {},
+        );
+        assert_eq!(non_pending_einval, None);
+        assert_eq!(einval_set_calls, 0);
+        assert_eq!(einval_mock.writes, 0);
 
         // Legitimate unprogrammed 0 TLS baseline skips set_upstream_tls and still retrains endpoint.
         let mut mock = CountingMock {
