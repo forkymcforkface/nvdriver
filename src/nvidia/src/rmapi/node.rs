@@ -7430,6 +7430,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 fuse: values[1],
             });
         }
+        facts.attach_regs_attempted = true;
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
             facts.vgx_fuse_read = true;

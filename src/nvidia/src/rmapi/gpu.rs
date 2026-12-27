@@ -3058,6 +3058,8 @@ pub struct GpuFacts {
     pub is_vgx: bool,
     /// The attach has read the VGX branding fuse, so a false `is_vgx` is a clear fuse.
     pub vgx_fuse_read: bool,
+    /// `gpu_attach_registers` has been called at least once (even if some fuse reads faulted).
+    pub attach_regs_attempted: bool,
     /// BAR0 0x21610 (fuse id `0xff000026`) and 0x22408 as the attach of a pre-GSP GPU with NVENC read them.
     pub nvenc_caps_words: Option<[u32; 2]>,
     /// The NVENC capability bits of the VBIOS of a pre-GSP GPU with NVENC (`nvml_ctrl::read_prom_nvenc_flags`).
@@ -3557,6 +3559,7 @@ impl GpuFacts {
             pci_revision: revision as u32,
             is_vgx: false,
             vgx_fuse_read: false,
+            attach_regs_attempted: false,
             nvenc_caps_words: None,
             vbios_nvenc_flags: None,
             vbios_nvenc_flags_failed: false,
@@ -3945,10 +3948,10 @@ impl GpuFacts {
     }
     /// `NV0080_CTRL_GR_INFO_INDEX_MAXCLIPS` (`0x00`): stock `_nv033663rm` sets `0x1604` to 8 when
     /// `OBJGPU+0x541b` (`brand_caps::QUADRO`, `_nv030821rm`) is set and 1 otherwise.
-    /// Synthetic GV100 nodes without attach registers read (`!vgx_fuse_read`) keep 8.
+    /// Synthetic GV100 nodes before any attach-register attempt (`!attach_regs_attempted`) keep 8.
     pub(super) fn gr_max_clips(&self) -> u32 {
         if self.brand_caps & super::brand_caps::QUADRO != 0
-            || (self.is_gv100() && !self.vgx_fuse_read)
+            || (self.is_gv100() && !self.attach_regs_attempted)
         {
             8
         } else {

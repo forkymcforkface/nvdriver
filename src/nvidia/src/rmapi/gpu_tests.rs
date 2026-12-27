@@ -16107,6 +16107,14 @@ fn gr_info_max_clips_follows_quadro_brand_caps() {
             [0, 0, 0, 1],
             1,
         ),
+        (
+            "TITAN V (GV100, PRI-fault VGX fuse)",
+            0x1400_00a1,
+            0x1d81_10de,
+            0x124b_10de,
+            [0xbadf_5040, 0, 0, 1],
+            1,
+        ),
     ];
 
     for (name, boot0, pci_id, subsys_id, brand_words, expected) in cases {
