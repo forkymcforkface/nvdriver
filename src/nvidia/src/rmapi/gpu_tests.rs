@@ -36870,24 +36870,37 @@ fn nvdec_caps_come_from_the_decoder_of_the_gpu() {
         assert_eq!(v2[8..], [0; 4], "the answer names decoder 0");
         Ok((v2[0], word(&v2, 4)))
     };
-    let pascal = |caps: u32| [(0x2_1500, 0), (0x2_1644, 0), (0x8_5304, caps)];
+    let pascal = |caps: u32| {
+        [
+            (0x2_1500, 0),
+            (0x2_1644, 0),
+            (0x2_2408, 0),
+            (0x8_5304, caps),
+        ]
+    };
     assert_eq!(ask(GP102, &pascal(0x2), 0), Ok((0x41, 0x12)));
     assert_eq!(ask(GP102, &pascal(0x0), 0), Ok((0x41, 0x10)));
     assert_eq!(ask(GP102, &pascal(0x16), 0), Ok((0x41, 0x16)));
-    let fuses = |a: u32, b: u32| [(0x2_1500, a), (0x2_1644, b), (0x8_5304, 2)];
+    let fuses = |a: u32, b: u32| [(0x2_1500, a), (0x2_1644, b), (0x2_2408, 0), (0x8_5304, 2)];
     assert_eq!(ask(GP102, &fuses(0, 1), 0), Ok((0x01, 0x12)));
     assert_eq!(ask(GP102, &fuses(1, 0), 0), Ok((0x40, 0x12)));
     let gm107 = |a: u32, b: u32| [(0x2_1500, a), (0x2_1218, b), (0x8_4644, 2)];
     assert_eq!(ask(GM107, &gm107(0, 0), 0), Ok((0x00, 0x2)));
     assert_eq!(ask(GM107, &gm107(1, 0), 0), Ok((0x01, 0x2)));
     assert_eq!(ask(GM107, &gm107(0, 1), 0), Ok((0x40, 0x2)));
-    let gv100 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)];
+    let gv100 = [
+        (0x2_1500, 0),
+        (0x2_1644, 1),
+        (0x2_2408, 0),
+        (0x8_5304, 0x16),
+    ];
     assert_eq!(ask((0x1400_00a1, 0x1db5_10de), &gv100, 0), Ok((0x01, 0x16)));
 
     let fused = |a: u32, b: u32| {
         [
             (0x2_1500, 0),
             (0x2_1644, 0),
+            (0x2_2408, 0),
             (0x8_5304, 0x16),
             (0x2_1ea8, a),
             (0x2_1eac, b),
@@ -36926,6 +36939,115 @@ fn nvdec_caps_come_from_the_decoder_of_the_gpu() {
     assert_eq!((Err(st), v2), (refused, [0; 12]));
     // a GPU of GSP-RM keeps its answer, and nothing is read for it
     assert_eq!(ask((0x1720_00a1, 0x2204_10de), &[], 0), Ok((0x01, 0x16)));
+}
+
+/// `NVDEC_GET_CAPS_V2` (`0x801c02`) bytes 1..=3 from stock 580.178.04 `_nv018405rm` + `_nv037435rm`:
+/// BIT `'B'` v2 flags (bits 0, 2, 12, 13 when bits 8..10 and 4..7 are non-zero) ORed with
+/// `0x22408` bits 28 and 30 on Pascal (`_nv031120rm`, including `GP108`) and `GV100`
+/// (`_nv031121rm`), ignored on Maxwell (`_nv031119rm`), and fail-closed on PRI faults or
+/// unrecovered VBIOS PROM read failure.
+#[test]
+fn nvdec_caps_bytes_1_to_3_follow_vbios_flags_and_22408_strap() {
+    use super::channel_tests::RecordingEngine;
+
+    let run = |boot0: u32,
+               pci: u32,
+               vbios_flags: Option<u32>,
+               vbios_failed: bool,
+               bar0: &[(u32, u32)]|
+     -> Result<[u8; 8], u32> {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci);
+        let gpu_id = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu_id).unwrap();
+        facts.vbios_nvenc_flags = vbios_flags;
+        facts.vbios_nvenc_flags_failed = vbios_failed;
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = bar0.iter().copied().collect();
+        let mut v2 = [0xaa_u8; 12];
+        v2[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let sent = v2;
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, device],
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        );
+        if st != 0 {
+            assert_eq!(v2, sent, "refusal must not mutate params");
+            return Err(st);
+        }
+        Ok(v2[..8].try_into().unwrap())
+    };
+
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de); // Tesla P4
+    const GP108: (u32, u32) = (0x1380_00a1, 0x1d01_10de); // GT 1030 (NVDEC, no NVENC)
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GV100: (u32, u32) = (0x1400_00a1, 0x1db5_10de);
+    let pascal_bar0 = |strap: u32| {
+        [
+            (0x2_1500, 0),
+            (0x2_1644, 0),
+            (0x2_2408, strap),
+            (0x8_5304, 0x16),
+            (0x2_1ea8, 0),
+            (0x2_1eac, 0),
+        ]
+    };
+
+    // Individual BIT 'B' v2 bits (bits 8..10 and 4..7 set via 0x110) and combined mask.
+    for (flags, expected_b123) in [
+        (0x0110, [0x00, 0x00, 0x00]),
+        (0x0114, [0x01, 0x00, 0x00]), // bit 2 -> byte 1 bit 0 (OBJVBIOS+0x1691)
+        (0x0111, [0x00, 0x01, 0x00]), // bit 0 -> byte 2 bit 0 (OBJVBIOS+0x1690)
+        (0x2110, [0x00, 0x00, 0x01]), // bit 13 -> byte 3 bit 0 (OBJVBIOS+0x1695)
+        (0x1110, [0x00, 0x00, 0x02]), // bit 12 -> byte 3 bit 1 (OBJVBIOS+0x1694)
+        (0x3115, [0x01, 0x01, 0x03]),
+    ] {
+        let got = run(GP104.0, GP104.1, Some(flags), false, &pascal_bar0(0)).unwrap();
+        assert_eq!(&got[1..4], &expected_b123, "flags={flags:#x}");
+        assert_eq!((got[0], word(&got, 4)), (0x41, 0x16));
+    }
+
+    // Pascal (including GP108) and GV100 OR in 0x22408 bits 30 (byte 1) and 28 (byte 2).
+    for (boot0, pci) in [GP104, GP108, GV100] {
+        let got = run(boot0, pci, Some(0), false, &pascal_bar0(1 << 30)).unwrap();
+        assert_eq!(&got[1..4], &[1, 0, 0], "bit 30 on {boot0:#x}");
+        let got = run(boot0, pci, Some(0), false, &pascal_bar0(1 << 28)).unwrap();
+        assert_eq!(&got[1..4], &[0, 1, 0], "bit 28 on {boot0:#x}");
+        let got = run(
+            boot0,
+            pci,
+            Some(0x2110),
+            false,
+            &pascal_bar0((1 << 30) | (1 << 28)),
+        )
+        .unwrap();
+        assert_eq!(&got[1..4], &[1, 1, 1], "combined on {boot0:#x}");
+        assert_eq!(
+            run(boot0, pci, Some(0), false, &pascal_bar0(0xbadf_1100)),
+            Err(status::NOT_SUPPORTED.0),
+            "PRI fault on 0x22408 fails closed on {boot0:#x}"
+        );
+    }
+
+    // Maxwell (_nv031119rm) ignores 0x22408 (even bits 28/30 or a PRI fault) while keeping VBIOS bits.
+    let gm107_bar0 = [
+        (0x2_1500, 1),
+        (0x2_1218, 0),
+        (0x8_4644, 2),
+        (0x2_2408, 0xbadf_1100 | (1 << 30) | (1 << 28)),
+    ];
+    let got = run(GM107.0, GM107.1, Some(0x3115), false, &gm107_bar0).unwrap();
+    assert_eq!(got, [0x01, 0x01, 0x01, 0x03, 0x02, 0x00, 0x00, 0x00]);
+
+    // Unrecovered VBIOS PROM read failure fails closed without mutating params.
+    assert_eq!(
+        run(GP104.0, GP104.1, None, true, &pascal_bar0(0)),
+        Err(status::NOT_SUPPORTED.0)
+    );
 }
 
 #[test]

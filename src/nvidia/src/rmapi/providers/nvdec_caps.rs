@@ -17,11 +17,11 @@ const DEFAULT: [u8; TABLE_BYTES] = [0x01, 0, 0, 0, 0x16, 0, 0, 0];
 const VP8: u32 = 1 << 2;
 const NO_VP8: u32 = 1 << 4;
 
-/// The table of decoder `instance` of `gpu`, from its fuses and from the capability register of the decoder.
+/// The table of decoder `instance` of `gpu`, from its fuses, VBIOS BIT `'B'` v2 flags,
+/// `0x22408` strap bits (Pascal/GV100), and the capability register of the decoder.
 ///
-/// A register that does not answer (the decoder is held in reset: `0xbadf1201` on a GTX 750 Ti) gives
-/// `NOT_SUPPORTED`. Bytes 1 to 3 and some bits of byte 0 come from VBIOS flags in stock and stay 0 (stock divergence
-/// SD-126).
+/// A register that does not answer (the decoder is held in reset: `0xbadf1201` on a GTX 750 Ti)
+/// or an unrecovered VBIOS PROM read failure gives `NOT_SUPPORTED` (stock divergence SD-126).
 pub fn table(
     gpu: &GpuFacts,
     instance: u32,
@@ -33,6 +33,10 @@ pub fn table(
     }
     // Stock takes an index above 7 as 0.
     if chip == Some(ChipId::Gm108) || matches!(instance, 1..=7) {
+        return Err(status::NOT_SUPPORTED);
+    }
+    // Fail closed if the VBIOS BIT 'B' v2 PROM read failed and has not been recovered yet.
+    if gpu.vbios_nvenc_flags.is_none() && gpu.vbios_nvenc_flags_failed {
         return Err(status::NOT_SUPPORTED);
     }
     let mut read = |register| match read32(register)? {
@@ -48,6 +52,20 @@ pub fn table(
         read(0x2_1644)? & 1 == 0
     };
     flags |= u8::from(bit6) << 6;
+    // `_nv018405rm` bytes 1..=3 come from OBJVBIOS+0x1690/0x1691/0x1694/0x1695 (`_nv037435rm`:
+    // BIT 'B' v2 flags + `gpu+0x608` strap bits from `0x22408` on Pascal `_nv031120rm` and GV100
+    // `_nv031121rm`; Maxwell `_nv031119rm` returns 0 for `0x22408` bits 28/30). Fuse options
+    // `0xff000090`/`0x99..=0x9c` exist only on Turing (`_nv029007rm`) and later.
+    let vbios = gpu.vbios_nvenc_flags.unwrap_or(0);
+    let strap = if gpu.has_video_strap_bits() {
+        read(0x2_2408)?
+    } else {
+        0
+    };
+    let bit = |word: u32, at: u32| ((word >> at) & 1) as u8;
+    let b1 = bit(vbios, 2) | bit(strap, 30);
+    let b2 = bit(vbios, 0) | bit(strap, 28);
+    let b3 = bit(vbios, 13) | (bit(vbios, 12) << 1);
     let mut codecs = read(if gm107 { 0x8_4644 } else { 0x8_5304 })?;
     let device = (gpu.pci_device_id >> 16) as u16;
     let fused = match chip {
@@ -66,7 +84,7 @@ pub fn table(
     {
         codecs |= NO_VP8;
     }
-    let mut table = [flags, 0, 0, 0, 0, 0, 0, 0];
+    let mut table = [flags, b1, b2, b3, 0, 0, 0, 0];
     crate::le::idx::put_u32(&mut table, 4, codecs);
     Ok(table)
 }

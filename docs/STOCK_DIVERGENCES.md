@@ -2875,17 +2875,21 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`gv100_ecc_place`).
 - **Status:** open, to stay.
 
-### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error
+### SD-126: an unreadable NVDEC capability register or failed VBIOS read is an error
 
 - **Stock:** 580.178.04 builds the table of `NVDEC_GET_CAPS_V2` (`0x801c02`) once, at its first start of the decoder
-  (`_nv018405rm`). Bytes 1 to 3 and some bits of byte 0 come from flags that `_nv037435rm` takes from the VBIOS. It stores
-  the register word as it is: `0xbadf1201` on a GTX 750 Ti whose decoder was still held in reset.
-- **nvdriver:** reads the fuses and the decoder register for each request. The VBIOS bits are 0. A PRI fault word
-  (`0xbadXXXXX` or all ones), or no running engine, gives `NOT_SUPPORTED`. nvdriver does not release the decoder of
-  a GM107 from reset, so this can be the only answer there.
-- **Why:** the low bits of a PRI fault word look like codecs. The VBIOS flags are not decoded yet.
+  (`_nv018405rm`). Bytes 1 to 3 come from `OBJVBIOS+0x1690/0x1691/0x1694/0x1695` (`_nv037435rm`: BIT `'B'` v2 flags
+  and, on Pascal `_nv031120rm` / GV100 `_nv031121rm`, `0x22408` bits 28 and 30; fuse ids `0xff000090`/`0x99..=0x9c`
+  exist only on Turing and later). It stores the codec register word as it is: `0xbadf1201` on a GTX 750 Ti whose
+  decoder was still held in reset.
+- **nvdriver:** reads the fuses, VBIOS BIT `'B'` v2 flags, `0x22408` strap (Pascal/GV100), and the decoder register for
+  each request. A PRI fault word (`0xbadXXXXX` or all ones), an unrecovered VBIOS PROM read failure, or no running
+  engine gives `NOT_SUPPORTED`. nvdriver does not release the decoder of a GM107 from reset, so this can be the only
+  answer there.
+- **Why:** the low bits of a PRI fault word look like codecs, and partial VBIOS flags after a failed PROM read should
+  not be reported as capabilities.
 - **Stock's likely reason:** guess: its next start of the decoder builds the table from good reads.
-- **Suspect it when:** `cuvidGetDecoderCaps` fails, or names another set of codecs than stock on the same board.
+- **Suspect it when:** `cuvidGetDecoderCaps` fails on a board whose decoder is held in reset or whose PROM read failed.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
 - **Status:** open.
 

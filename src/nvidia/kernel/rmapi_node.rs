@@ -7148,7 +7148,7 @@ unsafe fn read_vbios_facts(
                         );
                         acpi_cache.clear_failed_page();
                     }
-                    if facts.has_nvenc_engine() {
+                    if facts.has_nvdec_engine() {
                         acpi_cache.clear_failed_page();
                         acpi_nvenc_flags = nv_rs_core::rmapi::nvml_ctrl::read_prom_nvenc_flags(
                             |addr| acpi_cache.try_read32(addr, acpi_fetch),
@@ -7384,7 +7384,7 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
-        if facts.has_nvenc_engine() {
+        if facts.has_nvdec_engine() {
             if let Some(Some(flags)) = acpi_nvenc_flags {
                 facts.vbios_nvenc_flags = Some(flags);
                 facts.vbios_nvenc_flags_failed = false;
@@ -20938,7 +20938,8 @@ fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
         (0x1320_00a1, Some(0x4112)),
         (0x1240_00a1, Some(0x4112)),
         (0x1180_00a1, None),
-        (0x1380_00a1, None),
+        (0x1380_00a1, Some(0x4112)),
+        (0x1620_00a1, None),
     ] {
         let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0x1db5_10de, 0, 0xa1);
         // SAFETY: no PCI handle is used.
