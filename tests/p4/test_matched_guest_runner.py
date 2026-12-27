@@ -21,8 +21,10 @@ CLEAN_CUDA_LOG = (
 
 
 class MatchedGuestRunnerTest(unittest.TestCase):
-    def _run_bash(self, script: str, hold_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, "P4_HOLD_DIR": str(hold_dir)}
+    def _run_bash(self, script: str, hold_dir: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if k != "P4_HOLD_DIR"}
+        if hold_dir is not None:
+            env["P4_HOLD_DIR"] = str(hold_dir)
         return subprocess.run(
             ["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\n{script}', "test", *args],
             capture_output=True, text=True, env=env, check=False,
@@ -77,6 +79,10 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         proc = self._run_bash('require_gpu_not_held "$1"', hold_file.parent, TEST_BDF)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("on hold for recovery", proc.stderr)
+        p_a = self._run_bash('P4_GUEST_DIR=/tmp/gA source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
+        p_b = self._run_bash('P4_GUEST_DIR=/tmp/gB source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
+        self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout))
+        self.assertNotIn("/tmp/g", p_a.stdout)
 
     def test_preflight_mode_checks_shutdown_without_creating_hold(self) -> None:
         ok_log = "P4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"

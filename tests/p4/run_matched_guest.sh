@@ -5,7 +5,7 @@ repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 accept=${P4_ACCEPT_DIR:-"$repo/target/p4-acceptance"}
 legacy=${P4_LEGACY_DIR:-"$repo/target/p4-validation"}
 guest=${P4_GUEST_DIR:-"$accept/guest"}
-hold_dir=${P4_HOLD_DIR:-"$guest/hold"}
+hold_dir=${P4_HOLD_DIR:-"$accept/hold"}
 
 valid_bdf() { [[ ${1:-} =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; }
 
@@ -157,7 +157,7 @@ if transfer != [bdf]:
 print(f"IOMMU members {sorted(members)}; transferring {transfer}")
 PYTHON
             test "$(( $(cat /proc/sys/kernel/tainted) & 128 ))" -eq 0
-            if ps -eLo stat,comm | grep -Eq '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)'; then
+            if ps -eLo stat,comm | grep -E '^D[^[:space:]]*[[:space:]]+(nv_open_q|nvidia)' >/dev/null; then
                 echo 'ABORT: blocked NVIDIA kernel thread' >&2
                 exit 1
             fi
