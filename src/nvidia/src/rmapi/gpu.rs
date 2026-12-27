@@ -16884,7 +16884,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
-            CMD_PMGR_PWR_MONITOR_GET_STATUS if gpu.is_gv100() => {
+            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
+            CMD_PMGR_PWR_MONITOR_GET_STATUS if gpu.is_gv100() || gpu.is_physical() => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
                     gpu.live_power_mw,
                     gpu.live_energy_mj,

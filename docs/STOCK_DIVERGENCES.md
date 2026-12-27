@@ -3755,26 +3755,29 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `gp100_pcie_pwr_policy_info`).
 - **Status:** open, until the power reading of a P100 brings its own channels.
 
-### SD-3278: GV100 energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
+### SD-3278: GV100 and legacy Maxwell/Pascal energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
 
 - **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
   power monitor status through the power-channel provider (call at `0x955e0e`).
   Stock NVML reports increasing energy in millijoules while the GPU remains open.
-- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030. It uses valid power readings
-  and monotonic time, bridges gaps up to one second by averaging their endpoints, and skips longer gaps.
+- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030 on GV100 and physical
+  Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one
+  second by averaging their endpoints, and skips longer gaps.
   Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
-  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it.
-  Other pre-GSP chips keep their existing energy reply.
-- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100, so energy must
-  be integrated from the worker's polled board power readings.
+  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker, runtime retirement, or GPU removal resets it.
+  Virtual non-GV100 pre-GSP chips keep their existing energy template.
+- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100 or legacy
+  Maxwell/Pascal boards, so energy must be integrated from the worker's polled board power readings.
 - **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.
 - **Suspect it when:** `nvmlDeviceGetTotalEnergyConsumption` or `NVML_FI_DEV_ENERGY` (`191`) lags
   behind stock during fast power spikes shorter than the worker tick, returns Not Supported while
   no board power reading is available, or resets on a full close and reopen of the GPU.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
-  (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`),
-  `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`, `add_live_energy_mj`, `reset_live_energy_mj`),
-  `src/nvidia/kernel/pmu_bringup.rs` (`runtime_init_tick_aux`, `on_tick`, comments `stock divergence SD-3278`).
+  (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`,
+  `CMD_PMGR_PWR_MONITOR_GET_STATUS`), `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`,
+  `add_live_energy_mj`, `reset_live_energy_mj`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`runtime_init_tick_aux`, `on_tick`), `src/nvidia/kernel/adapter_start.rs` (legacy runtime worker,
+  comments `stock divergence SD-3278`).
 - **Status:** open.
 
 ## FIFO and PBDMA

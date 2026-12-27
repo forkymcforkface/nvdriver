@@ -37,6 +37,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_legacy_no_compute_log(
         pci: *mut core::ffi::c_void,
@@ -3515,6 +3517,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             #[cfg(not(nv_rs_edu_guest))]
             let mut gp102_events_started = false;
             if park_err.is_none() {
+                #[cfg(not(nv_rs_edu_guest))]
+                let energy_gpu_id = nv_rs_pci_gpu_id(pci);
+                #[cfg(not(nv_rs_edu_guest))]
+                let energy_start_ns = crate::clock::LinuxClock.monotonic_ns();
+                #[cfg(not(nv_rs_edu_guest))]
+                // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
+                crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
                 let init_power_mw = match legacy_ina3221 {
                     None => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
@@ -3537,6 +3546,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
+                    energy_start_ns,
+                    init_power_mw,
+                );
                 if pascal_ecc_mask != 0 {
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
@@ -3551,6 +3565,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
                     });
                     gp102_events_started = true;
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                    crate::rmapi_node::add_live_energy_mj(
+                        energy_gpu_id,
+                        energy.record_startup_interval(now_ns),
+                    );
                 }
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
@@ -3587,6 +3609,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 crate::rmapi_node::update_live_telemetry(
                                     pci, 0, None, hw_power_mw, None, false,
                                 );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                {
+                                    // Integrate board energy from worker power readings
+                                    // (stock divergence SD-3278).
+                                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                                    crate::rmapi_node::add_live_energy_mj(
+                                        energy_gpu_id,
+                                        energy.record(now_ns, hw_power_mw),
+                                    );
+                                }
                             }
                             if pascal_ecc_mask != 0 {
                                 poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
@@ -3631,6 +3663,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::rmapi_node::reset_live_energy_mj(nv_rs_pci_gpu_id(pci));
             if pascal_ecc_mask != 0 {
                 crate::rmapi_node::clear_live_ecc(pci);
             }

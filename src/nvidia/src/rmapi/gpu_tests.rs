@@ -10888,20 +10888,35 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
-/// The reply of `0x2080a613` has the accumulated energy of a GV100 at `+0x1c` and `+0x30`.
+/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical pre-GSP GPU at
+/// `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual non-GV100 GPUs, and refuses with
+/// `NOT_SUPPORTED` when `live_power_mw == 0`.
 #[test]
 fn power_monitor_status_has_the_gv100_energy() {
     let mj: u64 = 0x0000_0002_1234_5678;
-    for (boot0, device, want) in [(0x1400_00a1, 0x1db5, mj), (0x1320_00a1, 0x1b38, 0x3a65)] {
+    for (boot0, device, is_virtual, power_mw, want_st, want_mj) in [
+        (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
+        (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
+        (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
+        (0x1340_00a1, 0x1bb3, true, 24_600, 0, 0x3a65),
+        (0x1340_00a1, 0x1bb3, false, 0, status::NOT_SUPPORTED.0, mj),
+    ] {
         let (st, reply) = subdevice_control_with(
             boot0,
             device,
-            |facts| (facts.live_power_mw, facts.live_energy_mj) = (61_500, mj),
+            |facts| {
+                facts.props.is_virtual = is_virtual;
+                facts.live_power_mw = power_mw;
+                facts.live_energy_mj = mj;
+            },
             CMD_PMGR_PWR_MONITOR_GET_STATUS,
             std::vec![0u8; 16916],
         );
         let energy = |at| crate::le::u64(&reply, at);
-        assert_eq!((st, energy(0x1c), energy(0x30)), (0, want, want));
+        assert_eq!(
+            (st, energy(0x1c), energy(0x30)),
+            (want_st, want_mj, want_mj)
+        );
     }
 }
 
