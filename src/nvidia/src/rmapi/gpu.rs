@@ -3190,6 +3190,10 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3623,6 +3627,7 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -19689,6 +19694,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
             },
+            // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B209 => {
+                crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.
             ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {

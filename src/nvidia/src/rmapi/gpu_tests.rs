@@ -44251,3 +44251,119 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
 }
+
+#[test]
+fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B209 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        copy_vbios_volt_policies, try_read_prom_vbios_volt_policies_into as read_pol,
+        volt_policies_get_info, VbiosTableRef, VbiosVoltPolicies,
+    };
+    let build_prom = |policy_table: &[u8], with_devs: bool| -> [u8; 0x800] {
+        let mut rom = [0u8; 0x800];
+        rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x1bb] = rom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b))
+            .wrapping_neg();
+        rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x74, 0, 0, 2]);
+        put_u32(&mut rom, 0x268, 0x300);
+        if with_devs {
+            put_u32(&mut rom, 0x26c, 0x340);
+        }
+        put_u32(&mut rom, 0x270, 0x400);
+        rom[0x300..0x305].copy_from_slice(&[0x10, 5, 11, 2, 1]);
+        rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+        rom[0x400..0x400 + policy_table.len()].copy_from_slice(policy_table);
+        rom
+    };
+    let decode = |rom: &[u8; 0x800], out: &mut VbiosVoltPolicies| {
+        read_pol(
+            true,
+            |a| {
+                let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+                Some(crate::le::idx::u32(rom.get(off..off + 4)?, 0))
+            },
+            out,
+        )
+    };
+
+    // Exact physical Tesla P4 (10de:1bb3, VBIOS 86.04.55.00.01) Voltage Policy Table 1.0 @ 0x4e7e.
+    let p4_rom = build_prom(&[0x10, 5, 9, 1, 0, 3, 0, 1, 0, 1, 0, 0, 0, 0], true);
+    let (mut decoded, mut copied) = (VbiosVoltPolicies::EMPTY, VbiosVoltPolicies::EMPTY);
+    assert!(decode(&p4_rom, &mut decoded));
+    copy_vbios_volt_policies(&mut copied, &decoded);
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let leaked: &'static VbiosVoltPolicies = std::boxed::Box::leak(std::boxed::Box::new(copied));
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Static(leaked));
+
+    // Stock 580.178.04 [O] Tesla P4 0x2080b209 (524 B): verify all 131 dwords bit-for-bit.
+    let mut out = std::vec![0u8; 0x20c];
+    assert_eq!(p4.control(CMD, &mut out), status::OK.0);
+    let want_nz = [(0, 0xff), (4, 1), (0xc, 0x0303), (0x10, 0x0100), (0x14, 1)];
+    for off in (0..0x20c).step_by(4) {
+        let want = want_nz
+            .iter()
+            .find(|&&(o, _)| o == off)
+            .map_or(0, |&(_, v)| v);
+        assert_eq!(word(&out, off), want, "diff @ +0x{off:04x}");
+    }
+
+    // Valid subset mask OK; out-of-mask bit -> INVALID_ARGUMENT untouched; short -> 0x3a.
+    let (mut subset, mut bad) = (std::vec![0u8; 0x20c], std::vec![0xaau8; 0x20c]);
+    put_u32(&mut subset, 4, 1);
+    put_u32(&mut bad, 4, 2);
+    let before = bad.clone();
+    assert_eq!(p4.control(CMD, &mut subset), status::OK.0);
+    assert_eq!(subset, out);
+    assert_eq!(p4.control(CMD, &mut bad), status::INVALID_ARGUMENT.0);
+    assert_eq!(bad, before);
+    assert_eq!(
+        p4.control(CMD, &mut std::vec![0u8; 0x20b]),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        volt_policies_get_info(Some(&decoded), &mut [0u8; 0x20b]),
+        status::INVALID_PARAM_STRUCT
+    );
+
+    // All v1.0 policy types (1, 0 skipped, 2 with 19-byte extended deltas, 4 ramp, 5 mask).
+    let mut tbl = [0u8; 5 + 5 * 19];
+    tbl[..5].copy_from_slice(&[0x10, 5, 19, 5, 2]);
+    tbl[5..7].copy_from_slice(&[1, 2]);
+    tbl[5 + 2 * 19..5 + 2 * 19 + 5].copy_from_slice(&[2, 0, 1, 0x12, 0x34]);
+    tbl[5 + 2 * 19 + 17..5 + 2 * 19 + 19].copy_from_slice(&[0x03, 0x04]);
+    tbl[5 + 3 * 19..5 + 3 * 19 + 2].copy_from_slice(&[4, 1]);
+    put_u32(&mut tbl, 5 + 3 * 19 + 9, 25_000);
+    put_u32(&mut tbl, 5 + 3 * 19 + 13, 12_500);
+    tbl[5 + 4 * 19..5 + 4 * 19 + 2].copy_from_slice(&[5, 3]);
+    let mut multi = VbiosVoltPolicies::EMPTY;
+    assert!(decode(&build_prom(&tbl, true), &mut multi));
+    assert_eq!(multi.obj_mask, 0b11101);
+    assert_eq!(multi.policy_type[..5], [1, 0, 2, 4, 5]);
+    assert_eq!(multi.words[0], [2, 0, 0]);
+    assert_eq!(multi.words[2], [0x0312_0100, 0x0434, 0]);
+    assert_eq!(multi.words[3], [1, 25_000, 12_500]);
+    assert_eq!(multi.words[4], [3, 0, 0]);
+
+    // 9-byte 0xff sentinel -> 0xffff; missing devices, slot >= 32, faults, unset -> fail closed.
+    let mut tmp = VbiosVoltPolicies::EMPTY;
+    let s9 = build_prom(&[0x10, 4, 9, 1, 2, 0, 1, 0xff, 0xff, 0, 0, 0, 0], true);
+    assert!(decode(&s9, &mut tmp) && tmp.words[0] == [0xffff_0100, 0xffff, 0]);
+    let no_devs = build_prom(&[0x10, 5, 9, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], false);
+    assert!(!decode(&no_devs, &mut tmp) && tmp.obj_mask == 0);
+    let mut over32 = [0u8; 4 + 33 * 9];
+    over32[..4].copy_from_slice(&[0x10, 4, 9, 33]);
+    over32[4 + 32 * 9] = 1;
+    assert!(!decode(&build_prom(&over32, true), &mut tmp));
+    for fault in [None, Some(0xbadf_0100)] {
+        assert!(!read_pol(true, |_| fault, &mut tmp));
+    }
+    let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
+}
