@@ -61,8 +61,16 @@ sha256sum \
     "$accept"/bin/{p4_smoke,native_hello.sm61.cubin,cuda_parity_suite,cuda_llm_engine_parity} \
     > "$manifest_tmp"
 
-initramfs_sha=$(sha256sum "$initramfs_tmp" | awk '{print $1}')
-printf '%s  %s\n' "$initramfs_sha" "$guest/initramfs.cpio.gz" >> "$manifest_tmp"
+initramfs_sha=$(sha256sum < "$initramfs_tmp" | awk '{print $1}')
+initramfs_path="$guest/initramfs.cpio.gz"
+if [[ $initramfs_path == *\\* || $initramfs_path == *$'\n'* || $initramfs_path == *$'\r'* ]]; then
+    escaped_path=${initramfs_path//\\/\\\\}
+    escaped_path=${escaped_path//$'\n'/\\n}
+    escaped_path=${escaped_path//$'\r'/\\r}
+    printf '\\%s  %s\n' "$initramfs_sha" "$escaped_path" >> "$manifest_tmp"
+else
+    printf '%s  %s\n' "$initramfs_sha" "$initramfs_path" >> "$manifest_tmp"
+fi
 if [[ -f "$guest/initramfs.cpio.gz" ]]; then
     backup_tmp="$guest/.initramfs.backup.$$"
     ln -f "$guest/initramfs.cpio.gz" "$backup_tmp"
