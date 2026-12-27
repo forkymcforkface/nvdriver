@@ -41528,8 +41528,9 @@ fn tesla_p40_clock_steps_and_parser_edges() {
     let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &overflow_rom);
     let mut buf = std::vec![0xa5u8; 2052];
     buf[0] = 7;
+    let expected = buf.clone();
     assert_eq!(sub.control(CMD_SUBDEV_901A, &mut buf), 0x56);
-    assert!(buf[1..].iter().all(|&b| b == 0xa5));
+    assert_eq!(buf, expected);
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
