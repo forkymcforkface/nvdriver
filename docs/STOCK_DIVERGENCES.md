@@ -3714,7 +3714,10 @@ Existing entries keep their original numbers.
   answer is `NOT_SUPPORTED`. The domain at position 8 has steps on a Titan V (1, 2 and 3), but gets `NOT_SUPPORTED` on
   every board. On a Tesla P100 PCIe 16 GB (`10de:15f8`) only position 0 (GPC2CLK, twice the GPC clock) has steps, the
   150 that stock gave, up to 3822 MHz; the other positions and the other GP100 boards get `NOT_SUPPORTED`.
-  `0x2080e0a6` always gives `NOT_SUPPORTED` on GV100 and on this P100.
+  On Tesla P40/P4 (`VbiosTeslaClocks`) all nine domains are decoded directly from VBIOS Clock Programming Table 1.0
+  (`BIT 'C'` v2 `+0x0c`), answering NAFLL 2x grids and discrete table entries while returning `NOT_SUPPORTED` for fixed
+  domains (`5`, `6`) and `INVALID_ARGUMENT` for indices `>= 9`; boards without a decoded table keep `NOT_SUPPORTED`.
+  `0x2080e0a6` always gives `NOT_SUPPORTED` on GV100, P100, and Tesla P40/P4.
 - **Why:** all nine GV100 images that we have (V100, Titan V, Quadro GV100) hold the same four values. `0x20809019`
   gives the clock domains of a V100 on every GV100 board, so position 8 has the V100 answer too. No program was found
   that asks for it. The P100 steps were recorded on two boards, with the same answer; only position 0 was asked for.

@@ -38530,6 +38530,88 @@ fn tesla_clock_tables_need_every_read() {
     }
 }
 
+#[test]
+fn tesla_p4_clock_steps_match_stock() {
+    use crate::le::idx::{put_u16, put_u32, u16 as le_u16, u32 as le_u32};
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    const PROG_OFF: usize = 0xc00;
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
+    // Clock Programming Table 1.0 header + 13 Tesla P4 entries (stride 5 for test fixture).
+    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[0x10, 8, 5, 13, 0, 0, 0, 0]);
+    let entries: [(u8, u16); 13] = [
+        (0x11, 405), // 0: HOSTCLK
+        (0x01, 405), // 1..=4: MCLK
+        (0x01, 810),
+        (0x81, 2505),
+        (0x81, 3003),
+        (0xa0, 3822), // 5: GPC2CLK (NAFLL)
+        (0x12, 810),  // 6: HUB2CLK
+        (0x02, 1),    // 7..=10: PCIEGENCLK (trailing duplicate 3 deduped)
+        (0x02, 2),
+        (0x02, 3),
+        (0x02, 3),
+        (0x22, 3695), // 11: XBAR2CLK (NAFLL)
+        (0x22, 3417), // 12: SYS2CLK (NAFLL)
+    ];
+    for (idx, (flags, max_mhz)) in entries.into_iter().enumerate() {
+        let at = PROG_OFF + 8 + idx * 5;
+        rom[at] = flags;
+        put_u16(&mut rom, at + 1, max_mhz);
+        rom[at + 3] = 0xff;
+    }
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clock_steps_read));
+
+    let mut ask = |idx: u8, len: usize| {
+        let mut buf = std::vec![0xa5u8; len];
+        if !buf.is_empty() {
+            buf[0] = idx;
+        }
+        let sent = buf.clone();
+        let st = p4.control(CMD_SUBDEV_901A, &mut buf);
+        if st != 0 {
+            assert_eq!(buf, sent, "idx {idx} mutated on error {st:#x}");
+        }
+        (st, buf)
+    };
+    for (idx, count, first, last) in [
+        (0u8, 150u16, 50u32, 3822u32),
+        (1, 145, 50, 3695),
+        (3, 134, 50, 3417),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(le_u16(&buf, 2), count, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4), first, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
+    }
+    for (idx, want) in [
+        (2u8, &[405u32, 810, 2505, 3003][..]),
+        (4, &[810]),
+        (7, &[405]),
+        (8, &[1, 2, 3]),
+    ] {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "idx {idx}");
+        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
+        assert_eq!(got, want, "idx {idx}");
+    }
+    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
+        assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
+    }
+    assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
+    // Missing Clock Programming Table leaves `read` true and `clock_steps_read` false.
+    let no_prog = tesla_tables(&P4_ROM.prom());
+    assert!(no_prog.read && !no_prog.clock_steps_read);
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);

@@ -18252,6 +18252,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext7::CMD_SUBDEV_901A if is_gp100_recorded_board(gpu) => {
                 super::gv100_clock_steps::reply_p100(params)
             }
+            ctrl_ext7::CMD_SUBDEV_901A
+                if gpu.tesla_clocks().is_some_and(|c| c.clock_steps_read) =>
+            {
+                match gpu.tesla_clocks() {
+                    Some(clocks) => super::gv100_clock_steps::reply_tesla(clocks, params),
+                    None => status::NOT_SUPPORTED,
+                }
+            }
             // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
             ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() || is_gp100_recorded_board(gpu) => {
                 status::NOT_SUPPORTED

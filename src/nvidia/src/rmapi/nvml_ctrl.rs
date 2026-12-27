@@ -743,6 +743,7 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 /// BIT `'C'` / `'P'` table pointers shared by the clock decoders.
 struct PromPerfTables {
     clocks_table_raw: u32,
+    clk_prog_table_raw: u32,
     perf_table_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
@@ -764,8 +765,11 @@ fn prom_perf_tables_in(
     perf_min: u32,
 ) -> Option<PromPerfTables> {
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
-    let clocks_table_raw = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 12)
-        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
+    let clock_token = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 12);
+    let clocks_table_raw = clock_token.map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
+    let clk_prog_table_raw = clock_token
+        .filter(|&(_, size)| size >= 16)
+        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x0c));
     let perf = prom_token_in_header(rd32, header, PERF_V2, perf_min);
     let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
     let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
@@ -774,6 +778,7 @@ fn prom_perf_tables_in(
 
     Some(PromPerfTables {
         clocks_table_raw,
+        clk_prog_table_raw,
         perf_table_raw,
         vpstate_raw,
         perf_token_ptr,
@@ -7458,6 +7463,31 @@ pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP
     try_read_prom_vbios_clocks(|addr| Some(rd32(addr)))
 }
 
+/// Per-domain clock step descriptor parsed from VBIOS Clock Programming Table 1.0
+/// (`BIT 'C'` v2 `+0x0c`) for `0x2080901a` (`_nv057526rm` -> `_nv012515rm` -> `_nv020730rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeslaDomainSteps {
+    /// `0` = unsupported (fixed domain), `1` = NAFLL 2x grid up to `values_le[0..2]`,
+    /// `2` = ascending discrete MHz entries in `values_le[..2 * len]`.
+    pub kind: u8,
+    pub len: u8,
+    pub values_le: [u8; 16],
+}
+
+impl TeslaDomainSteps {
+    pub const UNSUPPORTED: Self = Self {
+        kind: 0,
+        len: 0,
+        values_le: [0; 16],
+    };
+    pub const KIND_NAFLL_2X: u8 = 1;
+    pub const KIND_DISCRETE: u8 = 2;
+
+    pub fn value(&self, index: usize) -> u16 {
+        crate::le::idx::u16(&self.values_le, index * 2)
+    }
+}
+
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
 /// which is the order of `0x20809019`'s rows: GPC2CLK, XBAR2CLK, MCLK, SYS2CLK, HUB2CLK, NVDCLK,
@@ -7468,6 +7498,8 @@ pub struct VbiosTeslaClocks {
     pub gv100_pstate_flags: [u16; 2],
     /// The whole set below was read; the other fields mean nothing without it.
     pub read: bool,
+    /// Clock Programming Table 1.0 steps were decoded cleanly for `0x2080901a`.
+    pub clock_steps_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -7481,6 +7513,8 @@ pub struct VbiosTeslaClocks {
     pub vpstate_selectors: [u8; 6],
     /// The voltage rails stock builds from the rail table, one bit per rail.
     pub rail_mask: u32,
+    /// Clock Programming Table 1.0 step descriptors per domain (`0..9`).
+    pub clock_steps: [TeslaDomainSteps; 9],
 }
 
 impl VbiosTeslaClocks {
@@ -7488,12 +7522,14 @@ impl VbiosTeslaClocks {
     pub const EMPTY: Self = Self {
         gv100_pstate_flags: [0; 2],
         read: false,
+        clock_steps_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
         rail_mask: 0,
+        clock_steps: [TeslaDomainSteps::UNSUPPORTED; 9],
     };
 
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
@@ -7501,6 +7537,7 @@ impl VbiosTeslaClocks {
     pub fn clear(&mut self) {
         self.gv100_pstate_flags = [0; 2];
         self.read = core::hint::black_box(false);
+        self.clock_steps_read = false;
         for pstate in &mut self.pstates {
             for domain in pstate {
                 for value in domain {
@@ -7523,6 +7560,11 @@ impl VbiosTeslaClocks {
             *value = core::hint::black_box(0);
         }
         self.rail_mask = 0;
+        for step in &mut self.clock_steps {
+            step.kind = 0;
+            step.len = 0;
+            crate::le::idx::zero(&mut step.values_le);
+        }
     }
 }
 
@@ -7589,6 +7631,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out: &mut VbiosTeslaClocks,
 ) {
     out.read = false;
+    out.clock_steps_read = false;
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut failed = false;
     let mut rd32 = |address: u64| match clock_prom_word(try_rd32(address)) {
@@ -7598,12 +7641,18 @@ pub fn read_prom_vbios_tesla_clocks(
             0
         }
     };
+    let mut prog_tables = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;
+        prog_tables = Some((
+            tables.clk_prog_table_raw,
+            tables.image0_end,
+            tables.expansion_delta,
+        ));
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -7716,7 +7765,116 @@ pub fn read_prom_vbios_tesla_clocks(
         Some(())
     };
     let filled = fill().is_some();
+    drop(fill);
+    drop(rd32);
     out.read = filled && !failed;
+    if out.read {
+        if let Some((raw, image0_end, expansion_delta)) = prog_tables {
+            if raw != 0 {
+                read_tesla_clock_prog_steps(&mut try_rd32, raw, image0_end, expansion_delta, out);
+            }
+        }
+    }
+}
+
+/// Decodes VBIOS Clock Programming Table 1.0 (`BIT 'C'` v2 `+0x0c`) into `out.clock_steps`
+/// for `0x2080901a` (`_nv057526rm` -> `_nv012515rm` -> `_nv020730rm`). Fails closed
+/// (`out.clock_steps_read = false`) on any unsupported entry format or PROM fault.
+#[inline(never)]
+fn read_tesla_clock_prog_steps(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    clk_prog_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+    out: &mut VbiosTeslaClocks,
+) {
+    let mut failed = false;
+    let mut rd32 = |address: u64| match clock_prom_word(try_rd32(address)) {
+        Some(word) => word,
+        None => {
+            failed = true;
+            0
+        }
+    };
+    let mut parse = || -> Option<()> {
+        let base = adjust_prom_ptr(clk_prog_table_raw, image0_end, expansion_delta)
+            .filter(|&at| at <= PROM_BYTES - 8)?;
+        if prom_u8(&mut rd32, base) != 0x10 {
+            return None;
+        }
+        let hsz = u32::from(prom_u8(&mut rd32, base + 1));
+        let bsz = u32::from(prom_u8(&mut rd32, base + 2));
+        let ecnt = u32::from(prom_u8(&mut rd32, base + 3));
+        let ssz = u32::from(prom_u8(&mut rd32, base + 4));
+        let scnt = u32::from(prom_u8(&mut rd32, base + 5));
+        let vfsz = u32::from(prom_u8(&mut rd32, base + 6));
+        let vfcnt = u32::from(prom_u8(&mut rd32, base + 7));
+        if hsz < 8 || bsz < 5 || ecnt == 0 {
+            return None;
+        }
+        let stride = bsz.checked_add(ssz * scnt)?.checked_add(vfsz * vfcnt)?;
+        let end = base
+            .checked_add(hsz)?
+            .checked_add(ecnt.checked_mul(stride)?)?;
+        if end > PROM_BYTES {
+            return None;
+        }
+        for (domain, step) in out.clock_steps.iter_mut().enumerate() {
+            step.kind = 0;
+            step.len = 0;
+            crate::le::idx::zero(&mut step.values_le);
+            if domain == 5 || domain == 6 {
+                continue;
+            }
+            let first = u32::from(out.programming[domain] & 0xff);
+            let last = u32::from(out.programming[domain] >> 8);
+            if first > last || last >= ecnt {
+                return None;
+            }
+            let mut count = 0usize;
+            let mut prev = 0u16;
+            for idx in first..=last {
+                let entry = base + hsz + idx * stride;
+                let source = (prom_u8(&mut rd32, entry) >> 4) & 0x7;
+                let max_mhz = prom_u16(&mut rd32, entry + 1);
+                if source == 2 {
+                    if first != last || max_mhz < 50 {
+                        return None;
+                    }
+                    step.kind = TeslaDomainSteps::KIND_NAFLL_2X;
+                    step.len = 1;
+                    crate::le::idx::put_u16(&mut step.values_le, 0, max_mhz);
+                } else if source <= 1 {
+                    if max_mhz == 0 || (source == 0 && prom_u8(&mut rd32, entry + 4) != 0) {
+                        return None;
+                    }
+                    if count > 0 {
+                        if max_mhz < prev {
+                            return None;
+                        }
+                        if max_mhz == prev {
+                            continue;
+                        }
+                    }
+                    if count >= 8 {
+                        return None;
+                    }
+                    crate::le::idx::put_u16(&mut step.values_le, count * 2, max_mhz);
+                    prev = max_mhz;
+                    count += 1;
+                    step.kind = TeslaDomainSteps::KIND_DISCRETE;
+                    step.len = count as u8;
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    };
+    let ok = parse().is_some();
+    drop(parse);
+    drop(rd32);
+    out.clock_steps_read = ok && !failed;
 }
 
 /// VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`, regulator mode `3` = PWM)
