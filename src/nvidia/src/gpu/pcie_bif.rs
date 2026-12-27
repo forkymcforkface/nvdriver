@@ -651,8 +651,6 @@ impl PendingLegacyPcieRestore {
         if self.upstream_tls.is_none() {
             self.upstream_tls = newer.upstream_tls;
             self.upstream_port = newer.upstream_port;
-        } else if self.upstream_port.is_none() {
-            self.upstream_port = newer.upstream_port;
         }
         if self.recovery_retrain_to.is_none() {
             self.recovery_retrain_to = newer.recovery_retrain_to;
@@ -874,6 +872,115 @@ impl PendingLegacyPcieRestore {
     }
 }
 
+/// Temporary ASPM, `NV_XVE_PRIV_XV_0` (`0x88150`), and `NV_XP_DL_MGR_0` (`0x8b8c0`)
+/// overrides held across a Pascal XP link-speed change or deferred recovery retrain.
+struct TempXpControls {
+    orig_aspm: u32,
+    wrote_aspm: bool,
+    orig_88150: u32,
+    wrote_88150: bool,
+    orig_8b8c0: u32,
+    wrote_8b8c0: bool,
+}
+
+impl TempXpControls {
+    /// Disables endpoint ASPM (`LINK_CTRL_ASPM_MASK`) from the snapshotted baselines.
+    fn disable_aspm<R: RegisterIo>(
+        io: &mut R,
+        lcs: u32,
+        orig_88150: u32,
+        orig_8b8c0: u32,
+    ) -> Result<Self, NvStatus> {
+        let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
+        let mut wrote_aspm = false;
+        if orig_aspm != 0 {
+            write_xve_link_ctrl(io, lcs & !LINK_CTRL_ASPM_MASK)?;
+            wrote_aspm = true;
+        }
+        Ok(Self {
+            orig_aspm,
+            wrote_aspm,
+            orig_88150,
+            wrote_88150: false,
+            orig_8b8c0,
+            wrote_8b8c0: false,
+        })
+    }
+
+    /// Sets `_nv017318rm` (`0x88150 |= 0x180`) and `NV_XP_DL_MGR_0` (`0x8b8c0 |= 0x4`).
+    fn enable_xp_overrides<R: RegisterIo>(&mut self, io: &mut R) -> Result<(), NvStatus> {
+        if (self.orig_88150 & 0x180) != 0x180 {
+            io.write32(NV_XVE_PRIV_XV_0, self.orig_88150 | 0x180)?;
+            self.wrote_88150 = true;
+        }
+        if (self.orig_8b8c0 & 0x4) == 0 {
+            io.write32(NV_XP_DL_MGR_0, self.orig_8b8c0 | 0x4)?;
+            self.wrote_8b8c0 = true;
+        }
+        Ok(())
+    }
+
+    /// Restores `0x8b8c0`, `0x88150[8:7]`, and ASPM in reverse order, recording any
+    /// unrecovered baselines into `pending_restore`.
+    fn restore<R: RegisterIo>(
+        &self,
+        io: &mut R,
+        cleanup_err: &mut Option<NvStatus>,
+        mut pending_restore: Option<&mut PendingLegacyPcieRestore>,
+    ) {
+        if self.wrote_8b8c0 {
+            if let Err(err) = io.write32(NV_XP_DL_MGR_0, self.orig_8b8c0) {
+                update_cleanup_err(cleanup_err, err);
+                if let Some(pending) = pending_restore.as_deref_mut() {
+                    pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(self.orig_8b8c0));
+                }
+            }
+        }
+        if self.wrote_88150 {
+            match read_valid_bar0(io, NV_XVE_PRIV_XV_0) {
+                Ok(cur_88150) => {
+                    let restored = (cur_88150 & !0x180) | (self.orig_88150 & 0x180);
+                    if restored != cur_88150 {
+                        if let Err(err) = io.write32(NV_XVE_PRIV_XV_0, restored) {
+                            update_cleanup_err(cleanup_err, err);
+                            if let Some(pending) = pending_restore.as_deref_mut() {
+                                pending.xve_priv_xv_0 =
+                                    pending.xve_priv_xv_0.or(Some(self.orig_88150));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    update_cleanup_err(cleanup_err, err);
+                    if let Some(pending) = pending_restore.as_deref_mut() {
+                        pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(self.orig_88150));
+                    }
+                }
+            }
+        }
+        if self.wrote_aspm {
+            match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
+                Ok(cur_lcs) => {
+                    if let Err(err) =
+                        write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | self.orig_aspm)
+                    {
+                        update_cleanup_err(cleanup_err, err);
+                        if let Some(pending) = pending_restore {
+                            pending.xve_aspm = pending.xve_aspm.or(Some(self.orig_aspm as u8));
+                        }
+                    }
+                }
+                Err(err) => {
+                    update_cleanup_err(cleanup_err, err);
+                    if let Some(pending) = pending_restore {
+                        pending.xve_aspm = pending.xve_aspm.or(Some(self.orig_aspm as u8));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Retries a skipped partial-promotion recovery retrain back to `target_before` after the
 /// outer rollback restored endpoint LCS2. Clears `pending.recovery_retrain_to` only once the
 /// link settles at `target_before` and `NV_XP_PL_LINK_CONFIG_0` is restored; any register
@@ -897,29 +1004,11 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         return Ok(());
     }
     let lcs = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
-    let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
-    let mut wrote_aspm = false;
-    if orig_aspm != 0 {
-        write_xve_link_ctrl(io, lcs & !LINK_CTRL_ASPM_MASK)?;
-        wrote_aspm = true;
-    }
-    let mut orig_88150 = 0u32;
-    let mut wrote_88150 = false;
-    let mut orig_8b8c0 = 0u32;
-    let mut wrote_8b8c0 = false;
+    let orig_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0)?;
+    let orig_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0)?;
+    let mut temp_xp = TempXpControls::disable_aspm(io, lcs, orig_88150, orig_8b8c0)?;
     let res = (|| -> Result<(), NvStatus> {
-        let v_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0)?;
-        orig_88150 = v_88150;
-        if (v_88150 & 0x180) != 0x180 {
-            io.write32(NV_XVE_PRIV_XV_0, v_88150 | 0x180)?;
-            wrote_88150 = true;
-        }
-        let v_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0)?;
-        orig_8b8c0 = v_8b8c0;
-        if (v_8b8c0 & 0x4) == 0 {
-            io.write32(NV_XP_DL_MGR_0, v_8b8c0 | 0x4)?;
-            wrote_8b8c0 = true;
-        }
+        temp_xp.enable_xp_overrides(io)?;
         let cfg0 = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
         let orig_width_bits = pending.recovery_cfg0_width.unwrap_or(cfg0 & 0x0070_0000);
         let recovered = run_pascal_xp_link_change_attempts(
@@ -937,45 +1026,7 @@ fn retry_recovery_retrain_to_before<R: RegisterIo>(
         Ok(())
     })();
     let mut cleanup_err: Option<NvStatus> = None;
-    if wrote_8b8c0 {
-        if let Err(err) = io.write32(NV_XP_DL_MGR_0, orig_8b8c0) {
-            update_cleanup_err(&mut cleanup_err, err);
-            pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(orig_8b8c0));
-        }
-    }
-    if wrote_88150 {
-        match read_valid_bar0(io, NV_XVE_PRIV_XV_0) {
-            Ok(cur_88150) => {
-                let restored = (cur_88150 & !0x180) | (orig_88150 & 0x180);
-                if restored != cur_88150 {
-                    if let Err(err) = io.write32(NV_XVE_PRIV_XV_0, restored) {
-                        update_cleanup_err(&mut cleanup_err, err);
-                        pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
-                    }
-                }
-            }
-            Err(err) => {
-                update_cleanup_err(&mut cleanup_err, err);
-                pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
-            }
-        }
-    }
-    if wrote_aspm {
-        match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
-            Ok(cur_lcs) => {
-                if let Err(err) =
-                    write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm)
-                {
-                    update_cleanup_err(&mut cleanup_err, err);
-                    pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
-                }
-            }
-            Err(err) => {
-                update_cleanup_err(&mut cleanup_err, err);
-                pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
-            }
-        }
-    }
+    temp_xp.restore(io, &mut cleanup_err, Some(pending));
     if res.is_ok() {
         pending.recovery_retrain_to = None;
         pending.recovery_cfg0_width = None;
@@ -1177,28 +1228,14 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     let orig_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0).map_err(fail_primary)?;
 
     let lanes = ((lcs >> 20) & 0x3f) as u8;
-    let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
-    let mut wrote_aspm = false;
-    if orig_aspm != 0 {
-        write_xve_link_ctrl(io, lcs & !LINK_CTRL_ASPM_MASK).map_err(fail_primary)?;
-        wrote_aspm = true;
-    }
-
-    let mut wrote_88150 = false;
-    let mut wrote_8b8c0 = false;
+    let mut temp_xp =
+        TempXpControls::disable_aspm(io, lcs, orig_88150, orig_8b8c0).map_err(fail_primary)?;
     let mut programmed_cfg0_width: Option<u32> = None;
 
     let res = (|| -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
         // `_nv017318rm` (`OBJBIF+0x528`) sets ASPM disable bits `0x180` in `0x88150`
         // for the link speed transition; `_nv017323rm` (`OBJBIF+0x530`) restores `[8:7]`.
-        if (orig_88150 & 0x180) != 0x180 {
-            io.write32(NV_XVE_PRIV_XV_0, orig_88150 | 0x180)?;
-            wrote_88150 = true;
-        }
-        if (orig_8b8c0 & 0x4) == 0 {
-            io.write32(NV_XP_DL_MGR_0, orig_8b8c0 | 0x4)?;
-            wrote_8b8c0 = true;
-        }
+        temp_xp.enable_xp_overrides(io)?;
         let after = run_pascal_xp_link_change_attempts(
             io,
             target,
@@ -1285,55 +1322,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             }
         }
     }
-    if wrote_8b8c0 {
-        if let Err(err) = io.write32(NV_XP_DL_MGR_0, orig_8b8c0) {
-            update_cleanup_err(&mut cleanup_err, err);
-            if let Some(pending) = pending_restore.as_deref_mut() {
-                pending.xp_dl_mgr_0 = pending.xp_dl_mgr_0.or(Some(orig_8b8c0));
-            }
-        }
-    }
-    if wrote_88150 {
-        match read_valid_bar0(io, NV_XVE_PRIV_XV_0) {
-            Ok(cur_88150) => {
-                let restored = (cur_88150 & !0x180) | (orig_88150 & 0x180);
-                if restored != cur_88150 {
-                    if let Err(err) = io.write32(NV_XVE_PRIV_XV_0, restored) {
-                        update_cleanup_err(&mut cleanup_err, err);
-                        if let Some(pending) = pending_restore.as_deref_mut() {
-                            pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                update_cleanup_err(&mut cleanup_err, err);
-                if let Some(pending) = pending_restore.as_deref_mut() {
-                    pending.xve_priv_xv_0 = pending.xve_priv_xv_0.or(Some(orig_88150));
-                }
-            }
-        }
-    }
-    if wrote_aspm {
-        match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
-            Ok(cur_lcs) => {
-                if let Err(err) =
-                    write_xve_link_ctrl(io, (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm)
-                {
-                    update_cleanup_err(&mut cleanup_err, err);
-                    if let Some(pending) = pending_restore.as_deref_mut() {
-                        pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
-                    }
-                }
-            }
-            Err(err) => {
-                update_cleanup_err(&mut cleanup_err, err);
-                if let Some(pending) = pending_restore.as_deref_mut() {
-                    pending.xve_aspm = pending.xve_aspm.or(Some(orig_aspm as u8));
-                }
-            }
-        }
-    }
+    temp_xp.restore(io, &mut cleanup_err, pending_restore.as_deref_mut());
     if let Some(target_before) = skipped_recovery_target {
         if let Some(pending) = pending_restore {
             pending.recovery_retrain_to = pending.recovery_retrain_to.or(Some(target_before));
@@ -6644,6 +6633,40 @@ mod tests {
             .is_err());
         assert_eq!(anon_writes, 0);
         assert_eq!(anon_pending.upstream_tls, Some(1));
+
+        // Merging an identified baseline into an existing anonymous `upstream_tls` must never
+        // adopt the newer `upstream_port` (they are an inseparable pair), while merging into
+        // an empty slot adopts both together.
+        let port_b = UpstreamPortId {
+            bdf_key: 0x0000_0010,
+            vid_did: 0x1902_8086,
+            dsn: 0x2222_3333_4444_5555,
+        };
+        let identified_pending = PendingLegacyPcieRestore {
+            upstream_tls: Some(2),
+            upstream_port: Some(port_b),
+            ..PendingLegacyPcieRestore::default()
+        };
+        anon_pending.merge_from(&identified_pending);
+        assert_eq!(anon_pending.upstream_tls, Some(1));
+        assert_eq!(anon_pending.upstream_port, None);
+        assert!(anon_pending
+            .try_restore_with_upstream(
+                &mut mock,
+                Some(port_b),
+                |_| {
+                    anon_writes += 1;
+                    0
+                },
+                |_| {},
+            )
+            .is_err());
+        assert_eq!(anon_writes, 0);
+
+        let mut fresh_pending = PendingLegacyPcieRestore::default();
+        fresh_pending.merge_from(&identified_pending);
+        assert_eq!(fresh_pending.upstream_tls, Some(2));
+        assert_eq!(fresh_pending.upstream_port, Some(port_b));
 
         let mut raise_writes = 0u32;
         let mut empty_pending = PendingLegacyPcieRestore::default();
