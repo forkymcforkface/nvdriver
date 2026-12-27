@@ -7596,7 +7596,7 @@ pub(crate) unsafe fn update_live_telemetry(
         };
         let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
         f.live_power_mw = power_mw.unwrap_or(0);
-        let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
+        let sampled_power_mw = power_mw.filter(|_| f.is_physical());
         #[cfg(test)]
         let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
         #[cfg(not(test))]
@@ -7643,7 +7643,7 @@ pub(crate) unsafe fn update_live_telemetry(
         {
             log.note(gpc_khz, mclk_khz, || now);
         }
-        if let (Some(time), Some(mw)) = (now, gv100_power_mw)
+        if let (Some(time), Some(mw)) = (now, sampled_power_mw)
             && let Some(log) = node.gpus.power_log_mut(gpu_id)
         {
             log.note(time, mw);
@@ -7826,6 +7826,27 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u32(&powers, 4), 16);
         assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
         assert_eq!(idx::u32(&powers, 20), 42_000);
+
+        let gp104 = add_test_gpu(node, 7, 0x1bb3, 0x1340_00a1);
+        nv_rs_test_pci_gpu_id_set(gp104);
+        fixture_mmio_set(0x9400, 0x8000_0000);
+        update_live_telemetry(pci, 0, None, Some(24_620), None, true);
+        fixture_mmio_set(0x9400, 0x9000_0000);
+        update_live_telemetry(pci, 0, None, Some(0), None, true);
+        fixture_mmio_set(0x9400, 0x21);
+        update_live_telemetry(pci, 0, None, Some(25_100), None, true);
+        let log = (*node).gpus.power_log(gp104).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
+        assert_eq!(idx::u64(&powers, 8), 0x7_8000_0000);
+        assert_eq!(idx::u32(&powers, 20), 24_620);
+
+        (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
+        fixture_mmio_set(0x9400, 0xa000_0000);
+        update_live_telemetry(pci, 0, None, Some(26_000), None, true);
+        let log = (*node).gpus.power_log(gp104).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
 
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
