@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for tests/p4/run_matched_guest.sh shutdown and GPU-hold checks."""
 
-import os, select, signal, subprocess, tempfile, time, unittest
+import fcntl, hashlib, os, select, signal, subprocess, tempfile, time, unittest
 from pathlib import Path
 RUNNER_SH, TEST_BDF = Path(__file__).resolve().parent / "run_matched_guest.sh", "0000:01:00.0"
 MODE_RUST = "P4_MODE=rust KERNEL=5.15.0-204-generic BDF=0000:01:00.0\r\n"
@@ -30,16 +30,11 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         base = MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n"
         cases = [
             ("poweroff_failed", base, 0, 0, "missing_guest_shutdown"), ("sysrq_reset", base + "[ 51.6] sysrq: Resetting\n", 0, 0, "missing_guest_shutdown"),
-            ("reset_before_pd", base + "[ 51.2] sysrq: Resetting\n[ 51.3] reboot: Power down\n", 0, 0, "unexpected_guest_reset"),
-            ("reset_after_pd", CLEAN_CUDA_LOG + "[ 51.6] sysrq: Resetting\n", 0, 0, "unexpected_guest_reset"),
-            ("swapped_mode", CLEAN_CUDA_LOG.replace("P4_MODE=rust", "P4_MODE=stock"), 0, 0, "mismatched_mode_marker"),
-            ("mode_after_pass", "P4_CUDA_PASS\n" + MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "out_of_order_shutdown_evidence"),
-            ("timeout_124", CLEAN_CUDA_LOG, 124, 0, "qemu_timeout"), ("sigkill_137", CLEAN_CUDA_LOG, 137, 0, "qemu_timeout"),
-            ("qemu_rc_17", CLEAN_CUDA_LOG, 17, 0, "qemu_nonzero_exit"), ("tee_failed", CLEAN_CUDA_LOG, 0, 1, "serial_recorder_failed"),
-            ("no_teardown", MODE_RUST + "P4_CUDA_PASS\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_teardown_receipt"),
-            ("bad_then_ok_teardown", "P4_TEARDOWN_EXIT=1\n" + CLEAN_CUDA_LOG, 0, 0, "missing_teardown_receipt"),
-            ("no_guest_exit", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_guest_receipt"),
-            ("no_pass_marker", MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_pass_marker"),
+            ("reset_before_pd", base + "[ 51.2] sysrq: Resetting\n[ 51.3] reboot: Power down\n", 0, 0, "unexpected_guest_reset"), ("reset_after_pd", CLEAN_CUDA_LOG + "[ 51.6] sysrq: Resetting\n", 0, 0, "unexpected_guest_reset"),
+            ("swapped_mode", CLEAN_CUDA_LOG.replace("P4_MODE=rust", "P4_MODE=stock"), 0, 0, "mismatched_mode_marker"), ("mode_after_pass", "P4_CUDA_PASS\n" + MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "out_of_order_shutdown_evidence"),
+            ("timeout_124", CLEAN_CUDA_LOG, 124, 0, "qemu_timeout"), ("sigkill_137", CLEAN_CUDA_LOG, 137, 0, "qemu_timeout"), ("qemu_rc_17", CLEAN_CUDA_LOG, 17, 0, "qemu_nonzero_exit"), ("tee_failed", CLEAN_CUDA_LOG, 0, 1, "serial_recorder_failed"),
+            ("no_teardown", MODE_RUST + "P4_CUDA_PASS\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_teardown_receipt"), ("bad_then_ok_teardown", "P4_TEARDOWN_EXIT=1\n" + CLEAN_CUDA_LOG, 0, 0, "missing_teardown_receipt"),
+            ("no_guest_exit", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_guest_receipt"), ("no_pass_marker", MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[ 51.3] reboot: Power down\n", 0, 0, "missing_pass_marker"),
             ("out_of_order", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[ 51.3] reboot: Power down\nP4_GUEST_EXIT=0\n", 0, 0, "out_of_order_shutdown_evidence"),
         ]
         for label, log_text, qemu_rc, tee_rc, reason in cases:
@@ -80,26 +75,20 @@ class MatchedGuestRunnerTest(unittest.TestCase):
             tmp_w = Path(self.enterContext(tempfile.TemporaryDirectory())); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
             pw = self._run_bash(f'read_host_tainted() {{ printf "0\\n"; }}\nps() {{ printf "S init\\n"; }}\n{stub}\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 1 "$2" true\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', tmp_w / "hold", TEST_BDF, str(lg))
             self.assertNotEqual(pw.returncode, 0, label); self.assertIn("reason=qemu_nonzero_exit\n", (tmp_w / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"), label)
-        tmp_m = Path(self.enterContext(tempfile.TemporaryDirectory())); f_a, f_b, f_e, m_a = tmp_m / "a.img", tmp_m / "b.img", tmp_m / r"x\n.img", tmp_m / "inputs.sha256"
-        f_a.write_text("a"); f_b.write_text("b"); f_e.write_text("e"); m_a.write_text(f"{'0'*64}  {f_a}\n\\{'a'*64}  {str(tmp_m)}/x\\\\n.img\n", encoding="utf-8")
-        self.assertEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3" "$4"', None, str(tmp_m), str(m_a), str(f_a), str(f_e)).returncode, 0)
-        self.assertNotEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_b)).returncode, 0)
-        m_a.write_text(f"{'g'*64}  {f_a}\n", encoding="utf-8")
+        tmp_m = Path(self.enterContext(tempfile.TemporaryDirectory())); f_a, f_b, f_e, f_cr, m_a = tmp_m / "a.img", tmp_m / "b.img", tmp_m / r"x\n.img", tmp_m / "cr\r.img", tmp_m / "inputs.sha256"
+        f_a.write_text("a"); f_b.write_text("b"); f_e.write_text("e"); f_cr.write_text("c"); m_a.write_bytes(f"{'0'*64}  {f_a}\n\\{'a'*64}  {str(tmp_m)}/x\\\\n.img\n{'b'*64}  {tmp_m}/cr\r.img\n{'c'*64}  target/p4-validation/guest-share/firmware/gp10x.fw\n".encode("utf-8"))
+        self.assertEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3" "$4" "$5"', None, str(tmp_m), str(m_a), str(f_a), str(f_e), str(f_cr)).returncode, 0)
+        self.assertEqual((self._run_bash('repo="$1"; manifest_digest "$2" "$3"', None, str(tmp_m), str(m_a), str(tmp_m / "target/p4-validation/guest-share/firmware/gp10x.fw")).stdout, self._run_bash('repo="$1"; manifest_digest "$2" "$3"', None, str(tmp_m), str(m_a), str(f_cr)).stdout), ("c" * 64, "b" * 64))
+        self.assertNotEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_b)).returncode, 0); m_a.write_text(f"{'g'*64}  {f_a}\n", encoding="utf-8")
         self.assertNotEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_a)).returncode, 0)
-        bad_hold, sym_anc, mut_anc = tmp_m / "bad_hold", tmp_m / "sym_anc", tmp_m / "mut_anc"
-        bad_hold.mkdir(); bad_hold.chmod(0o777); sym_anc.symlink_to(tmp_m); mut_anc.mkdir(); mut_anc.chmod(0o777)
-        for bad_d in (bad_hold, sym_anc / "hold", mut_anc / "hold", Path("relative/hold")):
-            self.assertNotEqual(self._run_bash('require_gpu_not_held "$1"', bad_d, TEST_BDF).returncode, 0, str(bad_d))
-        sw_a, sw_b = tmp_m / "sw_a", tmp_m / "sw_b"
-        p_sw = self._run_bash(f'acquire_gpu_hold "$1" cuda-rust "$2"\nmv "{sw_a}" "{sw_b}"; mkdir -m 0700 "{sw_a}"\nrelease_gpu_hold "$1"\n', sw_a, TEST_BDF, str(f_a))
+        bad_hold, sym_anc, mut_anc = tmp_m / "bad_hold", tmp_m / "sym_anc", tmp_m / "mut_anc"; bad_hold.mkdir(); bad_hold.chmod(0o777); sym_anc.symlink_to(tmp_m); mut_anc.mkdir(); mut_anc.chmod(0o777)
+        for bad_d in (bad_hold, sym_anc / "hold", mut_anc / "hold", Path("relative/hold")): self.assertNotEqual(self._run_bash('require_gpu_not_held "$1"', bad_d, TEST_BDF).returncode, 0, str(bad_d))
+        sw_a, sw_b = tmp_m / "sw_a", tmp_m / "sw_b"; p_sw = self._run_bash(f'acquire_gpu_hold "$1" cuda-rust "$2"\nmv "{sw_a}" "{sw_b}"; mkdir -m 0700 "{sw_a}"\nrelease_gpu_hold "$1"\n', sw_a, TEST_BDF, str(f_a))
         self.assertNotEqual(p_sw.returncode, 0); self.assertTrue((sw_b / f"{TEST_BDF}.hold").exists())
-        for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)):
-            self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
-        for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400):
-            self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
+        for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("irq_nvidia", 'ps() { printf "D irq/89-nvidia\\n"; }; check_host_nvidia_threads', False), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)): self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
+        for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400): self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
-        tmp_ka = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        p_ka = self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF)
+        tmp_ka = Path(self.enterContext(tempfile.TemporaryDirectory())); p_ka = self._run_bash('P4_QEMU_KILL_AFTER_S=abc run_matched_guest_main cuda-rust "$1"', tmp_ka / "hold", TEST_BDF)
         self.assertNotEqual(p_ka.returncode, 0); self.assertIn("Invalid P4_QEMU_KILL_AFTER_S", p_ka.stderr); self.assertFalse((tmp_ka / "hold" / f"{TEST_BDF}.hold").exists())
         for label, body, expect_rc in (("term", "#!/bin/bash\nsleep 5\n", 124), ("ignore_term", "#!/bin/bash\ntrap '' TERM\nprintf x >&$FD\nexec sleep 5\n", 137)):
             with self.subTest(label):
@@ -121,4 +110,19 @@ class MatchedGuestRunnerTest(unittest.TestCase):
             proc_t.send_signal(signal.SIGTERM); proc_t.communicate(timeout=3.0); self.assertNotEqual(proc_t.returncode, 0)
         self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
         self.assertIn("reason=launcher_terminated\n", (tmp_t / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
+
+    def test_custom_dirs_and_shared_guest_lock(self) -> None:
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); leg, acc = tmp / "leg", tmp / "acc"; gst = acc / "guest"
+        files = [leg / "guest-share/firmware/gp10x.fw", leg / "qemu-root/usr/share/seabios/bios-256k.bin", leg / "guest-sys/boot/vmlinuz-5.15.0-204-generic", gst / "initramfs.cpio.gz", acc / "guest/modules/nvidia_rs.ko"]
+        for p in files: p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(p.name.encode())
+        qbin = leg / "qemu-root/usr/bin/qemu-system-x86_64"; qbin.parent.mkdir(parents=True, exist_ok=True)
+        qbin.write_text("#!/bin/bash\nflock -n -x \"$P4_GUEST_DIR\" true && exit 99\nprintf 'P4_MODE=preflight-stock\\nP4_PREFLIGHT_PASS\\nP4_TEARDOWN_EXIT=0\\nP4_GUEST_EXIT=0\\nreboot: Power down\\n'\n", encoding="utf-8"); qbin.chmod(0o755)
+        h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest(); init_sh = RUNNER_SH.parent / "matched_guest_init.sh"
+        (gst / "inputs.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in [*files[:-1], qbin]) + f"{h(init_sh)}  tests/p4/matched_guest_init.sh\n", encoding="utf-8")
+        (gst / "rust-module.sha256").write_text(f"{h(files[-1])}  {files[-1]}\n", encoding="utf-8")
+        lfd = os.open(gst, os.O_RDONLY); self.addCleanup(os.close, lfd); fcntl.flock(lfd, fcntl.LOCK_EX)
+        env = dict(os.environ) | {"P4_LEGACY_DIR": str(leg), "P4_ACCEPT_DIR": str(acc), "P4_GUEST_DIR": str(gst)}
+        p = subprocess.Popen(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"; run_matched_guest_main cuda-preflight-stock'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.2); self.assertIsNone(p.poll()); fcntl.flock(lfd, fcntl.LOCK_UN)
+        out, err = p.communicate(timeout=5.0); self.assertEqual(p.returncode, 0, err + out); fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(lfd, fcntl.LOCK_UN)
 if __name__ == "__main__": unittest.main()
