@@ -3230,12 +3230,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     #[cfg(not(nv_rs_edu_guest))]
-    let gp104_fb = probe_gp104_fb_for_startup(
+    let gp104_fb = match probe_gp104_fb_for_startup(
         runtime,
         profile.id,
         probed_vram_bytes.is_some(),
         || crate::devinit_bringup::gp104_framebuffer_facts(&mut guard),
-    )?;
+    ) {
+        Ok(facts) => facts,
+        Err(errno) => {
+            restore_retained_memory_baselines(lease, pci, &mut guard);
+            return Err(errno);
+        }
+    };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
