@@ -61,10 +61,11 @@ grep -qx 'step:rust-rmmod:12' "$tmp/log"
 rmmod_rc=0 expect_teardown 1 'nvidia_rs: module unloaded'
 : > "$tmp/modules"; : > "$tmp/mounts"
 
-# Missing/unreadable module list or failing dmesg must fail closed.
+# Missing/unreadable module list, failing dmesg, or dmesg grep filter error must fail closed.
 P4_PROC_MODULES="$tmp/missing" expect_teardown 1 'nvidia_rs: module unloaded'
 dmesg_rc=1 expect_teardown 1 'nvidia_rs: module unloaded'
 dmesg_rc=0
+(grep() { [ "${1:-}" = "-Eiq" ] && return 2; command grep "$@"; }; expect_teardown 1 'nvidia_rs: runtime worker teardown failed (-5); GPU session quarantined')
 
 # A still-bound PCI device must fail teardown even when modules and dmesg look clean.
 mkdir -p "$tmp/pci/devices/0000:01:00.0"

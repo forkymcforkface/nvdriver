@@ -21,7 +21,6 @@ step() {
     printf 'P4_STEP_END %s rc=%s\n' "$label" "$rc"
     return "$rc"
 }
-
 load_stock() {
     step stock-insmod 20 insmod /lab/modules/nvidia.ko "$@"
     step stock-uvm-insmod 10 insmod /lab/modules/nvidia-uvm.ko
@@ -100,9 +99,10 @@ cleanup() {
     mod_rc=0; grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" 2>/dev/null || mod_rc=$?
     if [ "$mod_rc" -ne 1 ] || { [ -n "$bdf" ] && [ -e "$sys_pci/devices/$bdf/driver" ]; }; then status=1; fi
     # PCI unbind can succeed even when the driver's void remove callback reports an error.
-    if ! dmesg_log=$(dmesg) || printf '%s\n' "$dmesg_log" | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|runtime worker teardown (failed|reported error)|retaining GP104 DMA mappings after an unverified stop|BUG:|Oops:|Kernel panic'; then
-        status=1
-    fi
+    if dmesg_log=$(dmesg); then
+        log_rc=0; printf '%s\n' "$dmesg_log" | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|runtime worker teardown (failed|reported error)|retaining GP104 DMA mappings after an unverified stop|BUG:|Oops:|Kernel panic' || log_rc=$?
+        [ "$log_rc" -eq 1 ] || status=1
+    else status=1; fi
     printf 'P4_TEARDOWN_EXIT=%s\n' "$status"
     return "$status"
 }
