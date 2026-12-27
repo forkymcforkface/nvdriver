@@ -6646,8 +6646,7 @@ fn pre_gsp_gr_caps(
 #[inline(never)]
 fn msenc_get_caps_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     if !(gpu.is_gv100() || gpu.maxwell_pascal_chip().is_some()) {
-        clear(params);
-        return status::OK;
+        return status::NOT_SUPPORTED;
     }
     if !gpu.has_nvenc_engine() {
         return status::NOT_SUPPORTED;

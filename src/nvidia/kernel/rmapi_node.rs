@@ -6920,6 +6920,36 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 /// version gate. When `thermal_policy` carries a slot, the VBIOS thermal policy is decoded
 /// into it at the same points the inline legacy reads did, and `facts` keeps an earlier one until
 /// the caller publishes. The runtime path does that for GV100 only, and only if one was read.
+/// Fallback read of `vbios_nvenc_flags` from the ACPI `_ROM` image when BAR0 PROM
+/// reading failed (including when the BAR0 BIOS version succeeded and skipped the
+/// earlier ACPI fallback block).
+///
+/// # Safety
+/// `pci` must be either null or the live owned PCI token for the activating GPU.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn read_acpi_nvenc_flags(
+    pci: *mut core::ffi::c_void,
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+) {
+    let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) else {
+        return;
+    };
+    let mut acpi_cache =
+        nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
+    let acpi_fetch = |pg: u32, dst: &mut [u8]| {
+        // SAFETY: `pci` is either null or the live owned PCI token for this activation,
+        // and `dst` is valid for its length.
+        unsafe { crate::rom_acquire::read_acpi_rom_chunk(pci, pg, dst).is_ok() }
+    };
+    if let Some(flags) = nv_rs_core::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+        acpi_cache.try_read32(addr, acpi_fetch)
+    }) {
+        facts.vbios_nvenc_flags = flags.or(facts.vbios_nvenc_flags);
+        facts.vbios_nvenc_flags_failed = false;
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn read_vbios_facts(
@@ -6950,6 +6980,7 @@ unsafe fn read_vbios_facts(
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
         let mut acpi_boost_caps = None;
+        let mut acpi_nvenc_flags: Option<Option<u32>> = None;
         let mut acpi_max_clocks = None;
         let mut acpi_no_customer_boost = None;
         let mut acpi_perf_points = None;
@@ -7017,6 +7048,13 @@ unsafe fn read_vbios_facts(
                         acpi_boost_caps = nv_rs_core::rmapi::nvml_ctrl::read_prom_boost_caps(
                             [arch, implementation],
                             |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                        );
+                        acpi_cache.clear_failed_page();
+                    }
+                    if facts.has_nvenc_engine() {
+                        acpi_cache.clear_failed_page();
+                        acpi_nvenc_flags = nv_rs_core::rmapi::nvml_ctrl::read_prom_nvenc_flags(
+                            |addr| acpi_cache.try_read32(addr, acpi_fetch),
                         );
                         acpi_cache.clear_failed_page();
                     }
@@ -7250,7 +7288,15 @@ unsafe fn read_vbios_facts(
             None
         };
         if facts.has_nvenc_engine() {
-            facts.read_vbios_nvenc_flags(try_rd);
+            if let Some(Some(flags)) = acpi_nvenc_flags {
+                facts.vbios_nvenc_flags = Some(flags);
+                facts.vbios_nvenc_flags_failed = false;
+            } else {
+                facts.read_vbios_nvenc_flags(try_rd);
+                if facts.vbios_nvenc_flags_failed && acpi_nvenc_flags.is_none() {
+                    read_acpi_nvenc_flags(pci, facts);
+                }
+            }
         }
         if facts.is_gv100() {
             facts.gv100_nvlink_caps = nv_rs_core::rmapi::nvml_ctrl::read_gv100_nvlink_caps(try_rd);
@@ -20510,6 +20556,47 @@ fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
             read_vbios_facts(ptr::null_mut(), &mut facts, rd, try_rd, false, None, None, None);
         }
         assert_eq!(facts.vbios_nvenc_flags, expected, "{boot0:#x}");
+    }
+    // When BAR0 PROM faults on the BIT 'B' flags word (even if the BAR0 BIOS version read
+    // succeeded and skipped the earlier ACPI block), fall back to the ACPI `_ROM` image.
+    let mut acpi = prom;
+    put_u32(&mut acpi, 0x200, 0x8600_0000);
+    put_u32(&mut acpi, 0x20c, 0x4118);
+    let mut prom_with_ver = prom;
+    put_u32(&mut prom_with_ver, 0x200, 0x8600_0000);
+    for fault_all in [false, true] {
+        let try_rd_fault = |addr: u64| {
+            let at = addr.checked_sub(0x30_0000)? as usize;
+            if fault_all || at == 0x20c {
+                return None;
+            }
+            let w = prom_with_ver.get(at..at + 4)?;
+            Some(
+                u32::from(w[0])
+                    | (u32::from(w[1]) << 8)
+                    | (u32::from(w[2]) << 16)
+                    | (u32::from(w[3]) << 24),
+            )
+        };
+        let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        // SAFETY: no PCI handle is used; `acpi` outlives its use by `read_vbios_facts`.
+        unsafe {
+            nv_rs_test_rom_acpi_image_set(acpi.as_ptr());
+            let rd = |addr| try_rd_fault(addr).unwrap_or(0);
+            read_vbios_facts(
+                ptr::null_mut(),
+                &mut facts,
+                rd,
+                try_rd_fault,
+                false,
+                None,
+                None,
+                None,
+            );
+            nv_rs_test_rom_acpi_image_set(ptr::null());
+        }
+        assert_eq!(facts.vbios_nvenc_flags, Some(0x4118), "fault_all={fault_all}");
+        assert!(!facts.vbios_nvenc_flags_failed, "fault_all={fault_all}");
     }
 }
 

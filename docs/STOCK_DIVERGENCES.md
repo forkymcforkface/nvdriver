@@ -4577,8 +4577,9 @@ Existing entries keep their original numbers.
   `_nv031120rm` and GV100 `_nv031121rm` via GPU+`0x608`, bits 29 and 31 of register `0x22408`; Maxwell's `_nv031119rm`
   returns 0). `_nv022247rm` returns the first table and NV_OK (or NOT_SUPPORTED on `GM108`/`GP108` with no MSENC engine).
   It also does so with no VBIOS object or no BIT `'B'` version 2 token.
-- **nvdriver:** the same bytes. NOT_SUPPORTED if a register or the PROM could not be read (the next open reads it
-  again), or if the PROM has no BIT `'B'` version 2 token.
+- **nvdriver:** the same bytes, reading the BIT `'B'` flags from the ACPI `_ROM` image when available or from the BAR0
+  PROM window (falling back to ACPI `_ROM` if BAR0 faults). Returns NOT_SUPPORTED if a required register or both VBIOS
+  sources could not be read (the next open retries PROM), or if the VBIOS has no BIT `'B'` version 2 token.
 - **Why:** nvdriver does not answer from an input that it did not read.
 - **Stock's likely reason:** Guess: its own VBIOS image is a condition of its start.
 - **Suspect it when:** a program on a Maxwell, Pascal or GV100 GPU gets NOT_SUPPORTED from `0x00801b02`.
