@@ -82,13 +82,14 @@ check_serial_evidence() {
 }
 
 run_bounded_pipeline() {
-    local timeout_s=$1 log=$2 status_file wrap_rc=0
+    local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0
     shift 2
-    validate_timeout_s "$timeout_s"
+    validate_timeout_s "$timeout_s"; validate_timeout_s "$kill_after"
     status_file=$(mktemp)
     set +e
-    timeout -k 5 "$timeout_s" bash -c '
+    timeout -k "$kill_after" "$timeout_s" bash -c '
         log=$1 status_file=$2; shift 2
+        trap ":" TERM
         set +e
         "$@" 2>&1 | "${P4_TEE_BIN:-tee}" -a "$log"
         printf "%s %s\n" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "$status_file"

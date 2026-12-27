@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Offline unit tests for tests/p4/run_matched_guest.sh shutdown and GPU-hold checks."""
 
-from __future__ import annotations
-
 import os, subprocess, tempfile, time, unittest
 from pathlib import Path
 
@@ -34,8 +32,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
 
     def test_clean_shutdown_releases_gpu_hold(self) -> None:
         proc, hold_file, log_path = self._run_verify_case(CLEAN_CUDA_LOG)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(hold_file.exists())
+        self.assertEqual(proc.returncode, 0, proc.stderr); self.assertFalse(hold_file.exists())
         self.assertIn("P4_QEMU_EXIT=0\n", log_path.read_text(encoding="utf-8"))
 
     def test_failed_shutdown_and_incomplete_cases_keep_gpu_on_hold(self) -> None:
@@ -59,10 +56,9 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         for label, log_text, qemu_rc, tee_rc, reason in cases:
             with self.subTest(label):
                 proc, hold_file, _ = self._run_verify_case(log_text, qemu_rc=qemu_rc, tee_rc=tee_rc)
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertTrue(hold_file.exists(), f"missing hold file for {label}")
+                self.assertNotEqual(proc.returncode, 0); self.assertTrue(hold_file.exists(), label)
                 hold_text = hold_file.read_text(encoding="utf-8")
-                self.assertIn(f"status=incomplete\n", hold_text); self.assertIn(f"reason={reason}\n", hold_text)
+                self.assertIn("status=incomplete\n", hold_text); self.assertIn(f"reason={reason}\n", hold_text)
 
     def test_held_gpu_blocks_subsequent_launch(self) -> None:
         _, hold_file, _ = self._run_verify_case(MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
@@ -75,33 +71,37 @@ class MatchedGuestRunnerTest(unittest.TestCase):
     def test_preflight_mode_checks_shutdown_and_mode_without_creating_hold(self) -> None:
         ok_log = "P4_MODE=preflight-rust KERNEL=5.15 BDF=none\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
         proc_ok, hold_ok, _ = self._run_verify_case(ok_log, mode="cuda-preflight-rust", bdf="")
-        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-        self.assertFalse(hold_ok.parent.exists())
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr); self.assertFalse(hold_ok.parent.exists())
         for bad_log in (ok_log.replace("reboot: Power down\n", ""), ok_log.replace("preflight-rust", "preflight-stock")):
             proc_bad, hold_bad, _ = self._run_verify_case(bad_log, mode="cuda-preflight-rust", bdf="")
-            self.assertNotEqual(proc_bad.returncode, 0)
-            self.assertFalse(hold_bad.parent.exists())
+            self.assertNotEqual(proc_bad.returncode, 0); self.assertFalse(hold_bad.parent.exists())
 
     def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
         proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
+        self.assertNotEqual(proc.returncode, 0); self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
         for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", ""):
             self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
-        slow_tee.write_text("#!/bin/bash\nsleep 5\n", encoding="utf-8")
-        slow_tee.chmod(0o755)
-        t0 = time.monotonic()
-        p = self._run_bash(
-            'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
-            'verify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
-            tmp / "hold", TEST_BDF, str(log_path), str(slow_tee),
-        )
-        self.assertLess(time.monotonic() - t0, 2.0)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("reason=qemu_timeout\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
+        for label, body, expect_rc in (
+            ("term", "#!/bin/bash\nsleep 5\n", 124),
+            ("ignore_term", "#!/bin/bash\ntrap '' TERM\necho $$ > \"$1\"\nexec sleep 5\n", 137),
+        ):
+            with self.subTest(label):
+                tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                slow_tee, pid_file, log_path = tmp / "slow_tee.sh", tmp / "tee.pid", tmp / "guest.log"
+                slow_tee.write_text(body.replace("$1", str(pid_file)), encoding="utf-8"); slow_tee.chmod(0o755)
+                t0 = time.monotonic()
+                p = self._run_bash(
+                    'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_QEMU_KILL_AFTER_S=0.2 P4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
+                    'printf "PIPE=%s,%s\\n" "$PIPE_QEMU_RC" "$PIPE_TEE_RC"\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
+                    tmp / "hold", TEST_BDF, str(log_path), str(slow_tee),
+                )
+                self.assertLess(time.monotonic() - t0, 2.0); self.assertNotEqual(p.returncode, 0)
+                self.assertIn(f"PIPE={expect_rc},{expect_rc}\n", p.stdout)
+                self.assertIn("reason=qemu_timeout\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
+                if label == "ignore_term":
+                    self.assertTrue(pid_file.exists())
+                    with self.assertRaises(ProcessLookupError): os.kill(int(pid_file.read_text(encoding="utf-8").strip()), 0)
 
 
 if __name__ == "__main__":
