@@ -139,34 +139,33 @@ verify_matched_guest_run() {
     release_gpu_hold "$bdf"
 }
 run_matched_guest_main() {
-    local mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust} guest_mode accel cpu bdf="" p rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330}; local -a vfio=()
+    local mode=${1:?expected cuda-stock, cuda-rust, cuda-preflight-stock or cuda-preflight-rust} guest_mode accel cpu bdf="" p rust_digest devinit_digest rust_args="" param_types trace log timeout_s=${P4_QEMU_TIMEOUT_S:-330} old_pwd=$PWD rc=0; local -a vfio=()
     case "$mode" in cuda-stock|cuda-rust|cuda-preflight-stock|cuda-preflight-rust) guest_mode=${mode#cuda-} ;; *) exit 2 ;; esac
     validate_timeout_s "$timeout_s" P4_QEMU_TIMEOUT_S; validate_timeout_s "${P4_QEMU_KILL_AFTER_S:-5}" P4_QEMU_KILL_AFTER_S
-    ( cd "$repo"; exec 9< "$guest"; flock -s 9
-        grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256" || { echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2; exit 1; }
-        rust_digest=$(manifest_digest "$accept/guest/rust-module.sha256" "$accept/guest/modules/nvidia_rs.ko"); devinit_digest=$(manifest_digest "$guest/inputs.sha256" "$legacy/guest-share/firmware/gp10x.fw")
-        case "$guest_mode" in
-            preflight-stock|preflight-rust) test "$#" -eq 1; if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm cpu=host; else accel=tcg cpu=max; fi ;;
-            stock|rust)
-                test "$#" -eq 2; bdf=$2; valid_bdf "$bdf"; require_gpu_not_held "$bdf"; p=/sys/bus/pci/devices/$bdf
-                test "$(cat "$p/vendor")" = 0x10de; test "$(cat "$p/device")" = 0x1bb3; test "$(basename "$(readlink "$p/driver")")" = vfio-pci; test -c /dev/kvm
-                PYTHONDONTWRITEBYTECODE=1 python3 - "$repo/tools/vm" "$bdf" <<'PYTHON'
+    cd "$repo"; exec 9< "$guest"; flock -s 9
+    grep -q '  tests/p4/matched_guest_init.sh$' "$guest/inputs.sha256" || { echo "Build the selected guest directory with tests/p4/build_matched_guest.sh" >&2; exit 1; }
+    rust_digest=$(manifest_digest "$accept/guest/rust-module.sha256" "$accept/guest/modules/nvidia_rs.ko"); devinit_digest=$(manifest_digest "$guest/inputs.sha256" "$legacy/guest-share/firmware/gp10x.fw")
+    case "$guest_mode" in
+        preflight-stock|preflight-rust) test "$#" -eq 1; if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then accel=kvm cpu=host; else accel=tcg cpu=max; fi ;;
+        stock|rust)
+            test "$#" -eq 2; bdf=$2; valid_bdf "$bdf"; require_gpu_not_held "$bdf"; p=/sys/bus/pci/devices/$bdf
+            test "$(cat "$p/vendor")" = 0x10de; test "$(cat "$p/device")" = 0x1bb3; test "$(basename "$(readlink "$p/driver")")" = vfio-pci; test -c /dev/kvm
+            PYTHONDONTWRITEBYTECODE=1 python3 - "$repo/tools/vm" "$bdf" <<'PYTHON'
 from pathlib import Path; import sys; sys.path.insert(0, sys.argv[1]); from run_vfio_guest import bindable_members, validate_iommu_group
 bdf = sys.argv[2]; members = [e.name for e in (Path("/sys/bus/pci/devices") / bdf / "iommu_group/devices").iterdir()]; transfer = bindable_members(bdf, validate_iommu_group(bdf, members))
 if transfer != [bdf]: raise SystemExit(f"Expected one GPU endpoint for this run, would transfer {transfer}")
 print(f"IOMMU members {sorted(members)}; transferring {transfer}")
 PYTHON
-                check_host_health; ulimit -l 8388608; accel=kvm cpu=host; vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1") ;;
-            *) exit 2 ;;
-        esac
-        case "$guest_mode" in preflight-rust|rust) param_types=$(modinfo -F parmtype "$accept/guest/modules/nvidia_rs.ko"); trace=0; grep -Fxq 'open_trace:bool' <<<"$param_types" && trace=1 || true; rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest" ;; esac
-        local qemu_bin=${P4_QEMU_BIN:-"$legacy/qemu-root/usr/bin/qemu-system-x86_64"} bios_bin="$legacy/qemu-root/usr/share/seabios/bios-256k.bin" kernel_img="$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" initrd_img="$guest/initramfs.cpio.gz"
-        if [[ $qemu_bin != */* ]]; then qemu_bin=$(type -P -- "$qemu_bin") || { printf 'QEMU binary not found in PATH: %s\n' "$qemu_bin" >&2; exit 1; }; fi
-        mkdir -p "$guest/log"; log=$(mktemp "$guest/log/$mode.XXXXXX.log"); printf 'Serial log %s\n' "$log"; printf 'P4_INPUTS_SHA256=%s\n' "$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)" >> "$log"
-        sha256sum --strict -c "$guest/inputs.sha256" "$accept/guest/rust-module.sha256" | tee -a "$log"; verify_launch_inputs "$repo" "$guest/inputs.sha256" "$qemu_bin" "$bios_bin" "$kernel_img" "$initrd_img"
-        [ -z "$bdf" ] || acquire_gpu_hold "$bdf" "$mode" "$log"
-        run_bounded_pipeline "$timeout_s" "$log" "$qemu_bin" -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none -bios "$bios_bin" -kernel "$kernel_img" -initrd "$initrd_img" -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args" -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" "${vfio[@]}" 9<&-
-        verify_matched_guest_run "$mode" "$log" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$bdf"
-    )
+            check_host_health; ulimit -l 8388608; accel=kvm cpu=host; vfio=(-device pcie-root-port,id=rp1,slot=1,chassis=1 -device "vfio-pci,host=$bdf,bus=rp1") ;;
+        *) exit 2 ;;
+    esac
+    case "$guest_mode" in preflight-rust|rust) param_types=$(modinfo -F parmtype "$accept/guest/modules/nvidia_rs.ko"); trace=0; grep -Fxq 'open_trace:bool' <<<"$param_types" && trace=1 || true; rust_args=" loglevel=8 p4_open_trace=$trace p4_rust_sha256=$rust_digest p4_devinit_sha256=$devinit_digest" ;; esac
+    local qemu_bin=${P4_QEMU_BIN:-"$legacy/qemu-root/usr/bin/qemu-system-x86_64"} bios_bin="$legacy/qemu-root/usr/share/seabios/bios-256k.bin" kernel_img="$legacy/guest-sys/boot/vmlinuz-5.15.0-204-generic" initrd_img="$guest/initramfs.cpio.gz"
+    if [[ $qemu_bin != */* ]]; then qemu_bin=$(type -P -- "$qemu_bin") || { printf 'QEMU binary not found in PATH: %s\n' "$qemu_bin" >&2; exit 1; }; fi
+    mkdir -p "$guest/log"; log=$(mktemp "$guest/log/$mode.XXXXXX.log"); printf 'Serial log %s\n' "$log"; printf 'P4_INPUTS_SHA256=%s\n' "$(sha256sum < "$guest/inputs.sha256" | cut -d ' ' -f1)" >> "$log"
+    sha256sum --strict -c "$guest/inputs.sha256" "$accept/guest/rust-module.sha256" | tee -a "$log"; verify_launch_inputs "$repo" "$guest/inputs.sha256" "$qemu_bin" "$bios_bin" "$kernel_img" "$initrd_img"
+    [ -z "$bdf" ] || acquire_gpu_hold "$bdf" "$mode" "$log"
+    run_bounded_pipeline "$timeout_s" "$log" "$qemu_bin" -machine "q35,accel=$accel" -cpu "$cpu" -m 3072 -smp 3 -nodefaults -display none -serial stdio -monitor none -no-reboot -nic none -bios "$bios_bin" -kernel "$kernel_img" -initrd "$initrd_img" -append "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc p4_mode=$guest_mode$rust_args" -virtfs "local,path=$legacy/guest-share,mount_tag=lab,security_model=none,readonly=on" -virtfs "local,path=$accept,mount_tag=accept,security_model=none,readonly=on" "${vfio[@]}" 9<&-
+    verify_matched_guest_run "$mode" "$log" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$bdf" || rc=$?; exec 9<&-; cd "$old_pwd"; return "$rc"
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then run_matched_guest_main "$@"; fi

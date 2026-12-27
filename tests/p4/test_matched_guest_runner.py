@@ -103,26 +103,27 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                 if label == "ignore_term":
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b"x"))
                     self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
-        tmp_t = Path(self.enterContext(tempfile.TemporaryDirectory())); lg_t = tmp_t / "guest.log"
-        r_fd, w_fd = os.pipe(); self.addCleanup(os.close, r_fd)
-        with subprocess.Popen(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\nhold_dir="{tmp_t / "hold"}"\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 5 "$2" bash -c "printf x >&{w_fd}; exec sleep 5"\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', "test", TEST_BDF, str(lg_t)], pass_fds=(w_fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc_t:
-            os.close(w_fd); self.assertEqual((select.select([r_fd], [], [], 2.0)[0], os.read(r_fd, 1)), ([r_fd], b"x"))
-            proc_t.send_signal(signal.SIGTERM); proc_t.communicate(timeout=3.0); self.assertNotEqual(proc_t.returncode, 0)
-        self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b""))
-        self.assertIn("reason=launcher_terminated\n", (tmp_t / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
-
-    def test_custom_dirs_and_shared_guest_lock(self) -> None:
+    def _make_guest_fixture(self, qbin_body: str, extra_env: dict[str, str] | None = None) -> tuple[Path, Path, dict[str, str]]:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory())); leg, acc = tmp / "leg", tmp / "acc"; gst = acc / "guest"
         files = [leg / "guest-share/firmware/gp10x.fw", leg / "qemu-root/usr/share/seabios/bios-256k.bin", leg / "guest-sys/boot/vmlinuz-5.15.0-204-generic", gst / "initramfs.cpio.gz", acc / "guest/modules/nvidia_rs.ko"]
         for p in files: p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(p.name.encode())
-        qbin = leg / "qemu-root/usr/bin/qemu-system-x86_64"; qbin.parent.mkdir(parents=True, exist_ok=True)
-        qbin.write_text("#!/bin/bash\nflock -n -x \"$P4_GUEST_DIR\" true && exit 99\nprintf 'P4_MODE=preflight-stock\\nP4_PREFLIGHT_PASS\\nP4_TEARDOWN_EXIT=0\\nP4_GUEST_EXIT=0\\nreboot: Power down\\n'\n", encoding="utf-8"); qbin.chmod(0o755)
+        qbin = leg / "qemu-root/usr/bin/qemu-system-x86_64"; qbin.parent.mkdir(parents=True, exist_ok=True); qbin.write_text(qbin_body, encoding="utf-8"); qbin.chmod(0o755)
         h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest(); init_sh = RUNNER_SH.parent / "matched_guest_init.sh"
-        (gst / "inputs.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in [*files[:-1], qbin]) + f"{h(init_sh)}  tests/p4/matched_guest_init.sh\n", encoding="utf-8")
-        (gst / "rust-module.sha256").write_text(f"{h(files[-1])}  {files[-1]}\n", encoding="utf-8")
+        (gst / "inputs.sha256").write_text("".join(f"{h(p)}  {p}\n" for p in [*files[:-1], qbin]) + f"{h(init_sh)}  tests/p4/matched_guest_init.sh\n", encoding="utf-8"); (gst / "rust-module.sha256").write_text(f"{h(files[-1])}  {files[-1]}\n", encoding="utf-8")
+        return tmp, gst, dict(os.environ) | {"P4_LEGACY_DIR": str(leg), "P4_ACCEPT_DIR": str(acc), "P4_GUEST_DIR": str(gst)} | (extra_env or {})
+
+    def test_custom_dirs_lock_and_launcher_signals(self) -> None:
+        _, gst, env = self._make_guest_fixture("#!/bin/bash\nflock -n -x \"$P4_GUEST_DIR\" true && exit 99\nprintf 'P4_MODE=preflight-stock\\nP4_PREFLIGHT_PASS\\nP4_TEARDOWN_EXIT=0\\nP4_GUEST_EXIT=0\\nreboot: Power down\\n'\n")
         lfd = os.open(gst, os.O_RDONLY); self.addCleanup(os.close, lfd); fcntl.flock(lfd, fcntl.LOCK_EX)
-        env = dict(os.environ) | {"P4_LEGACY_DIR": str(leg), "P4_ACCEPT_DIR": str(acc), "P4_GUEST_DIR": str(gst)}
         p = subprocess.Popen(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"; run_matched_guest_main cuda-preflight-stock'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(0.2); self.assertIsNone(p.poll()); fcntl.flock(lfd, fcntl.LOCK_UN)
-        out, err = p.communicate(timeout=5.0); self.assertEqual(p.returncode, 0, err + out); fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(lfd, fcntl.LOCK_UN)
+        time.sleep(0.2); self.assertIsNone(p.poll()); fcntl.flock(lfd, fcntl.LOCK_UN); out, err = p.communicate(timeout=5.0)
+        self.assertEqual(p.returncode, 0, err + out); fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(lfd, fcntl.LOCK_UN)
+        stubs, clean_esc = 'test() { [ "${1:-}" = "-c" ] && return 0; builtin test "$@"; }; cat() { case "$1" in */vendor) echo 0x10de;; */device) echo 0x1bb3;; *) command cat "$@";; esac; }; readlink() { echo vfio-pci; }; modinfo() { echo open_trace:bool; }; ulimit() { :; }; check_host_health() { return 0; }; python3() { [ "${2:-}" = "$repo/tools/vm" ] && return 0; command python3 "$@"; }', CLEAN_CUDA_LOG.replace("\r", "").replace("\n", r"\n")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            r_fd, w_raw = os.pipe(); w_fd = fcntl.fcntl(w_raw, fcntl.F_DUPFD, 10); os.close(w_raw); self.addCleanup(os.close, r_fd)
+            tmp, gst_s, env_s = self._make_guest_fixture(f"#!/bin/bash\nprintf x >&{w_fd}\nsleep 1.5\nprintf '{clean_esc}'\n", {"P4_QEMU_TIMEOUT_S": "5"})
+            with subprocess.Popen(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\nhold_dir="{tmp / "hold"}"\n{stubs}\nrun_matched_guest_main cuda-rust "$1"\n', "test", TEST_BDF], env=env_s, pass_fds=(w_fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc_t:
+                os.close(w_fd); self.assertEqual((select.select([r_fd], [], [], 2.0)[0], os.read(r_fd, 1)), ([r_fd], b"x")); proc_t.send_signal(sig); proc_t.communicate(timeout=3.0); self.assertNotEqual(proc_t.returncode, 0)
+            self.assertEqual((select.select([r_fd], [], [], 0.5)[0], os.read(r_fd, 1)), ([r_fd], b"")); self.assertIn("reason=launcher_terminated\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
+            sfd = os.open(gst_s, os.O_RDONLY); self.addCleanup(os.close, sfd); fcntl.flock(sfd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(sfd, fcntl.LOCK_UN)
 if __name__ == "__main__": unittest.main()
