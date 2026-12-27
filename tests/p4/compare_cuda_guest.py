@@ -59,7 +59,7 @@ def smoke_result(lines):
     exp_val, got_val = Decimal(expected), Decimal(actual)
     if devices != "1" or gpu[:2] != ("Tesla P4", "6.1") or mismatches != "0" or min(int(size), int(rows), int(cols)) <= 0 or exp_val != got_val:
         raise ValueError("Smoke workload reported unexpected identity or results")
-    normalized = format(Decimal(0) if got_val == 0 else got_val.normalize(), "f")
+    normalized = "0" if got_val == 0 else format(got_val, "f").rstrip("0").rstrip(".") if got_val.as_tuple().exponent < 0 else format(got_val, "f")
     return {"gpu": gpu, "versions": versions, "vadd_elements": int(size),
             "sgemm": [int(rows), int(cols), normalized]}, int(capacity)
 
@@ -67,7 +67,7 @@ def smoke_result(lines):
 def parse_arm(path, arm):
     lines = Path(path).read_text(encoding="utf-8", errors="strict").splitlines()
     modes = [line for line in lines if line.startswith("P4_MODE=")]
-    mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f]{{4}}:[0-9a-f]{{2}}:[0-9a-f]{{2}}\.[0-7])", unique(modes, "guest identity"))
+    mode = re.fullmatch(rf"P4_MODE={arm} KERNEL=(\S+) BDF=([0-9a-f]{{4}}:[0-9a-f]{{2}}:[01][0-9a-f]\.[0-7])", unique(modes, "guest identity"))
     if not mode or mode[1] != "5.15.0-204-generic":
         raise ValueError(f"Unexpected {arm} guest identity or kernel")
     workload_set = unique((line.removeprefix("P4_WORKLOAD_SET=") for line in lines

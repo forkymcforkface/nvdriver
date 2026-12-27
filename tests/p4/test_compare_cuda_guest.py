@@ -67,6 +67,7 @@ class ComparisonTest(unittest.TestCase):
             ("cuda_parity", '"0x12345678"', '"0x87654321"'),
             ("input_manifest_sha256", "0" * 64, "f" * 64),
             ("guest_bdf", "BDF=0000:01:00.0", "BDF=0000:02:00.0"),
+            ("smoke", "expect=256 got=256", "expect=256.000000000000000000000000000001 got=256.000000000000000000000000000001"),
         ):
             with self.subTest(diff=key):
                 status, report = self.compare(serial("rust", 7599).replace(before, after, 1))
@@ -88,7 +89,6 @@ class ComparisonTest(unittest.TestCase):
         for before, after in (('"device_count": 1', '"device_count": true'), ('"tp_gpus": 1', '"tp_gpus": true')):
             with self.subTest(field=before):
                 self.assert_rejected(serial("rust", 7599).replace(before, after))
-
     def test_step_sequence_anomalies_rejected(self):
         text = serial("rust", 7599)
         extra_step = text.replace("P4_STEP_BEGIN cuda-llm\r\n",
@@ -99,7 +99,6 @@ class ComparisonTest(unittest.TestCase):
         for label, bad in (("extra_failed_step", extra_step), ("missing_step", missing_step), ("reordered_steps", reordered)):
             with self.subTest(case=label):
                 self.assert_rejected(bad)
-
     def test_out_of_order_terminal_markers_rejected(self):
         text = serial("rust", 7599)
         early = text.replace("P4_CUDA_PASS\r\n", "", 1).replace("P4_WORKLOAD_SET=cuda\r\n", "P4_WORKLOAD_SET=cuda\r\nP4_CUDA_PASS\r\n", 1)
@@ -124,6 +123,7 @@ class ComparisonTest(unittest.TestCase):
             ("memclock_valid_plus_bad", "memclock=3003 MHz buswidth=256", 'memclock=3003 MHz buswidth=256\r\nSMOKE: gpu="Tesla P4" cc=6.1 smem_per_block=49152 memclock=. MHz buswidth=256'),
             ("non_json_constant", '"driver_api_version": 13000', '"driver_api_version": Infinity'),
             ("malformed_bdf", "BDF=0000:01:00.0", "BDF=."),
+            ("invalid_pci_dev", "BDF=0000:01:00.0", "BDF=0000:01:20.0"),
             ("extra_nvml_device", "Tesla P4, 580.178.04, 7599 MiB", "Tesla P4, 580.178.04, 7599 MiB\r\nTesla V100, 580.178.04, 16384 MiB"),
             ("contradictory_smoke_fail", "SMOKE: PASS", "SMOKE: FAIL bad\r\nSMOKE: PASS"),
             ("zero_vadd", "vadd n=1048576", "vadd n=0"),
