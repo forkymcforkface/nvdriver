@@ -23,13 +23,8 @@ test -f "$shm_probe_src" || { echo "Missing shm probe source: $shm_probe_src" >&
 # Stage in a fresh directory so BusyBox links or probes from a previous build
 # cannot survive into the image. Publish only after all inputs validate.
 mkdir -p "$guest"
-stage=""
-initramfs_tmp=""
-manifest_tmp=""
-backup_tmp=""
-cleanup() {
-    rm -rf -- ${stage:+"$stage"} ${initramfs_tmp:+"$initramfs_tmp"} ${manifest_tmp:+"$manifest_tmp"} ${backup_tmp:+"$backup_tmp"}
-}
+stage="" initramfs_tmp="" manifest_tmp=""
+cleanup() { rm -rf -- ${stage:+"$stage"} ${initramfs_tmp:+"$initramfs_tmp"} ${manifest_tmp:+"$manifest_tmp"}; }
 trap cleanup EXIT
 stage=$(mktemp -d "$guest/.stage.XXXXXX")
 initramfs_tmp=$(mktemp "$guest/.initramfs.cpio.gz.XXXXXX")
@@ -72,8 +67,17 @@ else
     printf '%s  %s\n' "$initramfs_sha" "$initramfs_path" >> "$manifest_tmp"
 fi
 manifest_path="$guest/inputs.sha256"
-backup_tmp="$guest/.initramfs.backup.$$"
 (
+    pub_state=0; backup_tmp="$guest/.initramfs.backup.$$"
+    rollback_pub() {
+        trap '' INT TERM HUP
+        if [ "$pub_state" -eq 1 ]; then
+            if [[ -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path" || true
+            else rm -f -- "$initramfs_path" || true; fi
+        fi
+        rm -f -- "$backup_tmp"
+    }
+    trap rollback_pub EXIT; trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP
     flock 9
     for dst in "$initramfs_path" "$manifest_path"; do
         if [[ ( -e $dst || -L $dst ) && ( ! -f $dst || -L $dst ) ]]; then
@@ -81,11 +85,6 @@ backup_tmp="$guest/.initramfs.backup.$$"
         fi
     done
     if [[ -f $initramfs_path ]]; then ln -f "$initramfs_path" "$backup_tmp"; fi
-    mv -f -T "$initramfs_tmp" "$initramfs_path"
-    if ! mv -f -T "$manifest_tmp" "$manifest_path"; then
-        if [[ -f $backup_tmp ]]; then mv -f -T "$backup_tmp" "$initramfs_path"
-        else rm -f -- "$initramfs_path"; fi
-        exit 1
-    fi
-    rm -f -- "$backup_tmp"
+    pub_state=1; mv -f -T "$initramfs_tmp" "$initramfs_path"
+    mv -f -T "$manifest_tmp" "$manifest_path"; pub_state=2
 ) 9< "$guest"

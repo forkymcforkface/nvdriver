@@ -2,7 +2,7 @@
 """Host-side unit tests for tests/p4/build_matched_guest.sh."""
 
 from __future__ import annotations
-import fcntl, gzip, hashlib, os, subprocess, tempfile, time, unittest
+import fcntl, gzip, hashlib, os, shutil, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -122,12 +122,18 @@ class BuildMatchedGuestTests(unittest.TestCase):
             self.assertNotEqual(_run(["bash", str(BUILDER)], env=fail_env).returncode, 0)
             self.assertEqual(((guest / "initramfs.cpio.gz").read_bytes(), (guest / "inputs.sha256").read_bytes()), (prior, prior_m))
             self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
+            flock_bin = root / "flock_bin"; flock_bin.mkdir(); hit = root / "flock.hit"; fw = flock_bin / "flock"
+            fw.write_text(f'#!/bin/sh\n: > "{hit}"\nexec "{shutil.which("flock")}" "$@"\n', encoding="utf-8")
+            fw.chmod(0o755); lock_env = dict(env, PATH=f"{flock_bin}:{env['PATH']}")
             fd = os.open(guest, os.O_RDONLY)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                proc = subprocess.Popen(["bash", str(BUILDER)], cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                time.sleep(0.4); self.assertIsNone(proc.poll())
-                self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
+                proc = subprocess.Popen(["bash", str(BUILDER)], cwd=REPO, env=lock_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 10
+                while not hit.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(proc.poll(), "builder exited before reaching flock"); time.sleep(0.02)
+                self.assertTrue(hit.exists(), "builder never called flock"); time.sleep(0.1)
+                self.assertIsNone(proc.poll()); self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
             _out, err = proc.communicate(timeout=30); self.assertEqual(proc.returncode, 0, err)
