@@ -3,20 +3,15 @@
 
 from __future__ import annotations
 
-import os
+import os, subprocess, tempfile, time, unittest
 from pathlib import Path
-import subprocess
-import tempfile
-import unittest
 
 RUNNER_SH = Path(__file__).resolve().parent / "run_matched_guest.sh"
 TEST_BDF = "0000:01:00.0"
+MODE_RUST = "P4_MODE=rust KERNEL=5.15.0-204-generic BDF=0000:01:00.0\r\n"
 CLEAN_CUDA_LOG = (
-    "P4_CUDA_PASS\r\n"
-    "P4_TEARDOWN_EXIT=0\r\n"
-    "P4_GUEST_EXIT=0\r\n"
-    "[   51.367625] ACPI: PM: Preparing to enter system sleep state S5\r\n"
-    "[   51.369735] reboot: Power down\r\n"
+    MODE_RUST + "P4_CUDA_PASS\r\nP4_TEARDOWN_EXIT=0\r\nP4_GUEST_EXIT=0\r\n"
+    "[   51.367625] ACPI: PM: Preparing to enter system sleep state S5\r\n[   51.369735] reboot: Power down\r\n"
 )
 
 
@@ -25,24 +20,17 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "P4_HOLD_DIR"}
         if hold_dir is not None:
             env["P4_HOLD_DIR"] = str(hold_dir)
-        return subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\n{script}', "test", *args],
-            capture_output=True, text=True, env=env, check=False,
-        )
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\n{script}', "test", *args],
+                              capture_output=True, text=True, env=env, check=False)
 
     def _run_verify_case(
-        self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int = 0, tee_rc: int = 0, bdf: str = TEST_BDF
+        self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int = 0, tee_rc: int = 0, bdf: str = TEST_BDF, prelude: str = ""
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        hold_dir = tmp / "hold"
-        log_path = tmp / "guest.log"
+        hold_dir, log_path = tmp / "hold", tmp / "guest.log"
         log_path.write_text(log_text, encoding="utf-8")
-        body = (
-            'if [ -n "$5" ]; then acquire_gpu_hold "$5" "$1" "$2"; fi\n'
-            'verify_matched_guest_run "$1" "$2" "$3" "$4" "$5"\n'
-        )
-        proc = self._run_bash(body, hold_dir, mode, str(log_path), str(qemu_rc), str(tee_rc), bdf)
-        return proc, hold_dir / f"{bdf}.hold", log_path
+        body = f'{prelude}\nif [ -n "$5" ]; then acquire_gpu_hold "$5" "$1" "$2"; fi\nverify_matched_guest_run "$1" "$2" "$3" "$4" "$5"\n'
+        return self._run_bash(body, hold_dir, mode, str(log_path), str(qemu_rc), str(tee_rc), bdf), hold_dir / f"{bdf}.hold", log_path
 
     def test_clean_shutdown_releases_gpu_hold(self) -> None:
         proc, hold_file, log_path = self._run_verify_case(CLEAN_CUDA_LOG)
@@ -52,17 +40,21 @@ class MatchedGuestRunnerTest(unittest.TestCase):
 
     def test_failed_shutdown_and_incomplete_cases_keep_gpu_on_hold(self) -> None:
         cases = [
-            ("poweroff_failed", "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n", 0, 0, "missing_guest_shutdown"),
-            ("sysrq_reset", "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.6] sysrq: Resetting\n", 0, 0, "missing_guest_shutdown"),
+            ("poweroff_failed", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n", 0, 0, "missing_guest_shutdown"),
+            ("sysrq_reset", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.6] sysrq: Resetting\n", 0, 0, "missing_guest_shutdown"),
+            ("reset_before_pd", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.2] sysrq: Resetting\n[   51.3] reboot: Power down\n", 0, 0, "unexpected_guest_reset"),
+            ("reset_after_pd", CLEAN_CUDA_LOG + "[   51.6] sysrq: Resetting\n", 0, 0, "unexpected_guest_reset"),
+            ("swapped_mode", CLEAN_CUDA_LOG.replace("P4_MODE=rust", "P4_MODE=stock"), 0, 0, "mismatched_mode_marker"),
+            ("mode_after_pass", "P4_CUDA_PASS\n" + MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "out_of_order_shutdown_evidence"),
             ("timeout_124", CLEAN_CUDA_LOG, 124, 0, "qemu_timeout"),
             ("sigkill_137", CLEAN_CUDA_LOG, 137, 0, "qemu_timeout"),
             ("qemu_rc_17", CLEAN_CUDA_LOG, 17, 0, "qemu_nonzero_exit"),
             ("tee_failed", CLEAN_CUDA_LOG, 0, 1, "serial_recorder_failed"),
-            ("no_teardown", "P4_CUDA_PASS\nP4_GUEST_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_teardown_receipt"),
-            ("bad_then_ok_teardown", "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=1\n" + CLEAN_CUDA_LOG, 0, 0, "missing_teardown_receipt"),
-            ("no_guest_exit", "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_guest_receipt"),
-            ("no_pass_marker", "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_pass_marker"),
-            ("out_of_order", "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[   51.3] reboot: Power down\nP4_GUEST_EXIT=0\n", 0, 0, "out_of_order_shutdown_evidence"),
+            ("no_teardown", MODE_RUST + "P4_CUDA_PASS\nP4_GUEST_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_teardown_receipt"),
+            ("bad_then_ok_teardown", "P4_TEARDOWN_EXIT=1\n" + CLEAN_CUDA_LOG, 0, 0, "missing_teardown_receipt"),
+            ("no_guest_exit", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_guest_receipt"),
+            ("no_pass_marker", MODE_RUST + "P4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   51.3] reboot: Power down\n", 0, 0, "missing_pass_marker"),
+            ("out_of_order", MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\n[   51.3] reboot: Power down\nP4_GUEST_EXIT=0\n", 0, 0, "out_of_order_shutdown_evidence"),
         ]
         for label, log_text, qemu_rc, tee_rc, reason in cases:
             with self.subTest(label):
@@ -70,30 +62,46 @@ class MatchedGuestRunnerTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertTrue(hold_file.exists(), f"missing hold file for {label}")
                 hold_text = hold_file.read_text(encoding="utf-8")
-                self.assertIn("status=incomplete\n", hold_text)
-                self.assertIn(f"reason={reason}\n", hold_text)
+                self.assertIn(f"status=incomplete\n", hold_text); self.assertIn(f"reason={reason}\n", hold_text)
 
     def test_held_gpu_blocks_subsequent_launch(self) -> None:
-        _, hold_file, _ = self._run_verify_case("P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
-        self.assertTrue(hold_file.exists())
+        _, hold_file, _ = self._run_verify_case(MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
         proc = self._run_bash('require_gpu_not_held "$1"', hold_file.parent, TEST_BDF)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("on hold for recovery", proc.stderr)
+        self.assertNotEqual(proc.returncode, 0); self.assertIn("on hold for recovery", proc.stderr)
         p_a = self._run_bash('P4_GUEST_DIR=/tmp/gA source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
         p_b = self._run_bash('P4_GUEST_DIR=/tmp/gB source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH))
-        self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout))
-        self.assertNotIn("/tmp/g", p_a.stdout)
+        self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout), (0, 0, p_b.stdout)); self.assertNotIn("/tmp/g", p_a.stdout)
 
-    def test_preflight_mode_checks_shutdown_without_creating_hold(self) -> None:
-        ok_log = "P4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
+    def test_preflight_mode_checks_shutdown_and_mode_without_creating_hold(self) -> None:
+        ok_log = "P4_MODE=preflight-rust KERNEL=5.15 BDF=none\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
         proc_ok, hold_ok, _ = self._run_verify_case(ok_log, mode="cuda-preflight-rust", bdf="")
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
         self.assertFalse(hold_ok.parent.exists())
+        for bad_log in (ok_log.replace("reboot: Power down\n", ""), ok_log.replace("preflight-rust", "preflight-stock")):
+            proc_bad, hold_bad, _ = self._run_verify_case(bad_log, mode="cuda-preflight-rust", bdf="")
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertFalse(hold_bad.parent.exists())
 
-        bad_log = "P4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n"
-        proc_bad, hold_bad, _ = self._run_verify_case(bad_log, mode="cuda-preflight-rust", bdf="")
-        self.assertNotEqual(proc_bad.returncode, 0)
-        self.assertFalse(hold_bad.parent.exists())
+    def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
+        proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
+        for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", ""):
+            self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
+        self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        slow_tee, log_path = tmp / "slow_tee.sh", tmp / "guest.log"
+        slow_tee.write_text("#!/bin/bash\nsleep 5\n", encoding="utf-8")
+        slow_tee.chmod(0o755)
+        t0 = time.monotonic()
+        p = self._run_bash(
+            'acquire_gpu_hold "$1" cuda-rust "$2"\nP4_TEE_BIN="$3" run_bounded_pipeline 0.15 "$2" true\n'
+            'verify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n',
+            tmp / "hold", TEST_BDF, str(log_path), str(slow_tee),
+        )
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("reason=qemu_timeout\n", (tmp / "hold" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
