@@ -4330,6 +4330,30 @@ impl GpuFacts {
         self.fb_geo = Some(geometry);
         self.props.l2_cache.total_l2_bytes = geometry.l2_cache_bytes;
     }
+    /// Publishes GP104 framebuffer geometry decoded from [`crate::gpu::rom_bit::gp104_ram_type`]
+    /// and [`crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read`], preserving any
+    /// `partition_mask` and `active_subp_mask` already decoded by [`Self::publish_fb_geo`].
+    pub fn publish_gp104_fb_geometry(
+        &mut self,
+        ram_type: u32,
+        geometry: crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    ) {
+        let (partition_mask, active_subp_mask) = self
+            .fb_geo
+            .map_or((0, 0), |geo| (geo.partition_mask, geo.active_subp_mask));
+        self.fb_geo = Some(FbGeometry {
+            bus_width: geometry.bus_width_bits,
+            ram_type,
+            fbp_count: geometry.fbp_count,
+            fbp_mask: geometry.fbp_mask,
+            partition_mask,
+            l2_cache_bytes: geometry.l2_bytes,
+            ltc_count: geometry.ltc_count,
+            lts_count: geometry.lts_count,
+            active_subp_mask,
+        });
+        self.props.l2_cache.total_l2_bytes = geometry.l2_bytes;
+    }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
         match crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(rd32) {
