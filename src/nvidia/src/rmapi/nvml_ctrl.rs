@@ -5191,11 +5191,11 @@ pub fn read_prom_vbios_power_topology_into(
 ) -> bool {
     out.masks = [0; 3];
     crate::le::idx::copy(&mut out.hdr_idx, &[0xff; 6]);
-    let Some(t) = prom_perf_tables(&mut rd32, 0x40) else {
+    let Some((perf_ptr, image0_end, delta)) = prom_bit_perf_v2_token(&mut rd32, 0x40) else {
         return false;
     };
-    let ptr = prom_u32(&mut rd32, t.perf_token_ptr + 0x3c);
-    let Some(base) = adjust_prom_ptr(ptr, t.image0_end, t.expansion_delta) else {
+    let ptr = prom_u32(&mut rd32, perf_ptr + 0x3c);
+    let Some(base) = adjust_prom_ptr(ptr, image0_end, delta) else {
         return false;
     };
     if base.saturating_add(6) > PROM_BYTES {
