@@ -63,10 +63,10 @@ sha256sum \
 
 initramfs_sha=$(sha256sum < "$initramfs_tmp" | awk '{print $1}')
 initramfs_path="$guest/initramfs.cpio.gz"
-if [[ $initramfs_path == *\\* || $initramfs_path == *$'\n'* || $initramfs_path == *$'\r'* ]]; then
+# Keep CR literal for GNU coreutils 8.32 compatibility (only \\ and \n escape).
+if [[ $initramfs_path == *\\* || $initramfs_path == *$'\n'* ]]; then
     escaped_path=${initramfs_path//\\/\\\\}
     escaped_path=${escaped_path//$'\n'/\\n}
-    escaped_path=${escaped_path//$'\r'/\\r}
     printf '\\%s  %s\n' "$initramfs_sha" "$escaped_path" >> "$manifest_tmp"
 else
     printf '%s  %s\n' "$initramfs_sha" "$initramfs_path" >> "$manifest_tmp"

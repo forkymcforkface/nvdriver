@@ -137,17 +137,19 @@ class BuildMatchedGuestTests(unittest.TestCase):
             self.assertEqual((guest / "initramfs.cpio.gz").read_bytes(), prior_bytes)
             self.assertEqual(sorted(p.name for p in guest.iterdir()), ["initramfs.cpio.gz", "inputs.sha256"])
 
-    def test_manifest_escapes_backslash_guest_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            env, _legacy, _guest = _stage_tree(root)
-            guest = root / r"back\slash"
-            env["P4_GUEST_DIR"] = str(guest)
-            res = _run(["bash", str(BUILDER)], env=env)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            verify = _run(["sha256sum", "-c", str(guest / "inputs.sha256")])
-            self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_manifest_escapes_special_guest_dir_paths(self) -> None:
+        for dirname in (r"back\slash", "cr\rdir"):
+            with self.subTest(dirname=dirname), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env, _legacy, _guest = _stage_tree(root)
+                guest = root / dirname
+                env["P4_GUEST_DIR"] = str(guest)
+                res = _run(["bash", str(BUILDER)], env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                manifest = guest / "inputs.sha256"
+                self.assertNotIn(b"\\r", manifest.read_bytes())
+                verify = _run(["sha256sum", "--strict", "-c", str(manifest)])
+                self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+                (guest / "initramfs.cpio.gz").write_bytes(b"corrupted")
+                self.assertNotEqual(_run(["sha256sum", "--strict", "-c", str(manifest)]).returncode, 0)
+if __name__ == "__main__": unittest.main()
