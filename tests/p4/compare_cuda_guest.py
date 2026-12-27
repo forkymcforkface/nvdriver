@@ -13,8 +13,7 @@ STEPS = ("nvidia-smi", *(f"native-hello-{seed}" for seed in SEEDS),
 CUDA_CHECKS = ("h2d_d2h_ok", "d2d_16m_ok", "cublas_ok", "cublaslt_ok", "cufft_ok",
                "curand_ok", "nvrtc_ok", "cusparse_ok", "cusolver_ok", "mp_ipc_ok", "ipc_event_ok")
 LLM_DIGESTS = ("prefill_logits_digest", "decode_logits_digest", "kv_cache_digest", "mp_allreduce_digest")
-LLM_TOKEN_COUNT = 32
-LLM_VOCAB_SIZE = 2048
+LLM_TOKEN_COUNT, LLM_VOCAB_SIZE = 32, 2048
 
 
 def unique(matches, description):
@@ -33,9 +32,13 @@ def reject_duplicate_keys(pairs):
     return result
 
 
+def reject_json_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def workload_json(lines, label):
     line = unique((line.lstrip() for line in lines if line.lstrip().startswith("{")), f"{label} JSON result")
-    data = json.loads(line, object_pairs_hook=reject_duplicate_keys)
+    data = json.loads(line, object_pairs_hook=reject_duplicate_keys, parse_constant=reject_json_constant)
     if not isinstance(data, dict) or data.get("passed") is not True:
         raise ValueError(f"{label} did not report success")
     return data
@@ -132,8 +135,7 @@ def parse_arm(path, arm):
         raise ValueError("Missing single-GPU LLM output or synchronization")
     return {"guest_bdf": mode[2], "input_manifest_sha256": manifest, "nvml_identity": nvml[:2],
             "native_hello": hello, "smoke": smoke, "cuda_parity": parity, "llm": llm}, {
-                "nvml_mib": int(nvml[2]), "cuda_smoke_mib": smoke_mib, "cuda_driver_bytes": total,
-            }
+                "nvml_mib": int(nvml[2]), "cuda_smoke_mib": smoke_mib, "cuda_driver_bytes": total}
 
 
 def main():
@@ -151,9 +153,8 @@ def main():
                     "rust_minus_stock": rust_memory[key] - stock_memory[key]} for key in stock_memory}
     capacity_equal = stock_memory == rust_memory
     print(json.dumps({"compute_match": not differences, "capacity_match": capacity_equal,
-                      "full_match": not differences and capacity_equal,
-                      "differences": differences, "memory": memory,
-                      "stock_results": stock}, indent=2, sort_keys=True))
+                      "full_match": not differences and capacity_equal, "differences": differences,
+                      "memory": memory, "stock_results": stock}, indent=2, sort_keys=True, allow_nan=False))
     return 1 if differences else 0
 
 

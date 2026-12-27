@@ -125,7 +125,8 @@ class ComparisonTest(unittest.TestCase):
             ("sgemm_dots", "expect=256 got=256", "expect=. got=."),
             ("sgemm_multi_dot", "expect=256 got=256", "expect=1.2.3 got=1.2.3"),
             ("sgemm_valid_plus_bad", "expect=256 got=256", "expect=256 got=256\r\nSMOKE: sgemm 256x256 time=1.0 ms 1 GFLOPS expect=. got=."),
-            ("memclock_valid_plus_bad", "memclock=3003 MHz", 'memclock=3003 MHz\r\nSMOKE: gpu="Tesla P4" cc=6.1 smem_per_block=49152 memclock=. MHz'),
+            ("memclock_valid_plus_bad", "memclock=3003 MHz buswidth=256", 'memclock=3003 MHz buswidth=256\r\nSMOKE: gpu="Tesla P4" cc=6.1 smem_per_block=49152 memclock=. MHz buswidth=256'),
+            ("non_json_constant", '"driver_api_version": 13000', '"driver_api_version": Infinity'),
             ("malformed_bdf", "BDF=0000:01:00.0", "BDF=."),
             ("extra_nvml_device", "Tesla P4, 580.178.04, 7599 MiB", "Tesla P4, 580.178.04, 7599 MiB\r\nTesla V100, 580.178.04, 16384 MiB"),
         ):
