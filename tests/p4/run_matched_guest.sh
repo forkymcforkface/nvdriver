@@ -72,16 +72,16 @@ check_serial_evidence() {
 }
 
 run_bounded_pipeline() {
-    local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0 sig_rc=0 pid extra="" rest=""
+    local timeout_s=$1 log=$2 kill_after=${P4_QEMU_KILL_AFTER_S:-5} status_file wrap_rc=0 sig_rc=0 pid="" extra="" rest=""
     shift 2
     validate_timeout_s "$timeout_s" P4_QEMU_TIMEOUT_S; validate_timeout_s "$kill_after" P4_QEMU_KILL_AFTER_S
     status_file=$(mktemp); set +e
-    trap 'sig_rc=143; kill -TERM "$pid" 2>/dev/null || true' TERM; trap 'sig_rc=130; kill -TERM "$pid" 2>/dev/null || true' INT
+    trap 'sig_rc=143; [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true' TERM; trap 'sig_rc=130; [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true' INT
     timeout -k "$kill_after" "$timeout_s" bash -c '
         log=$1 status_file=$2; shift 2; trap ":" TERM; set +e
         "$@" 2>&1 | "${P4_TEE_BIN:-tee}" -a "$log"; printf "%s %s\n" "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "$status_file"
     ' _ "$log" "$status_file" "$@" &
-    pid=$!
+    pid=$!; [ "$sig_rc" -eq 0 ] || kill -TERM "$pid" 2>/dev/null || true
     while true; do wait "$pid" && { wrap_rc=0; break; } || wrap_rc=$?; kill -0 "$pid" 2>/dev/null || break; done
     trap - TERM INT; [ "$sig_rc" -eq 0 ] || wrap_rc=$sig_rc; set -e; PIPE_QEMU_RC="" PIPE_TEE_RC=""
     if [ "$wrap_rc" -eq 124 ] || [ "$wrap_rc" -eq 137 ] || [ "$wrap_rc" -eq 143 ] || [ "$wrap_rc" -eq 130 ]; then
