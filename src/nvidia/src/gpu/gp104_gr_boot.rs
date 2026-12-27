@@ -26,6 +26,8 @@ pub enum NetlistError {
     MissingRegion(u32),
     InvalidNonCtx,
     InvalidCtxLoad,
+    InvalidBundleInit,
+    InvalidMethodInit,
     InvalidRegionAlignment(u32),
 }
 
@@ -63,18 +65,31 @@ impl<'a> NetlistInitLists<'a> {
                     REGION_SW_VEID_BUNDLE_INIT,
                 ));
             }
+            Some(r) if !r.bytes.is_empty() && !gr_golden::gp100::bundles_ok(r.bytes) => {
+                return Err(NetlistError::InvalidBundleInit);
+            }
             Some(r) => r.bytes,
             None => &[],
         };
+        let sw_bundle_init = require_aligned(&nl, REGION_SW_BUNDLE_INIT, 8)?;
+        if !gr_golden::gp100::bundles_ok(sw_bundle_init) {
+            return Err(NetlistError::InvalidBundleInit);
+        }
         let sw_ctx_load = require_aligned(&nl, REGION_SW_CTX_LOAD, 12)?;
         if !gr_golden::gp100::sw_ctx_load_ok(sw_ctx_load) {
             return Err(NetlistError::InvalidCtxLoad);
         }
+        let sw_method_init = require_aligned(&nl, REGION_SW_METHOD_INIT, 8)?;
+        if !gr_golden::gp100::methods_ok(sw_method_init, |class_id| {
+            matches!(class_id, 0x902d | 0xc197 | 0xc1c0)
+        }) {
+            return Err(NetlistError::InvalidMethodInit);
+        }
         Ok(Self {
             sw_nonctx,
-            sw_bundle_init: require_aligned(&nl, REGION_SW_BUNDLE_INIT, 8)?,
+            sw_bundle_init,
             sw_ctx_load,
-            sw_method_init: require_aligned(&nl, REGION_SW_METHOD_INIT, 8)?,
+            sw_method_init,
             sw_veid_bundle_init,
         })
     }

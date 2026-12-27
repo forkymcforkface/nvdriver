@@ -1,7 +1,8 @@
 use super::*;
 use crate::gpu::gr_golden::{
     FECS_MAILBOX0, FECS_METHOD_BIND, FECS_METHOD_GOLDEN_SAVE, FECS_METHOD_PUSH, FECS_METHOD_SAVE,
-    FE_CTXSW_HALT_REG, GR_CLK_GATE_CTRL, GR_CUR_CTX, PMC_ENABLE, PMC_ENABLE_GR,
+    FE_BUNDLE_ADDR, FE_BUNDLE_DATA, FE_CTXSW_HALT_REG, FE_METHOD_ADDR, FE_METHOD_DATA,
+    GR_CLK_GATE_CTRL, GR_CUR_CTX, PMC_ENABLE, PMC_ENABLE_GR,
 };
 extern crate std;
 use std::vec::Vec;
@@ -27,7 +28,7 @@ fn sample_regions() -> [(u32, Vec<u8>); 4] {
         (REGION_SW_BUNDLE_INIT, words(&[4, 0xdead_beef])),
         (REGION_SW_CTX_LOAD, words(&[0x40_4000, 0, 0x1234_5678])),
         (REGION_SW_NONCTX, words(&[0x40_80a0, 7, 0x41_8000, 9])),
-        (REGION_SW_METHOD_INIT, words(&[0x10, 0xcafe_babe])),
+        (REGION_SW_METHOD_INIT, words(&[0x0080_902d, 0xcafe_babe])),
     ]
 }
 
@@ -70,19 +71,25 @@ fn parse_valid_netlist_and_reject_malformed_regions() {
         );
     }
 
-    let (ctx, nctx, ve) = (
+    let (bnd, ctx, nctx, mth, ve) = (
+        REGION_SW_BUNDLE_INIT,
         REGION_SW_CTX_LOAD,
         REGION_SW_NONCTX,
+        REGION_SW_METHOD_INIT,
         REGION_SW_VEID_BUNDLE_INIT,
     );
     let bad: &[(u32, &[u32], NetlistError)] = &[
         (nctx, &[0x100, 1], InvalidNonCtx),
+        (bnd, &[0x2_0000, 1], InvalidBundleInit),
         (ctx, &[0x40_4000, 0], InvalidRegionAlignment(ctx)),
         (ctx, &[0x100, 0, 1], InvalidCtxLoad),
         (ctx, &[0x40_4001, 0, 1], InvalidCtxLoad),
         (ctx, &[0x40_0500, 0, 1], InvalidCtxLoad),
         (ctx, &[0x40_4000, 1, 1], InvalidCtxLoad),
+        (mth, &[0x1080_902d, 1], InvalidMethodInit),
+        (mth, &[0x0080_c0c0, 1], InvalidMethodInit),
         (ve, &[1], InvalidRegionAlignment(ve)),
+        (ve, &[0x2_0000, 1], InvalidBundleInit),
     ];
     for &(id, ws, expected) in bad {
         let bytes = words(ws);
@@ -167,8 +174,16 @@ fn init_gr_and_create_golden_complete_end_to_end_on_tesla_p4() {
         (out.status, out.step, out.unload_failed),
         (NvStatus::OK, 7, false)
     );
+    assert!(gr.writes.contains(&(0x40_4000, 0x1234_5678)));
+    assert!(gr.writes.contains(&(FE_BUNDLE_DATA, 0xdead_beef)));
+    assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 4)));
+    assert!(gr.writes.contains(&(FE_METHOD_DATA, 0xcafe_babe)));
+    assert!(gr.writes.contains(&(FE_METHOD_ADDR, 0x8080_902d)));
     assert!(gr.writes.contains(&(0x41_9a3c, 0xeb)));
-    for ppc_cb in [0x50_30c0, 0x50_32c0, 0x50_34c0] {
-        assert!(gr.writes.iter().any(|&(reg, _)| reg == ppc_cb));
+    for gpc in 0..4u32 {
+        for ppc in 0..3u32 {
+            let ppc_cb = 0x50_0000 + gpc * 0x8000 + 0x3000 + ppc * 0x200 + 0xc0;
+            assert!(gr.writes.iter().any(|&(reg, _)| reg == ppc_cb));
+        }
     }
 }

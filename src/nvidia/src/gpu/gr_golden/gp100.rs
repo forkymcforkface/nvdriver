@@ -94,6 +94,21 @@ pub(crate) fn sw_ctx_load_ok(list: &[u8]) -> bool {
     })
 }
 
+/// Whether `sw_bundle_init` is a non-empty bounded list of 8-byte `(addr, data)` records
+/// with 17-bit bundle addresses (`addr < 0x2_0000`).
+pub(crate) fn bundles_ok(list: &[u8]) -> bool {
+    records_ok::<8>(list, |record| idx::u32(record, 0) < 0x2_0000)
+}
+
+/// Whether `sw_method_init` is a non-empty bounded list of 8-byte `(addr, data)` records
+/// with zero top nibble (`addr >> 28 == 0`) and a class accepted by `class_ok`.
+pub(crate) fn methods_ok(list: &[u8], class_ok: impl Fn(u16) -> bool) -> bool {
+    records_ok::<8>(list, |record| {
+        let address = idx::u32(record, 0);
+        address >> 28 == 0 && class_ok(address as u16)
+    })
+}
+
 /// Checks the init lists, the topology and the buffers before the first register access.
 ///
 /// The lists come from a file, so each address must lie where its register sequence can only
@@ -107,12 +122,9 @@ pub fn validate(
 ) -> Result<(), NvStatus> {
     validate_regions_gp10x(regions, pascal)?;
     let ctx_ok = sw_ctx_load_ok(regions.sw_ctx_load);
-    let bundles_ok = records_ok::<8>(regions.sw_bundle_init, |record| {
-        idx::u32(record, 0) < 0x2_0000
-    });
-    let methods_ok = records_ok::<8>(regions.sw_method_init, |record| {
-        let address = idx::u32(record, 0);
-        address >> 28 == 0 && matches!(address as u16, 0x902d | 0xc097 | 0xc0c0)
+    let bundles_ok = bundles_ok(regions.sw_bundle_init);
+    let methods_ok = methods_ok(regions.sw_method_init, |class_id| {
+        matches!(class_id, 0x902d | 0xc097 | 0xc0c0)
     });
     let lists_ok = ctx_ok && bundles_ok && methods_ok && regions.sw_veid_bundle_init.is_empty();
     let buffers_ok = validate_global_cb_vas(cb)?
