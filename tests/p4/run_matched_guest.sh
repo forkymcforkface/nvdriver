@@ -60,7 +60,7 @@ PY
 require_gpu_not_held() { valid_bdf "$1" || return 1; hold_op check "$1"; }
 write_gpu_hold() { valid_bdf "$2" || return 1; hold_op write "$2" "$3" "$4" "$5" "$6" "$7"; }
 acquire_gpu_hold() { valid_bdf "$1" || return 1; require_gpu_not_held "$1"; HOLD_DIR_ID=$(hold_op acquire "$1" "$2" run_in_progress pending pending "$3"); }
-release_gpu_hold() { [ -n "$1" ] || return 0; valid_bdf "$1" || return 1; hold_op release "$1"; HOLD_DIR_ID=""; }
+release_gpu_hold() { [ -n "$1" ] || return 0; valid_bdf "$1" || return 1; hold_op release "$1" && HOLD_DIR_ID=""; }
 validate_timeout_s() { [[ $1 =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] && awk -v v="$1" 'BEGIN { exit !(v + 0 > 0 && v + 0 <= 86400) }' || { printf 'Invalid %s (expected positive finite <= 86400): %s\n' "${2:-P4_QEMU_TIMEOUT_S}" "$1" >&2; return 1; }; }
 
 check_serial_evidence() {
@@ -126,7 +126,7 @@ PY
 manifest_digest() { manifest_query "$repo" "$1" digest "$2"; }; verify_launch_inputs() { local b=$1 m=$2; shift 2; manifest_query "$b" "$m" check "$@"; }
 verify_matched_guest_run() {
     local mode=$1 log=$2 qemu_rc=$3 tee_rc=$4 bdf=${5:-} reason="" hold_file=""
-    printf 'P4_QEMU_EXIT=%s\n' "$qemu_rc" >> "$log"
+    printf 'P4_QEMU_EXIT=%s\n' "$qemu_rc" >> "$log" || return 1
     if ! valid_exit_rc "$qemu_rc" || [ "$qemu_rc" -ne 0 ]; then if [[ $qemu_rc =~ ^(124|137)$ ]]; then reason=qemu_timeout; elif [[ $qemu_rc =~ ^(130|143)$ ]]; then reason=launcher_terminated; else reason=qemu_nonzero_exit; fi
     elif ! valid_exit_rc "$tee_rc" || [ "$tee_rc" -ne 0 ]; then reason=serial_recorder_failed
     elif ! reason=$(check_serial_evidence "$mode" "$log"); then reason=${reason:-serial_validation_failed}

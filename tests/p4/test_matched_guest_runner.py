@@ -25,7 +25,6 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         proc, hold_file, log_path = self._run_verify_case(CLEAN_CUDA_LOG)
         self.assertEqual(proc.returncode, 0, proc.stderr); self.assertFalse(hold_file.exists())
         self.assertIn("P4_QEMU_EXIT=0\n", log_path.read_text(encoding="utf-8"))
-
     def test_failed_shutdown_and_incomplete_cases_keep_gpu_on_hold(self) -> None:
         base = MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n"
         cases = [
@@ -51,7 +50,6 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         for var in ("P4_GUEST_DIR", "P4_ACCEPT_DIR", "P4_HOLD_DIR"):
             p_a, p_b = (self._run_bash('cd /tmp; source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH), extra_env={var: f"/tmp/d{s}"}) for s in ("A", "B"))
             self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout, p_b.stdout), (0, 0, expected, expected))
-
     def test_preflight_mode_checks_shutdown_and_mode_without_creating_hold(self) -> None:
         ok_log = "P4_MODE=preflight-rust KERNEL=5.15 BDF=none\nP4_PREFLIGHT_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n[   9.1] reboot: Power down\n"
         proc_ok, hold_ok, _ = self._run_verify_case(ok_log, mode="cuda-preflight-rust", bdf="")
@@ -59,7 +57,6 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         for bad_log in (ok_log.replace("reboot: Power down\n", ""), ok_log.replace("preflight-rust", "preflight-stock")):
             proc_bad, hold_bad, _ = self._run_verify_case(bad_log, mode="cuda-preflight-rust", bdf="")
             self.assertNotEqual(proc_bad.returncode, 0); self.assertFalse(hold_bad.parent.exists())
-
     def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
         proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
         self.assertNotEqual(proc.returncode, 0); self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
@@ -83,8 +80,11 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         self.assertNotEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_a)).returncode, 0)
         bad_hold, sym_anc, mut_anc = tmp_m / "bad_hold", tmp_m / "sym_anc", tmp_m / "mut_anc"; bad_hold.mkdir(); bad_hold.chmod(0o777); sym_anc.symlink_to(tmp_m); mut_anc.mkdir(); mut_anc.chmod(0o777)
         for bad_d in (bad_hold, sym_anc / "hold", mut_anc / "hold", Path("relative/hold")): self.assertNotEqual(self._run_bash('require_gpu_not_held "$1"', bad_d, TEST_BDF).returncode, 0, str(bad_d))
-        sw_a, sw_b = tmp_m / "sw_a", tmp_m / "sw_b"; p_sw = self._run_bash(f'acquire_gpu_hold "$1" cuda-rust "$2"\nmv "{sw_a}" "{sw_b}"; mkdir -m 0700 "{sw_a}"\nrelease_gpu_hold "$1"\n', sw_a, TEST_BDF, str(f_a))
-        self.assertNotEqual(p_sw.returncode, 0); self.assertTrue((sw_b / f"{TEST_BDF}.hold").exists())
+        sw_a, sw_b, clg = tmp_m / "sw_a", tmp_m / "sw_b", tmp_m / "clean.log"; clg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
+        p_sw = self._run_bash(f'read_host_tainted() {{ printf "0\\n"; }}; ps() {{ printf "S init\\n"; }}; acquire_gpu_hold "$1" cuda-rust "$2"; mv "{sw_a}" "{sw_b}"; mkdir -m 0700 "{sw_a}"; rc=0; verify_matched_guest_run cuda-rust "$2" 0 0 "$1" || rc=$?; printf "RC=%s ID=%s\\n" "$rc" "$HOLD_DIR_ID"', sw_a, TEST_BDF, str(clg))
+        self.assertEqual(p_sw.returncode, 0); self.assertIn("RC=1 ID=", p_sw.stdout); self.assertFalse(p_sw.stdout.strip().endswith("ID=")); self.assertTrue((sw_b / f"{TEST_BDF}.hold").exists())
+        p_io = self._run_bash('check_serial_evidence() { return 0; }; acquire_gpu_hold "$1" cuda-rust "$2"; rc=0; verify_matched_guest_run cuda-rust "$2" 0 0 "$1" || rc=$?; printf "RC=%s\\n" "$rc"', tmp_m / "io_h", TEST_BDF, str(tmp_m))
+        self.assertEqual((p_io.returncode, p_io.stdout.strip()), (0, "RC=1")); self.assertIn("reason=run_in_progress\n", (tmp_m / "io_h" / f"{TEST_BDF}.hold").read_text(encoding="utf-8"))
         for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("irq_nvidia", 'ps() { printf "D irq/89-nvidia\\n"; }; check_host_nvidia_threads', False), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)): self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
         for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400): self.assertNotEqual(self._run_bash('validate_timeout_s "$1"', None, bad_t).returncode, 0, bad_t)
         self.assertEqual(self._run_bash('validate_timeout_s "$1"', None, "0.1").returncode, 0)
