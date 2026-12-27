@@ -176,6 +176,51 @@ struct UpstreamTlsState {
 }
 
 impl UpstreamTlsState {
+    fn validate_prev(
+        prev_raw: i32,
+        upstream_raw: u32,
+        upstream_port: Option<UpstreamPortId>,
+    ) -> Result<Option<u32>, NvStatus> {
+        // Root-bus / VFIO topologies with no upstream PCIe bridge report `upstream_raw == 0`,
+        // `upstream_port == None`, and `-ENODEV`; proceed with endpoint-only retraining without
+        // touching upstream TLS. An `-ENODEV` when a bridge was already reported (`upstream_raw != 0`
+        // or `upstream_port.is_some()`), or any other negative errno (`-EINVAL`/`-EIO`), aborts.
+        if prev_raw == ERRNO_ENODEV && upstream_raw == 0 && upstream_port.is_none() {
+            return Ok(None);
+        }
+        if prev_raw < 0 {
+            return Err(NvStatus(0x56));
+        }
+        Ok(Some(prev_raw as u32))
+    }
+
+    fn raise_from_validated(
+        target: PcieSpeed,
+        prev: Option<u32>,
+        upstream_port: Option<UpstreamPortId>,
+        require_port_identity: bool,
+        set_upstream_tls: &mut impl FnMut(u32) -> i32,
+    ) -> Result<Self, NvStatus> {
+        if let Some(prev) = prev {
+            if (1..=0xf).contains(&prev) && prev < target as u32 {
+                if require_port_identity && upstream_port.is_none() {
+                    return Err(NvStatus(0x56));
+                }
+                if set_upstream_tls(target as u32) != 0 {
+                    return Err(NvStatus(0x56));
+                }
+                return Ok(Self {
+                    prev_tls: Some(prev),
+                    port: upstream_port,
+                });
+            }
+        }
+        Ok(Self {
+            prev_tls: None,
+            port: None,
+        })
+    }
+
     fn raise(
         target: PcieSpeed,
         upstream_raw: u32,
@@ -184,38 +229,14 @@ impl UpstreamTlsState {
         get_upstream_tls: impl FnOnce() -> i32,
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
     ) -> Result<Self, NvStatus> {
-        let prev_raw = get_upstream_tls();
-        // Root-bus / VFIO topologies with no upstream PCIe bridge report `upstream_raw == 0`,
-        // `upstream_port == None`, and `-ENODEV`; proceed with endpoint-only retraining without
-        // touching upstream TLS. An `-ENODEV` when a bridge was already reported (`upstream_raw != 0`
-        // or `upstream_port.is_some()`), or any other negative errno (`-EINVAL`/`-EIO`), aborts.
-        if prev_raw == ERRNO_ENODEV && upstream_raw == 0 && upstream_port.is_none() {
-            return Ok(Self {
-                prev_tls: None,
-                port: None,
-            });
-        }
-        if prev_raw < 0 {
-            return Err(NvStatus(0x56));
-        }
-        let prev = prev_raw as u32;
-        if (1..=0xf).contains(&prev) && prev < target as u32 {
-            if require_port_identity && upstream_port.is_none() {
-                return Err(NvStatus(0x56));
-            }
-            if set_upstream_tls(target as u32) != 0 {
-                return Err(NvStatus(0x56));
-            }
-            Ok(Self {
-                prev_tls: Some(prev),
-                port: upstream_port,
-            })
-        } else {
-            Ok(Self {
-                prev_tls: None,
-                port: None,
-            })
-        }
+        let prev = Self::validate_prev(get_upstream_tls(), upstream_raw, upstream_port)?;
+        Self::raise_from_validated(
+            target,
+            prev,
+            upstream_port,
+            require_port_identity,
+            set_upstream_tls,
+        )
     }
 
     fn restore(
@@ -1587,6 +1608,16 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     if requested_cap.is_some() && before >= target {
         return Ok(Some((before, target, before)));
     }
+    let mut get_upstream_tls = Some(get_upstream_tls);
+    let validated_upstream_tls = if before < target {
+        let prev_raw = get_upstream_tls.take().map_or(ERRNO_ENODEV, |f| f());
+        Some(
+            UpstreamTlsState::validate_prev(prev_raw, upstream_raw, upstream_port)
+                .map_err(LegacyBifError::primary)?,
+        )
+    } else {
+        None
+    };
 
     let (mut s_8c300, mut s_2241c, mut s_8841c, mut s_lcs2, mut s_cya0) =
         (None, None, None, None, None);
@@ -1803,14 +1834,26 @@ fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
         return Ok(Some((before, target, before)));
     }
 
-    let mut upstream_tls = match UpstreamTlsState::raise(
-        target,
-        upstream_raw,
-        upstream_port,
-        pending_restore.is_some(),
-        get_upstream_tls,
-        &mut set_upstream_tls,
-    ) {
+    let mut upstream_tls = match match validated_upstream_tls {
+        Some(prev) => UpstreamTlsState::raise_from_validated(
+            target,
+            prev,
+            upstream_port,
+            pending_restore.is_some(),
+            &mut set_upstream_tls,
+        ),
+        None => {
+            let prev_raw = get_upstream_tls.take().map_or(ERRNO_ENODEV, |f| f());
+            UpstreamTlsState::raise(
+                target,
+                upstream_raw,
+                upstream_port,
+                pending_restore.is_some(),
+                || prev_raw,
+                &mut set_upstream_tls,
+            )
+        }
+    } {
         Ok(state) => state,
         Err(status) => {
             let mut cleanup_status = None;
@@ -2058,6 +2101,28 @@ impl PcieBifState {
         }
     }
 
+    fn read_settled_entry_speed(
+        &self,
+        io: &mut impl RegisterIo,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<PcieSpeed, (NvStatus, Option<PcieSpeed>)> {
+        let lcs0 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS).map_err(|st| (st, None))?;
+        let entry_speed =
+            PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+        if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
+            // Never report a no-op match or mid-training baseline while an earlier
+            // (e.g. rollback) retrain is still in flight: wait for training to settle
+            // and use the settled pre-change speed as `before`.
+            Self::wait_for_link_training_clear(io, delay_us)
+                .map_err(|st| (st, Some(entry_speed)))?;
+            self.read_link_status(io)
+                .map_err(|st| (st, Some(entry_speed)))
+                .map(|st| st.speed)
+        } else {
+            Ok(entry_speed)
+        }
+    }
+
     /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
     /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
     /// completion, and attempting to restore the original target on subsequent failure.
@@ -2066,9 +2131,11 @@ impl PcieBifState {
         io: &mut impl RegisterIo,
         requested: PcieSpeed,
         upstream_max: PcieSpeed,
-        delay_us: impl FnMut(u32),
+        mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let before = self.read_link_status(io)?.speed;
+        let before = self
+            .read_settled_entry_speed(io, &mut delay_us)
+            .map_err(|(st, _)| st)?;
         let effective = requested.min(self.max_speed).min(upstream_max);
         if before >= effective {
             return Ok((before, before));
@@ -2087,22 +2154,8 @@ impl PcieBifState {
         upstream_max: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
-        let lcs0 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS).map_err(|st| (st, None))?;
-        let entry_speed =
-            PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+        let before = self.read_settled_entry_speed(io, &mut delay_us)?;
         let effective = requested.min(self.max_speed).min(upstream_max);
-        let before = if (lcs0 & LINK_STATUS_TRAINING_BIT) != 0 {
-            // Never report a no-op match or mid-training baseline while an earlier
-            // (e.g. rollback) retrain is still in flight: wait for training to settle
-            // and use the settled pre-change speed as `before`.
-            Self::wait_for_link_training_clear(io, &mut delay_us)
-                .map_err(|st| (st, Some(entry_speed)))?;
-            self.read_link_status(io)
-                .map_err(|st| (st, Some(entry_speed)))?
-                .speed
-        } else {
-            entry_speed
-        };
         if before == effective {
             return Ok((before, before));
         }
@@ -7422,6 +7475,62 @@ mod tests {
         assert_eq!(einval_set_calls, 0);
         assert_eq!(einval_mock.writes, 0);
 
+        // Both legacy XP BIF entrypoints must also reject negative upstream getter results
+        // (-EINVAL, -EIO, and -ENODEV with a reported bridge) before writing any endpoint register.
+        let reported_port = Some(UpstreamPortId {
+            bdf_key: 1,
+            vid_did: 0x8086_1234,
+            dsn: 0,
+        });
+        for &(upstream_raw, upstream_port, err_rc) in &[
+            (0u32, None, -22i32),
+            (0u32, None, -5i32),
+            (3u32, None, ERRNO_ENODEV),
+            (0u32, reported_port, ERRNO_ENODEV),
+        ] {
+            if upstream_port.is_none() {
+                let mut auto_mock = CountingMock::gen1();
+                let mut auto_set_calls = 0u32;
+                let auto_err = apply_legacy_bif_link_speed_with_upstream(
+                    LegacyBifChip::Gp102ToGp104,
+                    upstream_raw,
+                    || err_rc,
+                    |_| {
+                        auto_set_calls += 1;
+                        0
+                    },
+                    &mut auto_mock,
+                    |_| {},
+                )
+                .unwrap_err();
+                assert_eq!(auto_err, LegacyBifError::primary(NvStatus(0x56)));
+                assert_eq!(auto_set_calls, 0);
+                assert_eq!(auto_mock.writes, 0);
+            }
+            let mut ovr_mock = CountingMock::gen1();
+            let mut ovr_set_calls = 0u32;
+            let mut ovr_pending = PendingLegacyPcieRestore::default();
+            let ovr_err = apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+                LegacyBifChip::Gp102ToGp104,
+                3,
+                upstream_raw,
+                upstream_port,
+                || err_rc,
+                |_| {
+                    ovr_set_calls += 1;
+                    0
+                },
+                Some(&mut ovr_pending),
+                &mut ovr_mock,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(ovr_err, LegacyBifError::primary(NvStatus(0x56)));
+            assert_eq!(ovr_set_calls, 0);
+            assert_eq!(ovr_mock.writes, 0);
+            assert!(ovr_pending.is_empty());
+        }
+
         // Legitimate unprogrammed 0 TLS baseline skips set_upstream_tls and still retrains endpoint.
         let mut mock = CountingMock::gen1();
         let mut set_calls = 0u32;
@@ -7519,5 +7628,56 @@ mod tests {
         assert!(restore.is_empty());
         assert_eq!(mock.wrote_lcs2, Some(0x0010 | 1));
         assert_eq!(mock.wrote_dev_ctrl, Some(0x1000));
+    }
+
+    #[test]
+    fn force_link_speed_waits_for_entry_training_before_accepting_speed() {
+        struct EntryTrainingMock {
+            training_polls: u32,
+            lcs: u32,
+            lcs2: u32,
+            retrains: u32,
+        }
+        impl RegisterIo for EntryTrainingMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.training_polls > 0 {
+                            self.training_polls -= 1;
+                            // Transiently reports Gen3 while training is still active, then settles Gen1.
+                            Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16))
+                        } else {
+                            Ok(self.lcs)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value & !LINK_STATUS2_RW1C_MASK,
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        let target = self.lcs2 & 0xf;
+                        self.lcs = (16 << 20) | (target << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = EntryTrainingMock {
+            training_polls: 2,
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            retrains: 0,
+        };
+        let res =
+            bif.force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {});
+        assert_eq!(res, Ok((PcieSpeed::Gen1, PcieSpeed::Gen3)));
+        assert_eq!(regs.retrains, 1);
     }
 }
