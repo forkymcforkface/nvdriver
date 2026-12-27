@@ -66,18 +66,15 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(report["memory"]["cuda_driver_bytes"]["rust_minus_stock"], -431 << 20)
 
     def test_distinct_deterministic_result_fails(self):
-        cases = (
-            ("cuda_parity", "0x12345678", "0x87654321"),
+        for key, before, after in (
+            ("cuda_parity", '"0x12345678"', '"0x87654321"'),
             ("input_manifest_sha256", "0" * 64, "f" * 64),
             ("guest_bdf", "BDF=0000:01:00.0", "BDF=0000:02:00.0"),
-        )
-        for key, before, after in cases:
+        ):
             with self.subTest(diff=key):
-                status, report = self.compare(serial("rust", 7599).replace(before, after))
-                self.assertEqual(status, 1)
-                self.assertFalse(report["compute_match"])
-                self.assertTrue(report["capacity_match"])
-                self.assertIn(key, report["differences"])
+                status, report = self.compare(serial("rust", 7599).replace(before, after, 1))
+                self.assertEqual((status, report["compute_match"], report["capacity_match"]), (1, False, True))
+                self.assertEqual(set(report["differences"]), {key})
 
     def test_invalid_ipc_or_teardown_rejected(self):
         for before, after in (
@@ -128,6 +125,17 @@ class ComparisonTest(unittest.TestCase):
         for bad in ("[1974]", json.dumps([True] * 32), json.dumps([-1] * 32), json.dumps([2048] * 32), '"bad"'):
             with self.subTest(tokens=bad):
                 self.assert_rejected(serial("rust", 7599).replace(good, bad))
+
+    def test_strict_json_sgemm_and_nvml_parsing(self):
+        text = serial("rust", 7599)
+        for label, before, after in (
+            ("leading_ws_extra_json", "P4_STEP_END cuda-parity rc=0", ' {"passed": false}\r\nP4_STEP_END cuda-parity rc=0'),
+            ("sgemm_dots", "expect=256 got=256", "expect=. got=."),
+            ("sgemm_multi_dot", "expect=256 got=256", "expect=1.2.3 got=1.2.3"),
+            ("extra_nvml_device", "Tesla P4, 580.178.04, 7599 MiB", "Tesla P4, 580.178.04, 7599 MiB\r\nTesla V100, 580.178.04, 16384 MiB"),
+        ):
+            with self.subTest(case=label):
+                self.assert_rejected(text.replace(before, after, 1))
 
 
 if __name__ == "__main__":

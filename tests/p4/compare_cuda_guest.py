@@ -34,7 +34,7 @@ def reject_duplicate_keys(pairs):
 
 
 def workload_json(lines, label):
-    line = unique((line for line in lines if line.startswith("{")), f"{label} JSON result")
+    line = unique((line.lstrip() for line in lines if line.lstrip().startswith("{")), f"{label} JSON result")
     data = json.loads(line, object_pairs_hook=reject_duplicate_keys)
     if not isinstance(data, dict) or data.get("passed") is not True:
         raise ValueError(f"{label} did not report success")
@@ -47,11 +47,11 @@ def smoke_result(lines):
 
     unique((line for line in lines if line == "SMOKE: PASS"), "smoke success")
     (devices,) = match(r"SMOKE: devices=(\d+)")
-    gpu = match(r'SMOKE: gpu="([^"]+)" cc=(\d+\.\d+) smem_per_block=(\d+) memclock=([\d.]+) MHz buswidth=(\d+)')
+    gpu = match(r'SMOKE: gpu="([^"]+)" cc=(\d+\.\d+) smem_per_block=(\d+) memclock=(\d+(?:\.\d+)?) MHz buswidth=(\d+)')
     (capacity,) = match(r"SMOKE: totalGlobalMem=(\d+) MiB")
     versions = match(r"SMOKE: driver_api=(\d+) runtime=(\d+)")
     size, mismatches = match(r"SMOKE: vadd n=(\d+) mismatches=(\d+) time=.+")
-    rows, cols, expected, actual = match(r"SMOKE: sgemm (\d+)x(\d+) time=.* expect=(-?[\d.]+) got=(-?[\d.]+)")
+    rows, cols, expected, actual = match(r"SMOKE: sgemm (\d+)x(\d+) time=.* expect=(-?\d+(?:\.\d+)?) got=(-?\d+(?:\.\d+)?)")
     if devices != "1" or gpu[:2] != ("Tesla P4", "6.1") or mismatches != "0" or expected != actual:
         raise ValueError("Smoke workload reported unexpected identity or results")
     return {"gpu": gpu, "versions": versions, "vadd_elements": int(size),
@@ -94,8 +94,11 @@ def parse_arm(path, arm):
     if not (position < terminal["P4_CUDA_PASS"] < terminal["P4_TEARDOWN_EXIT=0"] < terminal["P4_GUEST_EXIT=0"]):
         raise ValueError("Terminal markers must follow all workload steps in order")
 
-    nvml = unique((m.groups() for line in outputs["nvidia-smi"]
-                   if (m := re.fullmatch(r"(Tesla P4), (580\.178\.04), (\d+) MiB", line))), "NVML CSV query")
+    nvml_line = unique((line for line in outputs["nvidia-smi"] if line.strip()), "NVML CSV row")
+    nvml_match = re.fullmatch(r"(Tesla P4), (580\.178\.04), (\d+) MiB", nvml_line)
+    if not nvml_match:
+        raise ValueError(f"Unexpected NVML CSV row: {nvml_line}")
+    nvml = nvml_match.groups()
     hello = []
     for seed in SEEDS:
         name = f"native-hello-{seed}"
