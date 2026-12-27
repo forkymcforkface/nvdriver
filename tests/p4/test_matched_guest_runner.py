@@ -19,13 +19,11 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         return subprocess.run(["bash", "-euo", "pipefail", "-c", f'source "{RUNNER_SH}"\n{script}', "test", *args],
                               capture_output=True, text=True, env=env, pass_fds=pass_fds, check=False)
 
-    def _run_verify_case(
-        self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int | str = 0, tee_rc: int | str = 0, bdf: str = TEST_BDF, prelude: str = ""
-    ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    def _run_verify_case(self, log_text: str, *, mode: str = "cuda-rust", qemu_rc: int | str = 0, tee_rc: int | str = 0, bdf: str = TEST_BDF, prelude: str = "") -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        hold_dir, log_path = tmp / "hold", tmp / "guest.log"
-        log_path.write_text(log_text, encoding="utf-8")
-        body = f'{prelude}\nif [ -n "$5" ]; then acquire_gpu_hold "$5" "$1" "$2"; fi\nverify_matched_guest_run "$1" "$2" "$3" "$4" "$5"\n'
+        hold_dir, log_path, taint = tmp / "hold", tmp / "guest.log", tmp / "tainted"
+        log_path.write_text(log_text, encoding="utf-8"); taint.write_text("0\n", encoding="utf-8")
+        body = f'P4_HOST_TAINT_PATH="{taint}"\n{prelude}\nif [ -n "$5" ]; then acquire_gpu_hold "$5" "$1" "$2"; fi\nverify_matched_guest_run "$1" "$2" "$3" "$4" "$5"\n'
         return self._run_bash(body, hold_dir, mode, str(log_path), str(qemu_rc), str(tee_rc), bdf), hold_dir / f"{bdf}.hold", log_path
 
     def test_clean_shutdown_releases_gpu_hold(self) -> None:
@@ -62,7 +60,7 @@ class MatchedGuestRunnerTest(unittest.TestCase):
         _, hold_file, _ = self._run_verify_case(MODE_RUST + "P4_CUDA_PASS\nP4_TEARDOWN_EXIT=0\nP4_GUEST_EXIT=0\n")
         proc = self._run_bash('require_gpu_not_held "$1"', hold_file.parent, TEST_BDF)
         self.assertNotEqual(proc.returncode, 0); self.assertIn("on hold for recovery", proc.stderr)
-        expected = str(Path(__file__).resolve().parents[2] / "target" / "p4-holds")
+        expected = "/var/tmp/nvdriver-p4-holds"
         for var in ("P4_GUEST_DIR", "P4_ACCEPT_DIR"):
             p_a, p_b = (self._run_bash(f'cd /tmp; {var}=/tmp/d{s} source "$1"; printf %s "$hold_dir"', None, str(RUNNER_SH)) for s in ("A", "B"))
             self.assertEqual((p_a.returncode, p_b.returncode, p_a.stdout, p_b.stdout), (0, 0, expected, expected))
@@ -78,13 +76,19 @@ class MatchedGuestRunnerTest(unittest.TestCase):
     def test_parser_failure_timeout_validation_and_blocked_recorder(self) -> None:
         proc, hold_file, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude="awk() { return 2; }")
         self.assertNotEqual(proc.returncode, 0); self.assertIn("reason=serial_validation_failed\n", hold_file.read_text(encoding="utf-8"))
-        for bad_q, bad_t, exp in (("", "0", "qemu_nonzero_exit"), ("0", "", "serial_recorder_failed")):
+        for bad_q, bad_t, exp in (("", "0", "qemu_nonzero_exit"), ("0", "", "serial_recorder_failed"), ("0", "9" * 40, "serial_recorder_failed"), ("256", "0", "qemu_nonzero_exit")):
             p_m, h_m, _ = self._run_verify_case(CLEAN_CUDA_LOG, qemu_rc=bad_q, tee_rc=bad_t)
             self.assertNotEqual(p_m.returncode, 0); self.assertIn(f"reason={exp}\n", h_m.read_text(encoding="utf-8"))
-        for label, stub in (("trunc_status", 'timeout() { printf "0\\n" > "$9"; return 0; }'), ("wrap_fail_00", 'timeout() { printf "0 0\\n" > "$9"; return 9; }')):
+        p_oops, h_oops, _ = self._run_verify_case(CLEAN_CUDA_LOG, prelude='printf "128\\n" > "$P4_HOST_TAINT_PATH"')
+        self.assertNotEqual(p_oops.returncode, 0); self.assertIn("reason=host_unhealthy\n", h_oops.read_text(encoding="utf-8"))
+        for label, stub in (("trunc", 'timeout() { printf "0\\n" > "$9"; return 0; }'), ("multi", 'timeout() { printf "0 0\\n17 2\\n" > "$9"; return 0; }'), ("big", 'timeout() { printf "0 %s\\n" "' + "9" * 40 + '" > "$9"; return 0; }'), ("wrap9", 'timeout() { printf "0 0\\n" > "$9"; return 9; }')):
             tmp_w = Path(self.enterContext(tempfile.TemporaryDirectory())); lg = tmp_w / "guest.log"; lg.write_text(CLEAN_CUDA_LOG, encoding="utf-8")
             pw = self._run_bash(f'{stub}\nacquire_gpu_hold "$1" cuda-rust "$2"\nrun_bounded_pipeline 1 "$2" true\nverify_matched_guest_run cuda-rust "$2" "$PIPE_QEMU_RC" "$PIPE_TEE_RC" "$1"\n', tmp_w / "hold", TEST_BDF, str(lg))
             self.assertNotEqual(pw.returncode, 0, label); self.assertTrue((tmp_w / "hold" / f"{TEST_BDF}.hold").exists(), label)
+        tmp_m = Path(self.enterContext(tempfile.TemporaryDirectory())); f_a, f_b, m_a = tmp_m / "a.img", tmp_m / "b.img", tmp_m / "inputs.sha256"
+        f_a.write_text("a"); f_b.write_text("b"); m_a.write_text(f"{'0'*64}  {f_a}\n", encoding="utf-8")
+        self.assertEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_a)).returncode, 0)
+        self.assertNotEqual(self._run_bash('verify_launch_inputs "$1" "$2" "$3"', None, str(tmp_m), str(m_a), str(f_b)).returncode, 0)
         for label, body, ok in (("clean", 'ps() { printf "S init\\n"; }; check_host_nvidia_threads', True), ("grep_err", 'ps() { printf "D nvidia_worker\\n"; }; grep() { return 2; }; check_host_nvidia_threads', False)):
             self.assertEqual(self._run_bash(body, None).returncode == 0, ok, label)
         for bad_t in ("0", "0.0", "-5", "inf", "nan", "abc", "", "86401", "9" * 400):
