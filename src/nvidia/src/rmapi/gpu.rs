@@ -16198,6 +16198,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             ctrl_ext4::CMD_PMGR_A60B if gpu.is_physical() => {
+                // stock divergence SD-282: legacy non-GV100 physical boards return NOT_SUPPORTED
+                // until the runtime tick records a valid board-power sample (stock returns an
+                // empty OK reply on boards whose PMGR power policy is initialized).
                 let is_gv100 = gpu.is_gv100();
                 match self.gpus.power_log(entry.gpu_id) {
                     Some(log) if is_gv100 || !log.is_empty() => log.reply(params),
