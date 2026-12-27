@@ -3764,8 +3764,9 @@ Existing entries keep their original numbers.
   Maxwell/Pascal GPUs. It uses valid power readings and monotonic time, bridges gaps up to one
   second by averaging their endpoints, and skips longer gaps.
   Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
-  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker, runtime retirement, or GPU removal resets it.
-  Virtual non-GV100 pre-GSP chips keep their existing energy template.
+  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it
+  (and legacy Maxwell/Pascal runtime retirement resets it too).
+  Virtual non-GV100 pre-GSP chips and non-Maxwell/Pascal physical GPUs keep their existing energy template.
 - **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100 or legacy
   Maxwell/Pascal boards, so energy must be integrated from the worker's polled board power readings.
 - **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.

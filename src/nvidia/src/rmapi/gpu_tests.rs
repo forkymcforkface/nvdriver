@@ -10888,9 +10888,9 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
-/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical pre-GSP GPU at
-/// `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual non-GV100 GPUs, and refuses with
-/// `NOT_SUPPORTED` when `live_power_mw == 0`.
+/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical Maxwell/Pascal GPU
+/// at `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual or non-Maxwell/Pascal GPUs, and
+/// refuses with `NOT_SUPPORTED` when `live_power_mw == 0`.
 #[test]
 fn power_monitor_status_has_the_gv100_energy() {
     let mj: u64 = 0x0000_0002_1234_5678;
@@ -10898,6 +10898,9 @@ fn power_monitor_status_has_the_gv100_energy() {
         (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
         (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
         (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
+        (0x1170_00a1, 0x1380, false, 35_000, 0, mj),
+        (0x0e40_00a1, 0x1180, false, 45_000, 0, 0x3a65),
+        (0x1620_00a1, 0x1e04, false, 45_000, 0, 0x3a65),
         (0x1340_00a1, 0x1bb3, true, 24_600, 0, 0x3a65),
         (0x1340_00a1, 0x1bb3, false, 0, status::NOT_SUPPORTED.0, mj),
     ] {
@@ -10918,6 +10921,29 @@ fn power_monitor_status_has_the_gv100_energy() {
             (want_st, want_mj, want_mj)
         );
     }
+
+    // Legacy worker accumulation lifecycle: startup interval -> parked tick -> retirement reset.
+    let mut acc = crate::gpu::thermal_power::EnergyAccumulator::new(1_000_000_000, Some(24_000));
+    let mut total = acc.record_startup_interval(1_250_000_000);
+    assert_eq!(total, 6_000);
+    total = total.saturating_add(acc.record(1_750_000_000, Some(26_000)));
+    assert_eq!(total, 18_500);
+    let (st, reply) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (26_000, total),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!((st, crate::le::u64(&reply, 0x1c)), (0, 18_500));
+    let (st_retired, _) = subdevice_control_with(
+        0x1340_00a1,
+        0x1bb3,
+        |facts| (facts.live_power_mw, facts.live_energy_mj) = (0, 0),
+        CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        std::vec![0u8; 16916],
+    );
+    assert_eq!(st_retired, status::NOT_SUPPORTED.0);
 }
 
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation

@@ -16885,7 +16885,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS if gpu.is_gv100() || gpu.is_physical() => {
+            CMD_PMGR_PWR_MONITOR_GET_STATUS
+                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
+            {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
                     gpu.live_power_mw,
                     gpu.live_energy_mj,
