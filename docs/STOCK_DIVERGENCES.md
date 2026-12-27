@@ -4937,15 +4937,17 @@ Existing entries keep their original numbers.
 
 ### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
 
-- **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property that `_nv030821rm` takes from fuses and the VBIOS
-  (`_nv033663rm` sets the value). Stock 580.178.04 answers 1 on two Tesla P100 (`10de:15f8`), and, emulated with
-  the public trace and VBIOS, for a Tesla P40.
-- **nvdriver:** answers 8 on every Pascal GPU.
-- **Why:** nvdriver does not read that board property.
+- **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property (`OBJGPU+0x541b`, `bIsQuadroGeneric`) that `_nv030821rm`
+  takes from fuses and the VBIOS (`_nv033663rm` sets `0x1604` to 8 when set, 1 otherwise). Stock 580.178.04 answers 1 on
+  two Tesla P100 (`10de:15f8`), and, emulated with the public trace and VBIOS, for a Tesla P40.
+- **nvdriver:** `GpuFacts::gr_max_clips` derives `MAXCLIPS` from `brand_caps::QUADRO` (`brand_caps::from_attach`) across
+  Maxwell, Pascal, and Volta (remaining VBIOS/PRI-fault brand-fuse differences are tracked in `SD-165`).
+- **Why:** historically nvdriver did not wire `brand_caps::QUADRO` into `fill_gr_info`.
 - **Stock's likely reason:** Guess: the value separates product classes of one chip.
-- **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`pascal_gr_info`, comment `stock divergence SD-209`).
-- **Status:** open.
+- **Suspect it when:** a program on a pre-GSP GPU gets another clip rectangle limit than with stock (check `SD-165` if
+  a Tesla board has VBIOS `OBJVBIOS+0x534` bit 1 clear or an unreadable brand fuse).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::gr_max_clips`, `fill_gr_info`).
+- **Status:** Closed (derives `MAXCLIPS` from `brand_caps::QUADRO` in `fill_gr_info`).
 
 ### SD-207: the InfoROM checksum validation is decided when the InfoROM is read, and some layouts stay unknown
 

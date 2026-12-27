@@ -16020,8 +16020,7 @@ fn gr_info_matches_stock_gtx_850m() {
     assert_eq!(gr_info_r580([0x110, 7, 0xa2], &fs), STOCK);
 }
 
-/// Stock 580.178.04 on two Tesla P100-PCIE-16GB (`10de:15f8`), every index asked alone. Index 0 is stock's 1,
-/// where nvdriver answers 8 (stock divergence SD-209).
+/// Stock 580.178.04 on two Tesla P100-PCIE-16GB (`10de:15f8`), every index asked alone.
 #[test]
 fn gr_info_matches_stock_tesla_p100() {
     #[rustfmt::skip]
@@ -16040,9 +16039,117 @@ fn gr_info_matches_stock_tesla_p100() {
         gpc_mask: 0x3f,
         tpc_masks: [0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f, 0, 0],
     };
-    let got = gr_info_r580([0x130, 0, 0xa1], &fs);
-    assert_eq!(got[0], 8);
-    assert_eq!(got[1..], STOCK[1..]);
+    assert_eq!(gr_info_r580([0x130, 0, 0xa1], &fs), STOCK);
+}
+
+/// Stock `_nv033663rm` sets `MAXCLIPS` (index 0) to 8 when `OBJGPU+0x541b` (`brand_caps::QUADRO`,
+/// `_nv030821rm`) is set and 1 otherwise, across Maxwell, Pascal, and GV100.
+#[test]
+fn gr_info_max_clips_follows_quadro_brand_caps() {
+    use super::{channel::NoEngine, ctrl_ext3, ctrl_ext6, ctrl_ext7};
+    use crate::rmapi::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    // (name, boot0, pci_device_id, pci_subsystem_id, [tesla_fuse, nvs_fuse, quadro_reg, titan_fuse], expected)
+    let cases = [
+        (
+            "Tesla P4 (GP104)",
+            0x1340_00a1,
+            0x1bb3_10de,
+            0x11d8_10de,
+            [1, 0, 1 << 16, 0],
+            1,
+        ),
+        (
+            "Tesla P40 (GP102)",
+            0x1320_00a1,
+            0x1b38_10de,
+            0x11d9_10de,
+            [1, 0, 1 << 16, 0],
+            1,
+        ),
+        (
+            "Quadro P4000 (GP104)",
+            0x1340_00a1,
+            0x1bb1_10de,
+            0x11a3_10de,
+            [0, 0, 1 << 16, 0],
+            8,
+        ),
+        (
+            "GeForce GTX 1080 (GP104)",
+            0x1340_00a1,
+            0x1b80_10de,
+            0x119e_10de,
+            [0, 0, 0, 0],
+            1,
+        ),
+        (
+            "Tesla M10 vWS (GM107)",
+            0x1170_00a2,
+            0x13bd_10de,
+            0x1160_10de,
+            [1, 0, 1 << 16, 0],
+            8,
+        ),
+        (
+            "Tesla V100 (GV100)",
+            0x1400_00a1,
+            0x1db5_10de,
+            0x1249_10de,
+            [1, 0, 1 << 16, 0],
+            8,
+        ),
+        (
+            "TITAN V (GV100)",
+            0x1400_00a1,
+            0x1d81_10de,
+            0x124b_10de,
+            [0, 0, 0, 1],
+            1,
+        ),
+    ];
+
+    for (name, boot0, pci_id, subsys_id, brand_words, expected) in cases {
+        let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.pci_subsystem_id = subsys_id;
+        facts.gv100_gr_static_info_loaded = true;
+        let mut regs = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+        regs[ATTACH_VGX_FUSE..ATTACH_VGX_FUSE + 4].copy_from_slice(&brand_words);
+        node.gpu_attach_registers(0, &regs).unwrap();
+
+        for (object, cmd, size) in [
+            (subdevice, CMD_GR_INFO, 32),
+            (device, ctrl_ext7::CMD_DEV_1104, 16),
+            (subdevice, ctrl_ext6::CMD_GR_1228, 488),
+            (device, ctrl_ext3::CMD_DEV_GR_1110, 488),
+        ] {
+            let mut block = std::vec![0u8; size];
+            block[0] = 1;
+            let mut nested = [0u8; 8];
+            let inline = size == 488;
+            if !inline {
+                block[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            }
+            let rc = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [owner, object],
+                cmd,
+                &mut block,
+                if inline { &mut [] } else { &mut nested },
+            );
+            assert_eq!(rc, status::OK.0, "{name} cmd={cmd:#x}");
+            let got = if inline {
+                word(&block, 8)
+            } else {
+                word(&nested, 4)
+            };
+            assert_eq!(got, expected, "{name} cmd={cmd:#x}");
+        }
+    }
 }
 
 /// GR_GET_INFO has four forms: 0x20801201 and 0x00801104 with a pointer to the list, 0x20801228 and 0x00801110 with the
