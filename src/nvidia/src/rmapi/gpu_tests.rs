@@ -44317,11 +44317,13 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
     prom[0x406] = 0x09;
     assert!(!decode(&prom, &mut topo));
     let rc2 = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
-    assert_eq!((rc2, w(8)), (status::OK, 0x83));
+    assert_eq!((rc2, crate::le::u32(&out, 8)), (status::OK, 0x83));
     prom[0x406] = 2;
     prom[0x3c..0x40].copy_from_slice(&0x0400u32.to_le_bytes());
     for (idx, val) in [(0x10e, 0x3c), (0x10c, b'X')] {
+        let orig = prom[idx];
         prom[idx] = val;
         assert!(!decode(&prom, &mut topo));
+        prom[idx] = orig;
     }
 }
