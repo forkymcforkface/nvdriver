@@ -42097,6 +42097,7 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
     assert_pre_gsp_clock_offset_domains(&mut gv100, CLK_DOMAIN_GPCCLK);
 
+    assert_eq!(CLK_DOMAIN_GPC2CLK, 0x1000);
     let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
     assert_pre_gsp_clock_offset_domains(&mut p4, CLK_DOMAIN_GPC2CLK);
 

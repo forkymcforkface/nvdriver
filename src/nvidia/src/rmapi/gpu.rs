@@ -4110,6 +4110,21 @@ impl GpuFacts {
         .then_some(tables)
     }
 
+    /// Graphics clock domain ID for `0x20809029`/`0x20809030` on physical pre-GSP boards whose
+    /// static-zero client clock domains are verified against stock 580.178.04.
+    pub fn pre_gsp_clk_domains_gpc(&self) -> Option<u32> {
+        if !self.is_physical() {
+            return None;
+        }
+        if self.is_gv100() {
+            Some(crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPCCLK)
+        } else if self.tesla_clocks().is_some() {
+            Some(crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPC2CLK)
+        } else {
+            None
+        }
+    }
+
     /// The active GPCs, 0 when they are not known.
     fn tesla_gpc_mask(&self) -> u32 {
         self.gpc_mask.unwrap_or(0)
@@ -16812,19 +16827,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
-            ctrl_ext4::CMD_CLK_9029
-                if gpu.is_physical() && (gpu.is_gv100() || gpu.tesla_clocks().is_some()) =>
-            {
-                let gpc = if gpu.is_gv100() {
-                    crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPCCLK
-                } else {
-                    crate::gpu::gsp_clk_offset::CLK_DOMAIN_GPC2CLK
-                };
+            ctrl_ext4::CMD_CLK_9029 if let Some(gpc) = gpu.pre_gsp_clk_domains_gpc() => {
                 crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_info(gpc, params)
             }
-            ctrl_ext4::CMD_CLK_9030
-                if gpu.is_physical() && (gpu.is_gv100() || gpu.tesla_clocks().is_some()) =>
-            {
+            ctrl_ext4::CMD_CLK_9030 if gpu.pre_gsp_clk_domains_gpc().is_some() => {
                 crate::gpu::gsp_clk_offset::pre_gsp_clk_domains_control(params)
             }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
