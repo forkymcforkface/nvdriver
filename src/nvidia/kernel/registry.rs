@@ -130,13 +130,8 @@ impl LinuxRegistry {
     /// nonzero executed status requires real NBSI fallback at the outer call.
     pub fn read_base(&mut self, parent: &PfSoftware, key: Key) -> Result<RegistryRead, Error> {
         self.validate_parent(parent)?;
-        let name = key.name().as_bytes();
         let mut buffer = [0u8; 64];
-        if name.len() >= buffer.len() {
-            return Err(Error::Key);
-        }
-        nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let name = copy_key_cstr(key.name().as_bytes(), &mut buffer).ok_or(Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
@@ -403,5 +398,51 @@ impl<'a, 'p, 'n> CompleteDwordRegistry<'a, 'p, 'n> {
         } else {
             self.nbsi.read_dword_nbsi(self.parent, key)
         }
+    }
+}
+
+/// Copies a registry key name into a NUL-terminated stack buffer without calling
+/// precompiled `libcore::ffi::CStr::from_bytes_until_nul` (whose out-of-line copy
+/// lacks return thunks under `CONFIG_MITIGATION_RETHUNK`).
+pub(crate) fn copy_key_cstr<'a>(name: &[u8], buf: &'a mut [u8; 64]) -> Option<&'a CStr> {
+    if name.len() >= buf.len() {
+        return None;
+    }
+    let mut nul = name.len();
+    let mut i = 0;
+    while i < name.len() {
+        let b = name[i];
+        buf[i] = b;
+        if b == 0 {
+            nul = i;
+            break;
+        }
+        i += 1;
+    }
+    buf[nul] = 0;
+    // SAFETY: `buf[..nul]` contains no NUL bytes because the loop broke at the first 0
+    // byte (or reached `name.len()` without encountering one), and `buf[nul]` is 0.
+    Some(unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=nul]) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_key_cstr;
+
+    #[test]
+    fn copy_key_cstr_handles_normal_embedded_nul_and_overflow() {
+        let mut buf = [0xffu8; 64];
+        let s = copy_key_cstr(b"RmNvdecKey", &mut buf).unwrap();
+        assert_eq!(s.to_bytes(), b"RmNvdecKey");
+        let s = copy_key_cstr(b"Ab\0Cd", &mut buf).unwrap();
+        assert_eq!(s.to_bytes(), b"Ab");
+        let s = copy_key_cstr(b"", &mut buf).unwrap();
+        assert_eq!(s.to_bytes(), b"");
+        let max_ok = [b'a'; 63];
+        assert_eq!(
+            copy_key_cstr(&max_ok, &mut buf).unwrap().to_bytes(),
+            &max_ok[..]
+        );
+        assert!(copy_key_cstr(&[b'a'; 64], &mut buf).is_none());
     }
 }

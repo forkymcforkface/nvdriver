@@ -247,13 +247,9 @@ pub(crate) struct Registry<'a, 'p, 'n> {
 }
 impl Registry<'_, '_, '_> {
     pub(crate) fn dword(&mut self, key: &str) -> Result<Option<u32>, NvStatus> {
-        let name = key.as_bytes();
         let mut bytes = [0u8; 64];
-        if name.len() >= bytes.len() {
-            return Err(NvStatus(0x40));
-        }
-        nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
-        let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
+        let name =
+            crate::registry::copy_key_cstr(key.as_bytes(), &mut bytes).ok_or(NvStatus(0x40))?;
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
     }
