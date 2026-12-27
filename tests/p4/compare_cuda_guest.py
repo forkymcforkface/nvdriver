@@ -2,6 +2,7 @@
 """Compare the deterministic results of matched Tesla P4 CUDA guest runs."""
 
 import argparse
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
@@ -22,7 +23,6 @@ def unique(matches, description):
         raise ValueError(f"Expected one {description}, found {len(values)}")
     return values[0]
 
-
 def reject_duplicate_keys(pairs):
     result = {}
     for key, value in pairs:
@@ -31,10 +31,8 @@ def reject_duplicate_keys(pairs):
         result[key] = value
     return result
 
-
 def reject_json_constant(value):
     raise ValueError(f"Invalid JSON constant: {value}")
-
 
 def workload_json(lines, label):
     line = unique((line.lstrip() for line in lines if line.lstrip().startswith("{")), f"{label} JSON result")
@@ -43,7 +41,6 @@ def workload_json(lines, label):
         raise ValueError(f"{label} did not report success")
     return data
 
-
 def smoke_result(lines):
     def match(prefix, pattern):
         line = unique((line for line in lines if line.startswith(prefix)), prefix)
@@ -51,18 +48,20 @@ def smoke_result(lines):
         if not found:
             raise ValueError(f"Malformed {prefix} line: {line}")
         return found.groups()
-
-    unique((line for line in lines if line == "SMOKE: PASS"), "smoke success")
+    if unique((line for line in lines if line.startswith(("SMOKE: PASS", "SMOKE: FAIL"))), "smoke status") != "SMOKE: PASS":
+        raise ValueError("Smoke workload did not pass")
     (devices,) = match("SMOKE: devices=", r"SMOKE: devices=(\d+)")
     gpu = match("SMOKE: gpu=", r'SMOKE: gpu="([^"]+)" cc=(\d+\.\d+) smem_per_block=(\d+) memclock=(\d+(?:\.\d+)?) MHz buswidth=(\d+)')
     (capacity,) = match("SMOKE: totalGlobalMem=", r"SMOKE: totalGlobalMem=(\d+) MiB")
     versions = match("SMOKE: driver_api=", r"SMOKE: driver_api=(\d+) runtime=(\d+)")
-    size, mismatches = match("SMOKE: vadd ", r"SMOKE: vadd n=(\d+) mismatches=(\d+) time=.+")
-    rows, cols, expected, actual = match("SMOKE: sgemm ", r"SMOKE: sgemm (\d+)x(\d+) time=.* expect=(-?\d+(?:\.\d+)?) got=(-?\d+(?:\.\d+)?)")
-    if devices != "1" or gpu[:2] != ("Tesla P4", "6.1") or mismatches != "0" or expected != actual:
+    size, mismatches = match("SMOKE: vadd ", r"SMOKE: vadd n=(\d+) mismatches=(\d+) time=\d+(?:\.\d+)? ms \(\d+(?:\.\d+)? GB/s\)")
+    rows, cols, expected, actual = match("SMOKE: sgemm ", r"SMOKE: sgemm (\d+)x(\d+) time=\d+(?:\.\d+)? ms \d+(?:\.\d+)? GFLOPS expect=(-?\d+(?:\.\d+)?) got=(-?\d+(?:\.\d+)?)")
+    exp_val, got_val = Decimal(expected), Decimal(actual)
+    if devices != "1" or gpu[:2] != ("Tesla P4", "6.1") or mismatches != "0" or min(int(size), int(rows), int(cols)) <= 0 or exp_val != got_val:
         raise ValueError("Smoke workload reported unexpected identity or results")
+    normalized = format(Decimal(0) if got_val == 0 else got_val.normalize(), "f")
     return {"gpu": gpu, "versions": versions, "vadd_elements": int(size),
-            "sgemm": [int(rows), int(cols), actual]}, int(capacity)
+            "sgemm": [int(rows), int(cols), normalized]}, int(capacity)
 
 
 def parse_arm(path, arm):

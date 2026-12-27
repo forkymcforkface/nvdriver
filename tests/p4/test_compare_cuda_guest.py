@@ -51,18 +51,17 @@ class ComparisonTest(unittest.TestCase):
 
     def compare(self, rust):
         return self.compare_bytes(rust.encode("utf-8"))
-
     def assert_rejected(self, rust):
         raw = rust if isinstance(rust, bytes) else rust.encode("utf-8")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             self.compare_bytes(raw)
         self.assertEqual(ctx.exception.code, 1)
-
     def test_capacity_delta_separate_from_workload_match(self):
-        status, report = self.compare(serial("rust", 7168))
+        rust = serial("rust", 7168).replace("expect=256 got=256", "expect=256.0 got=256.00", 1)
+        status, report = self.compare(rust)
         self.assertEqual((status, report["compute_match"], report["full_match"]), (0, True, False))
         self.assertEqual(report["memory"]["cuda_driver_bytes"]["rust_minus_stock"], -431 << 20)
-
+        self.assertEqual(report["stock_results"]["smoke"]["sgemm"], [256, 256, "256"])
     def test_distinct_deterministic_result_fails(self):
         for key, before, after in (
             ("cuda_parity", '"0x12345678"', '"0x87654321"'),
@@ -73,7 +72,6 @@ class ComparisonTest(unittest.TestCase):
                 status, report = self.compare(serial("rust", 7599).replace(before, after, 1))
                 self.assertEqual((status, report["compute_match"], report["capacity_match"]), (1, False, True))
                 self.assertEqual(set(report["differences"]), {key})
-
     def test_invalid_ipc_or_teardown_rejected(self):
         for before, after in (
             ("P4_TEARDOWN_EXIT=0", "P4_TEARDOWN_EXIT=1"),
@@ -84,10 +82,8 @@ class ComparisonTest(unittest.TestCase):
         ):
             with self.subTest(field=before, after=after):
                 self.assert_rejected(serial("rust", 7599).replace(before, after, 1))
-
     def test_invalid_utf8_rejected(self):
         self.assert_rejected(b"guest-log: \xff\r\n" + serial("rust", 7599).encode("utf-8"))
-
     def test_boolean_llm_counts_rejected(self):
         for before, after in (('"device_count": 1', '"device_count": true'), ('"tp_gpus": 1', '"tp_gpus": true')):
             with self.subTest(field=before):
@@ -129,6 +125,11 @@ class ComparisonTest(unittest.TestCase):
             ("non_json_constant", '"driver_api_version": 13000', '"driver_api_version": Infinity'),
             ("malformed_bdf", "BDF=0000:01:00.0", "BDF=."),
             ("extra_nvml_device", "Tesla P4, 580.178.04, 7599 MiB", "Tesla P4, 580.178.04, 7599 MiB\r\nTesla V100, 580.178.04, 16384 MiB"),
+            ("contradictory_smoke_fail", "SMOKE: PASS", "SMOKE: FAIL bad\r\nSMOKE: PASS"),
+            ("zero_vadd", "vadd n=1048576", "vadd n=0"),
+            ("zero_sgemm", "sgemm 256x256", "sgemm 0x256"),
+            ("vadd_trailing_mismatch", "(1 GB/s)", "(1 GB/s) mismatches=9"),
+            ("sgemm_injected_mismatch", "1 GFLOPS expect=256 got=256", "1 GFLOPS expect=0 got=1 expect=256 got=256"),
         ):
             with self.subTest(case=label):
                 self.assert_rejected(text.replace(before, after, 1))
