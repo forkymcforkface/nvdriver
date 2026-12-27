@@ -41486,22 +41486,50 @@ fn tesla_p40_clock_steps_and_parser_edges() {
         assert_eq!(faulted.pstates, baseline.pstates);
     }
 
-    // More than 8 distinct discrete steps in one domain fails closed without clearing `read`.
-    let mut overflow_rom = P40_ROM.prom();
-    // Expand domain 7 (HOSTCLK) range in Clock Domain Table 3.0 from 0..=6 to 0..=8 (9 entries).
+    // Disjoint 8-vs-9 discrete-step HOSTCLK block appended at indices 27..=35 (MCLK 7..=11 intact):
+    // 8 distinct steps succeed; 9 distinct steps fail closed without clearing `read`.
+    let mut extended_entries = entries.to_vec();
+    extended_entries.extend_from_slice(&[
+        (0x11, 405), // 27..=34: 8 distinct HOSTCLK steps
+        (0x11, 540),
+        (0x11, 648),
+        (0x11, 810),
+        (0x11, 945),
+        (0x11, 1080),
+        (0x11, 1325),
+        (0x11, 1400),
+        (0x11, 1500), // 35: 9th distinct HOSTCLK step -> overflow
+    ]);
     let host_entry = TeslaRom::CLOCKS + 7 + 9 * 7;
-    overflow_rom[host_entry + 1] = 0;
-    overflow_rom[host_entry + 2] = 8;
-    let mut overflow_entries = entries;
-    overflow_entries[7] = (0x11, 1400);
-    overflow_entries[8] = (0x11, 1500);
-    write_clock_prog_table(&mut overflow_rom, PROG_OFF, SUB, &overflow_entries);
+    let mut exact8_rom = P40_ROM.prom();
+    exact8_rom[host_entry + 1] = 27;
+    exact8_rom[host_entry + 2] = 34;
+    write_clock_prog_table(&mut exact8_rom, PROG_OFF, SUB, &extended_entries);
+    let mut exact8_sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &exact8_rom);
+    assert!(exact8_sub
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.read && c.clock_steps_read));
+    assert_tesla_clock_steps(
+        &mut exact8_sub,
+        &[(0, 150, 50, 3822), (1, 145, 50, 3695), (3, 134, 50, 3417)],
+        &[
+            (2, &[405, 810, 3003, 3615, 4513]),
+            (4, &[810, 1080, 1296]),
+            (7, &[405, 540, 648, 810, 945, 1080, 1325, 1400]),
+            (8, &[1, 2, 3]),
+        ],
+    );
+
+    let mut overflow_rom = exact8_rom;
+    overflow_rom[host_entry + 2] = 35;
     let overflow = tesla_tables(&overflow_rom);
     assert!(overflow.read && !overflow.clock_steps_read);
     let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &overflow_rom);
     let mut buf = std::vec![0xa5u8; 2052];
     buf[0] = 7;
     assert_eq!(sub.control(CMD_SUBDEV_901A, &mut buf), 0x56);
+    assert!(buf[1..].iter().all(|&b| b == 0xa5));
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
