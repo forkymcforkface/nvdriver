@@ -1549,6 +1549,9 @@ void fixture_gp100_events_lock_bind_counts(size_t *free_count, size_t *held_coun
     *held_count = __atomic_load_n(&gp100_events_lock_held_at_bind, __ATOMIC_SEQ_CST);
 }
 
+static int fixture_irq_bind_busy_no_mask;
+void fixture_set_irq_bind_busy_no_mask(int enable) { fixture_irq_bind_busy_no_mask = enable; }
+
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
     if (pthread_mutex_trylock(&gp100_events_lock) == 0) {
@@ -1559,6 +1562,10 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
     }
     if (irq_regs) {
         (void)ptr;
+        if (fixture_irq_bind_busy_no_mask) {
+            fixture_irq_bind_busy_no_mask = 0;
+            return -EBUSY;
+        }
         int err = (ops && ops->mask) ? ops->mask(context) : 0;
         if (err)
             return err;
