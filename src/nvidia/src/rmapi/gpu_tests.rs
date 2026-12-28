@@ -46225,6 +46225,121 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
 }
 
 #[test]
+fn vbios_pwr_equations_match_stock_tesla_p4_0x2080a616() {
+    use super::nvml_ctrl::{
+        pmgr_pwr_equations_info as info, try_read_prom_vbios_pwr_equations_into as parse_eq,
+        VbiosPwrEquations, LEN_PMGR_PWR_EQUATIONS_GET_INFO as LEN,
+    };
+    use crate::le::idx::{put_u32, u32 as w};
+    let mut prom = std::vec![0u8; 0x1000];
+    prom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+    prom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x44, 0, 0x20, 0x02]);
+    prom[0x10b] = 0u8.wrapping_sub(prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+    put_u32(&mut prom, 0x260, 0x400);
+    // Tesla P4 board.rom BIT 'P'+0x40 (ver=0x10, hs=5, es=25, ec=11, iddq_scale=1).
+    prom[0x400..0x405].copy_from_slice(&[0x10, 5, 25, 11, 0x01]);
+    #[rustfmt::skip]
+    let rows: [(usize, [u8; 25]); 3] = [
+        (0, [5, 0, 0x10, 0, 0x10, 0x52, 3, 0, 0, 0x2f, 0x0a, 0, 0, 0x7e, 0x10, 0, 0, 0x6e, 0xae, 0xff, 0xff, 8, 0, 0, 0]),
+        (1, [5, 0, 0x10, 0, 0x10, 0x42, 3, 0, 0, 0xde, 0x0b, 0, 0, 0x7a, 0x10, 0, 0, 0xa4, 0xae, 0xff, 0xff, 7, 0, 0, 0]),
+        (2, [3, 0, 0, 0, 0, 0x20, 0x06, 0x0c, 0, 0x7e, 0x60, 0, 0, 0xe2, 0x04, 0x6c, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0]),
+    ];
+    rows.into_iter()
+        .for_each(|(s, r)| prom[0x405 + s * 25..0x41e + s * 25].copy_from_slice(&r));
+    let rd = |b: &[u8], a: u64| {
+        let o = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        (o + 4 <= b.len()).then(|| w(b, o))
+    };
+    let empty = VbiosPwrEquations::EMPTY;
+    let (mut eqs, mut copy) = (empty, empty);
+    assert!(parse_eq(|a| rd(&prom, a), true, &mut eqs));
+    assert!(parse_eq(|a| rd(&prom, a), false, &mut copy) && copy == eqs);
+    // Expected 1,168-byte reply per _nv058585rm + _nv000253rm + _nv053460/61/62rm + 0x97c390.
+    let mut want = std::vec![0u8; LEN];
+    #[rustfmt::skip]
+    let expect: [(usize, u32); 23] = [
+        (0x04, 1), (0x0c, 0x7),
+        (0x10, 0x04), (0x14, 0x1000_0000), (0x18, 0x1000), (0x1c, 0x0352), (0x20, 0x0a2f), (0x24, 0x107e), (0x28, 0xffff_ae6e), (0x2c, 0x08),
+        (0x34, 0x04), (0x38, 0x1000_0000), (0x3c, 0x1000), (0x40, 0x0342), (0x44, 0x0bde), (0x48, 0x107a), (0x4c, 0xffff_aea4), (0x50, 0x07),
+        (0x58, 0x02), (0x60, 0x000c_0620), (0x64, 0x607e), (0x68, 0x04e2), (0x6c, 0x006c),
+    ];
+    expect
+        .into_iter()
+        .for_each(|(o, v)| put_u32(&mut want, o, v));
+    let leaked: &'static VbiosPwrEquations = std::boxed::Box::leak(std::boxed::Box::new(eqs));
+    let call = |e: Option<&'static VbiosPwrEquations>| {
+        let (c, p) = (crate::rmapi::ctrl_ext4::CMD_PMGR_A616, std::vec![0xa5; LEN]);
+        subdevice_control_with(
+            0x1340_00a1,
+            0x1bb3,
+            move |f| f.vbios_pwr_equations = e.map(crate::rmapi::nvml_ctrl::VbiosTableRef::Static),
+            c,
+            p,
+        )
+    };
+    assert_eq!(call(Some(leaked)), (0, want));
+    let empty_ref: &'static VbiosPwrEquations = std::boxed::Box::leak(std::boxed::Box::new(empty));
+    let (st_empty, untouched) = call(Some(empty_ref));
+    assert!(st_empty == status::NOT_SUPPORTED.0 && untouched.iter().all(|&b| b == 0xa5));
+    let (st_none, zeros) = call(None);
+    assert!(
+        st_none == 0
+            && zeros[..16].iter().all(|&b| b == 0)
+            && zeros[16..].iter().all(|&b| b == 0xa5)
+    );
+    let mut short = std::vec![0xa5; LEN - 1];
+    assert!(
+        info(&eqs, &mut short) == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0xa5)
+    );
+    // Secondary classes (0x02, 0x06, 0x07, 0x08 at es=29 and es=25), v1.0 es=21, and reject paths.
+    let mut alt = prom.clone();
+    alt[0x400..0x405].copy_from_slice(&[0x20, 5, 29, 4, 0x0a]);
+    #[rustfmt::skip]
+    let alt_rows: [[u8; 29]; 4] = [
+        [2, 1, 2, 3, 4, 0x10, 0, 0, 0, 0x20, 0, 0, 0, 0x30, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [6, 0, 0, 0, 0, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [7, 0, 0, 0, 0, 0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0x44, 0, 0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [8, 9, 0, 8, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 6, 7, 0, 8, 0, 0, 0],
+    ];
+    (0..4).for_each(|i| alt[0x405 + i * 29..0x422 + i * 29].copy_from_slice(&alt_rows[i]));
+    assert!(
+        parse_eq(|a| rd(&alt, a), true, &mut copy) && copy.eq_mask == 0x0f && copy.iddq_scale == 2
+    );
+    assert!(copy.entries[0][0] == 1 && w(&copy.entries[0], 0x18) == 0x40);
+    assert!(copy.entries[1][0] == 5 && w(&copy.entries[1], 0x08) == 0x8877_6655);
+    assert!(
+        copy.entries[2][0] == 6
+            && w(&copy.entries[2], 0x10) == 0x33
+            && copy.entries[2][0x18] == 0x55
+    );
+    assert!(
+        copy.entries[3][0] == 7
+            && w(&copy.entries[3], 0x1c) == 0x0605
+            && w(&copy.entries[3], 0x20) == 0x0008_0007
+    );
+    alt[0x400..0x405].copy_from_slice(&[0x20, 5, 25, 1, 0]);
+    alt[0x405..0x422].fill(0xff);
+    alt[0x405..0x41e].copy_from_slice(&alt_rows[3][..25]);
+    assert!(parse_eq(|a| rd(&alt, a), true, &mut copy) && w(&copy.entries[0], 0x20) == 0x0000_0007);
+    alt[0x400..0x405].copy_from_slice(&[0x10, 5, 21, 1, 0]);
+    alt[0x405] = 5;
+    assert!(parse_eq(|a| rd(&alt, a), true, &mut copy) && w(&copy.entries[0], 0x1c) == 0);
+    for (ver, es, ec, scale, ty) in [
+        (0x20, 24, 1, 0, 5),
+        (0x10, 20, 1, 0, 5),
+        (0x10, 25, 33, 0, 5),
+        (0x10, 25, 1, 3, 1),
+    ] {
+        alt[0x400..0x406].copy_from_slice(&[ver, 5, es, ec, scale, ty]);
+        copy = eqs;
+        assert!(!parse_eq(|a| rd(&alt, a), true, &mut copy) && copy == empty);
+    }
+    copy = eqs;
+    let pb = |a| (a == 0x30_040c).then_some(0xbadf_1100).or(rd(&prom, a));
+    assert!(!parse_eq(pb, true, &mut copy) && copy == empty);
+}
+
+#[test]
 fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     use crate::le::idx::put_u32;
     use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B209 as CMD;

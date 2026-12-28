@@ -11254,16 +11254,19 @@ fn prom_dcb_i2c_devices(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, 
     (ok && i2c_devs.checked_add(hsz)? <= PROM_BYTES).then_some((dcb, i2c_devs, hsz, cnt, esz))
 }
 
-/// Resolves Power Sensors Table header (`BIT 'P'` `+0x28`), returning `(base, ver, hs, es, ec)`.
-fn prom_pwr_sensors_hdr(
+/// Resolves a `BIT 'P'` table header at `slot_off`, returning `(base, ver, hs, es, ec)`.
+fn prom_pwr_table_hdr(
     rd32: &mut impl FnMut(u64) -> u32,
     (dptr, img0_end, delta): (u32, u32, u32),
+    slot_off: u32,
+    min_hs: u32,
+    min_es: u32,
 ) -> Option<(u32, u8, u32, u32, u32)> {
-    let base = adjust_prom_ptr(prom_u32(rd32, dptr + 0x28), img0_end, delta)?;
-    (base.checked_add(4)? <= PROM_BYTES).then_some(())?;
+    let base = adjust_prom_ptr(prom_u32(rd32, dptr + slot_off), img0_end, delta)?;
+    (base.checked_add(min_hs)? <= PROM_BYTES).then_some(())?;
     let [ver, hs, es, ec] = core::array::from_fn(|i| prom_u8(rd32, base + i as u32));
     let [hs, es, ec] = [hs, es, ec].map(u32::from);
-    (hs >= 4 && es >= 13 && (1..=32).contains(&ec)).then_some((base, ver, hs, es, ec))
+    (hs >= min_hs && es >= min_es && (1..=32).contains(&ec)).then_some((base, ver, hs, es, ec))
 }
 
 /// Decoded VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`, `_nv000252rm` -> `_nv013043rm`)
@@ -11332,7 +11335,7 @@ pub fn try_read_prom_vbios_pwr_devices_into(
         let header = s.find_bit(&mut try_rd32, pri, true)?;
         let mut rd = s.pri(pri, &mut try_rd32);
         let tok = prom_perf_token_location(&mut rd, header, 0x2c)?;
-        let (base, ver, hs, es, ec) = prom_pwr_sensors_hdr(&mut rd, tok)?;
+        let (base, ver, hs, es, ec) = prom_pwr_table_hdr(&mut rd, tok, 0x28, 4, 13)?;
         let end = base.checked_add(hs)?.checked_add(ec.checked_mul(es)?)?;
         (ver & 0xf0 == 0x20 && es <= 128 && end <= PROM_BYTES).then_some(())?;
         let mut dcb_i2c = None;
@@ -11651,6 +11654,152 @@ pub fn pmgr_pwr_policy_info_with_vbios(table: &VbiosPwrPolicyTable, params: &mut
     status::OK
 }
 
+/// Decoded VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`, `_nv000253rm`) entries
+/// ready for `0x2080a616` (`NV2080_CTRL_CMD_PMGR_PWR_EQUATION_GET_INFO`, 1,168 B).
+pub const LEN_PMGR_PWR_EQUATIONS_GET_INFO: usize = 1_168;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosPwrEquations {
+    pub read: bool,
+    pub iddq_scale: u8,
+    pub eq_mask: u32,
+    /// Per-slot `NV2080_CTRL_PMGR_PWR_EQUATION_INFO` 36-byte entries (`0x10 + slot * 0x24`).
+    pub entries: [[u8; 36]; 32],
+}
+
+impl VbiosPwrEquations {
+    pub const EMPTY: Self = Self {
+        read: false,
+        iddq_scale: 0,
+        eq_mask: 0,
+        entries: [[0; 36]; 32],
+    };
+
+    /// Returns `true` when decoded entries are present for `0x2080a616`.
+    pub const fn is_valid(&self) -> bool {
+        self.read && self.eq_mask != 0
+    }
+
+    /// Clears `self` in place without synthesizing `memset`.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        (self.read, self.iddq_scale, self.eq_mask) = (false, 0, 0);
+        for entry in &mut self.entries {
+            crate::le::idx::zero(entry);
+        }
+    }
+}
+
+/// Decodes VBIOS Power Equation Table 1.0/2.0 (`BIT 'P'` `+0x40`, `_nv000253rm`) into `out` for
+/// `0x2080a616`. Resets `out` and returns `false` on any PROM/PRI fault or unsupported entry.
+#[inline(never)]
+pub fn try_read_prom_vbios_pwr_equations_into(
+    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosPwrEquations,
+) -> bool {
+    use crate::le::idx::{put_u16, put_u32};
+    fn copy_leakage(rd: &mut impl FnMut(u64) -> u32, eo: u32, dst: &mut [u8; 36], cls: u8) {
+        use crate::le::idx::{put_u16, put_u32};
+        dst[0] = cls;
+        put_u16(dst, 0x06, prom_u16(rd, eo + 1));
+        put_u16(dst, 0x08, prom_u16(rd, eo + 3));
+        for i in 0..4u32 {
+            put_u32(dst, 0x0c + 4 * i as usize, prom_u32(rd, eo + 5 + 4 * i));
+        }
+    }
+    fn copy_ba_fit(rd: &mut impl FnMut(u64) -> u32, eo: u32, dst: &mut [u8; 36], cls: u8) {
+        use crate::le::idx::put_u32;
+        dst[0] = cls;
+        put_u32(dst, 0x08, prom_u32(rd, eo + 5));
+        put_u32(dst, 0x0c, prom_u32(rd, eo + 9));
+        put_u32(dst, 0x10, u32::from(prom_u16(rd, eo + 13)));
+        put_u32(dst, 0x14, u32::from(prom_u16(rd, eo + 15)));
+    }
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut try_rd32, pri, true)?;
+        let mut rd = s.pri(pri, &mut try_rd32);
+        let tok = prom_perf_token_location(&mut rd, header, 0x44)?;
+        let (base, ver, hs, es, ec) = prom_pwr_table_hdr(&mut rd, tok, 0x40, 5, 21)?;
+        let end = base.checked_add(hs)?.checked_add(ec.checked_mul(es)?)?;
+        let ver_ok = (ver & 0xf0 == 0x10 && es >= 21) || (ver & 0xf0 == 0x20 && es >= 25);
+        (ver_ok && es <= 128 && end <= PROM_BYTES).then_some(())?;
+        out.iddq_scale = prom_u8(&mut rd, base + 4) & 7;
+        for slot in 0..ec {
+            let eo = base + hs + slot * es;
+            let ty = prom_u8(&mut rd, eo) & 0x0f;
+            if ty == 0 {
+                continue;
+            }
+            let dst = &mut out.entries[slot as usize];
+            match ty {
+                0x02 => copy_leakage(&mut rd, eo, dst, 0x01),
+                0x03 => copy_ba_fit(&mut rd, eo, dst, 0x02),
+                0x05 => {
+                    copy_leakage(&mut rd, eo, dst, 0x04);
+                    if es >= 25 {
+                        (dst[0x1c], dst[0x1d]) =
+                            (prom_u8(&mut rd, eo + 21), prom_u8(&mut rd, eo + 22));
+                    }
+                }
+                0x06 => {
+                    dst[0] = 0x05;
+                    put_u32(dst, 0x08, prom_u32(&mut rd, eo + 5));
+                }
+                0x07 => {
+                    copy_ba_fit(&mut rd, eo, dst, 0x06);
+                    dst[0x18] = prom_u8(&mut rd, eo + 17);
+                }
+                0x08 => {
+                    copy_leakage(&mut rd, eo, dst, 0x07);
+                    if es >= 25 {
+                        (dst[0x1c], dst[0x1d]) =
+                            (prom_u8(&mut rd, eo + 21), prom_u8(&mut rd, eo + 22));
+                        put_u16(dst, 0x20, prom_u16(&mut rd, eo + 23));
+                    }
+                    if es > 28 {
+                        put_u16(dst, 0x22, prom_u16(&mut rd, eo + 25));
+                    }
+                }
+                // `0x01` (IEEE-754 f32 -> UFXP20.12) and unknown classes fail closed.
+                _ => return None,
+            }
+            out.eq_mask |= 1u32 << slot;
+        }
+        (out.eq_mask != 0).then(|| out.read = true)
+    })();
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    out.reset();
+    false
+}
+
+/// Serves `0x2080a616` (`NV2080_CTRL_CMD_PMGR_PWR_EQUATION_GET_INFO`, 1,168 B) from decoded
+/// VBIOS Power Equation Table entries (`_nv058585rm`).
+#[inline(never)]
+pub fn pmgr_pwr_equations_info(eqs: &VbiosPwrEquations, params: &mut [u8]) -> NvStatus {
+    use crate::le::idx::{copy, put_u32};
+    if params.len() < LEN_PMGR_PWR_EQUATIONS_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !eqs.is_valid() {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(params);
+    put_u32(params, 4, u32::from(eqs.iddq_scale));
+    put_u32(params, 12, eqs.eq_mask);
+    for (slot, entry) in eqs.entries.iter().enumerate() {
+        if (eqs.eq_mask >> slot) & 1 != 0 {
+            let at = 0x10 + slot * 0x24;
+            copy(&mut params[at..at + 36], entry);
+        }
+    }
+    status::OK
+}
+
 /// Reads the primary TI INA3221 power monitor's PMGR I2C port, 7-bit address, and
 /// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
 /// reads with no stack ROM buffer.
@@ -11694,7 +11843,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
 
     // 2. Locate Power Sensors / Devices Table v2.0 at `BIT 'P'` slot `0x28`.
     if let Some(tok) = prom_bit_perf_v2_token(&mut rd32, PWR_SENSORS_SLOT + 4) {
-        let (ptr, ver, hsz, esz, ecnt) = prom_pwr_sensors_hdr(&mut rd32, tok)?;
+        let (ptr, ver, hsz, esz, ecnt) = prom_pwr_table_hdr(&mut rd32, tok, 0x28, 4, 13)?;
         if ver < 0x20 {
             return None;
         }
