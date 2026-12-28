@@ -11591,6 +11591,19 @@ impl VbiosVoltDevices {
     }
 }
 
+/// Resets a [`VbiosVoltDevices`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_volt_devices(dst: &mut VbiosVoltDevices) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosVoltDevices`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_volt_devices(dst: &mut VbiosVoltDevices, src: &VbiosVoltDevices) {
+    dst.obj_mask = src.obj_mask;
+    crate::le::idx::copy(&mut dst.entries_le, &src.entries_le);
+}
+
 /// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
 /// `_nv060941rm` + `_nv060679rm`) after verifying the `_nv060808rm` rail/device/policy chain;
 /// resets `out` and fails closed on any unmodelled entry type/format, invalid field, or read fault.
