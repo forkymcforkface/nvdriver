@@ -4729,6 +4729,65 @@ pub fn thermal_channel_info_for_gpu(
     })
 }
 
+/// 0x2080853c `_nv058637rm` -> `_nv059424rm` -> `_nv017919rm`
+/// (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_CONTROL`, 424 bytes) driven by the decoded VBIOS Thermal
+/// Channel Table.
+///
+/// `_nv017919rm` writes `super.type = 0x01` (`params[0]`) before importing the E255 `objMask`
+/// (`params[4..36]`, with word 7 masked by `0x7fff_ffff` in `_nv018047rm`) and verifying it is a
+/// subset of the group mask (`_nv018067rm` -> `NV_ERR_INVALID_DATA` `0x25` on any out-of-group
+/// bit). For each selected channel `ch`, `_nv016170rm` indexes `0x28 + ch * 12` and dispatches
+/// `_nv058875rm` -> `_nv058876rm` -> `_nv018077rm` (`type = 0x01`, `DEVICE`) and `_nv016164rm`
+/// (`bIsTempSimEnabled = 0` at `+1`); unselected entries and padding bytes stay untouched.
+#[inline(never)]
+pub fn thermal_channel_control_with_table(
+    vbios_channel: Option<&VbiosThermalChannel>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 424 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(vc) = vbios_channel else {
+        return status::INVALID_STATE;
+    };
+    params[0] = 0x01;
+    let w0 = crate::le::idx::u32(params, 4);
+    let mut upper_set = (crate::le::idx::u32(params, 32) & 0x7fff_ffff) != 0;
+    let mut off = 8usize;
+    while off < 32 {
+        if crate::le::idx::u32(params, off) != 0 {
+            upper_set = true;
+        }
+        off += 4;
+    }
+    if upper_set || (w0 & !vc.channel_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for ch in 0..MAX_VBIOS_THERMAL_CHANNELS {
+        if (w0 & (1u32 << ch)) != 0 {
+            let base = 0x28 + ch * 12;
+            params[base] = 0x01;
+            params[base + 1] = 0x00;
+        }
+    }
+    status::OK
+}
+
+/// 0x2080853c for an attached GPU backed by `GpuFacts::vbios_thermal_channel`.
+///
+/// A retired `VbiosTableRef::Live` handle (`with_table` yields `None`) fails closed with
+/// `INVALID_STATE` (`0x40`) untouched rather than synthesising an empty channel group.
+#[inline(never)]
+pub fn thermal_channel_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_thermal_channel {
+        Some(handle) => handle.with_table(|vc| thermal_channel_control_with_table(vc, params)),
+        None => thermal_channel_control_with_table(None, params),
+    }
+}
+
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
 /// without its memory channel. Stock 580.178.04 shows "Memory Current Temp" N/A on a Tesla
 /// P100, whose VBIOS thermal channel table names no memory channel (header byte 7 = 0xff)
