@@ -126,6 +126,17 @@ MOCK_MODULE_H = r"""
 #include <linux/types.h>
 #define module_param(name, type, perm) \
     static const void *const __mock_param_##name __attribute__((unused)) = &(name)
+struct kernel_param { void *arg; };
+#define KERNEL_PARAM_OPS_FL_NOARG 1
+struct kernel_param_ops {
+    unsigned int flags;
+    int (*set)(const char *val, const struct kernel_param *kp);
+    int (*get)(char *buffer, const struct kernel_param *kp);
+};
+static inline int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
+#define module_param_cb(name, ops, arg, perm) \
+    static const void *const __mock_param_ops_##name __attribute__((unused)) = (ops); \
+    static const void *const __mock_param_##name __attribute__((unused)) = (arg)
 #define MODULE_PARM_DESC(name, desc)
 #endif
 """
@@ -1009,6 +1020,8 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/wait.h": MOCK_WAIT_H,
         "linux/workqueue.h": MOCK_WORKQUEUE_H,
         "linux/pci.h": MOCK_PCI_H,
+        "linux/ctype.h": "#include <ctype.h>\n",
+        "linux/kernel.h": "#include <errno.h>\n#include <stdbool.h>\n#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n#define WRITE_ONCE(x, v) ((x) = (v))\nstatic inline int kstrtobool(const char *s, bool *res) { if (!s || !*s) return -EINVAL; *res = (*s == '1' || *s == 'y' || *s == 'Y'); return 0; }\n",
         "linux/delay.h": MOCK_DELAY_H,
         "linux/jiffies.h": MOCK_EMPTY_H,
         "linux/limits.h": MOCK_EMPTY_H,

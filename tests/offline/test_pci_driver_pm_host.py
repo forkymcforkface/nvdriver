@@ -189,6 +189,18 @@ MOCK_MODULE_H = """\
 #define module_param(name, type, perm) \
     void *mock_param_##name(void); \
     void *mock_param_##name(void) { return &(name); }
+struct kernel_param { void *arg; };
+#define KERNEL_PARAM_OPS_FL_NOARG 1
+struct kernel_param_ops {
+    unsigned int flags;
+    int (*set)(const char *val, const struct kernel_param *kp);
+    int (*get)(char *buffer, const struct kernel_param *kp);
+};
+static inline int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
+#define module_param_cb(name, ops, arg, perm) \
+    static const void *const __mock_param_ops_##name __attribute__((unused)) = (ops); \
+    void *mock_param_##name(void); \
+    void *mock_param_##name(void) { return (arg); }
 #define MODULE_PARM_DESC(name, desc) \
     static const char __mock_desc_##name[] __attribute__((unused)) = (desc)
 #endif
@@ -654,7 +666,7 @@ static void reset_mock(void)
     *(bool *)mock_param_rtd3_enable() = false;
     *(unsigned int *)mock_param_rtd3_delay_ms() = 500;
     *(int *)mock_param_s2idle_keep_gpu() = 0;
-    *(bool *)mock_param_sleep_save_vram() = false;
+    *(int *)mock_param_sleep_save_vram() = 0;
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
 
@@ -1048,6 +1060,7 @@ u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantin
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }
 
 /* GA10x sleep_save_vram / s2idle exports */
+bool nv_rs_ga10x_sleep_outgrown(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_ga10x_gsp_alive(u32 gpu_id) { (void)gpu_id; return M.gsp_alive; }
 void nv_rs_ga10x_sleep_perf_boosts(u32 gpu_id, bool asleep) {
     (void)gpu_id;
@@ -1345,7 +1358,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     M.sleep_quiesce_ok = false;
 
@@ -1357,7 +1370,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     M.dmabuf_live = true;
     assert(pm->prepare(&pdev.dev) == 1);
@@ -1370,7 +1383,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
 
     assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_HIBERNATION_PREPARE, NULL) == NOTIFY_OK);
@@ -1403,7 +1416,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.iter_dev = &pdev;
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
@@ -1436,7 +1449,7 @@ static void test_sleep_save_vram_and_hibernate(void)
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
-    *(bool *)mock_param_sleep_save_vram() = true;
+    *(int *)mock_param_sleep_save_vram() = 1;
     M.uvm_in_use = true;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
@@ -1558,6 +1571,8 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "wait.h": MOCK_WAIT_H,
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "jiffies.h": MOCK_JIFFIES_H,
+                "ctype.h": "#include <ctype.h>\n",
+                "kernel.h": "#include <errno.h>\n#include <stdbool.h>\n#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\nstatic inline int kstrtobool(const char *s, bool *res) { if (!s || !*s) return -EINVAL; *res = (*s == '1' || *s == 'y' || *s == 'Y'); return 0; }\n",
                 "delay.h": MOCK_DELAY_H,
                 "slab.h": MOCK_SLAB_H,
                 "string.h": MOCK_STRING_H,
