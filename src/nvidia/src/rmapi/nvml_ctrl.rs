@@ -6452,39 +6452,39 @@ pub fn clk_adc_devices_info_tesla(
     mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 1704 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
-    let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
-    let active = |&[slot, rail, id]: &[u8; 3]| slot < 32 && rail <= 1 && gpc_on(id, 13);
-    let mut obj_mask = 0u32;
-    let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
-    for d in devs.iter().filter(|d| active(d)) {
-        if d[2] != 3 && reg_for(d[2]) == 0 {
-            return status::NOT_SUPPORTED;
+    (|| -> Result<(), NvStatus> {
+        if params.len() < 1704 {
+            return Err(status::INVALID_PARAM_STRUCT);
         }
-        obj_mask |= 1u32 << d[0];
-    }
-    if obj_mask == 0 {
-        return status::NOT_SUPPORTED;
-    }
-    let mut rd = |r, m| {
-        let w = read_bar0(r)?;
-        let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
-        ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
-    };
-    let mut cal: [[u32; 2]; MAX_ADC_DEVICES] = core::array::from_fn(|_| clocks.adc_vbios_cal);
-    let fuse_rev = match (|| -> Result<u8, NvStatus> {
-        let rev = rd(0x2_164c, 0x3)? as u8;
-        let base = adc_fuse_decode(3, rev, rd(0x2_1650, 0x0fff_ffff)?);
+        let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+        let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
+        let active = |&[slot, rail, id]: &[u8; 3]| slot < 32 && rail <= 1 && gpc_on(id, 13);
+        let mut obj_mask = 0u32;
+        let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
+        for d in devs.iter().filter(|d| active(d)) {
+            if d[2] != 3 && reg_for(d[2]) == 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+            obj_mask |= 1u32 << d[0];
+        }
+        if obj_mask == 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        let mut rd = |r, m| {
+            let w = read_bar0(r)?;
+            let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
+            ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
+        };
+        let mut cal: [[u32; 2]; MAX_ADC_DEVICES] = core::array::from_fn(|_| clocks.adc_vbios_cal);
+        let fuse_rev = rd(0x2_164c, 0x3)? as u8;
+        let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
         let base_ok = base[0] != 0 && base[1] != 0;
         for (i, &[_, _, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
             let (s, ic) = if id == 3 {
                 (Some(base[0]), Some(base[1]))
             } else {
                 let raw = rd(reg_for(id), 0x7f_ffff)?;
-                let d = adc_fuse_decode(id, rev, raw);
+                let d = adc_fuse_decode(id, fuse_rev, raw);
                 let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
                 let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
                 (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
@@ -6494,32 +6494,30 @@ pub fn clk_adc_devices_info_tesla(
                 cal[i] = [s, ic];
             }
         }
-        Ok(rev)
-    })() {
-        Ok(rev) => rev,
-        Err(st) => return st,
-    };
-    zero_slice(params);
-    let fl = u32::from(clocks.adc_flags);
-    #[rustfmt::skip]
-    let hdr = [
-        (0x00, 3u32), (0x04, obj_mask), (0x08, 1u32 | (((fl >> 3) & 1) << 8)),
-        (0x0c, ((fl >> 4) & 0xf) | ((fl & 7) << 8) | (u32::from(fuse_rev) << 16)),
-    ];
-    apply_words(params, &hdr);
-    let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
-    for (i, &[slot, rail, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
-        let shared = naflls.iter().fold(0u32, |m, n| {
-            let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
-            m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
-        });
-        let at = 0x28 + usize::from(slot) * 0x34;
-        let w0 = 0x0101u32 | (u32::from(id) << 16) | ((u32::from(rail) + 1) << 24);
+        zero_slice(params);
+        let fl = u32::from(clocks.adc_flags);
         #[rustfmt::skip]
-        let words = [(at, w0), (at + 4, 1), (at + 8, shared), (at + 0x14, cal[i][0]), (at + 0x18, cal[i][1])];
-        apply_words(params, &words);
-    }
-    status::OK
+        let hdr = [
+            (0x00, 3u32), (0x04, obj_mask), (0x08, 1u32 | (((fl >> 3) & 1) << 8)),
+            (0x0c, ((fl >> 4) & 0xf) | ((fl & 7) << 8) | (u32::from(fuse_rev) << 16)),
+        ];
+        apply_words(params, &hdr);
+        let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
+        for (i, &[slot, rail, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
+            let shared = naflls.iter().fold(0u32, |m, n| {
+                let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
+                m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
+            });
+            let at = 0x28 + usize::from(slot) * 0x34;
+            let w0 = 0x0101u32 | (u32::from(id) << 16) | ((u32::from(rail) + 1) << 24);
+            #[rustfmt::skip]
+            let words = [(at, w0), (at + 4, 1), (at + 8, shared), (at + 0x14, cal[i][0]), (at + 0x18, cal[i][1])];
+            apply_words(params, &words);
+        }
+        Ok(())
+    })()
+    .err()
+    .unwrap_or(status::OK)
 }
 
 /// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
@@ -8023,9 +8021,7 @@ pub fn read_prom_vbios_tesla_clocks(
         }
         if let Some((ptr, img_end, delta)) = nafll_tables {
             read_tesla_nafll_devices(&mut try_rd32, ptr, img_end, delta, out);
-            if out.nafll_read
-                && let Some(adc) = adc_ptr
-            {
+            if let Some(adc) = adc_ptr.filter(|_| out.nafll_read) {
                 read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
             }
         }
@@ -8053,11 +8049,7 @@ fn read_tesla_adc_devices(
             return None;
         }
         out.adc_flags = flags;
-        let cal = prom_u32(&mut rd32, base + 5);
-        out.adc_vbios_cal = [
-            (cal & 0x3ff) + ((cal >> 10) & 0xf) * 1000,
-            ((cal >> 14) & 0xf) * 100 + ((cal >> 18) & 0x3ff) * 1000,
-        ];
+        out.adc_vbios_cal = adc_fuse_decode(3, 0, prom_u32(&mut rd32, base + 5));
         let mut count = 0usize;
         for slot in 0..ecnt {
             let off = base + hsz + slot * esz;

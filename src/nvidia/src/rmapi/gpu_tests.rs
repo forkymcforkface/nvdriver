@@ -40062,18 +40062,16 @@ fn tesla_p4_adc_devices_info_matches_stock_0x208090a0() {
     assert!(p4.facts().tesla_clocks().is_some_and(|c| c.adc_count == 6));
     let mut want = std::vec![0u8; 1704]; // Stock 580.178.04 P4 0x208090a0 capture (34 dwords).
     #[rustfmt::skip]
-    let hdr = [(0, 3u32), (4, 0x3f), (8, 0x0101), (0xc, 0x0002_0200)];
+    [(0, 3u32), (4, 0x3f), (8, 0x0101), (0xc, 0x0002_0200)].into_iter().for_each(|(o, v)| put_u32(&mut want, o, v));
     #[rustfmt::skip]
     let devs: [(u32, u32, u32, u32); 6] = [
         (0x0103_0101, 0x08, 9916, 447_250), (0x0104_0101, 0x10, 10228, 448_750),
         (0x0105_0101, 0x20, 10400, 459_500), (0x0106_0101, 0x40, 10181, 435_250),
         (0x020a_0101, 0x7d, 10123, 436_250), (0x0100_0101, 0x05, 10096, 442_000),
     ];
-    hdr.into_iter().for_each(|(o, v)| put_u32(&mut want, o, v));
     for (i, (w0, sh, sl, ic)) in devs.into_iter().enumerate() {
-        for (o, v) in [(0, w0), (4, 1), (8, sh), (0x14, sl), (0x18, ic)] {
-            put_u32(&mut want, 0x28 + i * 0x34 + o, v);
-        }
+        #[rustfmt::skip]
+        [(0, w0), (4, 1), (8, sh), (0x14, sl), (0x18, ic)].into_iter().for_each(|(o, v)| put_u32(&mut want, 0x28 + i * 0x34 + o, v));
     }
     #[rustfmt::skip]
     let fuses = [
@@ -40089,35 +40087,43 @@ fn tesla_p4_adc_devices_info_matches_stock_0x208090a0() {
         capability_control(n, e, &call, at, CMD_CLK_90A0, b, &mut [])
     };
     assert_eq!((ask(&mut p4.node, &mut eng, &mut buf), &buf), (0, &want));
-    // Floorsweeping clears GPC2 in obj_mask and SRAM shared mask; unfused base + non-zero delta keeps VBIOS defaults.
-    let clocks = *p4.facts().tesla_clocks().unwrap();
-    let mut sw = std::vec![0xa5u8; 1704];
-    let rd_unfused = |r| Ok(if r == 0x2_1654 { 0x0041_0900 } else { 0 });
-    assert_eq!(adc_info(&clocks, 0b1011, rd_unfused, &mut sw), status::OK);
+    // Floorsweep + unfused base, rev 1 (GPC0/1/SRAM), nonzero rev 0, delta underflow, P40 GPC4/5.
+    let (clocks, mut sw) = (*p4.facts().tesla_clocks().unwrap(), std::vec![0xa5u8; 1704]);
+    let mut p40 = clocks;
+    (p40.adc_devices[1], p40.adc_devices[2]) = ([1, 0, 7], [2, 0, 8]);
     #[rustfmt::skip]
-    let sw_got = [w(&sw, 4), w(&sw, 0xc), w(&sw, 0x100), w(&sw, 0x3c), w(&sw, 0x40), w(&sw, 0x70), w(&sw, 0x74)];
-    #[rustfmt::skip]
-    let sw_want = [0x3b, 0x0200, 0x5d, 10_000, 450_000, 10_000, 450_000];
-    assert_eq!((sw_got, &sw[0x90..0xc4]), (sw_want, &[0u8; 0x34][..]));
-    // Fail-closed paths leave params untouched: short buf (0 reads), PRI/unblown/Err, virtual GPU.
-    let mut short = std::vec![0xa5u8; 1703];
-    let st = adc_info(&clocks, 0xf, |_| panic!(), &mut short);
-    assert!(st == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0xa5));
-    #[rustfmt::skip]
-    let bad_fuses = [
-        (0x2_1650, Ok(0xbadf_1100)), (0x2_1650, Ok(0x0fff_ffff)),
-        (0x2_1654, Ok(0x7f_ffff)), (0x2_164c, Err(status::NOT_SUPPORTED)),
+    let cases: &[(&_, u32, &[(u32, u32)], &[(usize, u32)])] = &[
+        (&clocks, 0b1011, &[(0x2_1654, 0x0041_0900)], &[(4, 0x3b), (0xc, 0x0200), (0x100, 0x5d), (0x3c, 10_000), (0x40, 450_000), (0x70, 10_000), (0x74, 450_000)]),
+        (&clocks, 0xf, &[(0x2_164c, 1), (0x2_1650, 0x01c2_a864), (0x2_1654, 0x70c8), (0x2_166c, 0x0040_5864)], &[(0x3c, 10_100), (0x40, 450_200), (0x70, 10_300), (0x74, 451_500), (0x10c, 10_000), (0x110, 448_100)]),
+        (&clocks, 0xf, &[(0x2_1650, 0x06e1_65f4), (0x2_1654, 0x0003_7432)], &[(0x3c, 9_500), (0x40, 440_500), (0x70, 10_550), (0x74, 443_570)]),
+        (&clocks, 0xf, &[(0x2_1650, 0x0004_01f4), (0x2_1654, 0x0042_0c64), (0x2_1658, 0xc64)], &[(0x3c, 500), (0x40, 1_000), (0x70, 10_000), (0x74, 450_000), (0xa4, 10_000), (0xa8, 450_000)]),
+        (&p40, 0x3f, &[(0x2_164c, 2), (0x2_1650, 0x01bf_67aa), (0x2_1660, 0x6140), (0x2_1664, 0x0003_11f0)], &[(0x70, 10_228), (0x74, 448_750), (0xa4, 10_400), (0xa8, 459_500)]),
+        (&p40, 0x0f, &[], &[(4, 0x39)]),
     ];
+    for &(c, mask, regs, want_w) in cases {
+        sw.fill(0xa5);
+        let rd = |r| Ok(regs.iter().find(|&&(k, _)| k == r).map_or(0, |&(_, v)| v));
+        assert_eq!(adc_info(c, mask, rd, &mut sw), status::OK);
+        assert!(want_w.iter().all(|&(o, v)| w(&sw, o) == v));
+        assert!(mask != 0b1011 || sw[0x90..0xc4] == [0u8; 0x34]);
+    }
+    // Fail-closed paths leave params untouched: short buf (0 reads), PRI/unblown/Err, virtual GPU.
+    let (mut short, unt) = (std::vec![0xa5u8; 1703], |b: &[u8]| {
+        b.iter().all(|&x| x == 0xa5)
+    });
+    assert!(adc_info(&clocks, 0xf, |_| panic!(), &mut short) == status::INVALID_PARAM_STRUCT);
+    assert!(unt(&short));
+    #[rustfmt::skip]
+    let bad_fuses = [(0x2_1650, Ok(0xbadf_1100)), (0x2_1650, Ok(0x0fff_ffff)), (0x2_1654, Ok(0x7f_ffff)), (0x2_164c, Err(status::NOT_SUPPORTED))];
     for (reg, bad) in bad_fuses {
-        let mut out = std::vec![0xa5u8; 1704];
+        sw.fill(0xa5);
         let rd = |r| if r == reg { bad } else { Ok(2) };
-        let st = adc_info(&clocks, 0xf, rd, &mut out);
-        assert!(st == status::NOT_SUPPORTED && out.iter().all(|&b| b == 0xa5));
+        assert!(adc_info(&clocks, 0xf, rd, &mut sw) == status::NOT_SUPPORTED && unt(&sw));
     }
     p4.facts().props.is_virtual = true;
     eng.bar0.clear();
     buf.fill(0xa5);
-    assert!(ask(&mut p4.node, &mut eng, &mut buf) == 0 && buf.iter().all(|&b| b == 0xa5));
+    assert!(ask(&mut p4.node, &mut eng, &mut buf) == 0 && unt(&buf));
     assert!(tesla_tables(&P4_ROM.prom()).read && tesla_tables(&P4_ROM.prom()).adc_count == 0);
     rom[0xe04] = 0x1a; // unsupported cal_type = 1 (V20)
     assert!(tesla_tables(&rom).read && tesla_tables(&rom).adc_count == 0);
