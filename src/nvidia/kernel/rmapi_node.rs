@@ -8322,6 +8322,15 @@ mod recovery_tests {
             read_volt(&mut facts, &|_| None, true)
         };
         let acpi_st = acpi_dec.as_ref().expect("ACPI _ROM fallback must decode volt devices");
+        // Valid PROM voltage table must not be overwritten by ACPI when PROM lacks a BIOS version.
+        let prom_no_b = mk(false, 0x0104_93e0);
+        let kept_prom = {
+            let _guard = AcpiImageGuard::install(&acpi_rom);
+            read_volt(&mut facts, &|a| get(&prom_no_b, a), true).expect("PROM volt table retained")
+        };
+        let mut kept_reply = std::vec![0u8; 1800];
+        assert_eq!(volt_devices_get_info(Some(kept_prom.as_ref()), &mut kept_reply), status::OK);
+        assert_eq!(idx::u32(&kept_reply, 8 + 0x14), 0x0004_93e0);
 
         // Keep BIT and the rated clock on page zero. Truncation makes only the
         // voltage device page unavailable.
@@ -9545,10 +9554,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 if let Some(slot) = volt_devices.as_deref_mut() {
                     acpi_cache.clear_failed_page();
-                    if let Some(table) = decode_vbios_volt_devices(false, |addr| {
-                        acpi_cache.read32_checked(addr, acpi_fetch)
-                    }) {
-                        *slot = Some(table);
+                    if slot.is_none() {
+                        if let Some(table) = decode_vbios_volt_devices(false, |addr| {
+                            acpi_cache.read32_checked(addr, acpi_fetch)
+                        }) {
+                            *slot = Some(table);
+                        }
                     }
                 }
             }
