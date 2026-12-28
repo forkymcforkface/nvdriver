@@ -5586,28 +5586,61 @@ unsafe fn publish_vbios_pwr_devices_storage(
     gpu_id: u32,
     storage: Option<&VbiosPwrDevicesStorage>,
 ) {
-    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, copy_vbios_pwr_devices};
-    // SAFETY: acquires `nv_rs_rmapi_node_lock` for `facts_mut` and pool publication.
-    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
-    if gpu_id == 0 || node.is_null() {
-        return;
+    use nv_rs_core::rmapi::nvml_ctrl::{copy_vbios_pwr_devices, reset_vbios_pwr_devices};
+    // SAFETY: caller provides a null or valid node under the RM API lock.
+    unsafe {
+        publish_vbios_devices(
+            node,
+            gpu_id,
+            (gpu_id != 0).then_some(gpu_id),
+            storage.map(VbiosPwrDevicesStorage::as_ref),
+            &VBIOS_PWR_DEVICES,
+            copy_vbios_pwr_devices,
+            reset_vbios_pwr_devices,
+            with_live_vbios_pwr_devices,
+            |facts| &mut facts.vbios_pwr_devices,
+        );
     }
-    // SAFETY: caller guarantees `node` is valid and serialized by `_node_guard`.
+}
+
+/// # Safety
+/// `node` is null or valid under the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn publish_vbios_devices<T: 'static>(
+    node: *mut Node,
+    gpu_id: u32,
+    key: Option<u32>,
+    storage: Option<&T>,
+    pool: &SyncVbiosPool<T, GP100_INFOROM_SLOTS>,
+    copy: fn(&mut T, &T),
+    reset: fn(&mut T),
+    with_table: fn(u32, u64, &mut dyn FnMut(Option<&T>)),
+    field: fn(&mut nv_rs_core::rmapi::gpu::GpuFacts) -> &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef<T>>,
+) {
+    use nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef;
+    // SAFETY: the node lock serializes facts access and publication.
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let Some(key) = key.filter(|_| !node.is_null()) else {
+        return;
+    };
+    // SAFETY: caller guarantees a valid node and the node lock is held.
     let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
         return;
     };
-    facts.vbios_pwr_devices = None;
-    if let Some(s) = storage
-        && let Some(generation) =
-            VBIOS_PWR_DEVICES.publish(gpu_id, s.as_ref(), copy_vbios_pwr_devices)
+    let table = field(facts);
+    *table = None;
+    if let Some(src) = storage
+        && let Some(generation) = pool.publish(key, src, copy)
     {
-        facts.vbios_pwr_devices = Some(VbiosTableRef::Live {
-            gpu_id,
+        *table = Some(VbiosTableRef::Live {
+            gpu_id: key,
             generation,
-            with_table: with_live_vbios_pwr_devices,
+            with_table,
         });
     } else {
-        reset_vbios_pwr_devices_slot_locked(gpu_id);
+        pool.reset_gpu(key, reset);
     }
 }
 
@@ -5658,7 +5691,7 @@ fn decode_vbios_volt_devices(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn reset_vbios_volt_devices_slot_locked(gpu_id: u32) {
-    if gpu_id != 0 {
+    if let Some(gpu_id) = inforom_ecc_v41_slot_key(gpu_id) {
         VBIOS_VOLT_DEVICES.reset_gpu(gpu_id, nv_rs_core::rmapi::nvml_ctrl::reset_vbios_volt_devices);
     }
 }
@@ -5674,28 +5707,20 @@ unsafe fn publish_vbios_volt_devices_storage(
     gpu_id: u32,
     storage: Option<&VbiosVoltDevicesStorage>,
 ) {
-    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, copy_vbios_volt_devices};
-    // SAFETY: acquires `nv_rs_rmapi_node_lock` for `facts_mut` and pool publication.
-    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
-    if gpu_id == 0 || node.is_null() {
-        return;
-    }
-    // SAFETY: caller guarantees `node` is valid and serialized by `_node_guard`.
-    let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
-        return;
-    };
-    facts.vbios_volt_devices = None;
-    if let Some(s) = storage
-        && let Some(generation) =
-            VBIOS_VOLT_DEVICES.publish(gpu_id, s.as_ref(), copy_vbios_volt_devices)
-    {
-        facts.vbios_volt_devices = Some(VbiosTableRef::Live {
+    use nv_rs_core::rmapi::nvml_ctrl::{copy_vbios_volt_devices, reset_vbios_volt_devices};
+    // SAFETY: caller provides a null or valid node under the RM API lock.
+    unsafe {
+        publish_vbios_devices(
+            node,
             gpu_id,
-            generation,
-            with_table: with_live_vbios_volt_devices,
-        });
-    } else {
-        reset_vbios_volt_devices_slot_locked(gpu_id);
+            inforom_ecc_v41_slot_key(gpu_id),
+            storage.map(VbiosVoltDevicesStorage::as_ref),
+            &VBIOS_VOLT_DEVICES,
+            copy_vbios_volt_devices,
+            reset_vbios_volt_devices,
+            with_live_vbios_volt_devices,
+            |facts| &mut facts.vbios_volt_devices,
+        );
     }
 }
 
@@ -8264,7 +8289,7 @@ mod recovery_tests {
             Some(idx::u32(b.get(off..off.checked_add(4)?)?, 0))
         };
         let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
-        let read_volt = |f: &mut GpuFacts, rd: &dyn Fn(u64) -> Option<u32>| {
+        let read_volt = |f: &mut GpuFacts, rd: &dyn Fn(u64) -> Option<u32>, enabled: bool| {
             let mut dec = None;
             // SAFETY: null PCI handle; caller installs `AcpiImageGuard` when testing ACPI `_ROM`.
             unsafe {
@@ -8278,14 +8303,14 @@ mod recovery_tests {
                     None,
                     None,
                     None,
-                    Some(&mut dec),
+                    enabled.then_some(&mut dec),
                 );
             }
             dec
         };
         for with_b in [true, false] {
             let rom = mk(with_b, 0x0104_93e0);
-            let dec = read_volt(&mut facts, &|a| get(&rom, a));
+            let dec = read_volt(&mut facts, &|a| get(&rom, a), true);
             assert_eq!(dec.as_ref().unwrap().as_ref().obj_mask, 1);
         }
         let f_rom = mk(true, 0x0104_93e0);
@@ -8294,12 +8319,32 @@ mod recovery_tests {
         let acpi_rom = mk(true, 0x0106_1a80);
         let acpi_dec = {
             let _guard = AcpiImageGuard::install(&acpi_rom);
-            read_volt(&mut facts, &|_| None)
+            read_volt(&mut facts, &|_| None, true)
         };
         let acpi_st = acpi_dec.as_ref().expect("ACPI _ROM fallback must decode volt devices");
+
+        // Keep BIT and the rated clock on page zero. Truncation makes only the
+        // voltage device page unavailable.
+        let mut pages = std::vec![0u8; 0x2000];
+        pages[..0x1000].copy_from_slice(&acpi_rom);
+        pages.copy_within(0x340..0x35c, 0x1340);
+        idx::put_u32(&mut pages, 0x26c, 0x1340);
+        idx::put_u32(&mut pages, 0x238, 0x700);
+        idx::copy(&mut pages[0x700..0x706], &[0x10, 0x18, 5, 2, 1, 1]);
+        pages[0x718] = 1;
+        idx::put_u16(&mut pages, 0x71d, 2400);
+        for len in [0x1000, 0x2000] {
+            for enabled in [false, true] {
+                let _guard = AcpiImageGuard::install(&pages[..len]);
+                let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+                let dec = read_volt(&mut facts, &|_| None, enabled);
+                assert_eq!(facts.vbios_clocks.unwrap().base_gpc_khz, 1_200_000);
+                assert_eq!(dec.is_some(), enabled && len == 0x2000);
+            }
+        }
         let (_lock, node) = (super::lock_test_engine_pool(), test_rmapi_node());
         VBIOS_VOLT_DEVICES.clear_all(reset_vbios_volt_devices);
-        let (_clear, gpu_id) = (ClearVolt, add_test_gpu(node.node, 47, 0x1bb3, 0x1340_00a1));
+        let (_clear, gpu_id) = (ClearVolt, add_test_gpu(node.node, 0, 0x1bb3, 0x1340_00a1));
         let prom_st = decode_vbios_volt_devices(true, |a| get(&f_rom, a)).unwrap();
         let mut reply = std::vec![0u8; 1800];
         let mut q = |f: &GpuFacts| {
@@ -8312,9 +8357,9 @@ mod recovery_tests {
         // SAFETY: test `node` exclusively owned under `lock_test_engine_pool`.
         unsafe {
             publish_vbios_volt_devices_storage(core::ptr::null_mut(), gpu_id, Some(acpi_st));
-            publish_vbios_volt_devices_storage(node.node, 0, Some(acpi_st));
+            assert_eq!(gpu_id, 0);
             publish_vbios_volt_devices_storage(node.node, 0x4646, Some(acpi_st));
-            assert!(!VBIOS_VOLT_DEVICES.contains_owner(0x4646));
+            assert!(!VBIOS_VOLT_DEVICES.contains_owner(0x4647));
             publish_vbios_volt_devices_storage(node.node, gpu_id, Some(&prom_st));
             let stale = (*node.node).gpus.facts(gpu_id).unwrap().vbios_volt_devices.unwrap();
             assert_eq!(q((*node.node).gpus.facts(gpu_id).unwrap()), (status::OK, 1, 0x0004_93e0));
@@ -8334,7 +8379,10 @@ mod recovery_tests {
                 assert_eq!(nv_rs_rmapi_gpu_remove(node2.node, 0, bus, 0), 0);
             }
             assert!(VBIOS_VOLT_DEVICES.all_owners_empty());
-            assert_eq!(nv_rs_rmapi_gpu_remove(node.node, 0, 47, 0), 0);
+            publish_vbios_volt_devices_storage(node.node, gpu_id, Some(&prom_st));
+            assert!(VBIOS_VOLT_DEVICES.contains_owner(1));
+            assert_eq!(nv_rs_rmapi_gpu_remove(node.node, 0, 0, 0), 0);
+            assert!(VBIOS_VOLT_DEVICES.all_owners_empty());
         }
     }
 
@@ -9412,14 +9460,6 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         .or_else(|| decode_vbios_fan_tests(true, multi, try_rd));
                         acpi_cache.clear_failed_page();
                     }
-                    if let Some(slot) = volt_devices.as_deref_mut() {
-                        acpi_cache.clear_failed_page();
-                        *slot = decode_vbios_volt_devices(false, |addr| {
-                            acpi_cache.read32_checked(addr, acpi_fetch)
-                        })
-                        .or_else(|| decode_vbios_volt_devices(true, try_rd));
-                        acpi_cache.clear_failed_page();
-                    }
                     // After the older reads on this page cache, so that a failed fetch here costs no
                     // other value; and a page that failed for another reader is fetched again.
                     acpi_cache.clear_failed_page();
@@ -9460,7 +9500,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                             |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                         );
                     acpi_cache.clear_failed_page();
-                    // Last: this scan can replace the page that the clock and power limit reads above need.
+                    // This scan can replace the page that the clock and power limit reads above need.
                     acpi_perf_points = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_points(
                         [arch, implementation],
                         |addr| acpi_cache.read32_checked(addr, acpi_fetch),
@@ -9470,6 +9510,14 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         [arch, implementation],
                         |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                     );
+                    if let Some(slot) = volt_devices.as_deref_mut() {
+                        acpi_cache.clear_failed_page();
+                        *slot = decode_vbios_volt_devices(false, |addr| {
+                            acpi_cache.read32_checked(addr, acpi_fetch)
+                        })
+                        .or_else(|| decode_vbios_volt_devices(true, try_rd));
+                        acpi_cache.clear_failed_page();
+                    }
                 }
             }
             if bios.is_none() {
