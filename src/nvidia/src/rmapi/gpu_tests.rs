@@ -22395,6 +22395,29 @@ fn vbios_thermal_channel_control_0x2080853c_matches_stock() {
         status::INVALID_DATA.0
     );
 
+    // Explicit `VbiosTableRef::Unavailable` sentinel (non-GP100 decode failure / pool exhaustion)
+    // keeps 0x2080853a fail-closed (mask 0) while 0x2080853c returns INVALID_STATE (0x40) untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Unavailable);
+    let mut unavail_ctrl = std::vec![0xaau8; 424];
+    unavail_ctrl[4..36].fill(0);
+    let unavail_before = unavail_ctrl.clone();
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut unavail_ctrl),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(unavail_ctrl, unavail_before);
+    let mut unavail_info = std::vec![0u8; 1456];
+    assert_eq!(
+        gp104.control(CMD_THERMAL_CHANNEL_GET_INFO, &mut unavail_info),
+        status::OK.0
+    );
+    assert_eq!(word(&unavail_info, 4), 0);
+
     // Retired `VbiosTableRef::Live` handle fails closed with INVALID_STATE (0x40) untouched.
     gp104
         .node
@@ -22408,11 +22431,12 @@ fn vbios_thermal_channel_control_0x2080853c_matches_stock() {
     });
     let mut retired = std::vec![0xaau8; 424];
     retired[4..36].fill(0);
+    let retired_before = retired.clone();
     assert_eq!(
         gp104.control(0x2080_853c, &mut retired),
         status::INVALID_STATE.0
     );
-    assert_eq!(retired[0], 0xaa);
+    assert_eq!(retired, retired_before);
 }
 
 #[test]
