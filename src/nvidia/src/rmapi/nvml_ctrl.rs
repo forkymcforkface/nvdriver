@@ -745,6 +745,7 @@ struct PromPerfTables {
     clocks_table_raw: u32,
     clk_prog_ptr_offset: Option<u32>,
     nafll_ptr_offset: Option<u32>,
+    adc_ptr_offset: Option<u32>,
     perf_table_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
@@ -774,6 +775,7 @@ fn prom_perf_tables_in(
     let nafll_ptr_offset = clock_token
         .filter(|&(_, size)| size >= 20)
         .map(|(ptr, _)| ptr + 0x10);
+    let adc_ptr_offset = clock_token.and_then(|(ptr, size)| (size >= 24).then_some(ptr + 0x14));
     let perf = prom_token_in_header(rd32, header, PERF_V2, perf_min);
     let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
     let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
@@ -784,6 +786,7 @@ fn prom_perf_tables_in(
         clocks_table_raw,
         clk_prog_ptr_offset,
         nafll_ptr_offset,
+        adc_ptr_offset,
         perf_table_raw,
         vpstate_raw,
         perf_token_ptr,
@@ -6411,6 +6414,114 @@ const TESLA_CLK_DOMAIN_MASKS: [u32; 9] = [
 /// Domains where Pascal forces `bSkipPldivBelowDvcoMin = 1` (`_nv020291rm` / `_nv021164rm`).
 const NAFLL_SKIP_PLDIV_DOMAINS: u32 = 0x0001_e05e;
 
+fn clk_gpc_bit(id: u8, hi: u8) -> Option<u32> {
+    match id {
+        3..=8 => Some(u32::from(id - 3)),
+        x if x >= hi && x < hi + 6 => Some(u32::from(x - hi + 6)),
+        _ => None,
+    }
+}
+
+#[rustfmt::skip]
+const ADC_REGS: [u32; 11] = [
+    0x2_1668, 0, 0, 0, 0x2_1654, 0x2_1658, 0x2_165c, 0x2_1660, 0x2_1664, 0, 0x2_166c,
+];
+
+fn adc_fuse_decode(id: u8, rev: u8, raw: u32) -> [u32; 2] {
+    #[rustfmt::skip]
+    let slope = match (id, rev) {
+        (3, 2..) => ((raw & 0x3fff) * 1000) >> 10, (3, _) => ((raw >> 10) & 0xf) * 1000 + (raw & 0x3ff),
+        (_, 2..) => ((raw & 0x7ff) * 1000) >> 10, _ => ((raw >> 10) & 1) * 1000 + (raw & 0x3ff),
+    };
+    #[rustfmt::skip]
+    let intercept = match (id, rev) {
+        (3, 2..) => (((raw >> 14) & 0x3fff) * 1000) >> 2, (3, 1) => ((raw >> 16) & 0xfff) * 1000 + ((raw >> 14) & 3) * 100,
+        (3, 0) => ((raw >> 18) & 0x3ff) * 1000 + ((raw >> 14) & 0xf) * 100, (10, 2..) => (((raw >> 12) & 0x3ff) * 1000) >> 1,
+        (10, 1) => ((raw >> 13) & 0x1ff) * 1000 + ((raw >> 12) & 1) * 100, (_, 2..) => (((raw >> 12) & 0x3ff) * 1000) >> 2,
+        (_, 1) => ((raw >> 14) & 0xff) * 1000 + ((raw >> 12) & 3) * 100, (_, 0) => ((raw >> 16) & 0x3f) * 1000 + ((raw >> 12) & 0xf) * 10,
+    };
+    [slope, intercept]
+}
+
+/// `0x208090a0` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_INFO`, 1704 B) on Tesla P4/P40 from VBIOS
+/// ADC Device Table 1.0 (`_nv000181rm`) and GP102/GP104/GP106 BAR0 fuse calibration (`_nv021167rm`).
+#[inline(never)]
+pub fn clk_adc_devices_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 1704 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+    let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
+    let active = |&[slot, rail, id]: &[u8; 3]| slot < 32 && rail <= 1 && gpc_on(id, 13);
+    let mut obj_mask = 0u32;
+    let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
+    for d in devs.iter().filter(|d| active(d)) {
+        if d[2] != 3 && reg_for(d[2]) == 0 {
+            return status::NOT_SUPPORTED;
+        }
+        obj_mask |= 1u32 << d[0];
+    }
+    if obj_mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let mut rd = |r, m| {
+        let w = read_bar0(r)?;
+        let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
+        ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
+    };
+    let mut cal: [[u32; 2]; MAX_ADC_DEVICES] = core::array::from_fn(|_| clocks.adc_vbios_cal);
+    let fuse_rev = match (|| -> Result<u8, NvStatus> {
+        let rev = rd(0x2_164c, 0x3)? as u8;
+        let base = adc_fuse_decode(3, rev, rd(0x2_1650, 0x0fff_ffff)?);
+        let base_ok = base[0] != 0 && base[1] != 0;
+        for (i, &[_, _, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
+            let (s, ic) = if id == 3 {
+                (Some(base[0]), Some(base[1]))
+            } else {
+                let raw = rd(reg_for(id), 0x7f_ffff)?;
+                let d = adc_fuse_decode(id, rev, raw);
+                let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
+                let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
+                (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
+            };
+            let (s, ic) = (s.unwrap_or(0), ic.unwrap_or(0));
+            if base_ok && s != 0 && ic != 0 {
+                cal[i] = [s, ic];
+            }
+        }
+        Ok(rev)
+    })() {
+        Ok(rev) => rev,
+        Err(st) => return st,
+    };
+    zero_slice(params);
+    let fl = u32::from(clocks.adc_flags);
+    #[rustfmt::skip]
+    let hdr = [
+        (0x00, 3u32), (0x04, obj_mask), (0x08, 1u32 | (((fl >> 3) & 1) << 8)),
+        (0x0c, ((fl >> 4) & 0xf) | ((fl & 7) << 8) | (u32::from(fuse_rev) << 16)),
+    ];
+    apply_words(params, &hdr);
+    let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
+    for (i, &[slot, rail, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
+        let shared = naflls.iter().fold(0u32, |m, n| {
+            let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
+            m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
+        });
+        let at = 0x28 + usize::from(slot) * 0x34;
+        let w0 = 0x0101u32 | (u32::from(id) << 16) | ((u32::from(rail) + 1) << 24);
+        #[rustfmt::skip]
+        let words = [(at, w0), (at + 4, 1), (at + 8, shared), (at + 0x14, cal[i][0]), (at + 0x18, cal[i][1])];
+        apply_words(params, &words);
+    }
+    status::OK
+}
+
 /// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
 /// NAFLL Device Table 1.0 (`_nv057554rm`, `_nv000238rm`, `_nv020610rm`, `_nv046524rm`).
 #[inline(never)]
@@ -6429,11 +6540,7 @@ pub fn clk_nafll_devices_info_tesla(
         if dev[0] >= 32 || usize::from(dev[1]) >= TESLA_CLK_DOMAIN_MASKS.len() {
             continue;
         }
-        let gpc_bit = match dev[2] {
-            3..=8 => Some(u32::from(dev[2] - 3)),
-            12..=17 => Some(u32::from(dev[2] - 6)),
-            _ => None,
-        };
+        let gpc_bit = clk_gpc_bit(dev[2], 12);
         if gpc_bit.is_some_and(|b| (gpc_mask & (1u32 << b)) == 0) {
             continue;
         }
@@ -7588,6 +7695,7 @@ impl TeslaDomainSteps {
 
 /// Maximum active entries decoded from VBIOS NAFLL Device Table 1.0 (P4/P40 + SYS/XBAR/LTC).
 pub const MAX_NAFLL_DEVICES: usize = 12;
+pub const MAX_ADC_DEVICES: usize = 12;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -7624,6 +7732,12 @@ pub struct VbiosTeslaClocks {
     pub nafll_max_overlay_slew: u16,
     pub nafll_count: u8,
     pub nafll_devices: [[u8; 16]; MAX_NAFLL_DEVICES],
+    /// VBIOS ADC Device Table 1.0 header flags (`cal_type[7:4]`, `disable_allowed[3]`, `cal_rev[2:0]`),
+    /// default VBIOS `[slope_uv, intercept_uv]`, and active entries `[table_idx, rail, id]`.
+    pub adc_flags: u8,
+    pub adc_vbios_cal: [u32; 2],
+    pub adc_count: u8,
+    pub adc_devices: [[u8; 3]; MAX_ADC_DEVICES],
 }
 
 impl VbiosTeslaClocks {
@@ -7643,6 +7757,10 @@ impl VbiosTeslaClocks {
         nafll_max_overlay_slew: 0,
         nafll_count: 0,
         nafll_devices: [[0; 16]; MAX_NAFLL_DEVICES],
+        adc_flags: 0,
+        adc_vbios_cal: [0; 2],
+        adc_count: 0,
+        adc_devices: [[0; 3]; MAX_ADC_DEVICES],
     };
 
     fn clear_nafll(&mut self) {
@@ -7650,6 +7768,15 @@ impl VbiosTeslaClocks {
         self.nafll_max_overlay_slew = 0;
         self.nafll_count = 0;
         for dev in &mut self.nafll_devices {
+            crate::le::idx::zero(dev);
+        }
+    }
+
+    fn clear_adc(&mut self) {
+        self.adc_flags = 0;
+        self.adc_vbios_cal = [0; 2];
+        self.adc_count = 0;
+        for dev in &mut self.adc_devices {
             crate::le::idx::zero(dev);
         }
     }
@@ -7686,6 +7813,7 @@ impl VbiosTeslaClocks {
             step.clear();
         }
         self.clear_nafll();
+        self.clear_adc();
     }
 }
 
@@ -7754,11 +7882,13 @@ pub fn read_prom_vbios_tesla_clocks(
     out.read = false;
     out.clock_steps_read = false;
     out.clear_nafll();
+    out.clear_adc();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
     let mut prog_tables = None;
     let mut nafll_tables = None;
+    let mut adc_ptr = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -7771,6 +7901,7 @@ pub fn read_prom_vbios_tesla_clocks(
         nafll_tables = tables
             .nafll_ptr_offset
             .map(|off| (off, tables.image0_end, tables.expansion_delta));
+        adc_ptr = tables.adc_ptr_offset;
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -7892,7 +8023,58 @@ pub fn read_prom_vbios_tesla_clocks(
         }
         if let Some((ptr, img_end, delta)) = nafll_tables {
             read_tesla_nafll_devices(&mut try_rd32, ptr, img_end, delta, out);
+            if out.nafll_read
+                && let Some(adc) = adc_ptr
+            {
+                read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
+            }
         }
+    }
+}
+
+/// Decodes VBIOS ADC Device Table 1.0 (`BIT 'C'` v2 `+0x14`, `_nv037435rm` -> `_nv000181rm`)
+/// into `out.adc_devices` for `0x208090a0`; fails closed without disturbing `out.read`.
+#[inline(never)]
+fn read_tesla_adc_devices(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (ptr, img_end, delta): (u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        let base = adjust_prom_ptr(prom_u32(&mut rd32, ptr), img_end, delta)
+            .filter(|&a| a <= PROM_BYTES - 9)?;
+        let [ver, hsz, esz, ecnt, flags] =
+            core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
+        let [hsz, esz, ecnt] = [hsz, esz, ecnt].map(u32::from);
+        let ok = ver == 0x10 && hsz >= 9 && esz >= 3 && (1..=32).contains(&ecnt) && flags >> 4 == 0;
+        if !ok || base + hsz + ecnt * esz > PROM_BYTES {
+            return None;
+        }
+        out.adc_flags = flags;
+        let cal = prom_u32(&mut rd32, base + 5);
+        out.adc_vbios_cal = [
+            (cal & 0x3ff) + ((cal >> 10) & 0xf) * 1000,
+            ((cal >> 14) & 0xf) * 100 + ((cal >> 18) & 0x3ff) * 1000,
+        ];
+        let mut count = 0usize;
+        for slot in 0..ecnt {
+            let off = base + hsz + slot * esz;
+            let [kind, rail, id] = core::array::from_fn(|i| prom_u8(&mut rd32, off + i as u32));
+            if kind == 0 {
+                continue;
+            }
+            if kind != 1 || count >= MAX_ADC_DEVICES || rail > 1 || !matches!(id, 0 | 3..=8 | 10) {
+                return None;
+            }
+            out.adc_devices[count] = [slot as u8, rail, id];
+            count += 1;
+        }
+        (count > 0).then(|| out.adc_count = count as u8)
+    })();
+    if status.finish(ok).is_none() {
+        out.clear_adc();
     }
 }
 
