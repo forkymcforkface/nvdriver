@@ -2916,14 +2916,11 @@ const FIFO_LEFT_LIMIT: u32 = 10_000;
 /// Returns `Ok(true)` when readback confirms `0`, `Ok(false)` when bits remain enabled,
 /// or `Err(())` on a write/read/PRI fault.
 fn mask_p4_checked(pci: *mut c_void) -> Result<bool, ()> {
+    use nv_rs_core::gpu::registers::RegisterIo;
     let _guard = FifoIrqGuard::acquire(pci);
     let mut io = P4IrqTopIo(pci);
-    let mut en = u32::MAX;
-    // SAFETY: `pci` is the live adapter token of this bound IRQ owner.
-    let ok = nonstall::set_enabled(&mut io, true, false).is_ok()
-        && unsafe { nv_rs_pci_read32_irq(pci, u64::from(PMC_INTR_EN_NONSTALL), &mut en) } == 0
-        && !is_pri_fault_word(en);
-    if ok { Ok(en == 0) } else { Err(()) }
+    nonstall::set_enabled(&mut io, true, false).map_err(|_| ())?;
+    io.read32(PMC_INTR_EN_NONSTALL).map(|en| en == 0).map_err(|_| ())
 }
 
 impl Gv100 {
@@ -3005,7 +3002,8 @@ impl Gv100 {
                 }
                 return (true, ok);
             }
-            return (ok, ok);
+            // A failed second PMC sample leaves the identified source pending for redelivery.
+            return (ok, ok || status.is_err());
         }
         let raw = rd(pci, PMC_INTR_NONSTALL);
         let mask = self.mask.load(Ordering::Acquire);
@@ -3100,29 +3098,17 @@ impl Gv100 {
     }
 
     fn mask_hw(&self) -> i32 {
-        let was_on = self.on.swap(false, Ordering::AcqRel);
+        self.on.store(false, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
         if self.p4.is_some() {
             self.p4_mask_attempted.store(true, Ordering::Release);
             self.p4_mask_dirty.store(true, Ordering::Release);
             return match mask_p4_checked(pci) {
                 // ESTALE triggers fail-closed disarm in irq_quiesce so C never stays armed with on=false.
-                Err(()) => ESTALE,
+                Err(()) | Ok(false) => ESTALE,
                 Ok(true) => {
                     self.p4_mask_dirty.store(false, Ordering::Release);
                     0
-                }
-                Ok(false) => {
-                    // Recoverable -EBUSY leaves an armed owner armed in C; restore active delivery state.
-                    self.on.store(was_on, Ordering::Release);
-                    if was_on {
-                        core::sync::atomic::fence(Ordering::SeqCst);
-                        if self.pending.load(Ordering::Relaxed) != 0 {
-                            // SAFETY: only schedules a work item.
-                            unsafe { nv_rs_rmapi_engine_events_later() };
-                        }
-                    }
-                    -16
                 }
             };
         }
@@ -3221,6 +3207,7 @@ fn note_gv100_ptop_error(pci: *mut c_void, gpu: u32, error: u32) {
 }
 
 unsafe extern "C" fn gv100_top(ctx: *mut c_void, _vector: u32) -> u32 {
+    // SAFETY: the adapter synchronizes the handlers before retiring the bound static slot.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let (handled, rearm) = e.top_outcome();
@@ -3623,11 +3610,8 @@ unsafe fn gv100_alone_with(
         note_gv100_ptop_error(pci, gpu, routing_error);
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if p4.is_some() && rc != 0 {
-            let attempted = e.p4_mask_attempted.load(Ordering::Acquire);
-            let retain = attempted && (rc == -16 || rc == ESTALE) && e.mask_hw() != 0;
-            if retain {
-                e.p4_mask_dirty.store(true, Ordering::Release);
-                e.on.store(false, Ordering::Release);
+            // The adapter retries ESTALE under its transition lock and keeps a dirty callback for close.
+            if e.p4_mask_attempted.load(Ordering::Acquire) && e.p4_mask_dirty.load(Ordering::Acquire) {
                 ga10x_gsp::error(
                     pci,
                     b"gv100 events: P4 bind mask failed after retry; retaining owner for close cleanup\0",
@@ -5091,10 +5075,14 @@ mod retry_race_tests {
                 model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
             );
             fn fixture_set_irq_bind_busy_no_mask(enable: i32);
+            fn fixture_set_irq_mode(mode: u32);
+            fn fixture_irq_top() -> u32;
+            fn nv_rs_irq_close_notify(owner: *mut c_void, retire: extern "C" fn(*mut c_void)) -> i32;
             fn nv_rs_test_fast_nonstall_reset();
         }
         static MODE: AtomicU32 = AtomicU32::new(0);
         static PMC_READS: AtomicU32 = AtomicU32::new(0);
+        static GR_ACK: AtomicU32 = AtomicU32::new(0);
         static CLEAR_WRITES: AtomicU32 = AtomicU32::new(0);
         static REARM_BEFORE_SET: AtomicU32 = AtomicU32::new(0);
         static SET_WRITES: AtomicU32 = AtomicU32::new(0);
@@ -5107,8 +5095,12 @@ mod retry_race_tests {
                 if mode == 6 && off == u64::from(MSI_REARM) {
                     return -19;
                 }
-                if off == u64::from(MSI_REARM) {
-                    REARM_BEFORE_SET.store(1, Ordering::Release);
+                // SAFETY: the fixture supplies the register value for each write.
+                let value = unsafe { *v };
+                if off == 0x40_0120 {
+                    GR_ACK.store(value, Ordering::Release);
+                } else if off == u64::from(MSI_REARM) {
+                    REARM_BEFORE_SET.store(if value == 0 { 1 } else { 3 }, Ordering::Release);
                 } else if off == u64::from(PMC_INTR_EN_SET_NONSTALL) {
                     if REARM_BEFORE_SET.load(Ordering::Acquire) == 1 {
                         REARM_BEFORE_SET.store(2, Ordering::Release);
@@ -5164,6 +5156,7 @@ mod retry_race_tests {
                 gv100_owner_closed(self.0);
                 // SAFETY: host test fixture reset.
                 unsafe {
+                    fixture_set_irq_mode(MSI);
                     fixture_set_irq_bind_busy_no_mask(0);
                     fixture_irq_regs(None);
                     nv_rs_test_fast_nonstall_reset();
@@ -5187,11 +5180,21 @@ mod retry_race_tests {
             .find(|e| e.pci.load(Ordering::Acquire) == pci)
             .expect("bound P4 slot");
         assert!(e.p4.is_some());
-        assert_eq!(
-            // SAFETY: `e` is the bound P4 slot owned by this test.
-            unsafe { gv100_top(core::ptr::from_ref(e).cast_mut().cast(), 0) },
-            WAKE_THREAD
-        );
+        GR_ACK.store(0, Ordering::Release);
+        REARM_BEFORE_SET.store(0, Ordering::Release);
+        // SAFETY: the fixture holds the registered callback until close.
+        unsafe {
+            assert_eq!(fixture_irq_top(), WAKE_THREAD);
+            assert_eq!(GR_ACK.load(Ordering::Acquire), 2);
+            assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 1);
+            fixture_set_irq_mode(INTX);
+            GR_ACK.store(0, Ordering::Release);
+            REARM_BEFORE_SET.store(0, Ordering::Release);
+            assert_eq!(fixture_irq_top(), WAKE_THREAD);
+            assert_eq!(GR_ACK.load(Ordering::Acquire), 2);
+            assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 0);
+            fixture_set_irq_mode(MSI);
+        }
         assert_ne!(e.pending.load(Ordering::Acquire) & 1, 0);
         assert_eq!(
             translate_p4_events((1 << 0) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)),
@@ -5205,7 +5208,9 @@ mod retry_race_tests {
         e.pending.store(0, Ordering::Release);
         PMC_READS.store(0, Ordering::Release);
         MODE.store(5, Ordering::Release);
-        assert_eq!(e.top_outcome(), (false, false));
+        // SAFETY: the fixture holds the registered callback until close.
+        assert_eq!(unsafe { fixture_irq_top() }, NONE);
+        assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 1);
         assert_eq!(e.pending.load(Ordering::Acquire), 0);
         MODE.store(3, Ordering::Release);
         assert_eq!(e.top_outcome(), (false, false));
@@ -5228,8 +5233,8 @@ mod retry_race_tests {
         assert_eq!(e.unmask_hw(false), 0);
         assert!(e.on.load(Ordering::Acquire));
         MODE.store(1, Ordering::Release);
-        assert_eq!(e.mask_hw(), -16);
-        assert!(e.on.load(Ordering::Acquire));
+        assert_eq!(e.mask_hw(), ESTALE);
+        assert!(!e.on.load(Ordering::Acquire));
         MODE.store(2, Ordering::Release);
         assert_eq!((e.top_outcome(), e.mask_hw(), e.unmask_hw(false)), ((false, false), ESTALE, ENODEV));
         assert!(!e.on.load(Ordering::Acquire));
@@ -5237,7 +5242,11 @@ mod retry_race_tests {
         assert_eq!(e.mask_hw(), 0);
         assert_eq!(e.unmask_hw(false), 0);
         assert!(e.on.load(Ordering::Acquire));
-        gv100_owner_closed(owner);
+        extern "C" fn retire(owner: *mut c_void) {
+            gv100_owner_closed(owner);
+        }
+        // SAFETY: the fixture holds the live owner and registered callbacks.
+        assert_eq!(unsafe { nv_rs_irq_close_notify(owner, retire) }, 0);
         assert!(e.p4.is_none() && e.pci.load(Ordering::Acquire).is_null());
         // Incumbent-owner -EBUSY (ops->mask not invoked) must not touch hardware or retain slot.
         CLEAR_WRITES.store(0, Ordering::Release);
@@ -5254,15 +5263,16 @@ mod retry_race_tests {
                 && e.pci.load(Ordering::Acquire).is_null()
                 && e.owner.is_null()
         );
-        // Bind-time -EBUSY retains cleanup responsibility until close clears the dirty flag.
         MODE.store(1, Ordering::Release);
-        // SAFETY: fixture register model is active with live tokens until close below.
-        unsafe { assert_eq!(gv100_alone_p4(owner, pci, 42, &sources), -16) };
-        assert!(e.p4.is_some() && e.p4_mask_dirty.load(Ordering::Acquire));
-        MODE.store(0, Ordering::Release);
-        CLEAR_WRITES.store(0, Ordering::Release);
-        gv100_owner_closed(owner);
+        // SAFETY: the fixture owns the callback and tokens through the successful close.
+        unsafe {
+            assert_eq!(gv100_alone_p4(owner, pci, 42, &sources), ESTALE);
+            assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 2);
+            assert_eq!(nv_rs_irq_close_notify(owner, retire), -5);
+            assert!(e.p4.is_some() && e.p4_mask_dirty.load(Ordering::Acquire));
+            MODE.store(0, Ordering::Release);
+            assert_eq!(nv_rs_irq_close_notify(owner, retire), 0);
+        }
         assert!(e.p4.is_none() && !e.p4_mask_dirty.load(Ordering::Acquire));
-        assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 1);
     }
 }
