@@ -659,5 +659,5 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 47 ? 0 : 1;
+ return tests == 48 ? 0 : 1;
 }
