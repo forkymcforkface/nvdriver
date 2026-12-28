@@ -1559,6 +1559,9 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
     }
     if (irq_regs) {
         (void)ptr;
+        int err = (ops && ops->mask) ? ops->mask(context) : 0;
+        if (err)
+            return err;
         irq_ops = (const void *)ops;
         irq_ctx = context;
         return 0;
