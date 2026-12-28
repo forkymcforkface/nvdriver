@@ -121,7 +121,7 @@ mod tests {
             );
         }
         let res = table(&gv100, 8, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0016),
             _ => panic!("unexpected reg {reg:#x}"),
         });
@@ -164,8 +164,7 @@ mod tests {
         // GV100: fuse bits are active-low (0 -> set), codec reg is 0x85304, no NO_VP8 added.
         let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
         let t_gv_low = table(&gv100, 0, |reg| match reg {
-            0x2_1500 => Ok(0),
-            0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             _ => panic!("unexpected GV100 reg {reg:#x}"),
         })
@@ -174,8 +173,8 @@ mod tests {
         assert_eq!(get_u32(&t_gv_low, 4), 0x0000_0003);
 
         let t_gv_high = table(&gv100, 0, |reg| match reg {
-            0x2_1500 => Ok(1),
-            0x2_1644 => Ok(1),
+            0x2_1500 | 0x2_1644 => Ok(1),
+            0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             _ => panic!("unexpected GV100 reg {reg:#x}"),
         })
@@ -189,7 +188,7 @@ mod tests {
 
         // Fused via 0x21ea8 clears both VP8 and NO_VP8.
         let fused = table(&gp104, 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_00ff),
             0x2_1ea8 => Ok(1),
             0x2_1eac => Ok(0),
@@ -200,7 +199,7 @@ mod tests {
 
         // Unfused with VP8 absent sets NO_VP8.
         let no_vp8 = table(&gp104, 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003),
             0x2_1ea8 | 0x2_1eac => Ok(0),
             _ => panic!("unexpected reg {reg:#x}"),
@@ -210,7 +209,7 @@ mod tests {
 
         // Unfused with VP8 present leaves NO_VP8 clear.
         let with_vp8 = table(&gp104, 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0003 | VP8),
             0x2_1ea8 | 0x2_1eac => Ok(0),
             _ => panic!("unexpected reg {reg:#x}"),
@@ -221,7 +220,7 @@ mod tests {
         // GP106 exempted board (0x1c61 & !0x40 == 0x1c21) skips reading 0x21ea8/0x21eac.
         let gp106_exempt = GpuFacts::new(0x1360_00a1, 0x1c61_10de, 0, 0xa1);
         let exempt = table(&gp106_exempt, 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(0x0000_0002),
             _ => panic!("exempt GP106 must not read {reg:#x}"),
         })
@@ -231,7 +230,7 @@ mod tests {
         // Regular GP106 (0x1c03) checks 0x21ea8 | 0x21eac and clears VP8 | NO_VP8 when 0x21eac bit 0 is set.
         let gp106_regular = GpuFacts::new(0x1360_00a1, 0x1c03_10de, 0, 0xa1);
         let reg_fused = table(&gp106_regular, 0, |reg| match reg {
-            0x2_1500 | 0x2_1644 => Ok(0),
+            0x2_1500 | 0x2_1644 | 0x2_2408 => Ok(0),
             0x8_5304 => Ok(VP8 | NO_VP8 | 0x2),
             0x2_1ea8 => Ok(0),
             0x2_1eac => Ok(1),
