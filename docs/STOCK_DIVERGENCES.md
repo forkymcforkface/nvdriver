@@ -5499,3 +5499,13 @@ Existing entries keep their original numbers.
 - **Suspect it when**: A GV100 workload triggers a burst of simultaneous non-replayable faults across multiple engines (only the PRI latch's active entry is preserved while `MMU_FAULT_STATUS.DROPPED_*` bits record overflows) or expects UVM to migrate/service recoverable CE non-replayable faults rather than RC-recovering the channel with Xid 31.
 - **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, comment `stock divergence SD-2209`).
 - **Status**: Open.
+
+### SD-239: Tesla P4 (GP104) subdevice non-stall events accept OS events only
+
+- **Stock:** 580.178.04 `eventConstruct_IMPL` accepts kernel-callback non-stall events (`0x78`/`0x7e`) and engine indices beyond the GP104 PF dispatch table.
+- **nvdriver:** `Source::SubdeviceOsNonstall` (used for Tesla P4 `10de:1bb3`) returns `NOT_SUPPORTED` for non-stall registrations with `callback_fn != 0` or indices without a `gp104_nonstall::event_slot` mapping, before publishing the event.
+- **Why:** the GP104 PF non-stall IRQ dispatcher delivers OS event records only and routes only the nine GP104 engine slots plus FIFO method notifications.
+- **Stock's likely reason:** stock's unified `IntrService` table handles kernel callbacks and broader engine lists on every chip.
+- **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
+- **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
+- **Status:** open.

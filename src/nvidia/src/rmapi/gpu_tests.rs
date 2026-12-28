@@ -47249,3 +47249,37 @@ fn thermal_hwfs_event_settings_0x20808540_matches_stock() {
         .thermal_event_regs = Some(p4_regs);
     expect_ns(&mut ga, 0x0d, 0, 0xaa);
 }
+
+#[test]
+fn subdevice_event_routes_tesla_p4_only_to_os_nonstall() {
+    use crate::rmapi::event;
+    for (boot0, pci_id, expect_ce4) in [
+        (0x1340_00a1, 0x1bb3_10de, status::NOT_SUPPORTED.0),
+        (0x1340_00a1, 0x1b81_10de, status::OK.0),
+        (0x1320_00a1, 0x1b38_10de, status::OK.0),
+        (0x1400_00a1, 0x1db5_10de, status::OK.0),
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let mut os_top = [0u8; event::ESCAPE_BYTES];
+        crate::le::idx::put_u32(&mut os_top, 0, owner);
+        crate::le::idx::put_u32(&mut os_top, 8, 10);
+        node.classes
+            .events
+            .alloc_os_event(call.caller.owner, &mut os_top)
+            .unwrap();
+        let mut params = [0u8; event::PARAMS];
+        crate::le::idx::put_u32(&mut params, 0, owner);
+        crate::le::idx::put_u32(&mut params, 4, subdevice);
+        crate::le::idx::put_u32(&mut params, 8, event::CLASS_OS_EVENT);
+        crate::le::idx::put_u32(&mut params, 12, event::FLAG_NONSTALL_INTR | 27);
+        crate::le::idx::put_u64(&mut params, 16, 10);
+        let (rc, _) = alloc(
+            &mut node,
+            &call.caller,
+            subdevice,
+            event::CLASS_OS_EVENT,
+            &params,
+        );
+        assert_eq!(rc, expect_ce4, "{boot0:#x}/{pci_id:#x}");
+    }
+}

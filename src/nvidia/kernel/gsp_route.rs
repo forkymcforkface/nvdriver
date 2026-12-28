@@ -10298,12 +10298,30 @@ pub(crate) fn invalidate_fast_nonstall_table() {
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
 
+fn is_tesla_p4_gpu(node: &Node, gpu_id: u32) -> bool {
+    node.gpus
+        .facts(gpu_id)
+        .is_some_and(nv_rs_core::rmapi::gpu::GpuFacts::is_tesla_p4)
+}
+
+fn engine_nonstall_mask(mask: u32, p4: bool) -> u32 {
+    if p4 {
+        mask
+    } else {
+        mask & !((1u32 << crate::ga10x_events::SLOT_GSP)
+            | (1u32 << crate::ga10x_events::SLOT_DISP))
+    }
+}
+
 /// Engine non-stall listeners are independent of subdevice notification actions.
-fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32> {
+fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event, p4: bool) -> Option<u32> {
     if !e.nonstall {
         return None;
     }
     let nidx = e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
+    if p4 {
+        return nv_rs_core::gpu::gp104_nonstall::event_slot(nidx).map(|slot| 1u32 << slot);
+    }
     // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
     // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
     // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
@@ -10342,7 +10360,7 @@ fn build_fast_nonstall_table(
     let mut overflow = false;
 
     for e in node.classes.events.events.iter().flatten() {
-        let Some(slot_mask) = active_nonstall_slot_mask(e) else {
+        let Some(slot_mask) = active_nonstall_slot_mask(e, is_tesla_p4_gpu(node, e.gpu_id)) else {
             continue;
         };
         if e.callback_fn != 0 {
@@ -14629,15 +14647,15 @@ unsafe fn gpu_events(
                 }
             }
         }
-        let engine_nonstall_mask = mask
-            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
-        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask);
+        let p4 = is_tesla_p4_gpu(node, gpu);
+        let os_mask_filter = engine_nonstall_mask(mask, p4);
+        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, os_mask_filter);
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if e.gpu_id != gpu {
                 continue;
             }
-            let Some(slot_mask) = active_nonstall_slot_mask(e) else {
+            let Some(slot_mask) = active_nonstall_slot_mask(e, p4) else {
                 continue;
             };
             registered += 1;
@@ -32408,5 +32426,92 @@ mod tests {
         assert_eq!(rd64(pb_pio, 0x10), 0);
         assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
         let _ = &mut node;
+    }
+
+    #[test]
+    fn gp104_nonstall_slots_preserve_fifo_and_nvenc0_bits() {
+        let ev = |nidx, nonstall| nv_rs_core::rmapi::event::Event {
+            client: 1,
+            handle: 2,
+            class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+            source: 3,
+            notify_index: if nonstall {
+                nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR | nidx
+            } else {
+                nidx
+            },
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall,
+            gpu_id: 1,
+            host_trigger_pending: false,
+        };
+        assert_eq!(active_nonstall_slot_mask(&ev(35, true), true), Some(1 << 11));
+        assert_eq!(active_nonstall_slot_mask(&ev(38, true), true), Some(1 << 12));
+        assert_eq!(active_nonstall_slot_mask(&ev(27, true), true), None);
+        assert_eq!(active_nonstall_slot_mask(&ev(35, false), true), None);
+        let ga_mask = !((1u32 << crate::ga10x_events::SLOT_GSP)
+            | (1u32 << crate::ga10x_events::SLOT_DISP));
+        assert_eq!(active_nonstall_slot_mask(&ev(35, true), false), Some(ga_mask));
+        assert_eq!(active_nonstall_slot_mask(&ev(38, true), false), Some(1 << 21));
+        let both = (1u32 << 11) | (1u32 << 12) | 1;
+        assert_eq!(engine_nonstall_mask(both, true), both);
+        assert_eq!(engine_nonstall_mask(both, false), 1);
+
+        let mut node = Node::new();
+        let p4_gpu = nv_rs_core::rmapi::system::Gpu {
+            card: nv_rs_abi::CardInfo {
+                valid: 0,
+                pci_info: nv_rs_abi::PciInfo {
+                    domain: 0,
+                    bus: 1,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x1bb3,
+                },
+                gpu_id: 1,
+                interrupt_line: 0,
+                reg_address: 0,
+                reg_size: 0x100_0000,
+                fb_address: 0,
+                fb_size: 0,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(nv_rs_core::rmapi::gpu::GpuFacts::new(
+                0x1340_00a1,
+                0x1bb3_10de,
+                0,
+                0xa1,
+            )),
+            opens: 0,
+        };
+        node.gpus.add(p4_gpu).unwrap();
+        node.classes.events.os.insert(nv_rs_core::rmapi::event::OsEvent {
+            client: 1,
+            fd: 10,
+            file: 0x4242,
+            serial: 1,
+        });
+        node.classes.events.events.insert(ev(35, true));
+        node.classes.events.events.insert(ev(38, true));
+        let mut entries = [FastNonstallEntry {
+            gpu_id: 0,
+            slot_mask: 0,
+            owner: 0,
+        }; FAST_NONSTALL_MAX];
+        let mut gpus = [FastNonstallGpu {
+            gpu_id: 0,
+            fallback_mask: 0,
+        }; FAST_NONSTALL_MAX_GPUS];
+        let (ec, gc, _, ov) = build_fast_nonstall_table(&node, &mut entries, &mut gpus);
+        assert_eq!((ec, gc, ov), (1, 0, false));
+        assert_eq!(entries[0].gpu_id, 1);
+        assert_eq!(entries[0].slot_mask, (1 << 11) | (1 << 12));
     }
 }
