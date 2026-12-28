@@ -44309,9 +44309,8 @@ fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
     assert_eq!(c4, [0xfe04, 0x32_5aa0, 0x100, 0xbb8, 0xbb8, 1, 0xbb8]);
     let c7 = [0x8c0, 0x8e0, 0xc74, 0xc94, 0xdb0, 0xdd0].map(w);
     assert_eq!(c7, [0xf101, 0x6_0400, 0x103, 0x500, 0x103, 0x600]);
-    assert!([0, 1, 2, 3, 7, 10, 11]
-        .iter()
-        .all(|i| w(0x20 + i * 0x13c) == 0));
+    let z = [0, 1, 2, 3, 7, 10, 11];
+    assert!(z.iter().all(|i| w(0x20 + i * 0x13c) == 0) && (w(0x28), w(0x34)) == (0x1000, 0x1000));
     for (k, &wt) in wts.iter().enumerate() {
         let o = 0x27a0 + rels[k * 2] as usize * 0x30;
         assert_eq!((w(o), w(o + 8)), (u32::from(rels[k * 2 + 1]) << 8, wt));
