@@ -6557,7 +6557,6 @@ mod recovery_tests {
     }
 
     #[cfg(feature = "host")]
-
     #[test]
     fn vbios_pwr_devices_publish_acpi_and_generation_isolation() {
         use super::{
@@ -6672,6 +6671,7 @@ mod recovery_tests {
         }
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn vbios_thermal_policy_slot_not_claimed_on_decode_or_read_failure() {
         use super::{
