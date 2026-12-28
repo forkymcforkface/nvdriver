@@ -5183,15 +5183,76 @@ impl VbiosPowerTopology {
     };
 }
 
+/// Resets a `VbiosPowerTopology` record field-by-field without emitting `memset`.
+#[inline(never)]
+pub fn reset_vbios_power_topology(out: &mut VbiosPowerTopology) {
+    out.masks = [0; 3];
+    crate::le::idx::fill(&mut out.hdr_idx, 0xff);
+    for i in 0..32 {
+        crate::le::idx::zero(&mut out.ch_meta[i]);
+        for (j, w) in out.ch_words[i].iter_mut().enumerate() {
+            *w = if j == 1 { 0x1000 } else { 0 };
+        }
+        out.rel_meta[i][0] = 0xff;
+        out.rel_meta[i][1] = 0;
+        out.rel_param0[i] = 0;
+    }
+}
+
+/// Copies a `VbiosPowerTopology` record field-by-field without emitting `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_power_topology(dst: &mut VbiosPowerTopology, src: &VbiosPowerTopology) {
+    for (d, s) in dst.masks.iter_mut().zip(src.masks.iter()) {
+        *d = *s;
+    }
+    crate::le::idx::copy(&mut dst.hdr_idx, &src.hdr_idx);
+    for i in 0..32 {
+        crate::le::idx::copy(&mut dst.ch_meta[i], &src.ch_meta[i]);
+        for (d, s) in dst.ch_words[i].iter_mut().zip(src.ch_words[i].iter()) {
+            *d = *s;
+        }
+        crate::le::idx::copy(&mut dst.rel_meta[i], &src.rel_meta[i]);
+        dst.rel_param0[i] = src.rel_param0[i];
+    }
+}
+
+/// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) from a
+/// fallible ROM reader (`pri = true` rejects `0xbad*` BAR0 PRI faults after locating BIT).
+#[inline(never)]
+pub fn try_read_prom_vbios_power_topology_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    reset_vbios_power_topology(out);
+    let mut s = PromReadStatus::default();
+    let Some(header) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
+    let ok = read_prom_vbios_power_topology_in(s.pri(pri, &mut rd), header, out);
+    if !ok || s.failed {
+        reset_vbios_power_topology(out);
+        return false;
+    }
+    true
+}
+
 /// Decodes VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`, `_nv013045rm`) into `out`.
 #[inline(never)]
 pub fn read_prom_vbios_power_topology_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosPowerTopology,
 ) -> bool {
-    out.masks = [0; 3];
-    crate::le::idx::copy(&mut out.hdr_idx, &[0xff; 6]);
-    let Some((perf_ptr, image0_end, delta)) = prom_bit_perf_v2_token(&mut rd32, 0x40) else {
+    try_read_prom_vbios_power_topology_into(false, |addr| Some(rd32(addr)), out)
+}
+
+fn read_prom_vbios_power_topology_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    out: &mut VbiosPowerTopology,
+) -> bool {
+    let Some((perf_ptr, image0_end, delta)) = prom_perf_token_location(&mut rd32, header, 0x40)
+    else {
         return false;
     };
     let ptr = prom_u32(&mut rd32, perf_ptr + 0x3c);
@@ -5280,7 +5341,7 @@ pub fn read_prom_vbios_power_topology_into(
         out.rel_param0[i] = prom_u32(&mut rd32, r + 2);
         out.masks[2] |= 1u32 << i;
     }
-    out.masks[0] != 0
+    out.masks[0] != 0 && (out.masks[1] & !out.masks[0]) == 0
 }
 
 /// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes):
