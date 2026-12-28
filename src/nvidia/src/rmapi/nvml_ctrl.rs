@@ -8217,6 +8217,166 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     policies.policies_built(&mut rd32)
 }
 
+/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205` (`_nv058682rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltDevices {
+    pub obj_mask: u32,
+    pub entries_le: [u8; 32 * 56],
+}
+
+impl VbiosVoltDevices {
+    pub const EMPTY: Self = Self {
+        obj_mask: 0,
+        entries_le: [0; 32 * 56],
+    };
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        self.obj_mask = 0;
+        crate::le::idx::zero(&mut self.entries_le);
+    }
+}
+
+/// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
+/// `_nv060941rm` + `_nv060679rm`) after verifying the `_nv060808rm` rail/device/policy chain;
+/// resets `out` and fails closed on any unmodelled entry type/format, invalid field, or read fault.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_devices_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosVoltDevices,
+) -> bool {
+    use crate::gpu::dcb_gpio::{
+        find_dcb41_gpio_by_func_with as find_gpio, find_dcb41_gpio_table_with as find_tbl,
+    };
+    use crate::gpu::gv100_pmu_tables::{volt_domain_from_idx, volt_pwm_step_uv};
+    use crate::gpu::rom_bit::table_extent_fits;
+    const HW: [u8; 6] = [0x5d, 0x57, 0x55, 0x54, 0x53, 0x5e];
+    const SRC: [u8; 6] = [4, 5, 7, 8, 9, 3];
+    const LEN: usize = PROM_BYTES as usize;
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut rd, pri, true)?;
+        let (rails, rail_mask, d) = {
+            let mut r = s.pri(pri, &mut rd);
+            let loc = prom_bit_perf_group_in(&mut r, header, 0x74)??;
+            let rails = PerfGroupTable::at_slot(&mut r, loc, 0x68)??;
+            let mask = rails.rail_mask()?;
+            let d = PerfGroupTable::at_slot(&mut r, loc, 0x6c)??;
+            d.devices_built(&mut r)?.then_some(())?;
+            let pol = PerfGroupTable::at_slot(&mut r, loc, 0x70)??;
+            pol.policies_built(&mut r)?.then_some((rails, mask, d))?
+        };
+        let [hs, es, n] = [d.header_size, d.entry_size, d.count].map(|v| v as usize);
+        if d.version & 0xf0 != 0x10 || hs < 4 || !(24..=31).contains(&es) {
+            return None;
+        }
+        if !table_extent_fits(LEN, d.ptr as usize, hs, es, n) {
+            return None;
+        }
+        let (mut dcb_gpio, mut default_domains) = (None::<usize>, 0u8);
+        for idx in 0..n {
+            let off = d.ptr + d.header_size + (idx as u32) * d.entry_size;
+            let w: [u32; 6] = {
+                let mut r = s.pri(pri, &mut rd);
+                match prom_u8(&mut r, off) {
+                    0 => continue,
+                    2 if idx < 32 => {}
+                    _ => return None,
+                }
+                core::array::from_fn(|j| prom_u32(&mut r, off + (j as u32) * 4))
+            };
+            let v_dom = (w[0] >> 8) as u8;
+            let dom = volt_domain_from_idx(rails.byte4, v_dom);
+            let raw_op = (w[2] >> 24) as u8;
+            let (op, min_uv, max_uv) = (raw_op.wrapping_add(1), w[2] & 0xff_ffff, w[3] & 0xff_ffff);
+            let (base, scale) = (sign_extend_volt_v50_22(w[4]), sign_extend_volt_v50_22(w[5]));
+            let freq = w[1] & 0xff_ffff;
+            if dom == 0 || rail_mask & (1 << v_dom) == 0 || raw_op > 2 || w[0] >> 16 == 0 {
+                return None;
+            }
+            if min_uv == 0 || min_uv > max_uv || base == 0 || scale == 0 || freq == 0 {
+                return None;
+            }
+            if op == 1 && (w[3] >> 24) & 1 != 0 {
+                return None;
+            }
+            let (src, clk_hz) = match (op, dom) {
+                (1, 1..=3) => {
+                    if (default_domains & (1u8 << dom)) != 0 {
+                        return None;
+                    }
+                    default_domains |= 1u8 << dom;
+                    let mut rd_u8 = |at: usize| {
+                        let o = u32::try_from(at).ok().filter(|&x| x < PROM_BYTES)?;
+                        let a = PROM_BASE + u64::from(o & !3);
+                        let v = (!s.failed)
+                            .then(|| rd(a))
+                            .flatten()
+                            .filter(|&v| !pri || v >> 20 != 0xbad);
+                        s.failed |= v.is_none();
+                        v.map(|v| (v >> ((o & 3) * 8)) as u8)
+                    };
+                    let tbl = match dcb_gpio {
+                        Some(t) => t,
+                        None => *dcb_gpio.insert(find_tbl(LEN, &mut rd_u8)??),
+                    };
+                    let f = [0x81, 0x82, 0xdc][usize::from(dom - 1)];
+                    let hw = find_gpio(tbl, LEN, f, &mut rd_u8)?.out_hw_enum;
+                    let src = SRC[HW.iter().position(|&h| h == hw)?];
+                    (src, if src == 3 { 27_000_000 } else { 108_000_000 })
+                }
+                (2 | 3, 1 | 2) => (0x0c + (op - 1) * 2 + (dom - 1), 27_000_000),
+                _ => return None,
+            };
+            let (per, max_per) = (clk_hz / freq, if src == 3 { 0x1fff } else { 0x0fff });
+            if !(1..=max_per).contains(&per) {
+                return None;
+            }
+            let s_k = (w[4] >> 24) as u8;
+            let step = volt_pwm_step_uv(per, base, scale, min_uv, max_uv, s_k, true)?;
+            let e = &mut out.entries_le[idx * 56..(idx + 1) * 56];
+            let hdr = 0x0303 | (u32::from(dom) << 16) | (w[1] & 0xff00_0000);
+            let w1 = [hdr, u32::from(op), min_uv, max_uv, step];
+            let w2 = [scale as u32, u32::from(src), per, 0xff, u32::MAX];
+            for j in 0..5 {
+                put(e, j * 4, w1[j]);
+                put(e, 24 + j * 4, w2[j]);
+            }
+            put(e, 20, base as u32);
+            out.obj_mask |= 1u32 << idx;
+        }
+        Some(())
+    })();
+    if ok.is_none() || s.failed || out.obj_mask == 0 {
+        out.reset();
+        return false;
+    }
+    true
+}
+
+/// `0x2080b205` (`NV2080_CTRL_CMD_VOLT_VOLT_DEVICES_GET_INFO`, 1800 B, `_nv058682rm` ->
+/// `_nv017920rm` / `_nv018055rm` `boardObjGrpMaskExport`: `super.objMask` is OUT-only).
+#[inline(never)]
+pub fn volt_devices_get_info(devices: Option<&VbiosVoltDevices>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x708 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(d) = devices.filter(|d| d.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    zero_slice(params);
+    params[0] = 0xff;
+    put(params, 4, d.obj_mask);
+    for idx in 0..32 {
+        if (d.obj_mask & (1u32 << idx)) != 0 {
+            let b = idx * 56;
+            crate::le::idx::copy(&mut params[8 + b..64 + b], &d.entries_le[b..b + 56]);
+        }
+    }
+    status::OK
+}
+
 /// Filters PRI error words before extracting clock bytes. All ones is valid ROM data.
 fn clock_prom_word(word: Option<u32>) -> Option<u32> {
     word.filter(|word| word >> 20 != 0xbad)

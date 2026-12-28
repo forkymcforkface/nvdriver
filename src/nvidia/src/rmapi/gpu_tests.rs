@@ -42664,3 +42664,121 @@ fn publish_gp104_fb_geometry_updates_topology_and_preserves_ecc_masks() {
     assert_eq!(preserved.partition_mask, 0xd);
     assert_eq!(fuse_only.known_live_ecc_subp_mask(), Some(0xf3));
 }
+
+#[test]
+fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B205 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        try_read_prom_vbios_volt_devices_into as read_dev, volt_devices_get_info as info,
+        VbiosTableRef, VbiosVoltDevices,
+    };
+    let build_prom = |esz: u8, rows: &[[u8; 24]], cnt: u8, with_pol: bool| -> [u8; 0x800] {
+        let mut rom = [0u8; 0x800];
+        put_u32(&mut rom, 0x10, 0xbadf_0000);
+        put_u16(&mut rom, 0x36, 0x600);
+        rom[0x600..0x60c]
+            .copy_from_slice(&[0x41, 0x29, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0x40, 6]);
+        rom[0x640..0x650].copy_from_slice(&[
+            0x41, 6, 2, 5, 0, 0, 0, 0x81, 0x5d, 0x80, 0x4f, 3, 0x82, 0x57, 0x80, 0x4f,
+        ]);
+        rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x1bb] = 0u8.wrapping_sub(rom[0x1b0..0x1bb].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x74, 0, 0, 2]);
+        put_u32(&mut rom, 0x268, 0x300);
+        put_u32(&mut rom, 0x26c, 0x340);
+        put_u32(&mut rom, 0x270, u32::from(with_pol) * 0x580);
+        rom[0x300..0x305].copy_from_slice(&[0x10, 5, 11, 2, 1]);
+        rom[0x580..0x585].copy_from_slice(&[0x10, 4, 9, 1, 1]);
+        rom[0x340..0x344].copy_from_slice(&[0x10, 4, esz, cnt]);
+        for (i, r) in rows.iter().enumerate() {
+            rom[0x344 + i * usize::from(esz)..][..24].copy_from_slice(r);
+        }
+        rom
+    };
+    let read_at = |rom: &[u8; 0x800], a: u64| {
+        let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(rom.get(off..off + 4)?, 0))
+    };
+    let decode = |r: &[u8; 0x800], o: &mut VbiosVoltDevices| read_dev(true, |a| read_at(r, a), o);
+    let row = |d: u8, op: u8, base: u32, sc: u32| -> [u8; 24] {
+        let mut r = [0u8; 24];
+        r[..3].copy_from_slice(&[2, d, 0x80]);
+        put_u32(&mut r, 4, 0xff0a_4cb8);
+        put_u32(&mut r, 8, 0x4_93e0 | (u32::from(op) << 24));
+        put_u32(&mut r, 12, 0x13_d620);
+        put_u32(&mut r, 16, base);
+        put_u32(&mut r, 20, sc);
+        r
+    };
+    // Physical Tesla P4 (10de:1bb3, VBIOS 86.04.55.00.01) Voltage Device Table 1.0 @ 0x4d9f.
+    let spec: [(u8, u8, u32, u32, u32, u32); 6] = [
+        (0, 0, 0x186a, 0xf_4240, 4, 0xa0),
+        (1, 0, 0x186a, 0xf_4240, 5, 0xa0),
+        (0, 1, 0x1d4c, 0x4_93e0, 0xe, 0x28),
+        (1, 1, 0x61a8, 0xf_4240, 0xf, 0x28),
+        (0, 2, 0x61a8, 0xf_4240, 0x10, 0x28),
+        (1, 2, 0x61a8, 0xf_4240, 0x11, 0x28),
+    ];
+    let p4_rows = spec.map(|s| row(s.0, s.1, 0x0104_93e0, s.3));
+    let (p4_rom, mut decoded) = (build_prom(24, &p4_rows, 8, true), VbiosVoltDevices::EMPTY);
+    assert!(decode(&p4_rom, &mut decoded));
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let leaked: &'static VbiosVoltDevices = std::boxed::Box::leak(decoded.into());
+    let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+    f.vbios_volt_devices = Some(VbiosTableRef::Static(leaked));
+    // Stock 580.178.04 [O] Tesla P4 0x2080b205 (1800 B): verify all 1800 bytes bit-for-bit.
+    let mut out = std::vec![0u8; 0x708];
+    assert_eq!(p4.control(CMD, &mut out), status::OK.0);
+    assert_eq!((word(&out, 0), word(&out, 4)), (0xff, 0x3f));
+    for (i, &(d, op, st, sc, sr, pr)) in spec.iter().enumerate() {
+        let got: [u32; 14] = core::array::from_fn(|j| word(&out, 8 + i * 56 + j * 4));
+        let h = 0xff00_0303 | (u32::from(d + 1) << 16);
+        let w0 = [h, u32::from(op + 1), 0x4_93e0, 0x13_d620, st, 0x4_93e0];
+        let w1 = [sc, sr, pr, 0xff, u32::MAX, 0, 0, 0];
+        assert_eq!((&got[..6], &got[6..]), (&w0[..], &w1[..]), "slot {i}");
+    }
+    assert!(out[8 + 6 * 56..].iter().all(|&b| b == 0));
+    // `super.objMask` is OUT-only on GET_INFO: dirty 0xaa buffer succeeds and matches `out`.
+    let (mut dirty, mut short) = (std::vec![0xaau8; 0x708], std::vec![0u8; 0x707]);
+    assert_eq!(p4.control(CMD, &mut dirty), status::OK.0);
+    assert_eq!(dirty, out);
+    assert_eq!(p4.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+    let s = info(Some(&decoded), &mut short);
+    assert_eq!(s, status::INVALID_PARAM_STRUCT);
+    // `pri == false` keeps PROM_BASE and tolerates `0xbad*` payload; `hw == 0x5e` -> 27 MHz src 3.
+    let (mut tmp, mut xtal) = (VbiosVoltDevices::EMPTY, p4_rom);
+    xtal[0x648] = 0x5e;
+    assert!(read_dev(false, |a| read_at(&xtal, a), &mut tmp));
+    let e = &tmp.entries_le;
+    assert_eq!([word(e, 28), word(e, 32), word(e, 16)], [3, 0x28, 0x61a8]);
+    // Negative offset scale + mid-table/DCB fault & bad-table/over-period fail-closed reset.
+    let neg_r = [row(0, 0, 0x0113_d620, ((-1_000_000i32) as u32) & 0x3f_ffff)];
+    assert!(decode(&build_prom(24, &neg_r, 1, true), &mut tmp));
+    assert_eq!(word(&tmp.entries_le, 16), 6250);
+    let (f0, f1, f2) = (
+        (0x30_0380, None),
+        (0x30_0380, Some(0xbadf_0100)),
+        (0x30_0648, None),
+    );
+    for (cut, flt) in [f0, f1, f2] {
+        assert!(decode(&p4_rom, &mut tmp));
+        let rd = |a| if a < cut { read_at(&p4_rom, a) } else { flt };
+        assert!(!read_dev(true, rd, &mut tmp) && tmp == VbiosVoltDevices::EMPTY);
+    }
+    let mut slow = p4_rows[0];
+    put_u32(&mut slow, 4, 0xff00_0001); // freq = 1 Hz -> per > max_per (0x0fff)
+    for r in [
+        build_prom(24, &p4_rows, 8, false),
+        build_prom(24, &[p4_rows[0], p4_rows[0]], 2, true),
+        build_prom(32, &p4_rows[..1], 1, true),
+        build_prom(24, &[slow], 1, true),
+    ] {
+        tmp = decoded;
+        assert!(!decode(&r, &mut tmp) && tmp == VbiosVoltDevices::EMPTY);
+    }
+    let mut keep = std::vec![0x55u8; 0x708];
+    let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert_eq!(empty.control(CMD, &mut keep), status::NOT_SUPPORTED.0);
+    assert!(keep.iter().all(|&b| b == 0x55));
+}
