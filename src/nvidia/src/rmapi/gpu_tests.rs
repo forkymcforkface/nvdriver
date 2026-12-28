@@ -42986,3 +42986,105 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
     assert_eq!(empty.control(CMD, &mut keep), status::NOT_SUPPORTED.0);
     assert!(keep.iter().all(|&b| b == 0x55));
 }
+
+#[test]
+fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
+    use super::nvml_ctrl::{
+        pmgr_pwr_devices_info as info, try_read_prom_vbios_pwr_devices_into as parse_pwr,
+        VbiosPwrDevices, LEN_PMGR_PWR_DEVICES_GET_INFO as LEN,
+    };
+    use crate::le::idx::{put_u16, put_u32, u32 as w};
+    let mut prom = std::vec![0u8; 0x1000];
+    prom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+    prom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x30, 0, 0x20, 0x02]);
+    prom[0x10b] = 0u8.wrapping_sub(prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
+    put_u16(&mut prom, 0x36, 0x300);
+    put_u16(&mut prom, 0x312, 0x340);
+    put_u32(&mut prom, 0x306, 0x4edc_bdcb);
+    put_u32(&mut prom, 0x248, 0x400);
+    prom[0x340..0x34c].copy_from_slice(&[0x40, 4, 2, 4, 0x4e, 0x80, 0, 0, 0x4b, 0x82, 0, 0]);
+    prom[0x400..0x408].copy_from_slice(&[0x20, 8, 21, 7, 0, 0, 0, 0]);
+    #[rustfmt::skip]
+    let rows: [(usize, [u8; 21]); 3] = [
+        (0, [1, 0, 1, 0, 0, 0, 5, 0, 5, 0, 5, 7, 0x74, 0, 0, 0xcb, 0, 0, 0, 0, 0]),
+        (5, [2, 0x16, 1, 0, 0, 0x08, 0, 0, 0, 0x30, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (6, [2, 0x06, 1, 0, 0, 0x17, 0, 0, 0, 0x30, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ];
+    rows.into_iter()
+        .for_each(|(s, r)| prom[0x408 + s * 21..0x41d + s * 21].copy_from_slice(&r));
+    let rd = |b: &[u8], a: u64| {
+        let o = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        (o + 4 <= b.len()).then(|| w(b, o))
+    };
+    let empty = VbiosPwrDevices::EMPTY;
+    let (mut devs, mut copy) = (empty, empty);
+    assert!(parse_pwr(|a| rd(&prom, a), true, &mut devs));
+    assert!(parse_pwr(|a| rd(&prom, a), false, &mut copy) && copy == devs);
+    // All 17 non-zero dwords / 31,632 B from physical Tesla P4 stock 580.178.04 capture.
+    let mut want = std::vec![0u8; LEN];
+    #[rustfmt::skip]
+    let stock: [(usize, u32); 17] = [
+        (0x0008, 0x61), (0x0010, 0x4e), (0x0014, 0x0001_0000), (0x0018, 0x0001_0500),
+        (0x001c, 0x0001_0500), (0x0020, 0x0500_0500), (0x0024, 0x0500_0500), (0x0028, 0x7407),
+        (0x002c, 0x1000_00cb), (0x135c, 0x07), (0x1360, 0x0101_0100), (0x1364, 0x0001_0002),
+        (0x1368, 0x08), (0x1738, 0x07), (0x173c, 0x0101_0100), (0x1740, 0x02), (0x1744, 0x17),
+    ];
+    stock
+        .into_iter()
+        .for_each(|(o, v)| put_u32(&mut want, o, v));
+    let leaked: &'static VbiosPwrDevices = std::boxed::Box::leak(std::boxed::Box::new(devs));
+    let call = |d| {
+        let (c, p) = (crate::rmapi::ctrl_ext4::CMD_PMGR_A610, std::vec![0xa5; LEN]);
+        subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_pwr_devices = d, c, p)
+    };
+    assert_eq!(call(Some(leaked)), (0, want));
+    let (st, untouched) = call(None);
+    assert!(st == status::NOT_SUPPORTED.0 && untouched.iter().all(|&b| b == 0xa5));
+    // Secondary classes + non-zero currCorrectM/B (es=21) + short INA3221 (es=16/17/20) + pure-BA.
+    let mut alt = prom.clone();
+    alt[0x348..0x350].copy_from_slice(&[0x4b, 0x82, 0, 0, 0x4c, 0x84, 0, 0]);
+    alt[0x342] = 3;
+    alt[0x419..0x41d].copy_from_slice(&[0x34, 0x12, 0x78, 0x56]);
+    assert!(parse_pwr(|a| rd(&alt, a), true, &mut copy));
+    assert!(w(&copy.entries[0], 0x1c) == 0x1234_00cb && w(&copy.entries[0], 0x20) == 0x5678);
+    alt[0x400..0x408].copy_from_slice(&[0x20, 8, 16, 4, 0, 0, 0, 0]);
+    #[rustfmt::skip]
+    let alt_rows: [[u8; 16]; 4] = [
+        [1, 0, 0, 0, 0, 5, 0, 6, 0, 7, 0, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [1, 1, 0, 0, 0, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0, 0, 0],
+        [1, 2, 1, 0, 0, 5, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0, 0],
+        [2, 0x20, 1, 0, 0, 9, 0, 0, 4, 0x20, 0, 0x0a, 0x0b, 0, 0, 0],
+    ];
+    (0..4).for_each(|i| alt[0x408 + i * 16..0x418 + i * 16].copy_from_slice(&alt_rows[i]));
+    assert!(parse_pwr(|a| rd(&alt, a), true, &mut copy) && copy.dev_mask == 0x0f);
+    let e = &copy.entries;
+    let chk = |i: usize, o0, o1| (e[i][0], w(&e[i], o0), w(&e[i], o1));
+    assert!(chk(0, 0x18, 0x1c) == (0x4e, 0x2211, 0x1000_0000));
+    assert!(chk(1, 8, 12) == (0x4b, 0x4030_2010, 0x8070_6050));
+    assert!(chk(2, 8, 12) == (0x4c, 0x0005_0005, 0xbbaa_ddcc) && e[3][0] == 2);
+    assert!(e[3][5..13] == [1, 0, 1, 11, 10, 2, 4, 9]);
+    for es in [17u8, 20] {
+        let mut b = alt.clone();
+        b[0x400..0x408].copy_from_slice(&[0x20, 8, es, 1, 0, 0, 0, 0]);
+        b[0x408..0x428].fill(0xff);
+        b[0x408..0x418].copy_from_slice(&alt_rows[0]);
+        assert!(parse_pwr(|a| rd(&b, a), true, &mut copy));
+        let f = &copy.entries[0];
+        assert!(w(f, 0x18) == 0x4433_2211 && w(f, 0x1c) == 0x1000_0055 && w(f, 0x20) == 0);
+    }
+    // Pure-BA table works without DCB; short buffer / PRI fault / corrupt entries fail closed.
+    alt[0x306] = 0;
+    alt[0x408..0x438].fill(0);
+    assert!(parse_pwr(|a| rd(&alt, a), true, &mut copy) && copy.dev_mask == 0x08);
+    let (mut sh, mut z) = (std::vec![0xa5; LEN - 1], std::vec![0xa5; LEN]);
+    assert!(info(&devs, &mut sh) == status::INVALID_PARAM_STRUCT && sh.iter().all(|&b| b == 0xa5));
+    assert!(info(&empty, &mut z) == status::NOT_SUPPORTED && z.iter().all(|&b| b == 0xa5));
+    let pb = |a| (a == 0x30_040c).then_some(0xbadf_1100).or(rd(&prom, a));
+    assert!(!parse_pwr(pb, true, &mut copy) && copy == empty);
+    for (at, val) in [(0x306, 0), (0x344, 0x55), (0x472, 2), (0x47a, 0x40)] {
+        let mut bad = prom.clone();
+        bad[at] = val;
+        copy = devs;
+        assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
+    }
+}

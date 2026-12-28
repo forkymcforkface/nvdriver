@@ -3256,6 +3256,8 @@ pub struct GpuFacts {
     /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
+    /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
+    pub vbios_pwr_devices: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrDevices>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3646,6 +3648,7 @@ impl GpuFacts {
             vbios_pwr_limits_not_tgp: false,
             vbios_no_pwr_limit: false,
             vbios_ina3221: None,
+            vbios_pwr_devices: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_video_util: Default::default(),
@@ -16971,6 +16974,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 use crate::rmapi::nvml_ctrl as nvml;
                 let st = nvml::perf_pstates_status_with_clocks(gpu.vbios_clocks, params);
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
+            }
+            ctrl_ext4::CMD_PMGR_A610
+                if let Some(devs) = gpu.vbios_pwr_devices.filter(|d| d.is_valid()) =>
+            {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(devs, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
