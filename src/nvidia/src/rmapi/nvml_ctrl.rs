@@ -8307,16 +8307,8 @@ pub fn try_read_prom_vbios_volt_devices_into(
                         return None;
                     }
                     default_domains |= 1u8 << dom;
-                    let mut rd_u8 = |at: usize| {
-                        let o = u32::try_from(at).ok().filter(|&x| x < PROM_BYTES)?;
-                        let a = PROM_BASE + u64::from(o & !3);
-                        let v = (!s.failed)
-                            .then(|| rd(a))
-                            .flatten()
-                            .filter(|&v| !pri || v >> 20 != 0xbad);
-                        s.failed |= v.is_none();
-                        v.map(|v| (v >> ((o & 3) * 8)) as u8)
-                    };
+                    let mut r = s.pri(pri, &mut rd);
+                    let mut rd_u8 = |at: usize| prom_byte_opt(&mut r, at);
                     let tbl = match dcb_gpio {
                         Some(t) => t,
                         None => *dcb_gpio.insert(find_tbl(LEN, &mut rd_u8)??),

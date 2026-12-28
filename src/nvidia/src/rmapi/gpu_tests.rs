@@ -42756,14 +42756,10 @@ fn vbios_volt_devices_match_stock_tesla_p4_0x2080b205() {
     let neg_r = [row(0, 0, 0x0113_d620, ((-1_000_000i32) as u32) & 0x3f_ffff)];
     assert!(decode(&build_prom(24, &neg_r, 1, true), &mut tmp));
     assert_eq!(word(&tmp.entries_le, 16), 6250);
-    let (f0, f1, f2) = (
-        (0x30_0380, None),
-        (0x30_0380, Some(0xbadf_0100)),
-        (0x30_0648, None),
-    );
-    for (cut, flt) in [f0, f1, f2] {
+    let bad = Some(0xbadf_0100);
+    for (cut, flt) in [(0x30_0380, None), (0x30_0380, bad), (0x30_0648, None)] {
         assert!(decode(&p4_rom, &mut tmp));
-        let rd = |a| if a < cut { read_at(&p4_rom, a) } else { flt };
+        let rd = |a| if a == cut { flt } else { read_at(&p4_rom, a) };
         assert!(!read_dev(true, rd, &mut tmp) && tmp == VbiosVoltDevices::EMPTY);
     }
     let mut slow = p4_rows[0];

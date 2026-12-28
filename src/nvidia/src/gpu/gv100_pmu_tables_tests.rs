@@ -3762,3 +3762,15 @@ fn read_prom_chip_sku_uses_last_bit_i_token() {
     rom[18..24].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x02]);
     assert_eq!(read(&rom), Some(*b"892\0"));
 }
+
+#[test]
+fn volt_pwm_step_uv_allow_zero_step_edges() {
+    for (per, base, sc, min, max) in [
+        (40, 300_000, 100_000, 500_000, 600_000),
+        (40, 500_000, 100_000, 500_000, 500_000),
+        (40, 500_000, 1, 500_000, 600_000),
+    ] {
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, true), Some(0));
+        assert_eq!(volt_pwm_step_uv(per, base, sc, min, max, 1, false), None);
+    }
+}
