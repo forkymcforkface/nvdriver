@@ -19754,6 +19754,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
             },
+            // `_nv058681rm` (`0x2080b207`, 392 B): VOLT 3.x Voltage Device Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B207 => {
+                crate::rmapi::nvml_ctrl::volt_devices_get_control_for_gpu(gpu, params)
+            }
             // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)

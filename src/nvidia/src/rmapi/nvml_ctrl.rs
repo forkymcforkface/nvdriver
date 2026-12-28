@@ -8608,22 +8608,26 @@ pub fn volt_policies_get_info_for_gpu(
     }
 }
 
-/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205` (`_nv058682rm`).
+/// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205`
+/// (`_nv058682rm`) and `0x2080b207` (`_nv058681rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevices {
     pub obj_mask: u32,
     pub entries_le: [u8; 32 * 56],
+    pub switch_delay_us_le: [u8; 32 * 2],
 }
 
 impl VbiosVoltDevices {
     pub const EMPTY: Self = Self {
         obj_mask: 0,
         entries_le: [0; 32 * 56],
+        switch_delay_us_le: [0; 32 * 2],
     };
     #[inline(never)]
     pub fn reset(&mut self) {
         self.obj_mask = 0;
         crate::le::idx::zero(&mut self.entries_le);
+        crate::le::idx::zero(&mut self.switch_delay_us_le);
     }
 }
 
@@ -8727,6 +8731,7 @@ pub fn try_read_prom_vbios_volt_devices_into(
                 put(e, 24 + j * 4, w2[j]);
             }
             put(e, 20, base as u32);
+            crate::le::idx::put_u16(&mut out.switch_delay_us_le, idx * 2, (w[0] >> 16) as u16);
             out.obj_mask |= 1u32 << idx;
         }
         Some(())
@@ -8758,6 +8763,57 @@ pub fn volt_devices_get_info(devices: Option<&VbiosVoltDevices>, params: &mut [u
         }
     }
     status::OK
+}
+
+/// `0x2080b207` (`NV2080_CTRL_CMD_VOLT_VOLT_DEVICES_GET_CONTROL`, 392 B, `_nv058681rm` ->
+/// `_nv017919rm` -> `_nv016569rm` -> `_nv060672rm` / `_nv018077rm`).
+///
+/// `_nv017919rm` writes `super.type = 0xff` (`params[0]`, `_nv017926rm`) before validating the E32
+/// `objMask` (`params[4..8]`) as a subset of `d.obj_mask` (`_nv018067rm` -> `INVALID_DATA` `0x25`).
+/// For each selected device `idx`, `_nv016569rm` indexes `0x08 + idx * 12` and `_nv060672rm` (not
+/// overridden by `VOLT_DEVICE_PWM` `_nv060662rm`) writes `entry[0] = type`, `entry[1] = type`, and
+/// `entry[4..8] = switchDelayus` (`u32` LE, zero-extended from the VBIOS `u16` at entry bytes
+/// `2..4` by `_nv000275rm`), leaving all other bytes untouched.
+#[inline(never)]
+pub fn volt_devices_get_control(devices: Option<&VbiosVoltDevices>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x188 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(d) = devices.filter(|d| d.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    params[0] = 0xff;
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & !d.obj_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for idx in 0..32 {
+        if (caller_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x08 + idx * 12;
+        let dev_type = d.entries_le[idx * 56];
+        params[base] = dev_type;
+        params[base + 1] = dev_type;
+        put(
+            params,
+            base + 4,
+            u32::from(crate::le::idx::u16(&d.switch_delay_us_le, idx * 2)),
+        );
+    }
+    status::OK
+}
+
+/// `0x2080b207` dispatched from `GpuFacts::vbios_volt_devices`.
+#[inline(never)]
+pub fn volt_devices_get_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_volt_devices {
+        Some(h) => h.with_table(|t| volt_devices_get_control(t, params)),
+        None => volt_devices_get_control(None, params),
+    }
 }
 
 /// Filters PRI error words before extracting clock bytes. All ones is valid ROM data.
