@@ -44196,9 +44196,15 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         .into_iter()
         .for_each(|(o, v)| put_u32(&mut want, o, v));
     let leaked: &'static VbiosPwrDevices = std::boxed::Box::leak(std::boxed::Box::new(devs));
-    let call = |d| {
+    let call = |d: Option<&'static VbiosPwrDevices>| {
         let (c, p) = (crate::rmapi::ctrl_ext4::CMD_PMGR_A610, std::vec![0xa5; LEN]);
-        subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_pwr_devices = d, c, p)
+        subdevice_control_with(
+            0x1340_00a1,
+            0x1bb3,
+            move |f| f.vbios_pwr_devices = d.map(crate::rmapi::nvml_ctrl::VbiosTableRef::Static),
+            c,
+            p,
+        )
     };
     assert_eq!(call(Some(leaked)), (0, want));
     let (st, untouched) = call(None);

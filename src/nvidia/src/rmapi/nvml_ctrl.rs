@@ -9350,6 +9350,21 @@ impl VbiosPwrDevices {
     }
 }
 
+/// Resets a [`VbiosPwrDevices`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_pwr_devices(dst: &mut VbiosPwrDevices) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosPwrDevices`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_pwr_devices(dst: &mut VbiosPwrDevices, src: &VbiosPwrDevices) {
+    (dst.read, dst.dev_mask) = (src.read, src.dev_mask);
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        crate::le::idx::copy(d, s);
+    }
+}
+
 /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`, `_nv013043rm`) into `out` for
 /// `0x2080a610`. Resets `out` and returns `false` on any PROM/PRI fault or unsupported entry.
 #[inline(never)]
