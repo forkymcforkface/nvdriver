@@ -8360,6 +8360,32 @@ mod recovery_tests {
             assert_eq!(gpu_id, 0);
             publish_vbios_volt_devices_storage(node.node, 0x4646, Some(acpi_st));
             assert!(!VBIOS_VOLT_DEVICES.contains_owner(0x4647));
+            let activate = |retired_pages| {
+                let _guard = AcpiImageGuard::install(&acpi_rom);
+                let mut tables = super::LegacyVbiosTables::default();
+                let lock = super::RmapiNodeLockGuard::acquire();
+                tables.read(
+                    core::ptr::null_mut(),
+                    (*node.node).gpus.facts_mut(gpu_id).unwrap(),
+                    gpu_id,
+                    |a| get(&f_rom, a).unwrap_or(0),
+                    |a| if a == 0x30_0354 { None } else { get(&f_rom, a) },
+                );
+                assert_eq!(tables.bios, nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|a| {
+                    get(&f_rom, a).unwrap_or(0)
+                }));
+                assert!(tables.bios.is_some());
+                drop(lock);
+                tables.finish(node.node, gpu_id, false, retired_pages)
+            };
+            assert_eq!(activate(Ok(())), Ok(()));
+            let live = (*node.node).gpus.facts(gpu_id).unwrap();
+            assert_eq!(q(live), (status::OK, 1, 0x0006_1a80));
+            let handle = live.vbios_volt_devices.unwrap();
+            assert_eq!(activate(Err(-12)), Err(-12));
+            assert!((*node.node).gpus.facts(gpu_id).unwrap().vbios_volt_devices.is_none());
+            handle.with_table(|d| assert!(d.is_none()));
+
             publish_vbios_volt_devices_storage(node.node, gpu_id, Some(&prom_st));
             let stale = (*node.node).gpus.facts(gpu_id).unwrap().vbios_volt_devices.unwrap();
             assert_eq!(q((*node.node).gpus.facts(gpu_id).unwrap()), (status::OK, 1, 0x0004_93e0));
@@ -9209,10 +9235,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             if let Some(slot) = fan_tests.as_deref_mut() {
                 *slot = decode_vbios_fan_tests(true, facts.uses_gsp_rm(), try_rd);
             }
-            if let Some(slot) = volt_devices.as_deref_mut() {
-                *slot = decode_vbios_volt_devices(true, try_rd);
-            }
-        } else {
+        }
+        let prom_has_version = bios.is_some();
+        if let Some(slot) = volt_devices.as_deref_mut() {
+            *slot = decode_vbios_volt_devices(true, try_rd);
+        }
+        if !prom_has_version || volt_devices.as_ref().is_some_and(|slot| slot.is_none()) {
             // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
             // (their BIT tokens do not require the `0x42` version token) unless the ACPI
             // `_ROM` fallback succeeds and provides them.
@@ -9224,9 +9252,13 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                     // `dst` is valid for its length.
                     crate::rom_acquire::read_acpi_rom_chunk(pci, pg, dst).is_ok()
                 };
-                let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
-                    acpi_cache.read32(addr, acpi_fetch)
-                });
+                let acpi_bver = if prom_has_version {
+                    None
+                } else {
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
+                        acpi_cache.read32(addr, acpi_fetch)
+                    })
+                };
                 if !acpi_cache.take_read_failure()
                     && let Some(acpi) = acpi_bver
                 {
@@ -9510,13 +9542,13 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                         [arch, implementation],
                         |addr| acpi_cache.read32_checked(addr, acpi_fetch),
                     );
-                    if let Some(slot) = volt_devices.as_deref_mut() {
-                        acpi_cache.clear_failed_page();
-                        *slot = decode_vbios_volt_devices(false, |addr| {
-                            acpi_cache.read32_checked(addr, acpi_fetch)
-                        })
-                        .or_else(|| decode_vbios_volt_devices(true, try_rd));
-                        acpi_cache.clear_failed_page();
+                }
+                if let Some(slot) = volt_devices.as_deref_mut() {
+                    acpi_cache.clear_failed_page();
+                    if let Some(table) = decode_vbios_volt_devices(false, |addr| {
+                        acpi_cache.read32_checked(addr, acpi_fetch)
+                    }) {
+                        *slot = Some(table);
                     }
                 }
             }
@@ -9559,9 +9591,6 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 if let Some(slot) = fan_tests.as_deref_mut() {
                     *slot = decode_vbios_fan_tests(true, facts.uses_gsp_rm(), try_rd);
-                }
-                if let Some(slot) = volt_devices.as_deref_mut() {
-                    *slot = decode_vbios_volt_devices(true, try_rd);
                 }
             }
         }
@@ -11957,6 +11986,122 @@ impl LegacyActivationFailure {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Default)]
+struct LegacyVbiosTables {
+    bios: Option<(u32, u8)>,
+    decoded_thermal_device: Option<crate::nvdec_bringup::Storage>,
+    decoded_thermal_policy: Option<VbiosThermalPolicyStorage>,
+    decoded_thermal_channel: Option<crate::nvdec_bringup::Storage>,
+    decoded_pwr_devices: Option<VbiosPwrDevicesStorage>,
+    decoded_pwr_topology: Option<VbiosPowerTopologyStorage>,
+    decoded_gm107_clocks: Option<VbiosGm107ClocksStorage>,
+    decoded_fan_tests: Option<VbiosFanTestsStorage>,
+    decoded_volt_devices: Option<VbiosVoltDevicesStorage>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl LegacyVbiosTables {
+    /// Caller holds the node lock and supplies the registered PCI handle.
+    unsafe fn read(
+        &mut self,
+        pci: *mut core::ffi::c_void,
+        facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+        gpu_id: u32,
+        rd: impl Fn(u64) -> u32 + Copy,
+        try_rd: impl Fn(u64) -> Option<u32> + Copy,
+    ) {
+        // SAFETY: caller protects the facts and PCI handle for the read.
+        unsafe {
+            // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
+            // `thermal_channel_status_gp100`), so pass `None` for `thermal_channel` to avoid
+            // replacing a valid ACPI thermal-device table with a PROM pair on GP100.
+            let thermal_channel_slot =
+                (!matches!(facts.arch(), [0x130, 0, _])).then_some(&mut self.decoded_thermal_channel);
+            self.bios = read_legacy_vbios_facts(
+                pci,
+                facts,
+                gpu_id,
+                rd,
+                try_rd,
+                Some(&mut self.decoded_thermal_device),
+                Some(&mut self.decoded_thermal_policy),
+                thermal_channel_slot,
+                Some(&mut self.decoded_pwr_devices),
+                Some(&mut self.decoded_pwr_topology),
+                Some(&mut self.decoded_gm107_clocks),
+                Some(&mut self.decoded_fan_tests),
+                Some(&mut self.decoded_volt_devices),
+            );
+        }
+    }
+
+    /// Caller holds the RM API lock and has released the node lock.
+    #[inline(never)]
+    unsafe fn finish(
+        &self,
+        node_ptr: *mut Node,
+        gpu_id: u32,
+        is_gp100: bool,
+        retired_pages: Result<(), i32>,
+    ) -> Result<(), i32> {
+        // SAFETY: caller keeps the node live and each publication takes the node lock.
+        unsafe {
+            if let Err(err) = retired_pages {
+                publish_vbios_thermal_device(node_ptr, gpu_id, None);
+                publish_vbios_thermal_policy(node_ptr, gpu_id, None, !is_gp100);
+                publish_vbios_thermal_channel(node_ptr, gpu_id, None, !is_gp100);
+                publish_vbios_pwr_devices_storage(node_ptr, gpu_id, None);
+                publish_vbios_pwr_topology_storage(node_ptr, gpu_id, None);
+                publish_vbios_gm107_clocks(node_ptr, gpu_id, None);
+                publish_vbios_fan_tests_storage(node_ptr, gpu_id, None);
+                publish_vbios_volt_devices_storage(node_ptr, gpu_id, None);
+                return Err(err);
+            }
+            publish_bios_version(node_ptr, gpu_id, self.bios);
+            publish_vbios_thermal_device(
+                node_ptr,
+                gpu_id,
+                self.decoded_thermal_device.as_ref().map(|storage| {
+                    // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalDevice`.
+                    &*storage
+                        .pointer
+                        .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice>()
+                        .as_ptr()
+                }),
+            );
+            publish_vbios_thermal_policy(
+                node_ptr,
+                gpu_id,
+                self.decoded_thermal_policy.as_ref().map(VbiosThermalPolicyStorage::as_ref),
+                !is_gp100,
+            );
+            publish_vbios_thermal_channel(
+                node_ptr,
+                gpu_id,
+                self.decoded_thermal_channel.as_ref().map(|storage| {
+                    // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalChannel`.
+                    &*storage
+                        .pointer
+                        .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>()
+                        .as_ptr()
+                }),
+                !is_gp100,
+            );
+            publish_vbios_pwr_devices_storage(node_ptr, gpu_id, self.decoded_pwr_devices.as_ref());
+            publish_vbios_pwr_topology_storage(
+                node_ptr,
+                gpu_id,
+                self.decoded_pwr_topology.as_ref(),
+            );
+            publish_vbios_gm107_clocks(node_ptr, gpu_id, self.decoded_gm107_clocks.as_ref());
+            publish_vbios_fan_tests_storage(node_ptr, gpu_id, self.decoded_fan_tests.as_ref());
+            publish_vbios_volt_devices_storage(node_ptr, gpu_id, self.decoded_volt_devices.as_ref());
+        }
+        Ok(())
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 ///
@@ -12016,16 +12161,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             );
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
-        let mut bios = None;
-        let mut decoded_thermal_device = None;
-        let mut decoded_thermal_policy = None;
-        let mut decoded_thermal_channel = None;
-        let mut decoded_pwr_devices = None;
-        let mut decoded_pwr_topology = None;
-        let mut decoded_gm107_clocks = None;
-        let mut decoded_fan_tests = None;
         let mut pascal_thermal_limits: Option<(i32, i32)> = None;
-        let mut decoded_volt_devices = None;
+        let mut vbios = LegacyVbiosTables::default();
         let mut legacy_arch = if profile.id.is_pascal() {
             0x130u32
         } else {
@@ -12054,30 +12191,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.gr_pes = pes_masks;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
-            // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
-            // `thermal_channel_status_gp100`), so pass `None` for `thermal_channel` to avoid
-            // replacing a valid ACPI thermal-device table with a PROM pair on GP100.
-            let thermal_channel_slot =
-                (!matches!(facts.arch(), [0x130, 0, _])).then_some(&mut decoded_thermal_channel);
             let mut prom_buffer = PromBuffer::new();
             let prom = prom_buffer.copy();
             let prom_try_rd = |off: u64| read_prom_copy(prom, off, try_rd);
             let prom_rd = |off: u64| prom_try_rd(off).unwrap_or(0);
-            bios = read_legacy_vbios_facts(
-                pci,
-                facts,
-                gpu_id,
-                prom_rd,
-                prom_try_rd,
-                Some(&mut decoded_thermal_device),
-                Some(&mut decoded_thermal_policy),
-                thermal_channel_slot,
-                Some(&mut decoded_pwr_devices),
-                Some(&mut decoded_pwr_topology),
-                Some(&mut decoded_gm107_clocks),
-                Some(&mut decoded_fan_tests),
-                Some(&mut decoded_volt_devices),
-            );
+            vbios.read(pci, facts, gpu_id, prom_rd, prom_try_rd);
             inforom_seed = seed_legacy_inforom(facts, gpu_id, pci, try_rd);
         }
         // The read is long and must not hold the node lock: this call gives the guard back.
@@ -12174,55 +12292,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         drop(node_guard);
         let is_gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
-        if let Err(err) = retired_pages {
-            publish_vbios_thermal_device(node_ptr, gpu_id, None);
-            publish_vbios_thermal_policy(node_ptr, gpu_id, None, !is_gp100);
-            publish_vbios_thermal_channel(node_ptr, gpu_id, None, !is_gp100);
-            publish_vbios_pwr_devices_storage(node_ptr, gpu_id, None);
-            publish_vbios_pwr_topology_storage(node_ptr, gpu_id, None);
-            publish_vbios_gm107_clocks(node_ptr, gpu_id, None);
-            publish_vbios_fan_tests_storage(node_ptr, gpu_id, None);
-            publish_vbios_volt_devices_storage(node_ptr, gpu_id, None);
+        if let Err(err) = vbios.finish(node_ptr, gpu_id, is_gp100, retired_pages) {
             return Err(LegacyActivationFailure {
                 error: err,
                 retirement: deactivate_runtime(pci),
             });
         }
-        publish_bios_version(node_ptr, gpu_id, bios);
-        publish_vbios_thermal_device(
-            node_ptr,
-            gpu_id,
-            decoded_thermal_device.as_ref().map(|storage| {
-                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalDevice`.
-                &*storage
-                    .pointer
-                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalDevice>()
-                    .as_ptr()
-            }),
-        );
-        publish_vbios_thermal_policy(
-            node_ptr,
-            gpu_id,
-            decoded_thermal_policy.as_ref().map(VbiosThermalPolicyStorage::as_ref),
-            !is_gp100,
-        );
-        publish_vbios_thermal_channel(
-            node_ptr,
-            gpu_id,
-            decoded_thermal_channel.as_ref().map(|storage| {
-                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalChannel`.
-                &*storage
-                    .pointer
-                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalChannel>()
-                    .as_ptr()
-            }),
-            !is_gp100,
-        );
-        publish_vbios_pwr_devices_storage(node_ptr, gpu_id, decoded_pwr_devices.as_ref());
-        publish_vbios_pwr_topology_storage(node_ptr, gpu_id, decoded_pwr_topology.as_ref());
-        publish_vbios_gm107_clocks(node_ptr, gpu_id, decoded_gm107_clocks.as_ref());
-        publish_vbios_fan_tests_storage(node_ptr, gpu_id, decoded_fan_tests.as_ref());
-        publish_vbios_volt_devices_storage(node_ptr, gpu_id, decoded_volt_devices.as_ref());
         flush_gpu_cache(node_ptr, gpu_id);
         let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
             .unwrap_or(if profile.id.is_pascal() {
