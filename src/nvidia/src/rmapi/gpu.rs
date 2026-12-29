@@ -17565,6 +17565,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext4::CMD_THERM_8543
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.therm_monitors_read) =>
+            {
+                crate::rmapi::nvml_ctrl::therm_monitors_info_tesla(clocks, params)
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
                     gpu.clock_reasons,

@@ -7327,6 +7327,37 @@ fn adc_fuse_decode(id: u8, rev: u8, raw: u32) -> [u32; 2] {
     [slope, intercept]
 }
 
+/// `0x20808543` (`NV2080_CTRL_CMD_THERM_THERM_MONITORS_GET_INFO`, 76 B) on Tesla P4/P40 from
+/// VBIOS Thermal Monitor Table 1.0 (`_nv058635rm` -> `_nv016250rm` -> `_nv017920rm` ->
+/// `_nv016248rm`).
+#[inline(never)]
+pub fn therm_monitors_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 76 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !clocks.therm_monitors_read {
+        return status::NOT_SUPPORTED;
+    }
+    // `_nv017920rm` writes `super.type` (`0xff`, `_nv017926rm`) at `+0x00` and `objMask` at
+    // `+0x04`, leaving padding bytes `1..4` and inactive monitor slots untouched; `_nv016250rm`
+    // writes `utilsClkFreqKhz` at `+0x08` (`0` when mask is empty per `_nv059442rm` `0xa67036`,
+    // else `108_000` kHz `XTAL4X` matching P4 devinit `0x88dc` -> `0x13718c = 0x30000` /
+    // `_nv020152rm` + `_nv021004rm` `clkWhich_UtilsClk = 0x12`, `_nv020519rm` `0x17`).
+    params[0] = 0xff;
+    let mask = clocks.therm_monitor_mask;
+    let utils_khz = if mask != 0 { PASCAL_UTILSCLK_KHZ } else { 0 };
+    put(params, 4, mask);
+    put(params, 8, utils_khz);
+    for (idx, &[ty, phy]) in clocks.therm_monitors.iter().enumerate() {
+        if (mask >> idx) & 1 != 0 {
+            let at = 0x0c + idx * 2;
+            params[at] = ty;
+            params[at + 1] = phy;
+        }
+    }
+    status::OK
+}
+
 /// `0x208090a0` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_INFO`, 1704 B) on Tesla P4/P40 from VBIOS
 /// ADC Device Table 1.0 (`_nv000181rm`) and GP102/GP104/GP106 BAR0 fuse calibration (`_nv021167rm`).
 #[inline(never)]
@@ -8717,6 +8748,11 @@ pub const MAX_ADC_DEVICES: usize = 12;
 /// (`NV2080_CTRL_CLK_PROG_1X_MASTER_MAX_SLAVE_ENTRIES` = 6) cached for `0x2080901f`.
 pub const MAX_CLK_PROGS: usize = 255;
 pub const MAX_CLK_PROG_SLAVES: usize = 6;
+/// `BOARDOBJGRP_E32` slot count for VBIOS Thermal Monitor Table 1.0 (`0x20808543`).
+pub const MAX_THERM_MONITORS: usize = 32;
+/// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; `_nv059442rm` -> `_nv021004rm` ->
+/// `_nv020152rm` `0x13718c`, P4 `board.rom` devinit `0x88dc` selects `XTAL4X`, `_nv020519rm` `0x17`).
+const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -8734,6 +8770,8 @@ pub struct VbiosTeslaClocks {
     pub clk_progs_read: bool,
     /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`.
     pub nafll_read: bool,
+    /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
+    pub therm_monitors_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -8765,6 +8803,9 @@ pub struct VbiosTeslaClocks {
     pub adc_vbios_cal: [u32; 2],
     pub adc_count: u8,
     pub adc_devices: [[u8; 3]; MAX_ADC_DEVICES],
+    /// Active Thermal Monitor `BOARDOBJGRP_E32` mask and `[rm_type (class_id + 1), phy_inst_idx]`.
+    pub therm_monitor_mask: u32,
+    pub therm_monitors: [[u8; 2]; MAX_THERM_MONITORS],
 }
 
 impl VbiosTeslaClocks {
@@ -8775,6 +8816,7 @@ impl VbiosTeslaClocks {
         clock_steps_read: false,
         clk_progs_read: false,
         nafll_read: false,
+        therm_monitors_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
@@ -8792,6 +8834,8 @@ impl VbiosTeslaClocks {
         adc_vbios_cal: [0; 2],
         adc_count: 0,
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
+        therm_monitor_mask: 0,
+        therm_monitors: [[0; 2]; MAX_THERM_MONITORS],
     };
 
     #[inline(never)]
@@ -8819,6 +8863,14 @@ impl VbiosTeslaClocks {
         self.adc_count = 0;
         for dev in &mut self.adc_devices {
             crate::le::idx::zero(dev);
+        }
+    }
+
+    fn clear_therm_monitors(&mut self) {
+        self.therm_monitors_read = false;
+        self.therm_monitor_mask = 0;
+        for mon in &mut self.therm_monitors {
+            crate::le::idx::zero(mon);
         }
     }
 
@@ -8856,6 +8908,7 @@ impl VbiosTeslaClocks {
         self.clear_clk_progs();
         self.clear_nafll();
         self.clear_adc();
+        self.clear_therm_monitors();
     }
 }
 
@@ -8926,12 +8979,14 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_clk_progs();
     out.clear_nafll();
     out.clear_adc();
+    out.clear_therm_monitors();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
     let mut prog_tables = None;
     let mut nafll_tables = None;
     let mut adc_ptr = None;
+    let mut therm_mon_token = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -8945,6 +9000,12 @@ pub fn read_prom_vbios_tesla_clocks(
             .nafll_ptr_offset
             .map(|off| (off, tables.image0_end, tables.expansion_delta));
         adc_ptr = tables.adc_ptr_offset;
+        therm_mon_token = Some((
+            tables.perf_token_ptr,
+            tables.perf_token_size,
+            tables.image0_end,
+            tables.expansion_delta,
+        ));
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -9070,6 +9131,78 @@ pub fn read_prom_vbios_tesla_clocks(
                 read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
             }
         }
+        if let Some(token) = therm_mon_token {
+            read_tesla_therm_monitors(&mut try_rd32, token, out);
+        }
+    }
+}
+
+/// Decodes VBIOS Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`, `_nv037435rm` -> `_nv060095rm`
+/// -> `_nv000265rm` -> `_nv059442rm`) into `out.therm_monitors` for `0x20808543`. Fails closed
+/// without disturbing `out.read`.
+#[inline(never)]
+fn read_tesla_therm_monitors(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (perf_ptr, perf_size, img_end, delta): (u32, u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    out.clear_therm_monitors();
+    // `_nv037435rm` (`0x26259b`): BIT 'P' v2 size < 0x98 leaves pointer 0 -> `_nv000265rm` returns
+    // `NOT_SUPPORTED`, which `_nv059442rm` (`0xa67003`) treats as a valid empty E32 group.
+    if perf_size < 0x98 {
+        out.therm_monitors_read = true;
+        return;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.pri(true, try_rd32);
+    let mut parse = || -> Option<()> {
+        let ptr_off = perf_ptr
+            .checked_add(0x94)
+            .filter(|&at| at <= PROM_BYTES - 4)?;
+        let raw = prom_u32(&mut rd32, ptr_off);
+        if raw == 0 {
+            return Some(());
+        }
+        let base = adjust_prom_ptr(raw, img_end, delta).filter(|&at| at <= PROM_BYTES - 4)?;
+        // `_nv000265rm` (`0x2a4c1c`, `0x2a4c9c`, `0x2a4ccc`): major 1.x first, then hsz >= 4, esz >= 2.
+        if (prom_u8(&mut rd32, base) & 0xf0) != 0x10 {
+            return None;
+        }
+        let hsz = u32::from(prom_u8(&mut rd32, base + 1));
+        let esz = u32::from(prom_u8(&mut rd32, base + 2));
+        let ecnt = usize::from(prom_u8(&mut rd32, base + 3));
+        if hsz < 4 || esz < 2 {
+            return None;
+        }
+        let end = base
+            .checked_add(hsz)?
+            .checked_add((ecnt as u32).checked_mul(esz)?)?;
+        if end > PROM_BYTES {
+            return None;
+        }
+        for idx in 0..ecnt {
+            let ep = base + hsz + idx as u32 * esz;
+            let class_id = prom_u8(&mut rd32, ep);
+            let phy_inst = prom_u8(&mut rd32, ep + 1);
+            // `_nv000265rm` (`0x2a4cf3`): skip `class_id > 0x0b` (e.g. `0xff` INVALID).
+            if class_id > 0x0b {
+                continue;
+            }
+            if idx >= MAX_THERM_MONITORS {
+                return None;
+            }
+            out.therm_monitor_mask |= 1u32 << idx;
+            out.therm_monitors[idx][0] = class_id + 1;
+            out.therm_monitors[idx][1] = phy_inst;
+        }
+        Some(())
+    };
+    let ok = parse();
+    drop(parse);
+    drop(rd32);
+    out.therm_monitors_read = status.finish(ok).is_some();
+    if !out.therm_monitors_read {
+        out.clear_therm_monitors();
     }
 }
 
