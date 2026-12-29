@@ -42789,7 +42789,7 @@ fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
 
     // Independent raw-byte stock 580.178.04 0x20809025 expectations (6292 B, stride 0xc4 from 0x14).
     let mut want = std::vec![0u8; 6292];
-    (want[0], want[16]) = (0xff, 0xff);
+    want[0] = 0xff;
     put_u32(&mut want, 0x04, 0x3f);
     put_u32(&mut want, 0x0c, 100);
     for (i, &(_, id, mask)) in p4_rows.iter().enumerate() {
@@ -42842,7 +42842,7 @@ fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
     let mut p40_buf = std::vec![0xa5u8; 6292];
     assert_eq!(p40.control(CMD_CLK_9025, &mut p40_buf), 0);
     #[rustfmt::skip]
-    let p40_hdr = [0xff, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0xff, 1];
+    let p40_hdr = [0xff, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0, 1];
     assert_eq!(p40_buf[..18], p40_hdr);
     let e5 = &p40_buf[0x14 + 5 * 0xc4..0x14 + 5 * 0xc4 + 38];
     let e5_words: [u32; 7] = core::array::from_fn(|k| w(e5, k * 4));

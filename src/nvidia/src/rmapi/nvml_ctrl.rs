@@ -7909,8 +7909,8 @@ pub fn clk_nafll_devices_info_tesla(
 }
 
 /// `0x20809025` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_INFO`, 6292 B) on Tesla P4/P40
-/// from VBIOS Frequency Controller Table 1.0 (`_nv057536rm`, `_nv000184rm`, `_nv020392rm`,
-/// `_nv012665rm`).
+/// from VBIOS Frequency Controller Table 1.0 (`_nv057536rm`, `_nv000184rm`, `_nv012682rm`,
+/// `_nv060947rm`, `_nv000276rm`, `_nv020392rm`, `_nv012665rm`).
 #[inline(never)]
 pub fn clk_freq_controllers_info_tesla(
     clocks: &VbiosTeslaClocks,
@@ -7936,7 +7936,7 @@ pub fn clk_freq_controllers_info_tesla(
         return status::OK;
     }
     zero_slice(params);
-    (params[0], params[0x10], params[0x11]) = (0xff, 0xff, clocks.freq_ctrl_continuous);
+    (params[0], params[0x10], params[0x11]) = (0xff, 0, clocks.freq_ctrl_continuous);
     put(params, 0x04, obj_mask);
     put(params, 0x0c, u32::from(clocks.freq_ctrl_sampling_ms));
     for c in entries.iter().filter(|c| active(c)) {
