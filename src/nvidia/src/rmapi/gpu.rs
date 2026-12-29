@@ -17390,7 +17390,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
             }
             // 0x20808545 `_nv058651rm` -> `_nv059066rm`: thermal clock slowdown factor (12 B).
-            ctrl_ext4::CMD_THERM_8545 if matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) => {
+            ctrl_ext4::CMD_THERM_8545
+                if crate::rmapi::nvml_ctrl::therm_slowdown_factor_supported_arch(gpu.arch()[0]) =>
+            {
                 crate::rmapi::nvml_ctrl::therm_slowdown_factor_for_gpu(
                     gpu,
                     |reg| self.engine.read_bar0(entry.gpu_id, reg),
