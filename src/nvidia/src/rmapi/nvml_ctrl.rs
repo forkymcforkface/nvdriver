@@ -4078,6 +4078,7 @@ fn thermal_policy_channel_temp_fxp(
     if ch_idx == 28 && gpu.is_gv100() {
         return gpu.hbm_celsius.map_or(0, |h| i32::from(h) << 8);
     }
+    let ch = usize::from(ch_idx);
     if gpu.temp_celsius <= 0 {
         return 0;
     }
@@ -4088,84 +4089,78 @@ fn thermal_policy_channel_temp_fxp(
             0
         };
     };
-    let ch = usize::from(ch_idx);
     if ch >= MAX_VBIOS_THERMAL_CHANNELS || (vc.channel_mask & (1u32 << ch)) == 0 {
         return 0;
     }
-    let regs = gpu.thermal_event_regs.as_ref();
-    resolve_channel_offset_sw_fxp(&vc.entries[ch], gpu.vbios_thermal_device, regs)
-        .map_or(0, |off| (gpu.temp_celsius << 8).saturating_add(off))
+    resolve_channel_offset_sw_fxp(
+        &vc.entries[ch],
+        gpu.vbios_thermal_device,
+        gpu.thermal_event_regs.as_ref(),
+    )
+    .map_or(0, |off| (gpu.temp_celsius << 8).saturating_add(off))
 }
 
-/// 0x2080852b `_nv058654rm` -> `_nv016271rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_STATUS`,
-/// 2836 B; `None` keeps the GV100 baseline; stock divergence SD-4918).
-#[inline(never)]
-pub fn thermal_policy_status_with_vbios(
+fn fill_thermal_policy_status_core(
+    gpu: &crate::rmapi::gpu::GpuFacts,
     policy: Option<&VbiosThermalPolicy>,
-    has_tgp: bool,
-    has_rtp: bool,
-    pwr_max_mw: u32,
-    channel_temp_fxp: impl Fn(u8) -> i32,
     params: &mut [u8],
-) -> NvStatus {
+) -> Result<(u32, [u8; MAX_VBIOS_THERMAL_POLICIES]), NvStatus> {
     if params.len() < 2836 {
-        return status::INVALID_PARAM_STRUCT;
+        return Err(status::INVALID_PARAM_STRUCT);
     }
     let policy_mask = policy.map_or(0x3, |tp| tp.policy_mask & 0xffff);
     let (req4, req8) = (get(params, 0x04), get(params, 0x08));
     // `_nv016271rm`: when `super.objMask` (+0x04) is 0, copy legacy `policyMask` (+0x08) first.
-    let req_mask = if req4 != 0 {
-        req4
-    } else {
-        if req8 != 0 {
-            put(params, 0x04, req8);
-        }
-        req8
-    };
+    if req4 == 0 && req8 != 0 {
+        put(params, 0x04, req8);
+    }
+    let req_mask = if req4 != 0 { req4 } else { req8 };
     if (req_mask & policy_mask) != req_mask {
-        return status::INVALID_ARGUMENT;
+        return Err(status::INVALID_ARGUMENT);
     }
     if policy_mask == 0 {
-        return status::INVALID_STATE;
+        return Err(status::INVALID_STATE);
     }
+    let gv = gpu.is_gv100();
+    let has_tgp = !gpu.is_gp100()
+        && !gpu.vbios_pwr_limits_not_tgp
+        && if gv {
+            !gpu.vbios_no_pwr_limit
+        } else {
+            gpu.vbios_pwr_limits.is_some()
+        };
+    let has_rtp = has_tgp && policy.map_or(!gv, |t| !gv || !t.no_thermal_pwr_policy);
+    let max_mw = if has_tgp { gpu.pwr_limits().max_mw } else { 0 };
     zero_slice(params);
-    put(params, 0x00, 0xff);
-    put(params, 0x04, req_mask);
-    put(params, 0x08, req8);
-    for i in 0..MAX_VBIOS_THERMAL_POLICIES {
+    apply_words(params, &[(0x00, 0xff), (0x04, req_mask), (0x08, req8)]);
+    let mut ch_idxs = [0u8; MAX_VBIOS_THERMAL_POLICIES];
+    for (i, ch_slot) in ch_idxs.iter_mut().enumerate() {
         if (req_mask & (1u32 << i)) == 0 {
             continue;
         }
-        let (pt, ch_idx, ppt) = match policy {
-            Some(tp) => {
-                let e = &tp.entries[i];
-                (e.policy_type, e.ch_idx, e.pwr_policy_type)
-            }
-            None => (4, if i == 0 { 0 } else { 28 }, 0),
-        };
+        let (pt, ch_idx, ppt) = policy.map_or((4, if i == 0 { 0 } else { 28 }, 0), |tp| {
+            let e = &tp.entries[i];
+            (e.policy_type, e.ch_idx, e.pwr_policy_type)
+        });
+        *ch_slot = ch_idx;
         let base = 0x114 + i * 0xa0;
         params[base] = pt;
-        put(params, base + 0x04, channel_temp_fxp(ch_idx) as u32);
-        match pt {
-            1..=3 => {
-                for off in [0x84, 0x88, 0x8c] {
-                    put(params, base + off, 0xffff_ffff);
-                }
-            }
-            4 => {
-                // `_nv016301rm` + `_nv058837rm`: ppt 0 (TGP) needs bit 4; ppt 1 (RTP) needs bit 4+5.
-                let pwr_idx = match ppt {
-                    1 if has_rtp => Some(5),
-                    0 | 3..=6 if has_tgp => Some(DTC_PWR_POLICY_IDX[usize::from(ppt)]),
-                    _ => None,
-                };
-                put(params, base + 0x84, pwr_idx.map_or(0, |_| pwr_max_mw));
-                params[base + 0x88] = pwr_idx.unwrap_or(0xff);
-            }
-            _ => {}
+        if (1..=3).contains(&pt) {
+            put(params, base + 0x84, u32::MAX);
+            put(params, base + 0x88, u32::MAX);
+            put(params, base + 0x8c, u32::MAX);
+        } else if pt == 4 {
+            // `_nv016301rm` + `_nv058837rm`: ppt 0 (TGP) needs bit 4; ppt 1 (RTP) needs bit 4+5.
+            let pwr_idx = match ppt {
+                1 if has_rtp => Some(5),
+                0 | 3..=6 if has_tgp => Some(DTC_PWR_POLICY_IDX[usize::from(ppt)]),
+                _ => None,
+            };
+            put(params, base + 0x84, pwr_idx.map_or(0, |_| max_mw));
+            params[base + 0x88] = pwr_idx.unwrap_or(0xff);
         }
     }
-    status::OK
+    Ok((req_mask, ch_idxs))
 }
 
 /// 0x2080852b `_nv058654rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_STATUS`, 2836 B; SD-4918).
@@ -4174,33 +4169,36 @@ pub fn thermal_policy_status_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    if gpu.is_gp100() {
-        let empty = Some(&VbiosThermalPolicy::EMPTY);
-        return thermal_policy_status_with_vbios(empty, false, false, 0, |_| 0, params);
-    }
-    let has_tgp = if gpu.is_gv100() {
-        !gpu.vbios_no_pwr_limit && !gpu.vbios_pwr_limits_not_tgp
+    // Resolve policy and release its lock before touching thermal channels so two Live handles
+    // never nest on the shared non-recursive VBIOS pool mutex.
+    let res = if gpu.is_gp100() {
+        fill_thermal_policy_status_core(gpu, Some(&VbiosThermalPolicy::EMPTY), params)
+    } else if let Some(h) = gpu.vbios_thermal_policy {
+        h.with_table(|tp| {
+            fill_thermal_policy_status_core(
+                gpu,
+                Some(tp.unwrap_or(&VbiosThermalPolicy::EMPTY)),
+                params,
+            )
+        })
     } else {
-        gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp
+        fill_thermal_policy_status_core(gpu, None, params)
     };
-    let max_mw = if has_tgp { gpu.pwr_limits().max_mw } else { 0 };
-    with_gpu_vbios_thermal_channel(gpu, |vc| {
-        let temp_for = |ch| thermal_policy_channel_temp_fxp(gpu, vc, ch);
-        let mut run = |tp: Option<&VbiosThermalPolicy>| {
-            let has_rtp = match tp {
-                Some(t) if gpu.is_gv100() => has_tgp && !t.no_thermal_pwr_policy,
-                Some(_) => has_tgp,
-                None => !gpu.is_gv100() && has_tgp,
-            };
-            thermal_policy_status_with_vbios(tp, has_tgp, has_rtp, max_mw, temp_for, params)
-        };
-        match gpu.vbios_thermal_policy {
-            Some(handle) => {
-                handle.with_table(|tp| run(Some(tp.unwrap_or(&VbiosThermalPolicy::EMPTY))))
+    let (req_mask, ch_idxs) = match res {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    if req_mask != 0 {
+        with_gpu_vbios_thermal_channel(gpu, |vc| {
+            for (i, &ch) in ch_idxs.iter().enumerate() {
+                if (req_mask & (1u32 << i)) != 0 {
+                    let t = thermal_policy_channel_temp_fxp(gpu, vc, ch);
+                    put(params, 0x114 + i * 0xa0 + 0x04, t as u32);
+                }
             }
-            None => run(None),
-        }
-    })
+        });
+    }
+    status::OK
 }
 
 /// 0x20808536 `_nv058643rm` (`NV2080_CTRL_CMD_THERMAL_DEVICE_GET_INFO`, 1812 bytes).
