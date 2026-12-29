@@ -7835,18 +7835,7 @@ pub fn clk_adc_devices_control_tesla(
     status::OK
 }
 
-/// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
-/// NAFLL Device Table 1.0 (`_nv057554rm`, `_nv000238rm`, `_nv020610rm`, `_nv046524rm`).
-#[inline(never)]
-pub fn clk_nafll_devices_info_tesla(
-    clocks: &VbiosTeslaClocks,
-    gpc_mask: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    use crate::gpu::gp100_clock_domains::{UNITS_BYTES, UNITS_FIRST, UNIT_STRIDE};
-    if params.len() < UNITS_BYTES {
-        return status::INVALID_PARAM_STRUCT;
-    }
+fn tesla_nafll_masks(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> (u32, u32, u32) {
     let devs = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
     let (mut obj_mask, mut lut_mask, mut lut_sec_mask) = (0u32, 0u32, 0u32);
     for dev in devs {
@@ -7868,9 +7857,26 @@ pub fn clk_nafll_devices_info_tesla(
             lut_sec_mask |= bit;
         }
     }
+    (obj_mask, lut_mask, lut_sec_mask)
+}
+
+/// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
+/// NAFLL Device Table 1.0 (`_nv057554rm`, `_nv000238rm`, `_nv020610rm`, `_nv046524rm`).
+#[inline(never)]
+pub fn clk_nafll_devices_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    use crate::gpu::gp100_clock_domains::{UNITS_BYTES, UNITS_FIRST, UNIT_STRIDE};
+    if params.len() < UNITS_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (obj_mask, lut_mask, lut_sec_mask) = tesla_nafll_masks(clocks, gpc_mask);
     if obj_mask == 0 {
         return status::NOT_SUPPORTED;
     }
+    let devs = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
     zero_slice(params);
     #[rustfmt::skip]
     let hdr = [
@@ -7934,6 +7940,45 @@ pub fn clk_freq_controllers_info_tesla(
         let at = 0x14 + usize::from(c[0]) * 0xc4;
         (params[at], params[at + 1]) = (1, 1);
         crate::le::idx::copy(&mut params[at + 2..at + 38], &c[2..38]);
+    }
+    status::OK
+}
+
+/// `0x208090b2` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_CONTROL`, 236 B) on Tesla P4/P40 from
+/// VBIOS NAFLL Device Table 1.0 (`_nv057553rm`, `_nv012705rm`, `_nv017919rm`, `_nv012211rm`,
+/// `_nv018067rm`, `_nv012704rm`, `_nv046521rm`, `_nv046522rm`, `_nv000238rm`).
+#[inline(never)]
+pub fn clk_nafll_devices_control_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 236 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (obj_mask, _, _) = tesla_nafll_masks(clocks, gpc_mask);
+    if obj_mask == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    // `_nv017919rm` writes `super.version = 1` (`_nv020625rm`) then imports the caller's input
+    // `super.objMask` at `params[4..8]` (`_nv012211rm` -> `_nv018067rm`), rejecting bits outside
+    // `obj_mask` with `NV_ERR_INVALID_DATA` and never overwriting `params[4..8]` or `params[8]`.
+    params[0] = 1;
+    let req_mask = crate::le::idx::u32(params, 4);
+    if (req_mask & !obj_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    // `_nv012704rm` indexes entries at `0x09 + slot * 7`; `_nv046521rm` -> `_nv046522rm` writes
+    // `super.type` (`_nv018077rm`) and `type` (both V10 = 1) plus `lutDevice.overrideMode = 0`
+    // (`USE_NONE`), leaving `entry[3..7]` and unrequested slots untouched (`_nv018110rm`).
+    for slot in 0..32usize {
+        if (req_mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let at = 9 + slot * 7;
+        params[at] = 1;
+        params[at + 1] = 1;
+        params[at + 2] = 0;
     }
     status::OK
 }
@@ -9209,7 +9254,7 @@ pub struct VbiosTeslaClocks {
     pub clock_steps_read: bool,
     /// Clock Programming Table 1.0 entries were decoded cleanly for `0x2080901f`.
     pub clk_progs_read: bool,
-    /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`.
+    /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`/`0x208090b2` (and `0x208090a0`/`0x208090a2`).
     pub nafll_read: bool,
     /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
     pub therm_monitors_read: bool,
