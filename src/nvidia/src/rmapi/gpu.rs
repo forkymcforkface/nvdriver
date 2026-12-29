@@ -3165,9 +3165,11 @@ pub struct GpuFacts {
     /// Cached Tesla P40/P4 clocks or GV100 P-state rows.
     pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
-    /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
+    /// read after Devinit on Pascal/Volta (`0x20808540`/`0x20808546`); `None` falls back to board
+    /// constants on `0x20808546` and `NOT_SUPPORTED` on `0x20808540`.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
-    /// The same on Maxwell. `None`: not read, or no engine; `0x20808546` then has no answer.
+    /// The same on Maxwell. `None`: not read, or no engine; `0x20808540`/`0x20808546` then have no
+    /// answer.
     pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
@@ -17892,6 +17894,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     |reg| self.engine.read_bar0(entry.gpu_id, reg),
                     params,
                 )
+            }
+            // `_nv058648rm` (`0x20808540`, 24 B): direct `_nv016237rm` without `_nv058647rm`'s
+            // GV100 hotspot/average (`OBJTHERM+0x7320`) conversion.
+            ctrl_ext2::CMD_THERM_8540 => {
+                crate::rmapi::nvml_ctrl::thermal_event_settings_for_gpu(gpu, params)
             }
             // Tesla P40 and P4: the same set from the board's VBIOS.
             CMD_CLK_DOMAINS_GET_INFO

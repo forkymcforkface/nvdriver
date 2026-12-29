@@ -3205,11 +3205,22 @@ impl ThermalEventRegs {
         apply_offset: bool,
         pre_gp106: bool,
     ) -> Option<(u32, u32, u32, u8)> {
+        self.decode_event_inner(event_id, apply_offset, pre_gp106, true)
+    }
+
+    fn decode_event_inner(
+        &self,
+        event_id: u8,
+        apply_offset: bool,
+        pre_gp106: bool,
+        allow_r610_shutdown_alias: bool,
+    ) -> Option<(u32, u32, u32, u8)> {
         let reg = match event_id {
             0x0a => self.evt_ext_overt_2070c,
             0x0c => self.evt_thermal0_20714,
             0x0d => self.evt_thermal1_20718,
-            0x15 | 0x16 => self.shutdown_20054,
+            0x15 if allow_r610_shutdown_alias => self.shutdown_20054,
+            0x16 => self.shutdown_20054,
             _ => return None,
         };
         if !Self::is_programmed_word(reg) {
@@ -3263,37 +3274,64 @@ pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     thermal_event_temp_for_board(false, params)
 }
 
-/// 0x20808546 (`_nv016237rm`) using the board's live `NV_THERM_EVT_*` / `NV_THERM_I2CS_SENSOR_01`
-/// / `NV_THERM_SENSOR_9` BAR0 threshold registers when captured after Devinit (`GP10x`/`GV100`),
-/// falling back to per-board (`P106-090` `10de:1c09` vs `GV100`) constants when unattached.
+/// 0x20808546 (`_nv058647rm` -> `_nv016237rm`) using the board's live `NV_THERM_EVT_*` /
+/// `NV_THERM_I2CS_SENSOR_01` / `NV_THERM_SENSOR_9` BAR0 threshold registers when captured after
+/// Devinit (`GP10x`/`GV100`), falling back to per-board (`P106-090` `10de:1c09` vs `GV100`)
+/// constants when unattached.
 #[inline(never)]
 pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    thermal_event_ctrl_for_gpu(gpu, params, true, true)
+}
+
+/// 0x20808540 (`_nv058648rm` -> `_nv016237rm`, `NV2080_CTRL_CMD_THERMAL_HWFS_EVENT_SETTINGS_GET`,
+/// 24 bytes): stock tail-calls `_nv016237rm` directly without `_nv058647rm`'s GV100 hotspot/average
+/// (`OBJTHERM+0x7320`) conversion, and returns `NOT_SUPPORTED` when no live threshold registers
+/// decode the requested event.
+#[inline(never)]
+pub fn thermal_event_settings_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    thermal_event_ctrl_for_gpu(gpu, params, false, false)
+}
+
+#[inline(never)]
+fn thermal_event_ctrl_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+    apply_hotspot_offset: bool,
+    fallback_board: bool,
+) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     if matches!(gpu.arch()[0], 0x110 | 0x120) {
         let limits = gpu.maxwell_thermal_limits.as_ref();
         return super::maxwell_therm::event_temperature(limits, params);
     }
-    if params.len() < 24 {
-        return status::INVALID_PARAM_STRUCT;
-    }
     let event_id = params[0];
     let apply_offset = params[8] != 0;
     let [arch, impl_, _] = gpu.arch();
-    let pascal_or_volta = matches!(arch, 0x130 | 0x140);
-    if pascal_or_volta {
+    if matches!(arch, 0x130 | 0x140) {
         let pre_gp106 = matches!((arch, impl_), (0x130, 0 | 2 | 4));
-        if let Some((temp_fxp, factor_a, factor_b, flags)) = gpu
-            .thermal_event_regs
-            .and_then(|regs| regs.decode_event(event_id, apply_offset, pre_gp106))
+        if let Some((temp_fxp, factor_a, factor_b, flags)) =
+            gpu.thermal_event_regs.and_then(|regs| {
+                regs.decode_event_inner(event_id, apply_offset, pre_gp106, fallback_board)
+            })
         {
-            // `_nv058647rm` converts hotspot (4, 6) <-> average (5, 7); seen on GV100 only.
-            let offset = gpu
-                .vbios_thermal_policy
-                .filter(|_| gpu.is_gv100())
-                .and_then(|t| t.with_table(|t| t.map(|t| t.hotspot_offset_fxp)))
-                .filter(|&o| o != VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
+            // `_nv058647rm` (`0x20808546`) converts hotspot (4, 6) <-> average (5, 7) on GV100;
+            // `_nv058648rm` (`0x20808540`) tail-calls `_nv016237rm` without this step.
+            let offset = apply_hotspot_offset
+                .then(|| {
+                    gpu.vbios_thermal_policy
+                        .filter(|_| gpu.is_gv100())
+                        .and_then(|t| t.with_table(|t| t.map(|t| t.hotspot_offset_fxp)))
+                        .filter(|&o| o != VbiosThermalPolicy::NO_HOTSPOT_OFFSET)
+                })
+                .flatten();
             let (temp_fxp, flags) = match (offset, apply_offset, flags) {
                 (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
                 (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
@@ -3306,7 +3344,11 @@ pub fn thermal_event_temp_for_gpu(
             return status::OK;
         }
     }
-    thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
+    if fallback_board {
+        thermal_event_temp_for_board(gpu.pci_device_id >> 16 == 0x1c09, params)
+    } else {
+        status::NOT_SUPPORTED
+    }
 }
 
 #[inline(never)]
