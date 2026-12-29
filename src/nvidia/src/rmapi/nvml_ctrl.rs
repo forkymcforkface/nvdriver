@@ -7497,24 +7497,28 @@ fn tesla_adc_active(&[slot, rail, id]: &[u8; 3], gpc_mask: u32) -> bool {
     slot < 32 && rail <= 1 && clk_gpc_bit(id, 13).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
 }
 
+fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, NvStatus> {
+    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+    let mut obj_mask = 0u32;
+    for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
+        if d[2] != 3 && ADC_REGS.get(usize::from(d[2])).copied().unwrap_or(0) == 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        obj_mask |= 1u32 << d[0];
+    }
+    (obj_mask != 0)
+        .then_some(obj_mask)
+        .ok_or(status::NOT_SUPPORTED)
+}
+
 fn tesla_adc_calibrate(
     clocks: &VbiosTeslaClocks,
     gpc_mask: u32,
     mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     cal: &mut [[u32; 2]; MAX_ADC_DEVICES],
-) -> Result<(u32, u8), NvStatus> {
+) -> Result<u8, NvStatus> {
     let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
     let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
-    let mut obj_mask = 0u32;
-    for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
-        if d[2] != 3 && reg_for(d[2]) == 0 {
-            return Err(status::NOT_SUPPORTED);
-        }
-        obj_mask |= 1u32 << d[0];
-    }
-    if obj_mask == 0 {
-        return Err(status::NOT_SUPPORTED);
-    }
     let mut rd = |r, m| {
         let w = read_bar0(r)?;
         let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
@@ -7545,7 +7549,7 @@ fn tesla_adc_calibrate(
             cal[i] = [s, ic];
         }
     }
-    Ok((obj_mask, fuse_rev))
+    Ok(fuse_rev)
 }
 
 /// `0x208090a0` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_INFO`, 1704 B) on Tesla P4/P40 from VBIOS
@@ -7561,8 +7565,9 @@ pub fn clk_adc_devices_info_tesla(
         if params.len() < 1704 {
             return Err(status::INVALID_PARAM_STRUCT);
         }
+        let obj_mask = tesla_adc_obj_mask(clocks, gpc_mask)?;
         let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
-        let (obj_mask, fuse_rev) = tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal)?;
+        let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal)?;
         let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
         let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
         zero_slice(params);
@@ -7608,9 +7613,8 @@ pub fn clk_adc_devices_control_tesla(
     if params.len() < 524 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
-    let (obj_mask, _) = match tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal) {
-        Ok(res) => res,
+    let obj_mask = match tesla_adc_obj_mask(clocks, gpc_mask) {
+        Ok(mask) => mask,
         Err(st) => return st,
     };
     // `_nv012403rm` selects `pAdcObjs->super` (`version = 3`, `_nv020139rm`) when input
@@ -7618,11 +7622,21 @@ pub fn clk_adc_devices_control_tesla(
     // non-zero. `_nv017919rm` writes `params[0]` then imports input `super.objMask` at
     // `params[4..8]` (`_nv012211rm` -> `_nv018067rm`), rejecting bits outside `obj_mask` with
     // `NV_ERR_INVALID_DATA` without modifying `params[4..8]` or `params[8..12]`.
-    params[0] = if params[8] == 0 { 3 } else { 0xff };
+    let version = if params[8] == 0 { 3 } else { 0xff };
     let req_mask = crate::le::idx::u32(params, 4);
     if (req_mask & !obj_mask) != 0 {
+        params[0] = version;
         return status::INVALID_DATA;
     }
+    if req_mask == 0 {
+        params[0] = version;
+        return status::OK;
+    }
+    let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
+    if let Err(st) = tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal) {
+        return st;
+    }
+    params[0] = version;
     // `_nv012401rm` indexes entries at `0x0c + slot * 0x10`; V10 subclass `_nv012389rm` calls
     // `_nv016988rm` -> `_nv016989rm` (`super.type`, `type` = V10, `overrideMode = 1` `USE_HW_REQ`)
     // then copies 12 B `[0, slope, intercept]` (`dev[0x78..0x84]`) into `entry[0x04..0x10]`,
