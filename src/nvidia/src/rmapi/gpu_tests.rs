@@ -43077,14 +43077,21 @@ fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
     );
     assert!(short.iter().all(|&b| b == 0xa5));
 
+    // With `nafll_read == true` and `obj_mask == 0`, `_nv057553rm` -> `_nv017919rm` still writes
+    // `params[0] = 1`, returns `OK` for `req_mask == 0`, and rejects nonzero bits with `INVALID_DATA`.
     let mut empty = clocks;
     empty.nafll_count = 0;
-    let mut untouched = [0xa5u8; 236];
-    assert_eq!(
-        nafll_ctrl(&empty, 0xf, &mut untouched),
-        status::NOT_SUPPORTED
-    );
-    assert!(untouched.iter().all(|&b| b == 0xa5));
+    let mut empty_zero = [0xa5u8; 236];
+    put_u32(&mut empty_zero, 4, 0);
+    let mut empty_zero_want = empty_zero;
+    empty_zero_want[0] = 1;
+    assert_eq!(nafll_ctrl(&empty, 0xf, &mut empty_zero), status::OK);
+    assert_eq!(empty_zero, empty_zero_want);
+    let mut empty_nz = [0xa5u8; 236];
+    let mut empty_nz_want = empty_nz;
+    empty_nz_want[0] = 1;
+    assert_eq!(nafll_ctrl(&empty, 0xf, &mut empty_nz), status::INVALID_DATA);
+    assert_eq!(empty_nz, empty_nz_want);
 
     // Without NAFLL table support (`nafll_read == false`), falls back to ctrl_ext4 OK no-op.
     let mut no_nafll = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());

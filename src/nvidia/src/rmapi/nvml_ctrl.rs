@@ -7957,12 +7957,10 @@ pub fn clk_nafll_devices_control_tesla(
         return status::INVALID_PARAM_STRUCT;
     }
     let (obj_mask, _, _) = tesla_nafll_masks(clocks, gpc_mask);
-    if obj_mask == 0 {
-        return status::NOT_SUPPORTED;
-    }
-    // `_nv017919rm` writes `super.version = 1` (`_nv020625rm`) then imports the caller's input
-    // `super.objMask` at `params[4..8]` (`_nv012211rm` -> `_nv018067rm`), rejecting bits outside
-    // `obj_mask` with `NV_ERR_INVALID_DATA` and never overwriting `params[4..8]` or `params[8]`.
+    // `_nv057553rm` gates only on `OBJCLK+0x7e5` (`nafll_read`, checked by the caller) and then
+    // dispatches `_nv017919rm` directly even when `obj_mask == 0`: `_nv020625rm` writes
+    // `super.version = 1` and `_nv012211rm` -> `_nv018067rm` validates `req_mask` against
+    // `obj_mask` (`OK` for `req_mask == 0`, `NV_ERR_INVALID_DATA` for any nonzero bit).
     params[0] = 1;
     let req_mask = crate::le::idx::u32(params, 4);
     if (req_mask & !obj_mask) != 0 {
@@ -9254,7 +9252,7 @@ pub struct VbiosTeslaClocks {
     pub clock_steps_read: bool,
     /// Clock Programming Table 1.0 entries were decoded cleanly for `0x2080901f`.
     pub clk_progs_read: bool,
-    /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`/`0x208090b2` (and `0x208090a0`/`0x208090a2`).
+    /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`/`0x208090b2` (also gates ADC table decode/`0x208090a0`, matching `OBJCLK+0x7e5`).
     pub nafll_read: bool,
     /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
     pub therm_monitors_read: bool,
