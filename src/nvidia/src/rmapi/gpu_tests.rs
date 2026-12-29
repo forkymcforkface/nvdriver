@@ -45130,3 +45130,149 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
 }
+
+#[test]
+fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;
+    use crate::rmapi::nvml_ctrl::therm_slowdown_factor_with_regs as eval;
+    use nv_rs_abi::NvStatus;
+
+    let call = |sub: &mut Gp100Subdevice, dom: u32| -> (u32, u32, u32) {
+        let mut p = std::vec![0u8; 12];
+        put_u32(&mut p, 0, dom);
+        let rc = sub.control(CMD, &mut p);
+        (rc, word(&p, 4), word(&p, 8))
+    };
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    for dom in [0, 0x1000, 0x8000, 0x2000] {
+        assert_eq!(call(&mut p4, dom), (0, 0x100, 0x100));
+    }
+    for dom in [0x1, 0x4, 0x10, 0x4000, 0xffff_ffff] {
+        assert_eq!(call(&mut p4, dom), (0, 1, 1));
+    }
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for dom in [0, 0x1, 0x4, 0x2000] {
+        assert_eq!(call(&mut gv100, dom), (0, 0x100, 0x100));
+    }
+    for dom in [0x1000, 0x8000, 0x10, 0xffff_ffff] {
+        assert_eq!(call(&mut gv100, dom), (0, 1, 1));
+    }
+    let mut ga102 = Gp100Subdevice::with_chip(0x1720_00a1, 0x2206_10de);
+    assert_eq!(call(&mut ga102, 0x1000), (0, 0x100, 0x100)); // GSP-RM keeps ctrl_ext4 fallback
+    let mut short = [0u8; 8];
+    assert_eq!(eval(0x130, None, &mut short), status::INVALID_PARAM_STRUCT);
+    let mut out = [0u8; 12];
+    for unsupported in [0x150, 0x160] {
+        assert_eq!(eval(unsupported, None, &mut out), status::NOT_SUPPORTED);
+    }
+
+    // SW slowdown (0x20180 + 4*clk_idx) & HW override (0x20160 bit 7) + _nv059081rm rounding.
+    let run = |arch: u32, dom: u32, regs: &[(u64, u32)]| -> (NvStatus, u32, u32) {
+        let mut p = [0u8; 12];
+        put_u32(&mut p, 0, dom);
+        put_u32(&mut p, 8, 0xdead_beef);
+        let mut rd = |off: u64| regs.iter().find(|&&(a, _)| a == off).map(|&(_, v)| v);
+        let rc = eval(arch, Some(&mut rd), &mut p);
+        (rc, word(&p, 4), word(&p, 8))
+    };
+    let sw_hw_cases: &[(u32, &[(u64, u32)], u32)] = &[
+        (0x1000, &[(0x2_0128, 0x1), (0x2_0180, 2)], 0x80),
+        (0x8000, &[(0x2_0128, 0x1), (0x2_0184, 1)], 0xab),
+        (0x2000, &[(0x2_0128, 0x5), (0x2_018c, 63)], 0x100),
+        (
+            0x1000,
+            &[
+                (0x2_0128, 0),
+                (0x2_0180, 2),
+                (0x2_0780, 4),
+                (0x2_0798, 4),
+                (0x2_0160, 0x86),
+            ],
+            0x40,
+        ),
+        (
+            0x1000,
+            &[
+                (0x2_0128, 4),
+                (0x2_0780, (1 << 5) | 1),
+                (0x2_0798, (1 << 5) | 1),
+                (0x2_0160, 0),
+                (0x2_0714, 6 << 24),
+                (0x2_0700, 2 << 24),
+            ],
+            0x40,
+        ),
+    ];
+    for &(dom, regs, exp) in sw_hw_cases {
+        assert_eq!(run(0x130, dom, regs), (status::OK, exp, 0x100));
+    }
+    let bit28 = [
+        (0x2_0128, 0x4),
+        (0x2_0780, 1 << 28),
+        (0x2_0798, 1 << 28),
+        (0x2_0160, 0),
+        (0x2_0770, 6 << 24),
+    ];
+    assert_eq!(
+        run(0x130, 0x1000, &bit28),
+        (status::INVALID_INDEX, 1, 0xdead_beef)
+    );
+    assert_eq!(run(0x140, 0x1, &bit28), (status::OK, 0x40, 0x100));
+    for bad_bit in [15u32, 29] {
+        let m = 1u32 << bad_bit;
+        let regs = [(0x2_0128, 0x4), (0x2_0780, m), (0x2_0798, m), (0x2_0160, 0)];
+        for (arch, dom) in [(0x130, 0x1000), (0x140, 0x1)] {
+            assert_eq!(
+                run(arch, dom, &regs),
+                (status::INVALID_INDEX, 1, 0xdead_beef)
+            );
+        }
+    }
+    // GM10x ignores bit 9 (pPmu+0x99f) and decodes >>8; GM20x keeps bit 9 (_nv059330rm).
+    let maxwell = [
+        (0x2_0128, 0x4),
+        (0x2_0780, 1 << 9),
+        (0x2_0798, 1 << 9),
+        (0x2_0160, 0),
+        (0x2_0724, 6 << 8),
+    ];
+    assert_eq!(run(0x110, 0x1000, &maxwell), (status::OK, 0x100, 0x100));
+    assert_eq!(run(0x120, 0x1000, &maxwell), (status::OK, 0x40, 0x100));
+    // PRI-faulted NV_THERM_CLK_TIMING_0 fails safe to idle factor 0 (0x100/0x100).
+    assert_eq!(
+        run(0x130, 0x1000, &[(0x2_0128, 0xbadf_1200)]),
+        (status::OK, 0x100, 0x100)
+    );
+    // Live Bound::control BAR0 wiring: physical GP104 reads NV_THERM; virtual GP104 skips BAR0.
+    let mut eng = super::channel_tests::RecordingEngine::default();
+    eng.bar0 = [(0x2_0128, 0x0), (0x2_0180, 6)].into();
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let ctx = Call {
+        caller: p4.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (is_virt, exp_num) in [(false, 0x40), (true, 0x100)] {
+        p4.facts().props.is_virtual = is_virt;
+        let mut buf = [0u8; 12];
+        put_u32(&mut buf, 0, 0x1000);
+        let st = capability_control(
+            &mut p4.node,
+            &mut eng,
+            &ctx,
+            [p4.client, p4.subdevice],
+            CMD,
+            &mut buf,
+            &mut [],
+        );
+        assert_eq!(
+            (
+                st,
+                crate::le::idx::u32(&buf, 4),
+                crate::le::idx::u32(&buf, 8)
+            ),
+            (0, exp_num, 0x100)
+        );
+    }
+}

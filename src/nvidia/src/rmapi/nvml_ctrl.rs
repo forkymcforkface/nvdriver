@@ -4889,6 +4889,149 @@ pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const THERM_CLK_TIMING_0: u64 = 0x2_0128;
+const THERM_CLK_SLOWDOWN_0_BASE: u64 = 0x2_0160;
+const THERM_CLK_SLOWDOWN_2_BASE: u64 = 0x2_0180;
+const THERM_EVENT_BASE: u64 = 0x2_0700;
+const THERM_EVENT_TRIGGER: u64 = 0x2_0780;
+const GM10X_SLOWDOWN_EVT_MASK: u32 = 0x00f0_03ff;
+const GM20X_SLOWDOWN_EVT_MASK: u32 = 0x03f0_03ff;
+const GP10X_SLOWDOWN_EVT_MASK: u32 = 0x03f0_7fff;
+const GV100_SLOWDOWN_EVT_MASK: u32 = 0x13f0_7fff;
+
+#[inline]
+fn read_therm_word(rd32: &mut dyn FnMut(u64) -> Option<u32>, off: u64) -> Option<u32> {
+    rd32(off).filter(|&w| !crate::gpu::bar0_poll::is_pri_fault_word(w))
+}
+
+/// Maps `NV2080_CTRL_CLK_DOMAIN_*` to `NV_THERM_CLK_*` index (`_nv059066rm` + `_nv059450rm`).
+fn therm_slowdown_clk_index(clocks_1x: bool, clk_domain: u32) -> Option<u32> {
+    let dom = if clk_domain == 0 {
+        if clocks_1x {
+            0x1
+        } else {
+            0x1000
+        }
+    } else {
+        clk_domain
+    };
+    match dom {
+        0x1000 if !clocks_1x => Some(0),
+        0x0001 if clocks_1x => Some(0),
+        0x8000 if !clocks_1x => Some(1),
+        0x0004 if clocks_1x => Some(1),
+        0x2000 => Some(3),
+        _ => None,
+    }
+}
+
+/// Reads the hardware slowdown factor for one active event (`_nv059330rm` GM10x/GM20x,
+/// `_nv059331rm` GP10x/GV100), checking `pTherm+0x384` (`_nv058844rm`..`_nv058847rm`).
+fn therm_slowdown_event_factor(
+    arch: u32,
+    evt: u32,
+    rd32: &mut dyn FnMut(u64) -> Option<u32>,
+) -> Result<u32, NvStatus> {
+    let (valid_mask, shift) = match arch {
+        0x110 => (GM10X_SLOWDOWN_EVT_MASK, 8u32),
+        0x120 => (GM20X_SLOWDOWN_EVT_MASK, 8u32),
+        0x130 => (GP10X_SLOWDOWN_EVT_MASK, 24u32),
+        0x140 => (GV100_SLOWDOWN_EVT_MASK, 24u32),
+        _ => return Err(status::NOT_SUPPORTED),
+    };
+    if evt >= 32 || (valid_mask >> evt) & 1 == 0 {
+        return Err(status::INVALID_INDEX);
+    }
+    let factor = read_therm_word(rd32, THERM_EVENT_BASE + 4 * u64::from(evt))
+        .map(|w| (w >> shift) & 0x3f)
+        .unwrap_or(0);
+    Ok(factor)
+}
+
+/// 0x20808545 `_nv058651rm` -> `_nv059066rm` -> `_nv059450rm` / `_nv059081rm`
+/// (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`, 12 bytes) for Maxwell, Pascal, and GV100.
+///
+/// Reads `NV_THERM` slowdown registers via `rd32` when available (falling back to idle factor `0`,
+/// `0x100 / 0x100`, when `rd32` is absent or returns a PRI fault); unmapped domains return `1 / 1`.
+#[inline(never)]
+pub fn therm_slowdown_factor_with_regs(
+    arch: u32,
+    rd32: Option<&mut dyn FnMut(u64) -> Option<u32>>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 4, 1);
+    let Some(clk_idx) = therm_slowdown_clk_index(arch == 0x140, get(params, 0)) else {
+        put(params, 8, 1);
+        return status::OK;
+    };
+    let mut factor = 0u32;
+    if let Some(rd32) = rd32
+        && let Some(cfg) = read_therm_word(rd32, THERM_CLK_TIMING_0)
+    {
+        let idx = u64::from(clk_idx);
+        if (cfg & 0x4) == 0
+            && let Some(sw) = read_therm_word(rd32, THERM_CLK_SLOWDOWN_2_BASE + 4 * idx)
+        {
+            factor = sw & 0x3f;
+        }
+        if (cfg & 0x1) == 0
+            && let (Some(trig), Some(use_a)) = (
+                read_therm_word(rd32, THERM_EVENT_TRIGGER),
+                read_therm_word(rd32, EVENT_USE),
+            )
+        {
+            let mut active = trig & use_a;
+            if arch == 0x110 {
+                active &= !0x200; // GM10x pPmu+0x99f (_nv052499rm)
+            }
+            if active != 0
+                && let Some(sd0) = read_therm_word(rd32, THERM_CLK_SLOWDOWN_0_BASE + 4 * idx)
+            {
+                if (sd0 & 0x80) != 0 {
+                    factor = factor.max(sd0 & 0x3f);
+                } else {
+                    for evt in 0..32u32 {
+                        if (active >> evt) & 1 == 0 {
+                            continue;
+                        }
+                        match therm_slowdown_event_factor(arch, evt, rd32) {
+                            Ok(f) => factor = factor.max(f),
+                            Err(rc) => return rc,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let divisor = factor + 2;
+    put(params, 4, (0x200 + (divisor >> 1)) / divisor);
+    put(params, 8, 1 << 8);
+    status::OK
+}
+
+/// 0x20808545 (`NV2080_CTRL_CMD_THERMAL_GET_SLOWDOWN_FACTOR`) dispatch wrapper for `GpuFacts`.
+/// Issues live `NV_THERM` BAR0 reads on physical GPUs; virtual/simulated GPUs skip BAR0 and report
+/// idle factor `0` (`0x100 / 0x100`).
+#[inline(never)]
+pub fn therm_slowdown_factor_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if gpu.is_physical() {
+        let mut rd32 = |off: u64| u32::try_from(off).ok().and_then(|reg| read_bar0(reg).ok());
+        therm_slowdown_factor_with_regs(gpu.arch()[0], Some(&mut rd32), params)
+    } else {
+        therm_slowdown_factor_with_regs(gpu.arch()[0], None, params)
+    }
+}
+
 /// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
 /// 12 bytes) on a GPU without GSP-RM: engine type, busy percentage, sampling period.
 /// stock divergence SD-156: no value before the first sample, and a period of 1 s.

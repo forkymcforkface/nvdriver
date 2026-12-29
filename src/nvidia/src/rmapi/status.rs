@@ -45,6 +45,7 @@ pub const LIB_RM_VERSION_MISMATCH: NvStatus = NvStatus(0x6a);
 pub const UNKNOWN_ESCAPE: NvStatus = NvStatus(0xffff);
 pub const INVALID_BASE: NvStatus = NvStatus(0x20);
 pub const INVALID_FLAGS: NvStatus = NvStatus(0x29);
+pub const INVALID_INDEX: NvStatus = NvStatus(0x2c);
 pub const INVALID_LIMIT: NvStatus = NvStatus(0x2e);
 pub const INVALID_OBJECT: NvStatus = NvStatus(0x31);
 pub const INVALID_OWNER: NvStatus = NvStatus(0x39);
