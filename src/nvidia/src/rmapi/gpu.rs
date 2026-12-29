@@ -306,6 +306,8 @@ pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const CMD_PMGR_PWR_POLICY_IDX_INFO_GET: u32 = ctrl_ext4::CMD_PMGR_A61C;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A629;
+pub const CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET: u32 = ctrl_ext4::CMD_PMGR_A62B;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET: u32 = 0x2080_e61e;
 pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = ctrl_ext4::CMD_PERF_E0_E0AF;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
@@ -17617,6 +17619,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PMGR_PWR_POLICY_IDX_INFO_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET
             | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
                 if gpu.vbios_no_pwr_limit =>
             {
@@ -17666,6 +17670,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
                     gpu.power_limit_mw,
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
+                    is_gp100_recorded_board(gpu),
+                    params,
+                )
+            }
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+                    is_gp100_recorded_board(gpu),
                     params,
                 )
             }

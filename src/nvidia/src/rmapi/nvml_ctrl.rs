@@ -5979,6 +5979,20 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
     status::OK
 }
 
+const GV100_PWR_POLICY_IDX_MAP: &[(u8, usize)] = &[(1, 4), (4, 15)];
+const GP100_PCIE_PWR_POLICY_IDX_MAP: &[(u8, usize)] =
+    &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)];
+
+fn resolve_pwr_policy_idx(idx: u8, map: &[(u8, usize)]) -> Result<usize, NvStatus> {
+    if idx > PWR_POLICY_IDX_MAX {
+        return Err(status::NOT_SUPPORTED);
+    }
+    match map.iter().find(|&&(k, _)| k == idx) {
+        Some(&(_, v)) => Ok(v),
+        None => Err(status::NOT_SUPPORTED),
+    }
+}
+
 fn pwr_policy_idx_dst<'a>(
     params: &'a mut [u8],
     map: &[(u8, usize)],
@@ -5986,14 +6000,7 @@ fn pwr_policy_idx_dst<'a>(
     if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
         return Err(status::INVALID_PARAM_STRUCT);
     }
-    let idx = params[0];
-    if idx > PWR_POLICY_IDX_MAX {
-        return Err(status::NOT_SUPPORTED);
-    }
-    let slot = match map.iter().find(|&&(k, _)| k == idx) {
-        Some(&(_, v)) => v,
-        None => return Err(status::NOT_SUPPORTED),
-    };
+    let slot = resolve_pwr_policy_idx(params[0], map)?;
     let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
     let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
         Some(dst) => dst,
@@ -6096,7 +6103,7 @@ pub(crate) fn put_pwr_policy_idx_word(
 /// bytes, and the entire buffer on error.
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GV100_PWR_POLICY_IDX_MAP) {
         Ok(v) => v,
         Err(st) => return st,
     };
@@ -6120,11 +6127,10 @@ pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8])
 /// [`gp100_pcie_pwr_policy_info`].
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    let (slot, start, end, dst) =
-        match pwr_policy_idx_dst(params, &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)]) {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, GP100_PCIE_PWR_POLICY_IDX_MAP) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
     let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
         0x00
     } else {
@@ -6208,7 +6214,8 @@ pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
         c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
         c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
         c::CMD_PMGR_PWR_POLICY_IDX_INFO_GET => LEN_PMGR_PWR_POLICY_IDX_INFO_GET,
-        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
+        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+        | c::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => 8,
         _ => 12,
     };
     if params.len() < size {
@@ -6439,6 +6446,59 @@ pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) 
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
+}
+
+/// `0x2080a629` `_nv058599rm` -> `_nv051706rm` (`limitId = 7`, 12 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
+/// `pPolicy->0x2c0`. Non-`TOTAL_GPU` policies inherit `_nv015696rm` (`NOT_SUPPORTED`);
+/// `TOTAL_GPU` (GP100 PCIe slot 2, `bSupported=1, bEnabled=0`) hits `_nv015700rm` ->
+/// `_nv053537rm`, returning `OK` without modifying `params`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
+    is_gp100_pcie: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let map = if is_gp100_pcie {
+        GP100_PCIE_PWR_POLICY_IDX_MAP
+    } else {
+        GV100_PWR_POLICY_IDX_MAP
+    };
+    let slot = match resolve_pwr_policy_idx(params[0], map) {
+        Ok(slot) => slot,
+        Err(st) => return st,
+    };
+    if is_gp100_pcie && slot == GP100_PCIE_BOARD_POLICY {
+        status::OK
+    } else {
+        status::NOT_SUPPORTED
+    }
+}
+
+/// `0x2080a62b` `_nv058601rm` -> `_nv051708rm` (`limitId = 7`, 8 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) and dispatches
+/// `pPolicy->0x2c8`. Both base `PWR_POLICY` (`_nv015706rm`) and `TOTAL_GPU` with
+/// `bSupported=1, bEnabled=0` (`_nv015710rm` -> `_nv053539rm`) return `OK` without
+/// modifying `params`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
+    is_gp100_pcie: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let map = if is_gp100_pcie {
+        GP100_PCIE_PWR_POLICY_IDX_MAP
+    } else {
+        GV100_PWR_POLICY_IDX_MAP
+    };
+    match resolve_pwr_policy_idx(params[0], map) {
+        Ok(_) => status::OK,
+        Err(st) => st,
+    }
 }
 
 /// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).

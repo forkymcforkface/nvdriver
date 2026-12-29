@@ -3568,6 +3568,8 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
                     | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
+                    | nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET
+                    | nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET
                     | nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A
             ) || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
@@ -27158,6 +27160,14 @@ mod tests {
         assert!(!gsp_vf_voltage_control(0x2080_b216));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9074));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_b216));
+        // PMGR TGP limit arb queries (0x2080a629 / 0x2080a62b) do not fall back to pre-GSP RM.
+        for cmd in [
+            nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET,
+            nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET,
+        ] {
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
     }
 
     #[test]

@@ -17678,6 +17678,144 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
     }
 }
 
+#[test]
+fn pmgr_pwr_policy_tgp_limit_arb_a629_a62b_matches_stock_across_boards() {
+    use crate::rmapi::nvml_ctrl::{
+        pmgr_pwr_policy_idx_tgp_limit_arb_input_get, pmgr_pwr_policy_idx_tgp_limit_arb_output_get,
+        pmgr_pwr_policy_without_limit,
+    };
+
+    const A629: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET;
+    const A62B: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET;
+    let boards = [
+        (0x1400_00a1, 0x1db5_10de, false, false, 0, 2),
+        (0x1340_00a1, 0x1bb3_10de, false, false, 0, 2),
+        (0x1300_00a1, 0x15f8_10de, true, false, 1, 3),
+        (0x1300_00a1, 0x15f9_10de, false, false, 0, 2),
+        (0x1370_00a1, 0x1c8c_10de, false, true, 0, 0),
+    ];
+    for (boot0, pci_id, is_p100, no_limit, exp_a629_ok, exp_a62b_ok) in boards {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci_id);
+        sub.facts().vbios_no_pwr_limit = no_limit;
+        let mut a618 = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
+
+        let (mut a629_ok, mut a62b_ok) = (0, 0);
+        for idx in 0u8..=18 {
+            let slot = a618[0x44 + idx as usize];
+            let mut r29 = std::vec![0xa5u8; 12];
+            r29[0] = idx;
+            r29[1] = 0xfe;
+            let orig29 = r29.clone();
+            let st29 = sub.control(A629, &mut r29);
+            assert_eq!(r29, orig29, "a629 idx={idx} pci={pci_id:#x}");
+            let want29 = if is_p100 && !no_limit && idx == 1 {
+                a629_ok += 1;
+                0
+            } else {
+                status::NOT_SUPPORTED.0
+            };
+            assert_eq!(st29, want29, "a629 idx={idx} slot={slot} pci={pci_id:#x}");
+
+            if is_p100 && !no_limit && idx == 1 {
+                for client_idx in [0x00u8, 0xff] {
+                    let mut rc = std::vec![0xa5u8; 12];
+                    rc[0] = idx;
+                    rc[1] = client_idx;
+                    let origc = rc.clone();
+                    assert_eq!(sub.control(A629, &mut rc), 0, "client={client_idx:#x}");
+                    assert_eq!(rc, origc, "client={client_idx:#x}");
+                }
+            }
+
+            let mut r2b = std::vec![0x5au8; 8];
+            r2b[0] = idx;
+            let orig2b = r2b.clone();
+            let st2b = sub.control(A62B, &mut r2b);
+            assert_eq!(r2b, orig2b, "a62b idx={idx} pci={pci_id:#x}");
+            let want2b = if slot == 0xff {
+                status::NOT_SUPPORTED.0
+            } else {
+                a62b_ok += 1;
+                0
+            };
+            assert_eq!(st2b, want2b, "a62b idx={idx} slot={slot} pci={pci_id:#x}");
+        }
+        assert_eq!(
+            (a629_ok, a62b_ok),
+            (exp_a629_ok, exp_a62b_ok),
+            "{pci_id:#x}"
+        );
+        for bad in [19u8, 0xff] {
+            let mut r29 = std::vec![0x3cu8; 12];
+            r29[0] = bad;
+            assert_eq!(sub.control(A629, &mut r29), status::NOT_SUPPORTED.0);
+            assert_eq!(&r29[1..], &[0x3c; 11]);
+            let mut r2b = std::vec![0x3cu8; 8];
+            r2b[0] = bad;
+            assert_eq!(sub.control(A62B, &mut r2b), status::NOT_SUPPORTED.0);
+            assert_eq!(&r2b[1..], &[0x3c; 7]);
+        }
+        for (cmd, len) in [(A629, 12usize), (A62B, 8usize)] {
+            for bad_len in [len - 1, len + 4] {
+                let mut buf = std::vec![0x77u8; bad_len];
+                buf[0] = 1;
+                let orig = buf.clone();
+                assert_eq!(sub.control(cmd, &mut buf), status::INVALID_ARGUMENT.0);
+                assert_eq!(buf, orig);
+            }
+        }
+    }
+    let direct: [(
+        usize,
+        fn(&mut [u8]) -> nv_rs_abi::NvStatus,
+        nv_rs_abi::NvStatus,
+    ); 6] = [
+        (
+            12,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(false, b),
+            status::NOT_SUPPORTED,
+        ),
+        (
+            12,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(true, b),
+            status::OK,
+        ),
+        (
+            12,
+            |b| pmgr_pwr_policy_without_limit(A629, b),
+            status::NOT_SUPPORTED,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(false, b),
+            status::OK,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(true, b),
+            status::OK,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_without_limit(A62B, b),
+            status::NOT_SUPPORTED,
+        ),
+    ];
+    for (len, handler, exp_wide) in direct {
+        let mut short = std::vec![0x99u8; len - 1];
+        short[0] = 1;
+        let orig = short.clone();
+        assert_eq!(handler(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(short, orig);
+        let mut wide = std::vec![0xccu8; len + 4];
+        wide[0] = 1;
+        let orig = wide.clone();
+        assert_eq!(handler(&mut wide), exp_wide);
+        assert_eq!(wide, orig);
+    }
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
