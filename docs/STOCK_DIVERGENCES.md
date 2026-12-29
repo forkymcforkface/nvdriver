@@ -3748,6 +3748,16 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`rom_device_missing`, `write_therm_channel_group_image`, `require_thermal_gpu_device0`).
 - **Status**: Open. Host-only encoder. Its image matches the stock captures of boots 04, 06 and 0c.
 
+### SD-4857: Pascal `0x20808543` reports fixed `108_000` kHz `utilsClkFreqKhz` when thermal monitors are present
+
+- **Stock:** 580.178.04 `_nv059442rm` (`0xa67029`–`0xa67085`) leaves `utilsClkFreqKhz` (`OBJTHERM+0x7730`) zero when the VBIOS Thermal Monitor Table 1.0 yields an empty E32 group, and otherwise queries `clkWhich_UtilsClk` (`0x12`) via `_nv021004rm` -> Clocks 2.0 `_nv020152rm` (`NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` / `NV_PTRIM_SYS_UTILSCLK_OUT_LDIV` `0x13727c` mux and parent PLL/XTAL state, where `XTAL4X` resolves to `108_000` kHz via `_nv020519rm` `0x17`).
+- **nvdriver:** `therm_monitors_info_tesla` returns `utilsClkFreqKhz = 0` when `therm_monitor_mask == 0` (matching Tesla P4, whose VBIOS table contains four `0xff` invalid rows) and `PASCAL_UTILSCLK_KHZ = 108_000` kHz when `therm_monitor_mask != 0`, without reading BAR0 `0x13718c`/`0x13727c` or SPPLL registers.
+- **Why:** RM control paths do not yet wire the Clocks 2.0 `UTILSCLK` OSM3 mux/LDIV/PLL BAR0 graph (`0x20809004` at `gpu.rs:18054` and `gv100_pmu_tables.rs:3538` also use fixed `108_000` kHz `XTAL4X`).
+- **Stock's likely reason:** Guess: stock queries live `OBJCLK` state during thermal-monitor initialization so boards whose devinit routes `UTILSCLK` from another OSM3 source report the active clock rate.
+- **Suspect it when:** a Pascal board with active Thermal Monitor Table 1.0 entries and non-`XTAL4X` `UTILSCLK` devinit shows `utilsClkFreqKhz = 108_000` in `0x20808543` instead of its live `0x13718c` clock.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PASCAL_UTILSCLK_KHZ`, `therm_monitors_info_tesla`, comment `stock divergence SD-4857`).
+- **Status:** open.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state

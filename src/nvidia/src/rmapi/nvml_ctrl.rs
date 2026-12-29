@@ -7341,8 +7341,7 @@ pub fn therm_monitors_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     // `_nv017920rm` writes `super.type` (`0xff`, `_nv017926rm`) at `+0x00` and `objMask` at
     // `+0x04`, leaving padding bytes `1..4` and inactive monitor slots untouched; `_nv016250rm`
     // writes `utilsClkFreqKhz` at `+0x08` (`0` when mask is empty per `_nv059442rm` `0xa67036`,
-    // else `108_000` kHz `XTAL4X` matching P4 devinit `0x88dc` -> `0x13718c = 0x30000` /
-    // `_nv020152rm` + `_nv021004rm` `clkWhich_UtilsClk = 0x12`, `_nv020519rm` `0x17`).
+    // else fixed `108_000` kHz `XTAL4X` without live `0x13718c` BAR0 readout; stock divergence SD-4857).
     params[0] = 0xff;
     let mask = clocks.therm_monitor_mask;
     let utils_khz = if mask != 0 { PASCAL_UTILSCLK_KHZ } else { 0 };
@@ -8750,8 +8749,8 @@ pub const MAX_CLK_PROGS: usize = 255;
 pub const MAX_CLK_PROG_SLAVES: usize = 6;
 /// `BOARDOBJGRP_E32` slot count for VBIOS Thermal Monitor Table 1.0 (`0x20808543`).
 pub const MAX_THERM_MONITORS: usize = 32;
-/// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; `_nv059442rm` -> `_nv021004rm` ->
-/// `_nv020152rm` `0x13718c`, P4 `board.rom` devinit `0x88dc` selects `XTAL4X`, `_nv020519rm` `0x17`).
+/// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; stock divergence SD-4857: skips live
+/// `NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` readout from `_nv059442rm` -> `_nv021004rm`).
 const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
