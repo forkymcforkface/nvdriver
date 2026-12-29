@@ -45143,20 +45143,23 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
         put_u32(&mut p, 0, dom);
         (sub.control(CMD, &mut p), word(&p, 4), word(&p, 8))
     };
-    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
-    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
-    for (sub, ok_doms, skip_doms) in [
+    let (mut p4, mut gv100) = (
+        Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de),
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+    );
+    let cases = [
         (
             &mut p4,
             [0, 0x1000, 0x8000, 0x2000],
-            [0x1, 0x4, 0x10, 0x4000, 0xffff_ffff],
+            [1, 4, 0x10, 0x4000, !0],
         ),
         (
             &mut gv100,
-            [0, 0x1, 0x4, 0x2000],
-            [0x1000, 0x8000, 0x10, 0x4000, 0xffff_ffff],
+            [0, 1, 4, 0x2000],
+            [0x1000, 0x8000, 0x10, 0x4000, !0],
         ),
-    ] {
+    ];
+    for (sub, ok_doms, skip_doms) in cases {
         for dom in ok_doms {
             assert_eq!(call(sub, dom), (0, 0x100, 0x100));
         }
@@ -45183,45 +45186,37 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
         let mut rd = |off: u64| regs.iter().find(|&&(a, _)| a == off).map(|&(_, v)| v);
         (eval(arch, Some(&mut rd), &mut p), word(&p, 4), word(&p, 8))
     };
+    let ev_regs = |c, sw, p, u, ov, r, f| {
+        [
+            (0x2_0128, c),
+            (0x2_0180, sw),
+            (0x2_0780, p),
+            (0x2_0798, u),
+            (0x2_0160, ov),
+            (r, f),
+        ]
+    };
+    let hw_ov = ev_regs(0, 2, 4, 4, 0x86, 0x2_0700, 0);
+    let hi_f = [
+        (0x2_0128, 4),
+        (0x2_0780, 33),
+        (0x2_0798, 33),
+        (0x2_0160, 0),
+        (0x2_0714, 6 << 24),
+        (0x2_0700, 2 << 24),
+    ];
     let sw_hw: &[(u32, &[(u64, u32)], u32)] = &[
         (0x1000, &[(0x2_0128, 1), (0x2_0180, 2)], 0x80),
         (0x8000, &[(0x2_0128, 1), (0x2_0184, 1)], 0xab),
         (0x2000, &[(0x2_0128, 5), (0x2_018c, 63)], 0x100),
-        (
-            0x1000,
-            &[
-                (0x2_0128, 0),
-                (0x2_0180, 2),
-                (0x2_0780, 4),
-                (0x2_0798, 4),
-                (0x2_0160, 0x86),
-            ],
-            0x40,
-        ),
-        (
-            0x1000,
-            &[
-                (0x2_0128, 4),
-                (0x2_0780, 33),
-                (0x2_0798, 33),
-                (0x2_0160, 0),
-                (0x2_0714, 6 << 24),
-                (0x2_0700, 2 << 24),
-            ],
-            0x40,
-        ),
+        (0x1000, &hw_ov[..5], 0x40),
+        (0x1000, &hi_f, 0x40),
     ];
     for &(dom, regs, exp) in sw_hw {
         assert_eq!(run(0x130, dom, regs), (status::OK, exp, 0x100));
     }
     let bad = (status::INVALID_INDEX, 0xcafe_babe, 0xdead_beef);
-    let bit28 = [
-        (0x2_0128, 4),
-        (0x2_0780, 1 << 28),
-        (0x2_0798, 1 << 28),
-        (0x2_0160, 0),
-        (0x2_0770, 6 << 24),
-    ];
+    let bit28 = ev_regs(4, 0, 1 << 28, 1 << 28, 0, 0x2_0770, 6 << 24);
     assert_eq!(run(0x130, 0x1000, &bit28), bad);
     assert_eq!(run(0x140, 0x1, &bit28), (status::OK, 0x40, 0x100));
     for m in [1u32 << 15, 1u32 << 29] {
@@ -45231,31 +45226,22 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
         }
     }
     // GM10x ignores bit 9 (pPmu+0x99f) and decodes >>8; GM20x keeps bit 9 (_nv059330rm).
-    let gm = [
-        (0x2_0128, 4),
-        (0x2_0780, 1 << 9),
-        (0x2_0798, 1 << 9),
-        (0x2_0160, 0),
-        (0x2_0724, 6 << 8),
-    ];
+    let gm = ev_regs(4, 0, 1 << 9, 1 << 9, 0, 0x2_0724, 6 << 8);
     assert_eq!(run(0x110, 0x1000, &gm), (status::OK, 0x100, 0x100));
     assert_eq!(run(0x120, 0x1000, &gm), (status::OK, 0x40, 0x100));
-    // Initial or mid-sequence PRI fault falls back consistently to idle factor 0 (0x100/0x100).
-    let faults: &[&[(u64, u32)]] = &[
-        &[(0x2_0128, 0xbadf_1200)],
+    // Initial or mid-sequence PRI fault (missing reg or nonzero-payload marker) falls back to 0.
+    let ev = ev_regs(0, 6, 1, 1, 0, 0x2_0700, 0);
+    for regs in [
+        &[(0x2_0128, 0xbadf_1200)][..],
         &[(0x2_0128, 1)],
-        &[(0x2_0128, 0), (0x2_0180, 6)],
-        &[(0x2_0128, 0), (0x2_0180, 6), (0x2_0780, 4)],
-        &[(0x2_0128, 0), (0x2_0180, 6), (0x2_0780, 4), (0x2_0798, 4)],
-        &[
-            (0x2_0128, 0),
-            (0x2_0180, 6),
-            (0x2_0780, 1),
-            (0x2_0798, 1),
-            (0x2_0160, 0),
-        ],
-    ];
-    for &regs in faults {
+        &[(0x2_0128, 1), (0x2_0180, 0xbadf_1245)],
+        &ev[..2],
+        &ev[..3],
+        &ev[..4],
+        &ev[..5],
+        &ev_regs(0, 0, 0xbadf_1201, 1, 0, 0x2_0700, 6 << 24),
+        &ev_regs(0, 0, 1, 1, 0, 0x2_0700, 0xbadf_1245),
+    ] {
         assert_eq!(run(0x130, 0x1000, regs), (status::OK, 0x100, 0x100));
     }
     // Live Bound::control BAR0 wiring: physical GP104 reads NV_THERM; virtual GP104 skips BAR0.
@@ -45266,8 +45252,12 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
         escape: escape::RM_CONTROL,
         control_node: true,
     };
-    for (is_virt, exp) in [(false, 0x40), (true, 0x100)] {
+    for (is_virt, exp, reads) in [
+        (false, 0x40, &[0x2_0128u32, 0x2_0180][..]),
+        (true, 0x100, &[][..]),
+    ] {
         p4.facts().props.is_virtual = is_virt;
+        eng.bar0_reads.clear();
         let mut buf = [0u8; 12];
         put_u32(&mut buf, 0, 0x1000);
         let st = capability_control(
@@ -45280,5 +45270,6 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
             &mut [],
         );
         assert_eq!((st, word(&buf, 4), word(&buf, 8)), (0, exp, 0x100));
+        assert_eq!(eng.bar0_reads, reads);
     }
 }
