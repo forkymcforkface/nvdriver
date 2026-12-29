@@ -42755,6 +42755,141 @@ fn tesla_p4_clk_domains_control_matches_stock_0x2080901b() {
     assert_eq!(nc_buf, nc_before);
 }
 
+#[test]
+fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
+    use super::nvml_ctrl::clk_freq_controllers_info_tesla as fc_info;
+    use crate::le::idx::{put_u16, put_u32, u32 as w};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_9025;
+
+    const FC: usize = 0xd00;
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x1c; // BIT 'C' v2 token >= 28 B for +0x18 Frequency Controller Table 1.0.
+    put_u32(&mut rom, 0x218, FC as u32);
+    rom[FC..FC + 6].copy_from_slice(&[0x10, 6, 34, 9, 0x64, 0x00]);
+    #[rustfmt::skip]
+    let p4_rows: [(u8, u8, u32); 6] = [
+        (0, 3, 0x1000), (0, 4, 0x1000), (0, 5, 0x1000),
+        (0, 6, 0x1000), (3, 0, 0x8000), (1, 2, 0x4000),
+    ];
+    for (i, &(dom, id, _)) in p4_rows.iter().enumerate() {
+        #[rustfmt::skip]
+        let raw: [u8; 34] = [
+            1, dom, id, 1, 0, 1, 0x00, 0x70, 0x0f, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x60, 0x79, 0xfe, 0xff, 0xa0, 0x86, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        rom[FC + 6 + i * 34..FC + 6 + (i + 1) * 34].copy_from_slice(&raw);
+    }
+    for i in 6..9 {
+        rom[FC + 6 + i * 34 + 1] = 0xff; // disabled slot (real Tesla P4 board.rom).
+    }
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    let clocks = *p4.facts().tesla_clocks().unwrap();
+    assert!(clocks.freq_ctrl_read && clocks.freq_ctrl_count == 6);
+
+    // Independent raw-byte stock 580.178.04 0x20809025 expectations (6292 B, stride 0xc4 from 0x14).
+    let mut want = std::vec![0u8; 6292];
+    (want[0], want[16]) = (0xff, 0xff);
+    put_u32(&mut want, 0x04, 0x3f);
+    put_u32(&mut want, 0x0c, 100);
+    for (i, &(_, id, mask)) in p4_rows.iter().enumerate() {
+        let at = 0x14 + i * 0xc4;
+        put_u32(&mut want, at, 0x0100_0101 | (u32::from(id) << 16));
+        put_u32(&mut want, at + 0x04, mask);
+        put_u32(&mut want, at + 0x08, 0x000f_7000);
+        put_u32(&mut want, at + 0x14, (-100_000i32) as u32);
+        put_u32(&mut want, at + 0x18, 100_000);
+        (want[at + 0x1d], want[at + 0x1e], want[at + 0x22]) = (1, 0xff, 0xff);
+    }
+    let mut buf = std::vec![0xa5u8; 6292];
+    assert_eq!(p4.control(CMD_CLK_9025, &mut buf), 0);
+    assert_eq!(buf, want);
+
+    // Floorsweeping GPC2 clears bit 2 while keeping slot indices; empty active mask -> OK untouched.
+    let mut swept = std::vec![0xa5u8; 6292];
+    assert_eq!(fc_info(&clocks, 0b1011, &mut swept), status::OK);
+    assert_eq!(w(&swept, 4), 0x3b);
+    assert!(swept[0x14 + 2 * 0xc4..0x14 + 3 * 0xc4]
+        .iter()
+        .all(|&b| b == 0));
+    let tail = 0x14 + 4 * 0xc4..0x14 + 6 * 0xc4;
+    assert_eq!(swept[tail.clone()], want[tail]);
+    let mut only_gpc = clocks;
+    only_gpc.freq_ctrl_count = 4;
+    let mut untouched = std::vec![0x5au8; 6292];
+    assert_eq!(fc_info(&only_gpc, 0, &mut untouched), status::OK);
+    assert!(untouched.iter().all(|&b| b == 0x5a));
+
+    // Tesla P40 (6 GPCs -> mask 0x3f) + extended 42-byte entries + 7-byte header (`bContinuousMode=1`).
+    let mut p40_rom = P40_ROM.prom();
+    p40_rom.resize(0x1400, 0);
+    p40_rom[0x10e] = 0x1c;
+    put_u32(&mut p40_rom, 0x218, 0x1000);
+    p40_rom[0x1000..0x1007].copy_from_slice(&[0x10, 7, 42, 8, 50, 0, 1]);
+    #[rustfmt::skip]
+    let p40_rows: [(u8, u8); 8] = [(0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 8), (3, 0), (1, 2)];
+    let p40_words = [0x10_0000, 0x2000, 0x3000, (-50_000i32) as u32, 75_000];
+    for (i, &(dom, id)) in p40_rows.iter().enumerate() {
+        let e = 0x1007 + i * 42;
+        p40_rom[e..e + 6].copy_from_slice(&[1, dom, id, 2, 15, 0]);
+        for (k, &v) in p40_words.iter().enumerate() {
+            put_u32(&mut p40_rom, e + 6 + k * 4, v);
+        }
+        put_u32(&mut p40_rom, e + 34, 0x02 | (0x0123 << 8));
+        put_u32(&mut p40_rom, e + 38, 0x05 | (0x0456 << 8));
+    }
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &p40_rom);
+    let mut p40_buf = std::vec![0xa5u8; 6292];
+    assert_eq!(p40.control(CMD_CLK_9025, &mut p40_buf), 0);
+    #[rustfmt::skip]
+    let p40_hdr = [0xff, 0, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0xff, 1];
+    assert_eq!(p40_buf[..18], p40_hdr);
+    let e5 = &p40_buf[0x14 + 5 * 0xc4..0x14 + 5 * 0xc4 + 38];
+    let e5_words: [u32; 7] = core::array::from_fn(|k| w(e5, k * 4));
+    #[rustfmt::skip]
+    let want_e5 = [0x0208_0101, 0x1000, 0x10_0000, 0x2000, 0x3000, (-50_000i32) as u32, 75_000];
+    assert_eq!(e5_words, want_e5);
+    assert_eq!(&e5[28..38], &[15, 0, 5, 0, 0x56, 0x04, 2, 0, 0x23, 0x01]);
+
+    // Short buffer and absent/faulted/malformed tables fail closed without disturbing `read`.
+    let mut short = std::vec![0xa5u8; 6291];
+    assert!(p4.control(CMD_CLK_9025, &mut short) == status::INVALID_ARGUMENT.0);
+    assert!(fc_info(&clocks, 0xf, &mut short) == status::INVALID_PARAM_STRUCT);
+    assert!(short.iter().all(|&b| b == 0xa5));
+    let cleared = |t: &super::nvml_ctrl::VbiosTeslaClocks| {
+        t.read
+            && !t.freq_ctrl_read
+            && t.freq_controllers[0] == [0; 38]
+            && (
+                t.freq_ctrl_sampling_ms,
+                t.freq_ctrl_continuous,
+                t.freq_ctrl_count,
+            ) == (0, 0, 0)
+    };
+    assert!(cleared(&tesla_tables(&P4_ROM.prom())));
+    let mut reader = tesla_try_reader(&rom);
+    let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |a| (a != 0x30_0218).then(|| reader(a)).flatten(),
+        &mut faulted,
+    );
+    drop(reader);
+    assert!(cleared(&faulted));
+    put_u16(&mut rom, FC + 4, 0); // samplingPeriodms == 0
+    assert!(cleared(&tesla_tables(&rom)));
+    put_u16(&mut rom, FC + 4, 100);
+    rom[FC + 6 + 34] = 2; // unsupported kind != 1 on entry 1
+    assert!(cleared(&tesla_tables(&rom)));
+    put_u32(&mut p40_rom, 0x1007 + 2 * 42 + 18, 200_000); // entry 2 voltDeltaMin > max -> rollback
+    assert!(cleared(&tesla_tables(&p40_rom)));
+    (p40_rom[0x1002], p40_rom[0x1003], p40_rom[0x1007]) = (38, 2, 0); // esz=0x26, slot 0 disabled
+    p40_rom.copy_within(0x1007 + 42..0x1007 + 80, 0x1007 + 38);
+    let t38 = tesla_tables(&p40_rom);
+    let c0 = t38.freq_controllers[0];
+    assert!(t38.freq_ctrl_read && t38.freq_ctrl_count == 1 && c0[0] == 1);
+    assert_eq!(c0[30..38], [0xff, 0, 0, 0, 2, 0, 0x23, 0x01]);
+}
+
 #[rustfmt::skip]
 const P4_ADC_FUSES: [(u32, u32); 7] = [
     (0x2_164c, 2), (0x2_1650, 0x01bf_67aa), (0x2_1654, 0x0000_6140), (0x2_1658, 0x0003_11f0),

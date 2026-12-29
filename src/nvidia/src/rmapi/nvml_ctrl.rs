@@ -746,6 +746,7 @@ struct PromPerfTables {
     clk_prog_ptr_offset: Option<u32>,
     nafll_ptr_offset: Option<u32>,
     adc_ptr_offset: Option<u32>,
+    freq_ctrl_ptr_offset: Option<u32>,
     perf_table_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
@@ -776,6 +777,8 @@ fn prom_perf_tables_in(
         .filter(|&(_, size)| size >= 20)
         .map(|(ptr, _)| ptr + 0x10);
     let adc_ptr_offset = clock_token.and_then(|(ptr, size)| (size >= 24).then_some(ptr + 0x14));
+    let freq_ctrl_ptr_offset =
+        clock_token.and_then(|(ptr, size)| (size >= 28).then_some(ptr + 0x18));
     let perf = prom_token_in_header(rd32, header, PERF_V2, perf_min);
     let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
     let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
@@ -787,6 +790,7 @@ fn prom_perf_tables_in(
         clk_prog_ptr_offset,
         nafll_ptr_offset,
         adc_ptr_offset,
+        freq_ctrl_ptr_offset,
         perf_table_raw,
         vpstate_raw,
         perf_token_ptr,
@@ -7904,6 +7908,45 @@ pub fn clk_nafll_devices_info_tesla(
     status::OK
 }
 
+/// `0x20809025` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_INFO`, 6292 B) on Tesla P4/P40
+/// from VBIOS Frequency Controller Table 1.0 (`_nv057536rm`, `_nv000184rm`, `_nv020392rm`,
+/// `_nv012665rm`).
+#[inline(never)]
+pub fn clk_freq_controllers_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 6292 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let entries =
+        &clocks.freq_controllers[..usize::from(clocks.freq_ctrl_count).min(MAX_FREQ_CONTROLLERS)];
+    let active = |c: &[u8; 38]| {
+        c[0] < 32
+            && usize::from(c[1]) < TESLA_CLK_DOMAIN_MASKS.len()
+            && clk_gpc_bit(c[2], 12).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
+    };
+    let mut obj_mask = 0u32;
+    for c in entries.iter().filter(|c| active(c)) {
+        obj_mask |= 1u32 << u32::from(c[0]);
+    }
+    if obj_mask == 0 {
+        // `_nv019994rm` clears `OBJCLK+0x7f1` when empty; `_nv057536rm` returns OK untouched.
+        return status::OK;
+    }
+    zero_slice(params);
+    (params[0], params[0x10], params[0x11]) = (0xff, 0xff, clocks.freq_ctrl_continuous);
+    put(params, 0x04, obj_mask);
+    put(params, 0x0c, u32::from(clocks.freq_ctrl_sampling_ms));
+    for c in entries.iter().filter(|c| active(c)) {
+        let at = 0x14 + usize::from(c[0]) * 0xc4;
+        (params[at], params[at + 1]) = (1, 1);
+        crate::le::idx::copy(&mut params[at + 2..at + 38], &c[2..38]);
+    }
+    status::OK
+}
+
 /// Row flags of `0x2080a0a7` / `0x2080a0a8` per domain (3 fixed, 5 or 6 a range), the same in
 /// both captures.
 const TESLA_CLOCK_FLAGS: [u32; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
@@ -9158,6 +9201,8 @@ pub const MAX_THERM_MONITORS: usize = 32;
 /// Pascal `XTAL4X` `UTILSCLK` frequency in kHz (`0x1a5e0`; stock divergence SD-4857: skips live
 /// `NV_PTRIM_SYS_UTILSCLK_OUT_SWITCH` `0x13718c` readout from `_nv059442rm` -> `_nv021004rm`).
 const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
+/// Full stock `BOARDOBJGRP_E32` capacity for VBIOS Frequency Controller Table 1.0.
+pub const MAX_FREQ_CONTROLLERS: usize = 32;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -9177,6 +9222,8 @@ pub struct VbiosTeslaClocks {
     pub nafll_read: bool,
     /// Thermal Monitor Table 1.0 (`BIT 'P'` v2 `+0x94`) was decoded cleanly for `0x20808543`.
     pub therm_monitors_read: bool,
+    /// Frequency Controller Table 1.0 was decoded cleanly for `0x20809025`.
+    pub freq_ctrl_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
     /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
@@ -9211,6 +9258,13 @@ pub struct VbiosTeslaClocks {
     /// Active Thermal Monitor `BOARDOBJGRP_E32` mask and `[rm_type (class_id + 1), phy_inst_idx]`.
     pub therm_monitor_mask: u32,
     pub therm_monitors: [[u8; 2]; MAX_THERM_MONITORS],
+    /// VBIOS Frequency Controller Table 1.0 header + active PI 1.0 entries (`0x20809025`):
+    /// `[slot, dom_idx, ctrl_id, parts_mode, clk_dom_mask(4), gains/deltas(20), slowdown, poison,
+    /// ba_idx, 0, ba_pct(2), hw_idx, 0, hw_pct(2)]` (bytes `2..38` match reply `+0x02..+0x26`).
+    pub freq_ctrl_sampling_ms: u16,
+    pub freq_ctrl_continuous: u8,
+    pub freq_ctrl_count: u8,
+    pub freq_controllers: [[u8; 38]; MAX_FREQ_CONTROLLERS],
 }
 
 impl VbiosTeslaClocks {
@@ -9222,6 +9276,7 @@ impl VbiosTeslaClocks {
         clk_progs_read: false,
         nafll_read: false,
         therm_monitors_read: false,
+        freq_ctrl_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
         fixed_mhz: [0; 2],
@@ -9241,6 +9296,10 @@ impl VbiosTeslaClocks {
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
         therm_monitor_mask: 0,
         therm_monitors: [[0; 2]; MAX_THERM_MONITORS],
+        freq_ctrl_sampling_ms: 0,
+        freq_ctrl_continuous: 0,
+        freq_ctrl_count: 0,
+        freq_controllers: [[0; 38]; MAX_FREQ_CONTROLLERS],
     };
 
     #[inline(never)]
@@ -9283,6 +9342,16 @@ impl VbiosTeslaClocks {
         }
     }
 
+    fn clear_freq_ctrl(&mut self) {
+        self.freq_ctrl_read = false;
+        self.freq_ctrl_sampling_ms = 0;
+        self.freq_ctrl_continuous = 0;
+        self.freq_ctrl_count = 0;
+        for c in &mut self.freq_controllers {
+            crate::le::idx::zero(c);
+        }
+    }
+
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
@@ -9318,6 +9387,7 @@ impl VbiosTeslaClocks {
         self.clear_nafll();
         self.clear_adc();
         self.clear_therm_monitors();
+        self.clear_freq_ctrl();
     }
 }
 
@@ -9389,6 +9459,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_nafll();
     out.clear_adc();
     out.clear_therm_monitors();
+    out.clear_freq_ctrl();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
@@ -9396,6 +9467,7 @@ pub fn read_prom_vbios_tesla_clocks(
     let mut nafll_tables = None;
     let mut adc_ptr = None;
     let mut therm_mon_token = None;
+    let mut freq_ctrl_ptr = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -9415,6 +9487,7 @@ pub fn read_prom_vbios_tesla_clocks(
             tables.image0_end,
             tables.expansion_delta,
         ));
+        freq_ctrl_ptr = tables.freq_ctrl_ptr_offset;
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -9539,6 +9612,9 @@ pub fn read_prom_vbios_tesla_clocks(
             if let Some(adc) = adc_ptr.filter(|_| out.nafll_read) {
                 read_tesla_adc_devices(&mut try_rd32, (adc, img_end, delta), out);
             }
+            if let Some(fc) = freq_ctrl_ptr {
+                read_tesla_freq_controllers(&mut try_rd32, (fc, img_end, delta), out);
+            }
         }
         if let Some(token) = therm_mon_token {
             read_tesla_therm_monitors(&mut try_rd32, token, out);
@@ -9612,6 +9688,86 @@ fn read_tesla_therm_monitors(
     out.therm_monitors_read = status.finish(ok).is_some();
     if !out.therm_monitors_read {
         out.clear_therm_monitors();
+    }
+}
+
+/// Decodes VBIOS Frequency Controller Table 1.0 (`BIT 'C'` v2 `+0x18`, `_nv000184rm`)
+/// into `out.freq_controllers` for `0x20809025`; fails closed without disturbing `out.read`.
+#[inline(never)]
+fn read_tesla_freq_controllers(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (ptr, img_end, delta): (u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        let base = adjust_prom_ptr(prom_u32(&mut rd32, ptr), img_end, delta)
+            .filter(|&a| a <= PROM_BYTES - 6)?;
+        let [ver, hsz, esz, ecnt] = core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
+        let [hsz, esz, ecnt] = [hsz, esz, ecnt].map(u32::from);
+        let sampling_ms = prom_u16(&mut rd32, base + 4);
+        let end = base.checked_add(hsz)?.checked_add(ecnt.checked_mul(esz)?)?;
+        if (ver & 0xf0) != 0x10
+            || hsz < 6
+            || esz < 0x1a
+            || !(1..=32).contains(&ecnt)
+            || sampling_ms == 0
+            || end > PROM_BYTES
+        {
+            return None;
+        }
+        out.freq_ctrl_sampling_ms = sampling_ms;
+        out.freq_ctrl_continuous = u8::from(hsz >= 7 && prom_u8(&mut rd32, base + 6) & 1 != 0);
+        let mut count = 0usize;
+        for slot in 0..ecnt {
+            let off = base + hsz + slot * esz;
+            let kind = prom_u8(&mut rd32, off) & 0x0f;
+            if kind == 0 {
+                continue;
+            }
+            let dom_idx = prom_u8(&mut rd32, off + 1);
+            if kind != 1
+                || count >= MAX_FREQ_CONTROLLERS
+                || usize::from(dom_idx) >= TESLA_CLK_DOMAIN_MASKS.len()
+            {
+                return None;
+            }
+            let (p0, p1) = (prom_u16(&mut rd32, off + 2), prom_u16(&mut rd32, off + 4));
+            let words: [u32; 5] =
+                core::array::from_fn(|k| prom_u32(&mut rd32, off + 6 + (k as u32) * 4));
+            if (words[3] as i32) > (words[4] as i32) {
+                return None;
+            }
+            let hw = if esz >= 0x26 {
+                prom_u32(&mut rd32, off + 34)
+            } else {
+                0xff
+            };
+            let ba = if esz >= 0x2a {
+                prom_u32(&mut rd32, off + 38)
+            } else {
+                0xff
+            };
+            let dst = &mut out.freq_controllers[count];
+            crate::le::idx::zero(dst);
+            (dst[0], dst[1], dst[2], dst[3]) =
+                (slot as u8, dom_idx, p0 as u8, ((p0 >> 8) & 3) as u8);
+            put(dst, 4, TESLA_CLK_DOMAIN_MASKS[usize::from(dom_idx)]);
+            for (k, w) in words.into_iter().enumerate() {
+                put(dst, 8 + k * 4, w);
+            }
+            (dst[28], dst[29], dst[30], dst[34]) =
+                (p1 as u8, ((p1 >> 8) & 1) as u8, ba as u8, hw as u8);
+            crate::le::idx::put_u16(dst, 32, (ba >> 8) as u16);
+            crate::le::idx::put_u16(dst, 36, (hw >> 8) as u16);
+            count += 1;
+        }
+        (count > 0).then(|| out.freq_ctrl_count = count as u8)
+    })();
+    out.freq_ctrl_read = status.finish(ok).is_some();
+    if !out.freq_ctrl_read {
+        out.clear_freq_ctrl();
     }
 }
 
