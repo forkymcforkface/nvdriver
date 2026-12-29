@@ -6433,6 +6433,51 @@ pub fn clk_domains_info_tesla(
     status::OK
 }
 
+/// Domain types for `0x2080901b` (`CLK_DOMAIN_30_MASTER = 5`, `CLK_DOMAIN_30_SLAVE = 6`,
+/// `CLK_DOMAIN_3X_FIXED = 3`), matching `TESLA_CLK_DOMAINS_WORDS`.
+const TESLA_CLK_DOMAIN_TYPES: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
+
+/// `0x2080901b` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_CONTROL`, 1980 B) on Tesla P4/P40:
+/// stock `_nv057529rm` -> `_nv012623rm` -> `_nv020300rm` -> `_nv017919rm` (writes `params[0] =
+/// 0xff`, validates input `objMask` at `params[4..8]` against `0x1ff` returning `INVALID_DATA` on
+/// out-of-range bits, loops requested slots via `_nv012622rm` `(slot + 1) * 0x3c`) ->
+/// `_nv020252rm` (`entry[0..2] = [type, type]`) and `_nv020249rm` (for programmable types 5/6,
+/// copies 40 zero delta bytes into `entry[0x08..0x30]`; fixed type 3 leaves `entry[0x08..0x30]`
+/// untouched). `_nv020300rm` then writes header flags (`0x08..0x0e = [0, 0, 1, 1, 0, 0]`,
+/// `0x38 = 0`, from `_nv019963rm`) and 40 zero global delta bytes at `0x10..0x38`.
+#[inline(never)]
+pub fn clk_domains_control_tesla(params: &mut [u8]) -> NvStatus {
+    if params.len() != 1980 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[0] = 0xff;
+    let req_mask = get(params, 4);
+    let active_mask = (1u32 << TESLA_CLK_DOMAIN_TYPES.len()) - 1;
+    if req_mask & !active_mask != 0 {
+        return status::INVALID_DATA;
+    }
+    for (slot, &kind) in TESLA_CLK_DOMAIN_TYPES.iter().enumerate() {
+        if (req_mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let at = (slot + 1) * 0x3c;
+        params[at] = kind;
+        params[at + 1] = kind;
+        if kind != 3 {
+            zero_slice(&mut params[at + 0x08..at + 0x30]);
+        }
+    }
+    params[0x08] = 0;
+    params[0x09] = 0;
+    params[0x0a] = 1;
+    params[0x0b] = 1;
+    params[0x0c] = 0;
+    params[0x0d] = 0;
+    zero_slice(&mut params[0x10..0x38]);
+    params[0x38] = 0;
+    status::OK
+}
+
 /// `NV2080_CTRL_CLK_DOMAIN_*` bit per `clocksHAL == 2` domain (matches `TESLA_CLK_DOMAINS_WORDS`).
 const TESLA_CLK_DOMAIN_MASKS: [u32; 9] = [
     0x1000, 0x4000, 0x10, 0x8000, 0x1_0000, 0x10_0000, 0x8_0000, 0x40, 0x20_0000,

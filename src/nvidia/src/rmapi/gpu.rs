@@ -17365,6 +17365,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
+            // `_nv057529rm` (`0x2080901b`, 1980 B): Pascal Boost 3.0 clock-domain group control.
+            // Keep R620 2,108 B (`0x40`-stride) and virtual/non-Tesla GPUs on `ctrl_ext2` fallback.
+            ctrl_ext2::CMD_CLK_901B
+                if gpu.is_physical() && gpu.tesla_clocks().is_some() && params.len() == 1980 =>
+            {
+                crate::rmapi::nvml_ctrl::clk_domains_control_tesla(params)
+            }
             // GP100: stock's clock domain list and the tables NVML reads by its order (the
             // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
             CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
