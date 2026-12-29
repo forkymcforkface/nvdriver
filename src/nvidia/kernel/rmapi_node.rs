@@ -8251,7 +8251,9 @@ mod recovery_tests {
             nv_rs_rmapi_gpu_remove, publish_vbios_volt_devices_storage, test_rmapi_node,
         };
         use crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard;
-        use nv_rs_core::rmapi::nvml_ctrl::{reset_vbios_volt_devices, volt_devices_get_info};
+        use nv_rs_core::rmapi::nvml_ctrl::{
+            reset_vbios_volt_devices, volt_devices_get_control, volt_devices_get_info,
+        };
         use nv_rs_core::{le::idx, rmapi::gpu::GpuFacts, rmapi::status};
         struct ClearVolt;
         impl Drop for ClearVolt {
@@ -8293,12 +8295,15 @@ mod recovery_tests {
             let mut dec = None;
             // SAFETY: null PCI handle; caller installs `AcpiImageGuard` when testing ACPI `_ROM`.
             unsafe {
-                super::read_vbios_facts_with_pwr_devices(
+                super::read_vbios_facts_with_pwr_topology(
                     core::ptr::null_mut(),
                     f,
                     |a| rd(a).unwrap_or(0),
                     rd,
                     false,
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -8335,7 +8340,7 @@ mod recovery_tests {
         // Keep BIT and the rated clock on page zero. Truncation makes only the
         // voltage device page unavailable.
         let mut pages = std::vec![0u8; 0x2000];
-        pages[..0x1000].copy_from_slice(&acpi_rom);
+        idx::copy(&mut pages[..0x1000], &acpi_rom);
         pages.copy_within(0x340..0x35c, 0x1340);
         idx::put_u32(&mut pages, 0x26c, 0x1340);
         idx::put_u32(&mut pages, 0x238, 0x700);
@@ -8390,6 +8395,14 @@ mod recovery_tests {
             assert_eq!(activate(Ok(())), Ok(()));
             let live = (*node.node).gpus.facts(gpu_id).unwrap();
             assert_eq!(q(live), (status::OK, 1, 0x0006_1a80));
+            let mut ctrl_reply = std::vec![0u8; 0x188];
+            idx::put_u32(&mut ctrl_reply, 4, 1);
+            let mut ctrl_st = status::NOT_SUPPORTED;
+            live.vbios_volt_devices
+                .unwrap()
+                .with_table(|d| ctrl_st = volt_devices_get_control(d, &mut ctrl_reply));
+            assert_eq!(ctrl_st, status::OK);
+            assert_eq!(idx::u32(&ctrl_reply, 8 + 4), 0x80);
             let handle = live.vbios_volt_devices.unwrap();
             assert_eq!(activate(Err(-12)), Err(-12));
             assert!((*node.node).gpus.facts(gpu_id).unwrap().vbios_volt_devices.is_none());
@@ -25233,13 +25246,13 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1170_00a2, 0x139b_10de, 0, 0xa1);
     // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
     unsafe {
-        read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None, None, None, None, None, None)
+        read_legacy_vbios_facts(pci, &mut facts, gpu_id, rd, try_rd, None, None, None, None, None, None, None, None)
     };
     assert!(facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_some());
     assert_eq!(gpu_vbios_power_limits(gpu_id), facts.vbios_pwr_limits);
     // SAFETY: the test GPU has no PCI handle to use, and the facts are the test's own.
     unsafe {
-        read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None, None, None, None, None, None)
+        read_legacy_vbios_facts(pci, &mut facts, gpu_id, |_| 0, none, None, None, None, None, None, None, None, None)
     };
     assert!(!facts.vbios_pwr_limits_not_tgp && facts.vbios_pwr_limits.is_none());
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);

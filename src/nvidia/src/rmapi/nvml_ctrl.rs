@@ -11602,6 +11602,7 @@ pub fn reset_vbios_volt_devices(dst: &mut VbiosVoltDevices) {
 pub fn copy_vbios_volt_devices(dst: &mut VbiosVoltDevices, src: &VbiosVoltDevices) {
     dst.obj_mask = src.obj_mask;
     crate::le::idx::copy(&mut dst.entries_le, &src.entries_le);
+    crate::le::idx::copy(&mut dst.switch_delay_us_le, &src.switch_delay_us_le);
 }
 
 /// Decodes VBIOS Voltage Device Table 1.0 PWM entries (`24..=31`-byte rows, `_nv000275rm` +
