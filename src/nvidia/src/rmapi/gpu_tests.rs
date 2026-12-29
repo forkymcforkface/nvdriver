@@ -46338,6 +46338,96 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
 }
 
 #[test]
+fn vbios_volt_rails_control_0x2080b213_matches_stock() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B213 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        try_read_prom_vbios_volt_rail_mask as read_rails, volt_rails_get_control as ctrl,
+    };
+    let build_prom = |tbl: &[u8], pol: bool| -> [u8; 0x800] {
+        let mut rom = [0u8; 0x800];
+        put_u32(&mut rom, 0x10, 0xbadf_0000);
+        rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x1bb] = rom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_sub(b));
+        rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2]);
+        for (o, v) in [(0x268, 0x300), (0x26c, 0x340)] {
+            put_u32(&mut rom, o, v);
+        }
+        if pol {
+            put_u32(&mut rom, 0x270, 0x400);
+            rom[0x400..0x406].copy_from_slice(&[0x10, 5, 9, 1, 0, 1]);
+        }
+        rom[0x300..0x300 + tbl.len()].copy_from_slice(tbl);
+        rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+        rom
+    };
+    let rd = |rom: &[u8], a: u64| -> Option<u32> {
+        let o = a.checked_sub(0x30_0000)? as usize;
+        (o + 4 <= rom.len()).then(|| u32::from_le_bytes(rom[o..o + 4].try_into().unwrap()))
+    };
+    let dec = |tbl: &[u8], pol: bool| read_rails(true, |a| rd(&build_prom(tbl, pol), a));
+    // Exact Tesla P4 `board.rom` BIT 'P' +0x68 Voltage Rail Table 1.0 (`0x4e63`: 2 rails, HAL 1).
+    let p4_tbl = [
+        0x10, 5, 11, 2, 1, 0, 0x35, 0x0c, 0, 2, 0xff, 4, 0, 3, 5, 0xff, 0, 0x35, 0x0c, 0, 6, 0xff,
+        8, 0, 7, 9, 0xff,
+    ];
+    let gv100 = [0x10, 5, 12, 1, 0, 0, 0x35, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut extra = [0u8; 5 + 3 * 11];
+    extra[..p4_tbl.len()].copy_from_slice(&p4_tbl);
+    extra[3] = 3;
+    let mut zero_boot = p4_tbl;
+    put_u32(&mut zero_boot, 16, 0);
+    assert_eq!(dec(&p4_tbl, true), Some(3));
+    assert_eq!((dec(&gv100, true), dec(&extra, true)), (Some(1), Some(3)));
+    assert_eq!((dec(&zero_boot, true), dec(&p4_tbl, false)), (None, None));
+    let p4_rom = build_prom(&p4_tbl, true);
+    for f in [None, Some(0xbadf_0100)] {
+        assert_eq!(
+            read_rails(true, |a| if a == 0x30_0310 { f } else { rd(&p4_rom, a) }),
+            None
+        );
+    }
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .vbios_volt_rail_mask = Some(3);
+    let mut out = std::vec![0x55u8; 0x40c];
+    put_u32(&mut out, 4, 3);
+    assert_eq!(p4.control(CMD, &mut out), status::OK.0);
+    assert_eq!((out[0], word(&out, 4), out[8]), (0xff, 3, 0));
+    assert_eq!((&out[1..4], &out[9..12]), (&[0x55; 3][..], &[0x55; 3][..]));
+    assert_eq!(&out[0x4c..0x6c], &[0x55; 0x20]);
+    for b in [0x0cusize, 0x2c] {
+        assert_eq!((out[b], &out[b + 1..b + 4]), (2, &[0x55; 3][..]));
+        assert_eq!(
+            (&out[b + 4..b + 0x1d], &out[b + 0x1d..b + 0x20]),
+            (&[0u8; 0x19][..], &[0x55; 3][..])
+        );
+    }
+    for (mask, rc, r0, r1, b8) in [
+        (2, status::OK.0, 0x55, 2, 0),
+        (0, status::OK.0, 0x55, 0x55, 0),
+        (4, status::INVALID_DATA.0, 0x55, 0x55, 0x55),
+    ] {
+        let mut buf = std::vec![0x55u8; 0x40c];
+        put_u32(&mut buf, 4, mask);
+        assert_eq!(p4.control(CMD, &mut buf), rc);
+        assert_eq!((buf[0], buf[8], buf[0x0c], buf[0x2c]), (0xff, b8, r0, r1));
+    }
+    let mut short = std::vec![0u8; 0x40b];
+    assert_eq!(p4.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+    assert_eq!(ctrl(Some(3), &mut short), status::INVALID_PARAM_STRUCT);
+    let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut untouched = std::vec![0x55u8; 0x40c];
+    assert_eq!(empty.control(CMD, &mut untouched), status::NOT_SUPPORTED.0);
+    assert_eq!(untouched, std::vec![0x55u8; 0x40c]);
+}
+
+#[test]
 fn semsurf_slot_mode_reconstruct_and_status_helpers() {
     use super::gpu::*;
     use super::memory::{MappingContext, OsMemory, OsToken};

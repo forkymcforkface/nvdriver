@@ -10044,11 +10044,12 @@ pub fn try_read_prom_gm107_gpc_volt_flag(
 /// REA records: `reports/vbios-voltage-map-rea/` for the legacy path. Hardware: stock
 /// 580.196.07 answers the VOLT 3.x rail and device controls `0x2080b202`/`0x2080b205` on a
 /// V100, so it built these groups there (`HANDOFF.md`, section 0-Z).
-/// Shared `_nv060808rm` VOLT 3.x 3-group chain (`BIT 'P'` v2 dwords 26..=28).
-fn volt3x_policy_table_in(
+/// Shared `_nv060808rm` VOLT 3.x 3-group chain (`BIT 'P'` v2 dwords 26..=28), returning the
+/// Voltage Rail Table (`+0x68`) and Voltage Policy Table (`+0x70`) headers.
+fn volt3x_tables_in(
     rd32: &mut impl FnMut(u64) -> u32,
     header: BitDirHeader,
-) -> Option<Option<PerfGroupTable>> {
+) -> Option<Option<(PerfGroupTable, PerfGroupTable)>> {
     // `_nv037435rm` reads BIT 'P' v2 dwords 26.. only with its `29d` format (token > 0x73 bytes).
     let Some(loc) = prom_bit_perf_group_in(rd32, header, 0x74)? else {
         return Some(None);
@@ -10065,16 +10066,104 @@ fn volt3x_policy_table_in(
     if !devs.devices_built(rd32)? {
         return Some(None);
     }
-    PerfGroupTable::at_slot(rd32, loc, 28 * 4)
+    let Some(policies) = PerfGroupTable::at_slot(rd32, loc, 28 * 4)? else {
+        return Some(None);
+    };
+    Some(Some((rails, policies)))
 }
 
 #[inline(never)]
 pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     let header = prom_bit_scan(&mut rd32, true)?;
-    match volt3x_policy_table_in(&mut rd32, header)? {
-        Some(policies) => policies.policies_built(&mut rd32),
+    match volt3x_tables_in(&mut rd32, header)? {
+        Some((_, policies)) => policies.policies_built(&mut rd32),
         None => Some(false),
     }
+}
+
+/// Decodes the active VOLT 3.x rail bitmask (`BIT 'P'` v2 slot `0x68`, `_nv000277rm` ->
+/// `_nv000915rm` + `_nv060773rm`) after verifying the `_nv060808rm` 3-group chain; returns
+/// `None` when VOLT 3.x is not built, any rail has zero `bootVoltageuV`, or any read/PRI fails.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_rail_mask(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    let mut s = PromReadStatus::default();
+    let header = s.find_bit(&mut rd, pri, true)?;
+    let mask = {
+        let mut r = s.pri(pri, &mut rd);
+        let (rails, policies) = volt3x_tables_in(&mut r, header)??;
+        if !policies.policies_built(&mut r)? {
+            return None;
+        }
+        // `_nv000915rm` (`0x2a5589`) reads all `count` entries before `_nv060958rm` skips
+        // out-of-HAL indices; require the full table extent to fit in `PROM_BYTES`.
+        if !crate::gpu::rom_bit::table_extent_fits(
+            PROM_BYTES as usize,
+            rails.ptr as usize,
+            rails.header_size as usize,
+            rails.entry_size as usize,
+            rails.count as usize,
+        ) {
+            return None;
+        }
+        let mask = rails.rail_mask()?;
+        let active = mask.count_ones();
+        // `_nv060773rm` (`0x9ca9cd`) rejects any constructed rail with `bootVoltageuV == 0`.
+        for idx in 0..active {
+            let off = rails.ptr + rails.header_size + idx * rails.entry_size;
+            if prom_u32(&mut r, off) == 0 {
+                return None;
+            }
+        }
+        mask
+    };
+    (!s.failed).then_some(mask)
+}
+
+/// `0x2080b213` (`NV2080_CTRL_CMD_VOLT_VOLT_RAILS_GET_CONTROL`, `1,036` B, `_nv058691rm` ->
+/// `_nv060782rm` -> `_nv017919rm` -> `_nv060778rm` -> `_nv060747rm` -> `_nv018077rm`).
+///
+/// `_nv017919rm` writes `super.type = 0xff` (`params[0]`) before validating the E32 `objMask`
+/// (`params[4..8]`) as a subset of `rail_mask` (`_nv018067rm` -> `INVALID_DATA` `0x25`). For each
+/// selected rail `idx`, `_nv060778rm` indexes `0x0c + idx * 0x20`: `_nv018077rm` writes
+/// `entry[0] = 2` (`VOLT_RAIL_3X` v1.0), and `_nv060747rm` writes zeroed `voltOffsetuV[6]`
+/// (`+4..+28`, `_nv060774rm`) and `0x8a(%rail) = 0` (`+28`, `_nv016643rm` no-op on v1.0).
+/// `_nv060782rm` then writes `params[8] = 0` (`0x2a1(%pVoltRails)`, `_nv060966rm`).
+#[inline(never)]
+pub fn volt_rails_get_control(rail_mask: Option<u32>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x40c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(mask) = rail_mask.filter(|&m| m != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    params[0] = 0xff;
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & !mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for idx in 0..32 {
+        if (caller_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x0c + idx * 0x20;
+        params[base] = 2;
+        crate::le::idx::zero(&mut params[base + 4..base + 0x1c]);
+        params[base + 0x1c] = 0;
+    }
+    params[8] = 0;
+    status::OK
+}
+
+/// `0x2080b213` dispatched from `GpuFacts::vbios_volt_rail_mask`.
+#[inline(never)]
+pub fn volt_rails_get_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    volt_rails_get_control(gpu.vbios_volt_rail_mask, params)
 }
 
 /// Maximum VOLT 3.x policy slots (`BOARDOBJGRP_E32`, `_nv016605rm` `0x9d4148`).
@@ -10125,7 +10214,7 @@ pub fn try_read_prom_vbios_volt_policies_into(
     };
     {
         let mut r = s.pri(pri, &mut rd);
-        let Some(Some(t)) = volt3x_policy_table_in(&mut r, header) else {
+        let Some(Some((_, t))) = volt3x_tables_in(&mut r, header) else {
             return false;
         };
         let fits = crate::gpu::rom_bit::table_extent_fits(

@@ -7878,6 +7878,7 @@ unsafe fn read_vbios_facts_with_pwr_topology(
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
         facts.vbios_fan_cooler_built = None;
+        facts.vbios_volt_rail_mask = None;
         facts.volt_legacy_block = None;
         if thermal_channel.is_some() {
             facts.vbios_thermal_channel = None;
@@ -7927,6 +7928,10 @@ unsafe fn read_vbios_facts_with_pwr_topology(
             }
             facts.vbios_volt3x_built =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+            if facts.vbios_volt3x_built == Some(true) {
+                facts.vbios_volt_rail_mask =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(true, try_rd);
+            }
             facts.vbios_fan_cooler_built =
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
@@ -8108,6 +8113,27 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                                 |addr| acpi_cache.try_read32(addr, acpi_fetch),
                                 try_rd,
                             );
+                    } else if facts.vbios_volt3x_built == Some(true) {
+                        acpi_cache.clear_failed_page();
+                        let acpi_rails = if acpi_volt3x == Some(true) {
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                                false,
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            )
+                        } else {
+                            None
+                        };
+                        let acpi_failed = acpi_cache.take_read_failure();
+                        facts.vbios_volt_rail_mask = if acpi_volt3x == Some(true) && !acpi_failed {
+                            acpi_rails
+                        } else {
+                            acpi_rails.or_else(|| {
+                                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                                    true, try_rd,
+                                )
+                            })
+                        };
+                        acpi_cache.clear_failed_page();
                     }
                     if let Some(dev_slot) = thermal_device.as_deref_mut() {
                         acpi_cache.clear_failed_page();
@@ -8219,6 +8245,12 @@ unsafe fn read_vbios_facts_with_pwr_topology(
                 }
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                if facts.vbios_volt3x_built == Some(true) {
+                    facts.vbios_volt_rail_mask =
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_volt_rail_mask(
+                            true, try_rd,
+                        );
+                }
                 facts.vbios_fan_cooler_built =
                     nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
@@ -23739,6 +23771,61 @@ fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
     let results: std::vec::Vec<_> = (1..=calls).filter_map(|call| read(call).1).collect();
     assert!(!results.contains(&(false, false)));
     assert!(results.contains(&(false, true)) && results.contains(&(true, false)));
+}
+
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_publishes_and_resets_volt_rail_mask() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard;
+    use nv_rs_core::le::idx;
+    let build_rom = |boot_uv: u32| -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x2000];
+        idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
+        prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+        prom_token(&mut rom, 0x112, b'P', 2, 0x74, 0x300);
+        rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, &b| s.wrapping_sub(b));
+        put_u32(&mut rom, 0x200, 0x8604_0000);
+        // 5-byte rail header on page 0 (`0x0ffb..0x1000`), rail entries on page 1 (`0x1000`).
+        for (o, v) in [(0x368, 0x0ffb), (0x36c, 0x440), (0x370, 0x480), (0x1000, boot_uv), (0x100b, 0x000c_3500)] {
+            put_u32(&mut rom, o, v);
+        }
+        idx::copy(&mut rom[0x0ffb..0x1000], &[0x10, 5, 11, 2, 1]);
+        idx::copy(&mut rom[0x440..0x445], &[0x10, 4, 0x18, 1, 2]);
+        idx::copy(&mut rom[0x480..0x486], &[0x10, 5, 9, 1, 0, 1]);
+        rom
+    };
+    let rd = |rom: &[u8], a: u64| -> u32 {
+        let i = a.wrapping_sub(0x30_0000) as usize;
+        if i + 4 <= rom.len() { idx::u32(rom, i) } else { 0 }
+    };
+    let (p4, bad) = (build_rom(0x000c_3500), build_rom(0));
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    // SAFETY: null PCI token; BAR0 closures read only local buffers.
+    unsafe {
+        read_vbios_facts(ptr::null_mut(), &mut facts, |a| rd(&p4, a), |a| Some(rd(&p4, a)), false, None, None, None);
+    }
+    assert_eq!((facts.vbios_volt3x_built, facts.vbios_volt_rail_mask), (Some(true), Some(0x3)));
+    // SAFETY: null PCI token; empty BAR0 closures clear stale activation facts.
+    unsafe {
+        read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None, None);
+    }
+    assert_eq!(facts.vbios_volt_rail_mask, None);
+    for (img, fail_off, expected, expect_bar0) in [(&p4, 0u32, Some(0x3), false), (&bad, 0, None, false), (&p4, 0x1000, Some(0x3), true)] {
+        let bar0_hits = core::cell::Cell::new(0usize);
+        let _guard = AcpiImageGuard::install(img);
+        let try_bar0 = |a: u64| {
+            if a >= 0x30_1000 { bar0_hits.set(bar0_hits.get() + 1); }
+            Some(rd(&p4, a))
+        };
+        // SAFETY: null PCI handle; `AcpiImageGuard` keeps `img` installed and resets on drop.
+        unsafe {
+            if fail_off != 0 { nv_rs_test_rom_acpi_fail_once(fail_off); }
+            read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, try_bar0, false, None, None, None);
+        }
+        assert_eq!((facts.vbios_volt3x_built, facts.vbios_volt_rail_mask, bar0_hits.get() > 0), (Some(true), expected, expect_bar0));
+    }
 }
 
 /// The rated and the boost clock of a Maxwell board whose version comes from the ACPI `_ROM` image,
