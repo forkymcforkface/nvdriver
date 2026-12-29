@@ -5145,6 +5145,77 @@ pub fn perf_clocks_throttle_reasons_counters(
     status::OK
 }
 
+/// Wire size of `0x2080a61c` (`_nv058595rm`, `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`):
+/// 4-byte `policyIdx` header (`u8` at `+0`, 3 padding bytes) + 228-byte (`0xe4`) policy entry.
+pub const LEN_PMGR_PWR_POLICY_IDX_INFO_GET: usize = 4 + PWR_POLICY_ENTRY_STRIDE;
+const PWR_POLICY_ENTRY_BASE: usize = 0x58;
+const PWR_POLICY_ENTRY_STRIDE: usize = 0xe4;
+const PWR_POLICY_IDX_MAX: u8 = 0x12;
+
+/// Non-zero words of the GV100-SXM2-32GB `0x2080a618` reply (`Min=150W, Default=300W, Max=300W`),
+/// shared by [`pmgr_pwr_policy_info`] and [`pmgr_pwr_policy_idx_info_for_limits`].
+const GV100_PWR_POLICY_INFO_WORDS: [(usize, u32); 59] = [
+    (0x0000, 0x130),
+    (0x0004, 0x8013),
+    (0x0008, 0x8001),
+    (0x0010, 0x12),
+    (0x0028, 0x00ff_ff04),
+    (0x002c, 0x14),
+    (0x0030, 0x0014_0014),
+    (0x0034, 0x32),
+    (0x0038, 0x1),
+    (0x0044, 0xffff_04ff),
+    (0x0048, 0xffff_ff0f),
+    (0x004c, 0xffff_ffff),
+    (0x0050, 0xffff_ffff),
+    (0x0054, 0x00ff_ffff),
+    (0x0058, 0x30),
+    (0x005c, 0x10b),
+    (0x0060, 0x11170),
+    (0x0064, 0x4c_4f28),
+    (0x0068, 0x4c_4f28),
+    (0x006c, 0xffff_ffff),
+    (0x0070, 0xffff_ffff),
+    (0x0074, 0xffff_ffff),
+    (0x0088, 0x00ff_0000),
+    (0x008c, 0x0001_0001),
+    (0x0090, 0xffff),
+    (0x0130, 0x1),
+    (0x013c, 0x30),
+    (0x0140, 0x703),
+    (0x0144, 0x1),
+    (0x0148, 0xf_4628),
+    (0x014c, 0xf_4628),
+    (0x0150, 0xffff_ffff),
+    (0x0154, 0xffff_ffff),
+    (0x0158, 0xffff_ffff),
+    (0x0164, 0x1_0000),
+    (0x0214, 0x1),
+    (0x03e8, 0x30),
+    (0x03ec, 0x3),
+    (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
+    (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
+    (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
+    (0x03fc, 0xffff_ffff),
+    (0x0400, 0xffff_ffff),
+    (0x0404, 0xffff_ffff),
+    (0x04c0, 0x1),
+    (0x0db4, 0x30),
+    (0x0db8, 0x10b),
+    (0x0dbc, 0x1),
+    (0x0dc0, 0x4c_4f28),
+    (0x0dc4, 0x4c_4f28),
+    (0x0dc8, 0xffff_ffff),
+    (0x0dcc, 0xffff_ffff),
+    (0x0dd0, 0xffff_ffff),
+    (0x0de4, 0x00ff_0001),
+    (0x0de8, 0x0001_0001),
+    (0x0dec, 0xffff),
+    (0x0e8c, 0x1),
+    (0x1cd8, 0x3),
+    (0x217c, 0x7fff_ffff),
+];
+
 /// 0x2080a618 `_nv058593rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes):
 /// GV100-SXM2-32GB power policy info (Min=150W, Default=300W, Max=300W).
 #[inline(never)]
@@ -5153,68 +5224,7 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    const WORDS: [(usize, u32); 59] = [
-        (0x0000, 0x130),
-        (0x0004, 0x8013),
-        (0x0008, 0x8001),
-        (0x0010, 0x12),
-        (0x0028, 0x00ff_ff04),
-        (0x002c, 0x14),
-        (0x0030, 0x0014_0014),
-        (0x0034, 0x32),
-        (0x0038, 0x1),
-        (0x0044, 0xffff_04ff),
-        (0x0048, 0xffff_ff0f),
-        (0x004c, 0xffff_ffff),
-        (0x0050, 0xffff_ffff),
-        (0x0054, 0x00ff_ffff),
-        (0x0058, 0x30),
-        (0x005c, 0x10b),
-        (0x0060, 0x11170),
-        (0x0064, 0x4c_4f28),
-        (0x0068, 0x4c_4f28),
-        (0x006c, 0xffff_ffff),
-        (0x0070, 0xffff_ffff),
-        (0x0074, 0xffff_ffff),
-        (0x0088, 0x00ff_0000),
-        (0x008c, 0x0001_0001),
-        (0x0090, 0xffff),
-        (0x0130, 0x1),
-        (0x013c, 0x30),
-        (0x0140, 0x703),
-        (0x0144, 0x1),
-        (0x0148, 0xf_4628),
-        (0x014c, 0xf_4628),
-        (0x0150, 0xffff_ffff),
-        (0x0154, 0xffff_ffff),
-        (0x0158, 0xffff_ffff),
-        (0x0164, 0x1_0000),
-        (0x0214, 0x1),
-        (0x03e8, 0x30),
-        (0x03ec, 0x3),
-        (0x03f0, 0x249f0), // 150,000 mW (Min Power Limit)
-        (0x03f4, 0x493e0), // 300,000 mW (Default Power Limit)
-        (0x03f8, 0x493e0), // 300,000 mW (Max Power Limit)
-        (0x03fc, 0xffff_ffff),
-        (0x0400, 0xffff_ffff),
-        (0x0404, 0xffff_ffff),
-        (0x04c0, 0x1),
-        (0x0db4, 0x30),
-        (0x0db8, 0x10b),
-        (0x0dbc, 0x1),
-        (0x0dc0, 0x4c_4f28),
-        (0x0dc4, 0x4c_4f28),
-        (0x0dc8, 0xffff_ffff),
-        (0x0dcc, 0xffff_ffff),
-        (0x0dd0, 0xffff_ffff),
-        (0x0de4, 0x00ff_0001),
-        (0x0de8, 0x0001_0001),
-        (0x0dec, 0xffff),
-        (0x0e8c, 0x1),
-        (0x1cd8, 0x3),
-        (0x217c, 0x7fff_ffff),
-    ];
-    apply_words(params, &WORDS);
+    apply_words(params, &GV100_PWR_POLICY_INFO_WORDS);
     put(params, 0x1ce0, 0x1000_0000);
     put(params, 0x1d00, 0x100);
     put(params, 0x1d04, 0x1000_0000);
@@ -5741,43 +5751,55 @@ const GP100_PCIE_PWR_POLICIES: [(usize, u32, [u32; 3]); 9] = [
 ];
 const GP100_PCIE_BOARD_POLICY: usize = 2;
 
+/// Non-limit words of the Tesla P100 PCIe 16 GB `0x2080a618` reply, shared by
+/// [`gp100_pcie_pwr_policy_info`] and [`gp100_pcie_pwr_policy_idx_info`].
+const GP100_PCIE_PWR_POLICY_WORDS: [(usize, &[u32]); 29] = [
+    (0x0000, &[0x130, 0xc49f, 0xc001]),
+    (0x0010, &[0x49e]),
+    (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
+    (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
+    (0x0050, &[0xffff_ffff, 0xff_ffff]),
+    (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x0164, &[0x1_0000]),
+    (0x0240, &[0x0c00_072b, 0x1080]),
+    (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
+    (0x0264, &[0x10ff, 0x2]),
+    (0x0274, &[0xff, 0x0102_0002]),
+    (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
+    (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
+    (0x02f4, &[0x1]),
+    (0x06c0, &[0xff00_00ff]),
+    (0x096c, &[0xff00_00ff]),
+    (0x0cf8, &[0x1]),
+    (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
+    (0x1cd8, &[0x63]),
+    (0x1ce0, &[0x1000_0000]),
+    (0x1d00, &[0x100, 0x1000_0000]),
+    (0x1d90, &[0x700, 0x1000_0000]),
+    (0x1db4, &[0xa00, 0x1000_0000]),
+    (0x215c, &[0xff]),
+    (0x2164, &[0xff]),
+    (0x216c, &[0xff]),
+    (0x2174, &[0xff]),
+    (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
+];
+
+fn write_gp100_pwr_policy_entry(dst: &mut [u8], at: usize, kind: u32, mw: &[u32; 3]) {
+    put(dst, at, 0x30);
+    put(dst, at + 0x04, kind);
+    for (i, &value) in mw.iter().enumerate() {
+        put(dst, at + 0x08 + 4 * i, value);
+        put(dst, at + 0x14 + 4 * i, u32::MAX);
+    }
+    put(dst, at + 0xd8, 1);
+}
+
 /// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
 /// nothing here acts on a policy.
 /// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
-    // The words outside the limits. The low byte of 0x28 is the index of the board policy.
-    const WORDS: [(usize, &[u32]); 29] = [
-        (0x0000, &[0x130, 0xc49f, 0xc001]),
-        (0x0010, &[0x49e]),
-        (0x0028, &[0xff_ff02, 0x14, 0x14_0014, 0x32, 0x1000]),
-        (0x0044, &[0xffff_02ff, 0xffff_0e0f, 0xffff_ffff]),
-        (0x0050, &[0xffff_ffff, 0xff_ffff]),
-        (0x0088, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x0164, &[0x1_0000]),
-        (0x0240, &[0x0c00_072b, 0x1080]),
-        (0x0250, &[0x1_0000, 0xff, 0xff00_0002]),
-        (0x0264, &[0x10ff, 0x2]),
-        (0x0274, &[0xff, 0x0102_0002]),
-        (0x0284, &[0x100, 0xffff_0000, 0xffff, 0x1000_0000, 0x1000]),
-        (0x02d0, &[0xffff_ffff, 0x1000_0000, 0x1000]),
-        (0x02f4, &[0x1]),
-        (0x06c0, &[0xff00_00ff]),
-        (0x096c, &[0xff00_00ff]),
-        (0x0cf8, &[0x1]),
-        (0x0d00, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x0de4, &[0xff_0001, 0x1_0001, 0x102]),
-        (0x1cd8, &[0x63]),
-        (0x1ce0, &[0x1000_0000]),
-        (0x1d00, &[0x100, 0x1000_0000]),
-        (0x1d90, &[0x700, 0x1000_0000]),
-        (0x1db4, &[0xa00, 0x1000_0000]),
-        (0x215c, &[0xff]),
-        (0x2164, &[0xff]),
-        (0x216c, &[0xff]),
-        (0x2174, &[0xff]),
-        (0x217c, &[0x7fff_ffff, 0x1, 0x0101_0000]),
-    ];
     if params.len() < 8620 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -5785,23 +5807,95 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
     let board = [limits.min_mw, limits.default_mw, limits.max_mw];
     // By reference: a copy of the tables would be a call of `memcpy`.
     for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
-        let at = 0x58 + index * 0xe4;
-        put(params, at, 0x30);
-        put(params, at + 0x04, *kind);
+        let at = PWR_POLICY_ENTRY_BASE + index * PWR_POLICY_ENTRY_STRIDE;
         let mw = if *index == GP100_PCIE_BOARD_POLICY {
             &board
         } else {
             rated
         };
-        for (i, &value) in mw.iter().enumerate() {
-            put(params, at + 0x08 + 4 * i, value);
-            put(params, at + 0x14 + 4 * i, u32::MAX);
-        }
-        put(params, at + 0xd8, 1);
+        write_gp100_pwr_policy_entry(params, at, *kind, mw);
     }
-    for &(at, words) in &WORDS {
+    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
         for (i, &word) in words.iter().enumerate() {
             put(params, at + 4 * i, word);
+        }
+    }
+    status::OK
+}
+
+fn pwr_policy_idx_dst<'a>(
+    params: &'a mut [u8],
+    map: &[(u8, usize)],
+) -> Result<(usize, usize, usize, &'a mut [u8]), NvStatus> {
+    if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let idx = params[0];
+    if idx > PWR_POLICY_IDX_MAX {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let slot = match map.iter().find(|&&(k, _)| k == idx) {
+        Some(&(_, v)) => v,
+        None => return Err(status::NOT_SUPPORTED),
+    };
+    let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
+    let dst = &mut params[4..LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+    zero_slice(dst);
+    Ok((slot, start, start + PWR_POLICY_ENTRY_STRIDE, dst))
+}
+
+/// `0x2080a61c` `_nv058595rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`, 232 bytes):
+/// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) against the semantic
+/// `policyIdxs[0..19]` table exposed by [`pmgr_pwr_policy_info_for_limits`] (`+0x44..+0x57`) and
+/// writes the matching 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO` (`_nv053652rm`) into
+/// `params[4..232]`, preserving `params[0..4]` and leaving `params` untouched on error.
+#[inline(never)]
+pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    for &(off, word) in &GV100_PWR_POLICY_INFO_WORDS {
+        if off >= start && off + 4 <= end {
+            put(dst, off - start, word);
+        }
+    }
+    if slot == 4 {
+        put(dst, 0x08, limits.min_mw);
+        put(dst, 0x0c, limits.default_mw);
+        put(dst, 0x10, limits.max_mw);
+    }
+    status::OK
+}
+
+/// `0x2080a61c` on a Tesla P100 PCIe 16 GB (`GP100`, `10de:15f8`): resolves semantic indices
+/// `1` (slot 2, board TGP), `4` (slot 15), and `5` (slot 14) matching
+/// [`gp100_pcie_pwr_policy_info`].
+#[inline(never)]
+pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    let (slot, start, end, dst) =
+        match pwr_policy_idx_dst(params, &[(1, GP100_PCIE_BOARD_POLICY), (4, 15), (5, 14)]) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+    let board = [limits.min_mw, limits.default_mw, limits.max_mw];
+    for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
+        if *index == slot {
+            let mw = if *index == GP100_PCIE_BOARD_POLICY {
+                &board
+            } else {
+                rated
+            };
+            write_gp100_pwr_policy_entry(dst, 0, *kind, mw);
+            break;
+        }
+    }
+    for &(at, words) in &GP100_PCIE_PWR_POLICY_WORDS {
+        for (i, &word) in words.iter().enumerate() {
+            let off = at + 4 * i;
+            if off >= start && off + 4 <= end {
+                put(dst, off - start, word);
+            }
         }
     }
     status::OK
@@ -5854,6 +5948,7 @@ pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
     let size = match cmd {
         c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
         c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
+        c::CMD_PMGR_PWR_POLICY_IDX_INFO_GET => LEN_PMGR_PWR_POLICY_IDX_INFO_GET,
         c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
         _ => 12,
     };

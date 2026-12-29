@@ -17450,6 +17450,92 @@ fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
     );
 }
 
+#[test]
+fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
+    use crate::rmapi::nvml_ctrl::{
+        gp100_pcie_pwr_policy_idx_info, pmgr_pwr_policy_idx_info_for_limits,
+        pmgr_pwr_policy_without_limit, PwrLimits, GP100_PCIE_16GB_PWR_LIMITS as P100,
+        LEN_PMGR_PWR_POLICY_IDX_INFO_GET as LEN,
+    };
+
+    const CMD: u32 = CMD_PMGR_PWR_POLICY_IDX_INFO_GET;
+    const P4: PwrLimits = PwrLimits {
+        min_mw: 37_500,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    };
+    let boards = [
+        (0x1400_00a1, 0x1db5_10de, None, false, 2),
+        (0x1340_00a1, 0x1bb3_10de, Some(P4), false, 2),
+        (0x1300_00a1, 0x15f8_10de, Some(P100), false, 3),
+        (0x1300_00a1, 0x15f9_10de, None, false, 2),
+        (0x1370_00a1, 0x1c8c_10de, None, true, 0),
+    ];
+    for (boot0, pci_id, lim, no_limit, exp_ok) in boards {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci_id);
+        sub.facts().vbios_no_pwr_limit = no_limit;
+        if let Some(lim) = lim {
+            sub.facts().set_vbios_pwr_limits(lim);
+        }
+        let mut a618 = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
+
+        let mut ok_count = 0;
+        for idx in 0u8..=18 {
+            let slot = a618[0x44 + idx as usize];
+            let mut req = std::vec![0xa5u8; LEN];
+            req[0..4].copy_from_slice(&[idx, 0x11, 0x22, 0x33]);
+            let orig = req.clone();
+            let st = sub.control(CMD, &mut req);
+            if slot == 0xff {
+                assert_eq!(st, status::NOT_SUPPORTED.0, "idx={idx} pci={pci_id:#x}");
+                assert_eq!(req, orig);
+            } else {
+                ok_count += 1;
+                assert_eq!(st, 0, "idx={idx} slot={slot} pci={pci_id:#x}");
+                assert_eq!(&req[0..4], &[idx, 0x11, 0x22, 0x33]);
+                let base = 0x58 + (slot as usize) * 0xe4;
+                assert_eq!(&req[4..LEN], &a618[base..base + 0xe4]);
+            }
+        }
+        assert_eq!(ok_count, exp_ok, "pci={pci_id:#x}");
+        for bad in [19u8, 0xff] {
+            let mut req = std::vec![0x5au8; LEN];
+            req[0] = bad;
+            let orig = req.clone();
+            assert_eq!(sub.control(CMD, &mut req), status::NOT_SUPPORTED.0);
+            assert_eq!(req, orig);
+        }
+        for bad_len in [LEN - 1, LEN + 4] {
+            let mut buf = std::vec![0x3cu8; bad_len];
+            buf[0] = 1;
+            let orig = buf.clone();
+            assert_eq!(sub.control(CMD, &mut buf), status::INVALID_ARGUMENT.0);
+            assert_eq!(buf, orig);
+        }
+    }
+    let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 3] = [
+        (|b| pmgr_pwr_policy_idx_info_for_limits(P4, b), status::OK),
+        (|b| gp100_pcie_pwr_policy_idx_info(P100, b), status::OK),
+        (
+            |b| pmgr_pwr_policy_without_limit(CMD, b),
+            status::NOT_SUPPORTED,
+        ),
+    ];
+    for (handler, exp_wide) in direct {
+        let mut short = std::vec![0x3cu8; LEN - 1];
+        short[0] = 1;
+        let orig = short.clone();
+        assert_eq!(handler(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(short, orig);
+        let mut wide = std::vec![0xccu8; LEN + 4];
+        wide[0..4].copy_from_slice(&[1, 0xaa, 0xbb, 0xdd]);
+        assert_eq!(handler(&mut wide), exp_wide);
+        assert_eq!(&wide[0..4], &[1, 0xaa, 0xbb, 0xdd]);
+        assert_eq!(&wide[LEN..], &[0xcc; 4]);
+    }
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
