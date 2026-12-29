@@ -6752,6 +6752,63 @@ pub fn clk_domains_control_tesla(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `0x2080901f` (`NV2080_CTRL_CMD_CLK_CLK_PROGS_GET_CONTROL`, 19416 B) on Tesla P4/P40 from VBIOS
+/// Clock Programming Table 1.0 (`_nv057560rm` -> `_nv017919rm` -> `_nv012210rm` -> `_nv012783rm`
+/// -> `_nv020754rm` / `_nv020752rm` / `_nv020768rm` / `_nv020769rm` / `_nv020770rm`).
+#[inline(never)]
+pub fn clk_progs_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 19_416 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = usize::from(clocks.clk_prog_count).min(MAX_CLK_PROGS);
+    let scnt = usize::from(clocks.clk_prog_slave_count).min(MAX_CLK_PROG_SLAVES);
+    if !clocks.clk_progs_read || count == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    // `_nv017919rm` writes `version = 0xff` (`_nv017926rm`) before importing/validating `objMask`.
+    params[0] = 0xff;
+    // `_nv018047rm` masks off unused bit 255 in word 7 before `_nv018067rm` subset check (`0x25`).
+    for w in 0..8usize {
+        let req =
+            crate::le::idx::u32(params, 4 + w * 4) & if w == 7 { 0x7fff_ffff } else { u32::MAX };
+        let rem = count.saturating_sub(w * 32);
+        let valid = if rem >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << rem) - 1
+        };
+        if (req & !valid) != 0 {
+            return status::INVALID_DATA;
+        }
+    }
+    for idx in 0..count {
+        if (crate::le::idx::u32(params, 4 + (idx / 32) * 4) >> (idx % 32)) & 1 == 0 {
+            continue;
+        }
+        let prog = &clocks.clk_progs[idx];
+        let kind = prog[0];
+        let e = &mut params[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c];
+        (e[0], e[1]) = (kind, kind);
+        if kind == 3 || kind == 4 {
+            crate::le::idx::zero(&mut e[0x08..0x30]);
+            if kind == 3 {
+                crate::le::idx::fill(&mut e[0x31..0x3d], 0xff);
+                for s in 0..scnt {
+                    (e[0x31 + s * 2], e[0x32 + s * 2]) = (prog[1 + s * 3], prog[2 + s * 3]);
+                }
+            } else {
+                crate::le::idx::fill(&mut e[0x32..0x4a], 0xff);
+                for s in 0..scnt {
+                    let off = 0x32 + s * 4;
+                    (e[off], e[off + 1], e[off + 2], e[off + 3]) =
+                        (prog[1 + s * 3], 0, prog[2 + s * 3], prog[3 + s * 3]);
+                }
+            }
+        }
+    }
+    status::OK
+}
+
 /// `NV2080_CTRL_CLK_DOMAIN_*` bit per `clocksHAL == 2` domain (matches `TESLA_CLK_DOMAINS_WORDS`).
 const TESLA_CLK_DOMAIN_MASKS: [u32; 9] = [
     0x1000, 0x4000, 0x10, 0x8000, 0x1_0000, 0x10_0000, 0x8_0000, 0x40, 0x20_0000,
@@ -8121,6 +8178,9 @@ impl TeslaDomainSteps {
 /// Maximum active entries decoded from VBIOS NAFLL Device Table 1.0 (P4/P40 + SYS/XBAR/LTC).
 pub const MAX_NAFLL_DEVICES: usize = 12;
 pub const MAX_ADC_DEVICES: usize = 12;
+/// Maximum Clock Programming Table 1.0 entries and slave subentries cached for `0x2080901f`.
+pub const MAX_CLK_PROGS: usize = 64;
+pub const MAX_CLK_PROG_SLAVES: usize = 6;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -8134,6 +8194,8 @@ pub struct VbiosTeslaClocks {
     pub read: bool,
     /// Clock Programming Table 1.0 steps were decoded cleanly for `0x2080901a`.
     pub clock_steps_read: bool,
+    /// Clock Programming Table 1.0 entries were decoded cleanly for `0x2080901f`.
+    pub clk_progs_read: bool,
     /// NAFLL Device Table 1.0 was decoded cleanly for `0x208090b0`.
     pub nafll_read: bool,
     /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
@@ -8151,6 +8213,10 @@ pub struct VbiosTeslaClocks {
     pub rail_mask: u32,
     /// Clock Programming Table 1.0 step descriptors per domain (`0..9`).
     pub clock_steps: [TeslaDomainSteps; 9],
+    /// VBIOS Clock Programming Table 1.0 entries (`[kind, (dom, lo, hi) * 6]`) and slave count.
+    pub clk_prog_count: u8,
+    pub clk_prog_slave_count: u8,
+    pub clk_progs: [[u8; 1 + MAX_CLK_PROG_SLAVES * 3]; MAX_CLK_PROGS],
     /// VBIOS NAFLL Device Table 1.0 `maxOverlaySlew` (`+4..+5`) and active entries
     /// `[table_idx, dom_idx, id, mdiv, skip_pldiv, regime, adc_logic, adc_sram, rail, vfe, hyst,
     /// 0, input_mhz_lo, hi, fixed_limit_lo, hi]`.
@@ -8171,6 +8237,7 @@ impl VbiosTeslaClocks {
         gv100_pstate_flags: [0; 2],
         read: false,
         clock_steps_read: false,
+        clk_progs_read: false,
         nafll_read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
@@ -8179,6 +8246,9 @@ impl VbiosTeslaClocks {
         vpstate_selectors: [0; 6],
         rail_mask: 0,
         clock_steps: [TeslaDomainSteps::UNSUPPORTED; 9],
+        clk_prog_count: 0,
+        clk_prog_slave_count: 0,
+        clk_progs: [[0; 1 + MAX_CLK_PROG_SLAVES * 3]; MAX_CLK_PROGS],
         nafll_max_overlay_slew: 0,
         nafll_count: 0,
         nafll_devices: [[0; 16]; MAX_NAFLL_DEVICES],
@@ -8187,6 +8257,16 @@ impl VbiosTeslaClocks {
         adc_count: 0,
         adc_devices: [[0; 3]; MAX_ADC_DEVICES],
     };
+
+    #[inline(never)]
+    fn clear_clk_progs(&mut self) {
+        self.clk_progs_read = false;
+        self.clk_prog_count = 0;
+        self.clk_prog_slave_count = 0;
+        for prog in &mut self.clk_progs {
+            crate::le::idx::zero(prog);
+        }
+    }
 
     fn clear_nafll(&mut self) {
         self.nafll_read = false;
@@ -8237,6 +8317,7 @@ impl VbiosTeslaClocks {
         for step in &mut self.clock_steps {
             step.clear();
         }
+        self.clear_clk_progs();
         self.clear_nafll();
         self.clear_adc();
     }
@@ -8306,6 +8387,7 @@ pub fn read_prom_vbios_tesla_clocks(
 ) {
     out.read = false;
     out.clock_steps_read = false;
+    out.clear_clk_progs();
     out.clear_nafll();
     out.clear_adc();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
@@ -8584,7 +8666,8 @@ fn read_tesla_clock_prog_steps(
     out: &mut VbiosTeslaClocks,
 ) {
     let mut status = PromReadStatus::default();
-    let mut rd32 = status.pri(true, try_rd32);
+    let mut rd32 = status.pri(true, &mut *try_rd32);
+    let mut hdr = None;
     let mut parse = || -> Option<()> {
         let clk_prog_table_raw = prom_u32(&mut rd32, clk_prog_ptr_offset);
         if clk_prog_table_raw == 0 {
@@ -8612,6 +8695,7 @@ fn read_tesla_clock_prog_steps(
         if end > PROM_BYTES {
             return None;
         }
+        hdr = Some([base + hsz, bsz, ecnt, ssz, scnt, vfsz, vfcnt, stride]);
         for (domain, step) in out.clock_steps.iter_mut().enumerate() {
             step.clear();
             if domain == 5 || domain == 6 {
@@ -8665,7 +8749,71 @@ fn read_tesla_clock_prog_steps(
     let ok = parse();
     drop(parse);
     drop(rd32);
-    out.clock_steps_read = status.finish(ok).is_some();
+    let prom_ok = status.finish(Some(())).is_some();
+    out.clock_steps_read = prom_ok && ok.is_some();
+    if let Some(hdr) = hdr
+        && prom_ok
+    {
+        read_tesla_clk_progs_ctrl(try_rd32, hdr, out);
+    }
+}
+
+/// Decodes VBIOS Clock Programming Table 1.0 entries (`_nv013018rm`) into `out.clk_progs`
+/// for `0x2080901f`. Fails closed (`out.clk_progs_read = false`) without disturbing `out.read`
+/// or `out.clock_steps_read`.
+#[inline(never)]
+fn read_tesla_clk_progs_ctrl(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    [entries_base, bsz, ecnt, ssz, scnt, vfsz, vfcnt, stride]: [u32; 8],
+    out: &mut VbiosTeslaClocks,
+) {
+    if ecnt > MAX_CLK_PROGS as u32
+        || ssz < 3
+        || scnt > MAX_CLK_PROG_SLAVES as u32
+        || vfsz < 2
+        || vfcnt > 3
+    {
+        return;
+    }
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        for idx in 0..ecnt {
+            let entry_off = entries_base + idx * stride;
+            let flags = prom_u8(&mut rd32, entry_off);
+            if ((flags >> 4) & 0x7) > 2 {
+                return None;
+            }
+            let kind = match flags & 0xf {
+                0 => 3u8, // CLK_PROG_1X_MASTER_RATIO
+                1 => 4u8, // CLK_PROG_1X_MASTER_TABLE
+                2 => 1u8, // CLK_PROG_1X (slave)
+                _ => return None,
+            };
+            let prog = &mut out.clk_progs[idx as usize];
+            crate::le::idx::zero(prog);
+            prog[0] = kind;
+            if kind == 3 || kind == 4 {
+                for s in 0..scnt {
+                    let sub_off = entry_off + bsz + s * ssz;
+                    let base = 1 + (s as usize) * 3;
+                    prog[base] = prom_u8(&mut rd32, sub_off);
+                    let word = if kind == 3 {
+                        u16::from(prom_u8(&mut rd32, sub_off + 1))
+                    } else {
+                        prom_u16(&mut rd32, sub_off + 1) & 0x3fff
+                    };
+                    (prog[base + 1], prog[base + 2]) = (word as u8, (word >> 8) as u8);
+                }
+            }
+        }
+        (out.clk_prog_count, out.clk_prog_slave_count) = (ecnt as u8, scnt as u8);
+        Some(())
+    })();
+    out.clk_progs_read = status.finish(ok).is_some();
+    if !out.clk_progs_read {
+        out.clear_clk_progs();
+    }
 }
 
 /// VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`, regulator mode `3` = PWM)

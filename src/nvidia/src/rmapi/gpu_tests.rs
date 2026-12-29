@@ -41484,6 +41484,149 @@ fn tesla_p4_clock_steps_match_stock() {
     assert!(faulted.read && !faulted.clock_steps_read);
 }
 
+#[test]
+fn tesla_p4_clk_progs_control_matches_stock_0x2080901f() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_901F;
+    const PROG_OFF: usize = 0xc00;
+    const SUB: (u8, u8, u8, u8) = (3, 4, 2, 2);
+    const STRIDE: usize = 5 + 3 * 4 + 2 * 2;
+    let mut rom = P4_ROM.prom();
+    #[rustfmt::skip]
+    let mut entries = std::vec![
+        (0x11, 405), (0x01, 405), (0x01, 810), (0x81, 2505), (0x81, 3003), (0xa0, 3822),
+        (0x12, 810), (0x02, 1), (0x02, 2), (0x02, 3), (0x02, 3), (0x22, 3695), (0x22, 3417),
+    ];
+    entries.resize(33, (0x00, 0));
+    write_clock_prog_table(&mut rom, PROG_OFF, SUB, &entries);
+    let set_sub = |rom: &mut [u8], idx: usize, s: usize, dom: u8, word: u16| {
+        let at = PROG_OFF + 8 + idx * STRIDE + 5 + s * 3;
+        rom[at] = dom;
+        put_u16(rom, at + 1, word);
+    };
+    #[rustfmt::skip]
+    let pcie_gens = [(1usize, 1u16), (2, 2), (3, 3), (4, 3)];
+    set_sub(&mut rom, 0, 0, 0x04, 810 | 0xc000);
+    for (idx, pcie_gen) in pcie_gens {
+        set_sub(&mut rom, idx, 0, 0x08, pcie_gen);
+    }
+    set_sub(&mut rom, 5, 0, 0x01, 0x0561);
+    set_sub(&mut rom, 5, 1, 0x03, 0x005a);
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.clk_progs_read));
+    let tail = (0xffu8, 0x3fffu16);
+    let tails = [tail; 4];
+    let s0 = [(0x04, 810), tail, tail, tail];
+    let s5 = [(0x01, 0x61), (0x03, 0x5a), tail, tail];
+    let check_mask =
+        |sub: &mut Gp100Subdevice, mask: [u32; 8], st: u32, fill: &[(usize, u8, &[(u8, u16)])]| {
+            let mut buf = std::vec![0xa5u8; 19_416];
+            for (w, word) in mask.into_iter().enumerate() {
+                put_u32(&mut buf, 4 + w * 4, word);
+            }
+            let mut want = buf.clone();
+            want[0] = 0xff;
+            for &(idx, kind, slaves) in fill {
+                let e = &mut want[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c];
+                (e[0], e[1]) = (kind, kind);
+                if kind == 3 || kind == 4 {
+                    e[0x08..0x30].fill(0);
+                    let (base, span, step) = if kind == 3 {
+                        (0x31, 0x0c, 2)
+                    } else {
+                        (0x32, 0x18, 4)
+                    };
+                    e[base..base + span].fill(0xff);
+                    for (s, &(dom, val)) in slaves.iter().enumerate() {
+                        let off = base + s * step;
+                        e[off] = dom;
+                        if kind == 3 {
+                            e[off + 1] = val as u8;
+                        } else {
+                            e[off + 1] = 0;
+                            put_u16(e, off + 2, val & 0x3fff);
+                        }
+                    }
+                }
+            }
+            assert_eq!(sub.control(CMD_CLK_901F, &mut buf), st);
+            assert_eq!(buf, want);
+        };
+    let s_gen: [[(u8, u16); 4]; 4] = pcie_gens.map(|(_, g)| [(0x08, g), tail, tail, tail]);
+    let mut full: std::vec::Vec<(usize, u8, &[(u8, u16)])> = std::vec![(0, 4, &s0), (5, 3, &s5)];
+    for (i, (idx, _)) in pcie_gens.into_iter().enumerate() {
+        full.push((idx, 4, &s_gen[i]));
+    }
+    full.extend((6..=12).map(|i| (i, 1, &[][..])));
+    full.extend((13..33).map(|i| (i, 3, &tails[..])));
+    check_mask(
+        &mut p4,
+        [u32::MAX, 1, 0, 0, 0, 0, 0, 0],
+        status::OK.0,
+        &full,
+    );
+    let partial: &[(usize, u8, &[(u8, u16)])] =
+        &[(0, 4, &s0), (5, 3, &s5), (6, 1, &[]), (32, 3, &tails)];
+    check_mask(
+        &mut p4,
+        [(1 << 0) | (1 << 5) | (1 << 6), 1, 0, 0, 0, 0, 0, 0],
+        status::OK.0,
+        partial,
+    );
+    for (mask, st) in [
+        ([0; 8], status::OK.0),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 31], status::OK.0),
+        ([0, 1 << 1, 0, 0, 0, 0, 0, 0], status::INVALID_DATA.0),
+        ([0, 0, 1, 0, 0, 0, 0, 0], status::INVALID_DATA.0),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 30], status::INVALID_DATA.0),
+    ] {
+        check_mask(&mut p4, mask, st, &[]);
+    }
+
+    let mut short = std::vec![0xa5u8; 19_415];
+    assert_eq!(
+        p4.control(CMD_CLK_901F, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
+
+    let sub_addr = 0x30_0000 + ((PROG_OFF + 8 + 5 * STRIDE + 5) & !3) as u64;
+    for failure in [None, Some(0xbad0_0100)] {
+        let mut reader = tesla_try_reader(&rom);
+        let mut f = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+        let rd = |a| if a == sub_addr { failure } else { reader(a) };
+        super::nvml_ctrl::read_prom_vbios_tesla_clocks(rd, &mut f);
+        assert!(f.read && f.clock_steps_read && !f.clk_progs_read);
+        assert_eq!(
+            (f.clk_prog_count, f.clk_prog_slave_count, f.clk_progs[0][0]),
+            (0, 0, 0)
+        );
+    }
+    let bad_cases = [
+        (PROG_OFF + 5, 7u8),
+        (PROG_OFF + 8 + 13 * STRIDE, 3),
+        (PROG_OFF + 8 + 13 * STRIDE, 0x30),
+    ];
+    for (off, val) in bad_cases {
+        let mut bad_rom = rom.clone();
+        bad_rom[off] = val;
+        let t = tesla_tables(&bad_rom);
+        assert!(t.read && !t.clk_progs_read && t.clk_prog_count == 0 && t.clk_progs[0][0] == 0);
+    }
+
+    p4.facts().props.is_virtual = true;
+    for mut sub in [
+        p4,
+        tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom()),
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de),
+    ] {
+        let mut buf = std::vec![0xa5u8; 19_416];
+        assert_eq!(sub.control(CMD_CLK_901F, &mut buf), status::OK.0);
+        assert!(buf.iter().all(|&b| b == 0xa5));
+    }
+}
+
 fn p4_nafll_rom() -> std::vec::Vec<u8> {
     let mut rom = P4_ROM.prom();
     rom[0x10e] = 0x14; // Widen BIT 'C' v2 token to 20 B for +0x10 NAFLL table ptr.
