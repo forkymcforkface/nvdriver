@@ -3303,6 +3303,9 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
+    /// VBIOS Fan Policy Table 1.0 (`BIT 'P'` `+0x5c`) decoded for `0x20808532`.
+    pub vbios_fan_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanPolicies>>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
     /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
@@ -3695,6 +3698,7 @@ impl GpuFacts {
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_policies: None,
             vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
@@ -18957,6 +18961,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_cooler_identity,
                 params,
             ),
+            // 0x20808532 `_nv057644rm`: NV2080_CTRL_CMD_FAN_POLICY_GET_INFO (336 B).
+            ctrl_ext4::CMD_THERM_8532 => match gpu.vbios_fan_policies {
+                Some(p) => {
+                    p.with_table(|t| crate::rmapi::nvml_ctrl::fan_policy_get_info(t, params))
+                }
+                None => crate::rmapi::nvml_ctrl::fan_policy_get_info(None, params),
+            },
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
             CMD_GR_INFO
             | ctrl_ext6::CMD_GR_1228

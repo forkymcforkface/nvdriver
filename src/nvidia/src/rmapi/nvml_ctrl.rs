@@ -2753,6 +2753,144 @@ pub fn fan_cooler_get_control(
     status::OK
 }
 
+/// Length of `NV2080_CTRL_FAN_POLICY_INFO_PARAMS` (`0x20808532`, `_nv057644rm`, 336 B).
+pub const LEN_FAN_POLICY_GET_INFO: usize = 336;
+
+/// Decoded VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv013030rm`) for `0x20808532`.
+/// `header` = `[default, arbiter]`; entry = `[cooler, therm_ch, per_lo, per_hi, flags, topo, hold_lo, hold_hi]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosFanPolicies {
+    pub read: bool,
+    pub policy_mask: u32,
+    pub header: [u8; 2],
+    pub entries: [[u8; 8]; 16],
+}
+impl VbiosFanPolicies {
+    pub const EMPTY: Self = Self {
+        read: false,
+        policy_mask: 0,
+        header: [0; 2],
+        entries: [[0; 8]; 16],
+    };
+    pub const fn is_valid(&self) -> bool {
+        self.read && (self.policy_mask & 0xffff) != 0
+    }
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        (self.read, self.policy_mask, self.header) = (false, 0, [0; 2]);
+        for e in &mut self.entries {
+            crate::le::idx::zero(e);
+        }
+    }
+}
+
+/// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv000200rm` -> `_nv013030rm`)
+/// gated by an active Fan Cooler Table (`+0x58`, `_nv027163rm` -> `_nv027043rm`, `SD-85`/`SD-94`).
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_policies_into(
+    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosFanPolicies,
+) -> bool {
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut try_rd32, pri, true)?;
+        let mut rd = s.pri(pri, &mut try_rd32);
+        let (dptr, tok_sz) = prom_token_in_header(&mut rd, header, PERF_V2, 0)?;
+        out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
+        if tok_sz < 0x5c {
+            return Some(());
+        }
+        let (end, delta) = prom_expansion_rom_delta(&mut rd);
+        let loc = (dptr, end, delta);
+        let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
+            return Some(());
+        };
+        let cmask = coolers.fan_cooler_mask(&mut rd)?;
+        if cmask == 0 || tok_sz < 0x60 {
+            return Some(());
+        }
+        let Some(pol) = PerfGroupTable::at_slot(&mut rd, loc, 0x5c)? else {
+            return Some(());
+        };
+        if !pol.v1_fits(0x21) {
+            return None;
+        }
+        let (ptr, hs, es) = (pol.ptr, pol.header_size, pol.entry_size);
+        let (def, mut arb) = (if hs < 5 { 0 } else { pol.byte4 }, 0xff);
+        if hs >= 6 {
+            arb = prom_u8(&mut rd, ptr + 5);
+        }
+        let mut eo = ptr + hs;
+        for slot in 0..pol.count {
+            if prom_u8(&mut rd, eo) == 1 {
+                let (rf, ci) = (prom_u8(&mut rd, eo + 1), prom_u8(&mut rd, eo + 2));
+                let per = prom_u16(&mut rd, eo + 3);
+                let (mut hold, mut topo, mut ch) = (0, 0, 0xff);
+                if es >= 0x35 {
+                    (hold, topo) = (prom_u16(&mut rd, eo + 0x2f), prom_u8(&mut rd, eo + 0x31));
+                }
+                if es >= 0x36 {
+                    ch = prom_u8(&mut rd, eo + 0x35);
+                }
+                let bad_stop = (rf & 6) == 4 || ((rf & 2) != 0 && hold == 0);
+                if slot >= 16 || ci >= 32 || (cmask >> ci) & 1 == 0 || per == 0 || bad_stop {
+                    return None;
+                }
+                let dst = &mut out.entries[slot as usize];
+                (dst[0], dst[1], dst[4], dst[5]) =
+                    (ci, ch, u8::from((rf & 1) == 0) | (rf & 0x06), topo);
+                crate::le::idx::put_u16(dst, 2, per);
+                crate::le::idx::put_u16(dst, 6, hold);
+                out.policy_mask |= 1u32 << slot;
+            }
+            eo += es;
+        }
+        if out.policy_mask != 0 {
+            let bad = |i: u8| i != 0xff && (i >= 16 || (out.policy_mask >> i) & 1 == 0);
+            if (def == arb && def != 0xff) || bad(def) || bad(arb) {
+                return None;
+            }
+            out.header = [def, arb];
+        }
+        Some(())
+    })();
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    out.reset();
+    false
+}
+
+/// Serves `0x20808532` (`NV2080_CTRL_CMD_FAN_POLICY_GET_INFO`, 336 B, `_nv057644rm`).
+#[inline(never)]
+pub fn fan_policy_get_info(policies: Option<&VbiosFanPolicies>, params: &mut [u8]) -> NvStatus {
+    use crate::le::idx::{put_u16, u16 as le16};
+    if params.len() < LEN_FAN_POLICY_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(p) = policies.filter(|p| p.is_valid()) else {
+        return status::OK;
+    };
+    let mask = p.policy_mask & 0xffff;
+    (params[0], params[0x0c], params[0x0d], params[0x0e]) = (0xff, 1, p.header[0], p.header[1]);
+    put(params, 0x04, mask);
+    put(params, 0x08, mask);
+    for (slot, e) in p.entries.iter().enumerate() {
+        if (mask >> slot) & 1 == 0 {
+            continue;
+        }
+        let b = 0x10 + slot * 20;
+        (params[b], params[b + 1], params[b + 4], params[b + 0x0e]) = (1, e[1], e[0], e[5]);
+        put_u16(params, b + 6, le16(e, 2));
+        put_u16(params, b + 0x0c, le16(e, 6));
+        (params[b + 9], params[b + 10], params[b + 11]) =
+            (e[4] & 1, (e[4] >> 1) & 1, (e[4] >> 2) & 1);
+    }
+    status::OK
+}
+
 /// Minimum `UFXP16_16` level (30%) for stock's alternate bounded fan-level scaling mode
 /// (`OBJPMU+0x91a` set by `_nv019486rm` at `0x87108`).
 const FAN_COOLER_BOUNDED_LEVEL_MIN: u32 = 0x4ccd;
@@ -10603,30 +10741,33 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
-    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
-    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
-    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
-    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
-    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        const MAX_FAN_SLOTS: u32 = 32;
-        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
-        if self.version & 0xf0 != 0x10
-            || self.header_size < 4
-            || self.entry_size < 0x16
-            || !crate::gpu::rom_bit::table_extent_fits(
+    fn v1_fits(&self, min_entry: u32) -> bool {
+        self.version & 0xf0 == 0x10
+            && self.header_size >= 4
+            && self.entry_size >= min_entry
+            && crate::gpu::rom_bit::table_extent_fits(
                 PROM_BYTES as usize,
                 self.ptr as usize,
                 self.header_size as usize,
                 self.entry_size as usize,
                 self.count as usize,
             )
-        {
+    }
+
+    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
+    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
+    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
+    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
+    fn fan_cooler_mask(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<u32> {
+        const MAX_FAN_SLOTS: u32 = 32;
+        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
+        if !self.v1_fits(0x16) {
             return None;
         }
-        let mut built = false;
+        let mut mask = 0u32;
         // The extent check above bounds the stride arithmetic and all RPM reads.
         let mut entry = self.ptr + self.header_size;
-        for _ in 0..self.count {
+        for slot in 0..self.count {
             if matches!(prom_u8(rd32, entry), 1 | 2) {
                 // Passive rows consume no slots. The cap applies once we see an active row.
                 if self.count > MAX_FAN_SLOTS {
@@ -10639,11 +10780,15 @@ impl PerfGroupTable {
                 if (rpm & 0xffff) > (rpm >> 16) {
                     return None;
                 }
-                built = true;
+                mask |= 1u32 << slot;
             }
             entry += self.entry_size;
         }
-        Some(built)
+        Some(mask)
+    }
+
+    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        self.fan_cooler_mask(rd32).map(|m| m != 0)
     }
 }
 
