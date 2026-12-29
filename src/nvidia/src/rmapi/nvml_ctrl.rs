@@ -7497,11 +7497,15 @@ fn tesla_adc_active(&[slot, rail, id]: &[u8; 3], gpc_mask: u32) -> bool {
     slot < 32 && rail <= 1 && clk_gpc_bit(id, 13).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
 }
 
+fn adc_fuse_reg(id: u8) -> u32 {
+    ADC_REGS.get(usize::from(id)).copied().unwrap_or(0)
+}
+
 fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, NvStatus> {
     let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
     let mut obj_mask = 0u32;
     for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
-        if d[2] != 3 && ADC_REGS.get(usize::from(d[2])).copied().unwrap_or(0) == 0 {
+        if d[2] != 3 && adc_fuse_reg(d[2]) == 0 {
             return Err(status::NOT_SUPPORTED);
         }
         obj_mask |= 1u32 << d[0];
@@ -7514,11 +7518,11 @@ fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, N
 fn tesla_adc_calibrate(
     clocks: &VbiosTeslaClocks,
     gpc_mask: u32,
+    slot_mask: u32,
     mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     cal: &mut [[u32; 2]; MAX_ADC_DEVICES],
 ) -> Result<u8, NvStatus> {
     let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
-    let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
     let mut rd = |r, m| {
         let w = read_bar0(r)?;
         let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
@@ -7533,12 +7537,12 @@ fn tesla_adc_calibrate(
     for (i, &[_, _, id]) in devs
         .iter()
         .enumerate()
-        .filter(|(_, d)| tesla_adc_active(d, gpc_mask))
+        .filter(|(_, d)| tesla_adc_active(d, gpc_mask) && (slot_mask >> d[0]) & 1 != 0)
     {
         let (s, ic) = if id == 3 {
             (Some(base[0]), Some(base[1]))
         } else {
-            let raw = rd(reg_for(id), 0x7f_ffff)?;
+            let raw = rd(adc_fuse_reg(id), 0x7f_ffff)?;
             let d = adc_fuse_decode(id, fuse_rev, raw);
             let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
             let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
@@ -7567,7 +7571,7 @@ pub fn clk_adc_devices_info_tesla(
         }
         let obj_mask = tesla_adc_obj_mask(clocks, gpc_mask)?;
         let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
-        let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal)?;
+        let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, obj_mask, read_bar0, &mut cal)?;
         let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
         let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
         zero_slice(params);
@@ -7633,7 +7637,7 @@ pub fn clk_adc_devices_control_tesla(
         return status::OK;
     }
     let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
-    if let Err(st) = tesla_adc_calibrate(clocks, gpc_mask, read_bar0, &mut cal) {
+    if let Err(st) = tesla_adc_calibrate(clocks, gpc_mask, req_mask, read_bar0, &mut cal) {
         return st;
     }
     params[0] = version;

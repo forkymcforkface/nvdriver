@@ -42782,12 +42782,10 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
         want
     };
     // Full mask across bDefault=0/1/2, proper subset (0x05), and empty mask (0).
+    #[rustfmt::skip]
     let cases: &[(u32, u8, u8, &[usize])] = &[
-        (0x3f, 0, 3, &[0, 1, 2, 3, 4, 5]),
-        (0x3f, 1, 0xff, &[0, 1, 2, 3, 4, 5]),
-        (0x3f, 2, 0xff, &[0, 1, 2, 3, 4, 5]),
-        (0x05, 0, 3, &[0, 2]),
-        (0, 0, 3, &[]),
+        (0x3f, 0, 3, &[0, 1, 2, 3, 4, 5]), (0x3f, 1, 0xff, &[0, 1, 2, 3, 4, 5]),
+        (0x3f, 2, 0xff, &[0, 1, 2, 3, 4, 5]), (0x05, 0, 3, &[0, 2]), (0, 0, 3, &[]),
     ];
     for &(req, b_default, version, slots) in cases {
         let mut buf = req_buf(req, b_default);
@@ -42796,19 +42794,13 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
     }
     // Invalid and zero request masks write params[0] and return without touching BAR0.
     let clocks = *p4.facts().tesla_clocks().unwrap();
-    let rd_fuses = |r| {
-        Ok(P4_ADC_FUSES
-            .iter()
-            .find(|&&(k, _)| k == r)
-            .map_or(0, |&(_, v)| v))
-    };
-    for (gpc_mask, req, b_default, st) in [
-        (0xf, 0x40, 0, status::INVALID_DATA),
-        (0xf, 0xa5a5_a5a5, 1, status::INVALID_DATA),
-        (0b1011, 1 << 2, 0, status::INVALID_DATA),
-        (0xf, 0, 0, status::OK),
-        (0xf, 0, 1, status::OK),
-    ] {
+    let rd_fuses = |r| Ok(P4_ADC_FUSES.iter().find(|x| x.0 == r).map_or(0, |x| x.1));
+    #[rustfmt::skip]
+    let mask_cases = [
+        (0xf, 0x40, 0, status::INVALID_DATA), (0xf, 0xa5a5_a5a5, 1, status::INVALID_DATA),
+        (0b1011, 1 << 2, 0, status::INVALID_DATA), (0xf, 0, 0, status::OK), (0xf, 0, 1, status::OK),
+    ];
+    for (gpc_mask, req, b_default, st) in mask_cases {
         let mut buf = req_buf(req, b_default);
         let mut want = buf.clone();
         want[0] = if b_default == 0 { 3 } else { 0xff };
@@ -42817,6 +42809,21 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
     let mut swept = req_buf(0x3b, 0);
     let swept_want = build_want(&swept, 3, &P4_ADC_CAL, &[0, 1, 3, 4, 5]);
     assert!(adc_ctrl(&clocks, 0b1011, rd_fuses, &mut swept) == status::OK && swept == swept_want);
+    // Subset req_mask skips unrequested ADC fuse reads; requesting the faulted slot fails closed.
+    let fault_s2 = |r| {
+        if r == 0x2_1658 {
+            Ok(0xbadf_1100)
+        } else {
+            rd_fuses(r)
+        }
+    };
+    let mut sub01 = req_buf(0x03, 0);
+    let sub01_want = build_want(&sub01, 3, &P4_ADC_CAL, &[0, 1]);
+    assert!(adc_ctrl(&clocks, 0xf, fault_s2, &mut sub01) == status::OK && sub01 == sub01_want);
+    let mut sub2 = req_buf(0x04, 0);
+    let sub2_pre = sub2.clone();
+    let ns = status::NOT_SUPPORTED;
+    assert!(adc_ctrl(&clocks, 0xf, fault_s2, &mut sub2) == ns && sub2 == sub2_pre);
     // Tesla P40 (GP102, 6 GPCs -> 8 active ADCs, obj_mask=0xff) calibrated output via dispatch.
     let (mut p40_rom, p4_rom) = (P40_ROM.prom(), p4_adc_rom());
     p40_rom[0x10e] = 0x18;
@@ -42832,8 +42839,9 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
     assert!(p40.facts().tesla_clocks().is_some_and(|c| c.adc_count == 8));
     let mut p40_eng = RecordingEngine::default();
     p40_eng.bar0 = P4_ADC_FUSES.into();
-    #[rustfmt::skip]
-    p40_eng.bar0.extend([(0x2_1660, 0x0001_0080), (0x2_1664, 0x0041_0880)]);
+    p40_eng
+        .bar0
+        .extend([(0x2_1660, 0x0001_0080), (0x2_1664, 0x0041_0880)]);
     #[rustfmt::skip]
     let p40_cal = [
         P4_ADC_CAL[0], P4_ADC_CAL[1], P4_ADC_CAL[2], P4_ADC_CAL[3],
@@ -42850,7 +42858,6 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
     assert!(unt(&short));
     let mut u = req_buf(0x3f, 0);
     let pre = u.clone();
-    let ns = status::NOT_SUPPORTED;
     assert!(adc_ctrl(&clocks, 0xf, |_| Ok(0xbadf_1100), &mut u) == ns && u == pre);
     let (mut bad, mut empty, mut gpc0) = (clocks, clocks, clocks);
     (bad.adc_devices[0][2], empty.adc_count, gpc0.adc_count) = (0xfe, 0, 1);
