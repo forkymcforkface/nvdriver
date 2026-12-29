@@ -7497,6 +7497,10 @@ fn tesla_adc_active(&[slot, rail, id]: &[u8; 3], gpc_mask: u32) -> bool {
     slot < 32 && rail <= 1 && clk_gpc_bit(id, 13).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
 }
 
+fn tesla_adc_selected(d: &[u8; 3], gpc_mask: u32, slot_mask: u32) -> bool {
+    tesla_adc_active(d, gpc_mask) && (slot_mask >> d[0]) & 1 != 0
+}
+
 fn adc_fuse_reg(id: u8) -> u32 {
     ADC_REGS.get(usize::from(id)).copied().unwrap_or(0)
 }
@@ -7537,7 +7541,7 @@ fn tesla_adc_calibrate(
     for (i, &[_, _, id]) in devs
         .iter()
         .enumerate()
-        .filter(|(_, d)| tesla_adc_active(d, gpc_mask) && (slot_mask >> d[0]) & 1 != 0)
+        .filter(|(_, d)| tesla_adc_selected(d, gpc_mask, slot_mask))
     {
         let (s, ic) = if id == 3 {
             (Some(base[0]), Some(base[1]))
@@ -7637,8 +7641,9 @@ pub fn clk_adc_devices_control_tesla(
         return status::OK;
     }
     let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
-    if let Err(st) = tesla_adc_calibrate(clocks, gpc_mask, req_mask, read_bar0, &mut cal) {
-        return st;
+    // stock divergence SD-4518: recalibrates live BAR0 fuses; maps BAR0/PRI errors to NOT_SUPPORTED.
+    if tesla_adc_calibrate(clocks, gpc_mask, req_mask, read_bar0, &mut cal).is_err() {
+        return status::NOT_SUPPORTED;
     }
     params[0] = version;
     // `_nv012401rm` indexes entries at `0x0c + slot * 0x10`; V10 subclass `_nv012389rm` calls
@@ -7649,18 +7654,12 @@ pub fn clk_adc_devices_control_tesla(
     for (i, &[slot, _, _]) in devs
         .iter()
         .enumerate()
-        .filter(|(_, d)| tesla_adc_active(d, gpc_mask))
+        .filter(|(_, d)| tesla_adc_selected(d, gpc_mask, req_mask))
     {
-        if (req_mask & (1u32 << slot)) == 0 {
-            continue;
-        }
         let at = 0x0c + usize::from(slot) * 0x10;
-        params[at] = 1;
-        params[at + 1] = 1;
-        params[at + 2] = 1;
-        put(params, at + 4, 0);
-        put(params, at + 8, cal[i][0]);
-        put(params, at + 12, cal[i][1]);
+        (params[at], params[at + 1], params[at + 2]) = (1, 1, 1);
+        let words = [(at + 4, 0), (at + 8, cal[i][0]), (at + 12, cal[i][1])];
+        apply_words(params, &words);
     }
     status::OK
 }
