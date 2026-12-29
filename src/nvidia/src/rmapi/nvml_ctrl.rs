@@ -4103,12 +4103,17 @@ fn thermal_policy_channel_temp_fxp(
 fn fill_thermal_policy_status_core(
     gpu: &crate::rmapi::gpu::GpuFacts,
     policy: Option<&VbiosThermalPolicy>,
+    constructed: bool,
     params: &mut [u8],
 ) -> Result<(u32, [u8; MAX_VBIOS_THERMAL_POLICIES]), NvStatus> {
     if params.len() < 2836 {
         return Err(status::INVALID_PARAM_STRUCT);
     }
-    let policy_mask = policy.map_or(0x3, |tp| tp.policy_mask & 0xffff);
+    let policy_mask = if constructed {
+        policy.map_or(0x3, |tp| tp.policy_mask & 0xffff)
+    } else {
+        0
+    };
     let (req4, req8) = (get(params, 0x04), get(params, 0x08));
     // `_nv016271rm`: when `super.objMask` (+0x04) is 0, copy legacy `policyMask` (+0x08) first.
     if req4 == 0 && req8 != 0 {
@@ -4118,9 +4123,10 @@ fn fill_thermal_policy_status_core(
     if (req_mask & policy_mask) != req_mask {
         return Err(status::INVALID_ARGUMENT);
     }
-    if policy_mask == 0 {
+    if !constructed {
         return Err(status::INVALID_STATE);
     }
+    // stock divergence SD-4926: PMU offload diagnostics/violations/dtc.level stay 0; limitCurr=max_mw.
     let gv = gpu.is_gv100();
     let has_tgp = !gpu.is_gp100()
         && !gpu.vbios_pwr_limits_not_tgp
@@ -4163,7 +4169,8 @@ fn fill_thermal_policy_status_core(
     Ok((req_mask, ch_idxs))
 }
 
-/// 0x2080852b `_nv058654rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_STATUS`, 2836 B; SD-4918).
+/// 0x2080852b `_nv058654rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_STATUS`, 2836 B;
+/// stock divergence SD-4926).
 #[inline(never)]
 pub fn thermal_policy_status_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
@@ -4172,17 +4179,11 @@ pub fn thermal_policy_status_for_gpu(
     // Resolve policy and release its lock before touching thermal channels so two Live handles
     // never nest on the shared non-recursive VBIOS pool mutex.
     let res = if gpu.is_gp100() {
-        fill_thermal_policy_status_core(gpu, Some(&VbiosThermalPolicy::EMPTY), params)
+        fill_thermal_policy_status_core(gpu, Some(&VbiosThermalPolicy::EMPTY), true, params)
     } else if let Some(h) = gpu.vbios_thermal_policy {
-        h.with_table(|tp| {
-            fill_thermal_policy_status_core(
-                gpu,
-                Some(tp.unwrap_or(&VbiosThermalPolicy::EMPTY)),
-                params,
-            )
-        })
+        h.with_table(|tp| fill_thermal_policy_status_core(gpu, tp, tp.is_some(), params))
     } else {
-        fill_thermal_policy_status_core(gpu, None, params)
+        fill_thermal_policy_status_core(gpu, None, true, params)
     };
     let (req_mask, ch_idxs) = match res {
         Ok(v) => v,

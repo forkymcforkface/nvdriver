@@ -45649,15 +45649,20 @@ fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
         assert_eq!(slot(&b, 1), s1);
     }
     let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
-    let mut emp = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
-    fm(&mut emp).vbios_thermal_policy = Some(Tbl::Unavailable);
-    for sub in [&mut p100, &mut emp] {
+    let mut m10 = Gp100Subdevice::with_chip(0x1170_00a2, 0x13bd_10de);
+    fm(&mut m10).vbios_thermal_policy = Some(Tbl::Static(&Pol::EMPTY));
+    for sub in [&mut p100, &mut m10] {
         let mut s = std::vec![0x44u8; LEN];
-        req(&mut s, 0, 0);
-        let s0 = s.clone();
-        assert!(sub.control(CMD, &mut s) == status::INVALID_STATE.0 && s == s0);
+        assert!(call(sub, &mut s, 0, 0) == 0 && w(&s, 0) == 0xff && s[4..].iter().all(|&x| x == 0));
         assert!(call(sub, &mut s, 0, 1) == status::INVALID_ARGUMENT.0 && w(&s, 4) == 1);
     }
+    let mut emp = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    fm(&mut emp).vbios_thermal_policy = Some(Tbl::Unavailable);
+    let mut s = std::vec![0x44u8; LEN];
+    req(&mut s, 0, 0);
+    let s0 = s.clone();
+    assert!(emp.control(CMD, &mut s) == status::INVALID_STATE.0 && s == s0);
+    assert!(call(&mut emp, &mut s, 0, 1) == status::INVALID_ARGUMENT.0 && w(&s, 4) == 1);
     let f = fm(&mut p4);
     (f.vbios_thermal_channel, f.vbios_pwr_limits_not_tgp) = (ch_ref, false);
     let cases = [
