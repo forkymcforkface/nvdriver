@@ -3941,6 +3941,14 @@ Existing entries keep their original numbers.
 - **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.
 - **Code:** `ThermalPowerLimit`, `runtime_hbm_temp_and_limit` and `publish_vbios_limits_and_vf`. **Status:** open.
 
+### SD-4918: `0x2080852b` thermal policy status omits PMU offload runtime counters and live throttling state
+- **Stock:** `_nv058654rm` -> `_nv016271rm` -> `_nv016281rm` -> `_nv016278rm` runs a PMU `BOARDOBJGRP` status RPC when `PDB_PROP_PMU_THERM_POLICY_PMU_OFFLOAD` is set, populating `diagnostics` (`+0x0c..+0x114`), per-policy `violations` (`+0x08..+0x80`), live `dtc.level` (`+0x81`/`+0x90`), and live throttled `DTC_PWR::limitCurr` (`+0x84`) / `DOMGRP::limits` (`+0x84..+0x90`).
+- **nvdriver:** `thermal_policy_status_with_vbios` / `thermal_policy_status_for_gpu` implements the stock mask validation, empty-group `INVALID_STATE`/`INVALID_ARGUMENT` ordering, entry stride (`0x114 + i * 0xa0`), live channel temperature `valueCurr` (`+0x04`), `DOMGRP` unthrottled `0xffff_ffff` limits, and `DTC_PWR` `powerPolicyIdx` (`_nv058837rm`), while leaving `diagnostics`, `violations`, and `dtc.level` at `0` and reporting `max_mw` as `DTC_PWR::limitCurr`.
+- **Why:** pre-GSP GPUs do not run the stock PMU thermal-policy offload task (see SD-231 and SD-189).
+- **Stock's likely reason:** the PMU task tracks thermal-policy violation timers and active DTC throttle levels in firmware.
+- **Suspect it when:** a client reading `0x2080852b` during active thermal throttling expects non-zero violation times, non-zero `dtc.level`, or a stepped-down `limitCurr`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_policy_status_with_vbios`, `thermal_policy_status_for_gpu`), `src/nvidia/src/rmapi/gpu.rs` (`CMD_THERMAL_POLICY_GET_STATUS`). **Status:** open.
+
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.

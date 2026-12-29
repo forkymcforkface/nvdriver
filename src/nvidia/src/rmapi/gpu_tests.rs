@@ -45535,3 +45535,146 @@ fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
         assert_eq!(eng.bar0_reads, reads);
     }
 }
+
+#[test]
+fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::nvml_ctrl::{
+        thermal_policy_status_for_gpu, PwrLimits, VbiosTableRef, VbiosThermalChannel,
+        VbiosThermalDevice, VbiosThermalPolicy,
+    };
+    const CMD: u32 = CMD_THERMAL_POLICY_GET_STATUS;
+    const LEN: usize = 2836;
+    fn fm(s: &mut Gp100Subdevice) -> &mut crate::rmapi::gpu::GpuFacts {
+        s.node.gpus.facts_mut(s.gpu_id).unwrap()
+    }
+    let set_req = |b: &mut [u8], r4: u32, r8: u32| {
+        put_u32(b, 4, r4);
+        put_u32(b, 8, r8);
+    };
+    let call = |sub: &mut Gp100Subdevice, buf: &mut Vec<u8>, r4: u32, r8: u32| {
+        set_req(buf, r4, r8);
+        sub.control(CMD, buf)
+    };
+    let slot = |buf: &[u8], i: usize| -> (u8, u32, u32, u8) {
+        let b = 0x114 + i * 0xa0;
+        (buf[b], word(buf, b + 4), word(buf, b + 0x84), buf[b + 0x88])
+    };
+    let mk_tp = |mask: u32, no_rtp: bool, rows: &[(u8, u8, u8)]| {
+        let mut tp = VbiosThermalPolicy::EMPTY;
+        (tp.policy_mask, tp.no_thermal_pwr_policy) = (mask, no_rtp);
+        for (i, &(pt, ch, ppt)) in rows.iter().enumerate() {
+            let e = &mut tp.entries[i];
+            (e.policy_type, e.ch_idx, e.pwr_policy_type) = (pt, ch, ppt);
+        }
+        Some(VbiosTableRef::Static(Box::leak(Box::new(tp))))
+    };
+    let (mut p4_ch, mut p4_dev) = (VbiosThermalChannel::EMPTY, VbiosThermalDevice::EMPTY);
+    (p4_ch.channel_mask, p4_ch.entries[0].ch_type) = (1, 1);
+    p4_ch.entries[0].offset_sw_fxp = -0x200;
+    (p4_dev.device_mask, p4_dev.entries[0].dev_type) = (1, 1);
+    let ch_ref = Some(VbiosTableRef::Static(Box::leak(Box::new(p4_ch))));
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let f = fm(&mut p4);
+    (f.temp_celsius, f.vbios_thermal_policy) = (44, mk_tp(1, false, &[(4, 0, 0)]));
+    (f.vbios_thermal_channel, f.vbios_thermal_device) =
+        (ch_ref, Some(&*Box::leak(Box::new(p4_dev))));
+    f.set_vbios_pwr_limits(PwrLimits {
+        min_mw: 37_500,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    });
+    let (die_t, mut buf) = ((44 << 8) - 0x200, std::vec![0xa5u8; LEN]);
+    assert_eq!(call(&mut p4, &mut buf, 1, 0), status::OK.0);
+    assert_eq!((word(&buf, 0), word(&buf, 4), word(&buf, 8)), (0xff, 1, 0));
+    assert_eq!(slot(&buf, 0), (4, die_t, 75_000, 4));
+    assert!(buf[0x0c..0x114].iter().all(|&b| b == 0) && buf[0x11c..0x198].iter().all(|&b| b == 0));
+    assert!(buf[0x19d..].iter().all(|&b| b == 0));
+
+    // Legacy policyMask (+0x08), req4 precedence, empty mask, error rollback, and short buffer.
+    buf.fill(0x5a);
+    assert_eq!(call(&mut p4, &mut buf, 0, 1), status::OK.0);
+    assert_eq!((word(&buf, 4), word(&buf, 8)), (1, 1));
+    assert_eq!(slot(&buf, 0), (4, die_t, 75_000, 4));
+    assert_eq!(call(&mut p4, &mut buf, 1, 2), status::OK.0);
+    assert_eq!((word(&buf, 4), word(&buf, 8), buf[0x114]), (1, 2, 4));
+    assert_eq!(call(&mut p4, &mut buf, 0, 0), status::OK.0);
+    assert_eq!((word(&buf, 0), word(&buf, 4), buf[0x114]), (0xff, 0, 0));
+    buf.fill(0x33);
+    set_req(&mut buf, 2, 0);
+    let snap = buf.clone();
+    assert_eq!(p4.control(CMD, &mut buf), status::INVALID_ARGUMENT.0);
+    assert_eq!(buf, snap);
+    set_req(&mut buf, 0, 2);
+    let mut exp = buf.clone();
+    put_u32(&mut exp, 4, 2);
+    assert_eq!(p4.control(CMD, &mut buf), status::INVALID_ARGUMENT.0);
+    assert_eq!(buf, exp);
+    let mut short = std::vec![0x77u8; LEN - 1];
+    let st = thermal_policy_status_for_gpu(p4.node.gpus.facts(p4.gpu_id).unwrap(), &mut short);
+    assert!(st == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0x77));
+
+    // Non-TGP limits -> 0xff/0; Unavailable thermal channel -> 0 temp.
+    fm(&mut p4).vbios_pwr_limits_not_tgp = true;
+    assert_eq!(call(&mut p4, &mut buf, 1, 0), status::OK.0);
+    assert_eq!(slot(&buf, 0), (4, die_t, 0, 0xff));
+    fm(&mut p4).vbios_thermal_channel = Some(VbiosTableRef::Unavailable);
+    assert_eq!(call(&mut p4, &mut buf, 1, 0), status::OK.0);
+    assert_eq!(slot(&buf, 0).1, 0);
+
+    // GV100 baseline + decoded VBIOS (TGP ppt=0 ignores no_rtp; RTP ppt=1 checks it; ch=1).
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    (fm(&mut v100).temp_celsius, fm(&mut v100).hbm_celsius) = (41, Some(58));
+    assert_eq!(call(&mut v100, &mut buf, 3, 0), status::OK.0);
+    assert_eq!(slot(&buf, 0), (4, 41 << 8, 300_000, 4));
+    assert_eq!(slot(&buf, 1), (4, 58 << 8, 300_000, 4));
+    fm(&mut v100).hbm_celsius = None;
+    assert_eq!(call(&mut v100, &mut buf, 2, 0), status::OK.0);
+    assert_eq!(slot(&buf, 1).1, 0);
+    let gv = [
+        (true, (4, 41 << 8, 0, 0xff)),
+        (false, (4, 41 << 8, 300_000, 5)),
+    ];
+    for (no_rtp, s1) in gv {
+        fm(&mut v100).vbios_thermal_policy = mk_tp(3, no_rtp, &[(4, 1, 0), (4, 0, 1)]);
+        assert_eq!(call(&mut v100, &mut buf, 3, 0), status::OK.0);
+        assert_eq!(slot(&buf, 0), (4, 41 << 8, 300_000, 4));
+        assert_eq!(slot(&buf, 1), s1);
+    }
+
+    // GP100 and Unavailable policy fail closed (INVALID_STATE untouched; req8 writeback).
+    let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+    let mut emp = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    fm(&mut emp).vbios_thermal_policy = Some(VbiosTableRef::Unavailable);
+    for sub in [&mut p100, &mut emp] {
+        let mut s = std::vec![0x44u8; LEN];
+        set_req(&mut s, 0, 0);
+        let s0 = s.clone();
+        assert_eq!(sub.control(CMD, &mut s), status::INVALID_STATE.0);
+        assert_eq!(s, s0);
+        assert_eq!(call(sub, &mut s, 0, 1), status::INVALID_ARGUMENT.0);
+        assert_eq!(word(&s, 4), 1);
+    }
+
+    // Multi-type (1, 3, 4 ppt 1/2/7, 7) + upper policy_mask bit (>=16) rejected.
+    let f = fm(&mut p4);
+    (f.vbios_thermal_channel, f.vbios_pwr_limits_not_tgp) = (ch_ref, false);
+    let cases = [
+        ((1, 0, 0), (1, die_t, u32::MAX, 0xff)),
+        ((3, 1, 0), (3, 0, u32::MAX, 0xff)),
+        ((4, 0, 1), (4, die_t, 75_000, 5)),
+        ((4, 0, 2), (4, die_t, 0, 0xff)),
+        ((4, 0, 7), (4, die_t, 0, 0xff)),
+        ((7, 0, 0), (7, die_t, 0, 0)),
+    ];
+    let rows: Vec<_> = cases.iter().map(|c| c.0).collect();
+    f.vbios_thermal_policy = mk_tp(0x1_003f, false, &rows);
+    let hi = call(&mut p4, &mut buf, 1 << 16, 0);
+    assert_eq!(hi, status::INVALID_ARGUMENT.0);
+    assert_eq!(call(&mut p4, &mut buf, 0x3f, 0), status::OK.0);
+    for (i, (_, w)) in cases.into_iter().enumerate() {
+        assert_eq!(slot(&buf, i), w);
+    }
+    assert_eq!((word(&buf, 0x19c), word(&buf, 0x1a0)), (u32::MAX, u32::MAX));
+    assert_eq!(word(&buf, 0x240), u32::MAX);
+}

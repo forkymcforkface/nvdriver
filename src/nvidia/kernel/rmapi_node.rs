@@ -19186,7 +19186,8 @@ unsafe fn execute(
                     {
                         if matches!(
                             cmd,
-                            0x2080_a618
+                            0x2080_852b
+                                | 0x2080_a618
                                 | 0x2080_a619
                                 | 0x2080_a61a
                                 | 0x2080_a61c

@@ -285,6 +285,7 @@ pub const CMD_GPU_GET_PART_NUMBER: u32 = 0x2080_01a4;
 pub const CMD_FB_GET_OFFLINED_PAGES: u32 = 0x2080_1322;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_THERMAL_POLICY_GET_INFO: u32 = 0x2080_852a;
+pub const CMD_THERMAL_POLICY_GET_STATUS: u32 = 0x2080_852b;
 pub const CMD_THERMAL_POLICY_GET_CONTROL: u32 = 0x2080_852c;
 pub const CMD_THERMAL_DEVICE_GET_INFO: u32 = 0x2080_8536;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
@@ -484,6 +485,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_FB_GET_OFFLINED_PAGES,
     CMD_NVLINK_GET_PLATFORM_INFO,
     CMD_THERMAL_POLICY_GET_INFO,
+    CMD_THERMAL_POLICY_GET_STATUS,
     CMD_THERMAL_POLICY_GET_CONTROL,
     CMD_THERMAL_DEVICE_GET_INFO,
     CMD_THERMAL_CHANNEL_GET_INFO,
@@ -953,7 +955,6 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext4::CMD_SMC_4201,
     ctrl_ext4::CMD_THERM_8501,
     ctrl_ext4::CMD_THERM_8513,
-    ctrl_ext4::CMD_THERM_852B,
     ctrl_ext4::CMD_THERM_852E,
     ctrl_ext4::CMD_THERM_8530,
     ctrl_ext4::CMD_THERM_8532,
@@ -17400,6 +17401,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_THERMAL_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
+            }
+            CMD_THERMAL_POLICY_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::thermal_policy_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
