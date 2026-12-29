@@ -7981,6 +7981,54 @@ pub fn clk_nafll_devices_control_tesla(
     status::OK
 }
 
+/// `0x2080a0b3` (`NV2080_CTRL_CMD_PERF_VFE_VARS_GET_CONTROL`, `8,200` B = `0x28 + 255 * 0x20`)
+/// from VBIOS VFE Table 3.0 (`_nv058547rm` -> `_nv016532rm` -> `_nv060322rm` -> `_nv017919rm`).
+#[inline(never)]
+pub fn perf_vfe_vars_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x2008 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    for b in 0..32usize {
+        if (params[4 + b] & !clocks.vfe_var_mask[b]) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+    }
+    params[0] = 0xff;
+    for b in 0..32usize {
+        let req_b = params[4 + b];
+        if req_b == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            let idx = b * 8 + bit;
+            if (req_b & (1u8 << bit)) == 0 || idx >= MAX_VFE_VARS {
+                continue;
+            }
+            let at = 0x28 + idx * 0x20;
+            let row = &clocks.vfe_vars[idx];
+            let rm_type = row[0];
+            params[at] = rm_type;
+            params[at + 1] = rm_type;
+            crate::le::idx::copy(&mut params[at + 0x04..at + 0x0c], &row[1..9]);
+            if !matches!(rm_type, 0x02 | 0x03) {
+                if rm_type == 0x12 {
+                    crate::le::idx::zero(&mut params[at + 0x0c..at + 0x18]);
+                } else {
+                    crate::le::idx::zero(&mut params[at + 0x0d..at + 0x0f]);
+                    crate::le::idx::zero(&mut params[at + 0x10..at + 0x18]);
+                }
+                if rm_type == 0x0b {
+                    crate::le::idx::copy(&mut params[at + 0x18..at + 0x1c], &row[9..13]);
+                } else if matches!(rm_type, 0x08 | 0x12) {
+                    crate::le::idx::copy(&mut params[at + 0x18..at + 0x20], &row[9..17]);
+                }
+            }
+        }
+    }
+    params[0x26] = clocks.vfe_polling_period_ms;
+    status::OK
+}
+
 /// Row flags of `0x2080a0a7` / `0x2080a0a8` per domain (3 fixed, 5 or 6 a range), the same in
 /// both captures.
 const TESLA_CLOCK_FLAGS: [u32; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
@@ -9237,6 +9285,8 @@ pub const MAX_THERM_MONITORS: usize = 32;
 const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 /// Full stock `BOARDOBJGRP_E32` capacity for VBIOS Frequency Controller Table 1.0.
 pub const MAX_FREQ_CONTROLLERS: usize = 32;
+/// Maximum VFE variables in `BOARDOBJGRP_E255` (`0..=254`, `_nv013100rm` / `_nv016530rm`).
+pub const MAX_VFE_VARS: usize = 255;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -9299,6 +9349,11 @@ pub struct VbiosTeslaClocks {
     pub freq_ctrl_continuous: u8,
     pub freq_ctrl_count: u8,
     pub freq_controllers: [[u8; 38]; MAX_FREQ_CONTROLLERS],
+    /// VFE Table 3.0 (`BIT 'P'` v2 `+0x20`) variables for `0x2080a0b3`.
+    pub vfe_vars_read: bool,
+    pub vfe_polling_period_ms: u8,
+    pub vfe_var_mask: [u8; 32],
+    pub vfe_vars: [[u8; 17]; MAX_VFE_VARS],
 }
 
 impl VbiosTeslaClocks {
@@ -9334,6 +9389,10 @@ impl VbiosTeslaClocks {
         freq_ctrl_continuous: 0,
         freq_ctrl_count: 0,
         freq_controllers: [[0; 38]; MAX_FREQ_CONTROLLERS],
+        vfe_vars_read: false,
+        vfe_polling_period_ms: 0,
+        vfe_var_mask: [0; 32],
+        vfe_vars: [[0; 17]; MAX_VFE_VARS],
     };
 
     #[inline(never)]
@@ -9391,6 +9450,15 @@ impl VbiosTeslaClocks {
         }
     }
 
+    fn clear_vfe_vars(&mut self) {
+        self.vfe_vars_read = false;
+        self.vfe_polling_period_ms = 0;
+        crate::le::idx::zero(&mut self.vfe_var_mask);
+        for row in &mut self.vfe_vars {
+            crate::le::idx::zero(row);
+        }
+    }
+
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
@@ -9427,6 +9495,7 @@ impl VbiosTeslaClocks {
         self.clear_adc();
         self.clear_therm_monitors();
         self.clear_freq_ctrl();
+        self.clear_vfe_vars();
     }
 }
 
@@ -9499,6 +9568,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_adc();
     out.clear_therm_monitors();
     out.clear_freq_ctrl();
+    out.clear_vfe_vars();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
@@ -9507,6 +9577,7 @@ pub fn read_prom_vbios_tesla_clocks(
     let mut adc_ptr = None;
     let mut therm_mon_token = None;
     let mut freq_ctrl_ptr = None;
+    let mut vfe_ptr = None;
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
         if prom_factory_oc(&mut rd32) != Some(None) {
@@ -9635,6 +9706,8 @@ pub fn read_prom_vbios_tesla_clocks(
             tables.image0_end,
             tables.expansion_delta,
         );
+        let vfe_raw = prom_u32(&mut rd32, token.0 + 0x20);
+        vfe_ptr = (vfe_raw != 0).then_some((vfe_raw, token.1, token.2));
         out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
@@ -9657,6 +9730,9 @@ pub fn read_prom_vbios_tesla_clocks(
         }
         if let Some(token) = therm_mon_token {
             read_tesla_therm_monitors(&mut try_rd32, token, out);
+        }
+        if let Some(vfe) = vfe_ptr {
+            read_tesla_vfe_vars(&mut try_rd32, vfe, out);
         }
     }
 }
@@ -9807,6 +9883,74 @@ fn read_tesla_freq_controllers(
     out.freq_ctrl_read = status.finish(ok).is_some();
     if !out.freq_ctrl_read {
         out.clear_freq_ctrl();
+    }
+}
+
+/// Decodes VFE Table 3.0 (`BIT 'P'` v2 `+0x20`, `_nv013100rm`) for `0x2080a0b3`; fails closed.
+#[inline(never)]
+fn read_tesla_vfe_vars(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (raw, img_end, delta): (u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        let base = adjust_prom_ptr(raw, img_end, delta).filter(|&a| a <= PROM_BYTES - 7)?;
+        let [ver, hsz_b, esz_b, ecnt_b] =
+            core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
+        let poll_ms = prom_u8(&mut rd32, base + 6);
+        let [hsz, esz, ecnt] = [hsz_b, esz_b, ecnt_b].map(u32::from);
+        let ok = (ver & 0xf0) == 0x30 && hsz >= 7 && (esz == 0x11 || esz >= 0x19);
+        let end = base.checked_add(hsz)?.checked_add(ecnt.checked_mul(esz)?)?;
+        if !ok || ecnt == 0 || poll_ms == 0 || end > PROM_BYTES {
+            return None;
+        }
+        let mut active = 0usize;
+        for slot in 0..ecnt {
+            let off = base + hsz + slot * esz;
+            let kind = prom_u8(&mut rd32, off);
+            if kind == 0 {
+                continue;
+            }
+            let (min_b, max_b, p0) = (
+                prom_u32(&mut rd32, off + 1),
+                prom_u32(&mut rd32, off + 5),
+                prom_u32(&mut rd32, off + 9),
+            );
+            let (rm_type, ex0, ex1) = match kind {
+                0x01 => (0x05, 0, 0),
+                0x02 => (0x09, 0, 0),
+                0x03 => (0x08, (p0 >> 3) & 0x1fe0, (p0 >> 11) & 0x1fe0),
+                0x04 => (0x07, 0, 0),
+                0x05 => (0x02, 0, 0),
+                0x06 => (0x03, 0, 0),
+                0x07 if (p0 & 0xff) <= 2 => (0x0a, 0, 0),
+                0x08 if matches!(p0 & 0xff, 0 | 0xff) => (0x0b, 0x8000_0000, 0),
+                0x09 => (0x0d, 0, 0),
+                0x0a if esz >= 0x1d => (0x0f, 0, 0),
+                0x0b if ((p0 >> 16) & 7) <= 3 => (0x11, 0, 0),
+                0x0c => (0x12, (p0 >> 3) & 0x1fe0, (p0 >> 11) & 0x1fe0),
+                _ => return None,
+            };
+            let idx = slot as usize;
+            out.vfe_var_mask[idx / 8] |= 1u8 << (idx % 8);
+            let row = &mut out.vfe_vars[idx];
+            row[0] = rm_type;
+            for (at, word) in [(1, min_b), (5, max_b), (9, ex0), (13, ex1)] {
+                put(row, at, word);
+            }
+            active += 1;
+        }
+        if active == 0 {
+            return None;
+        }
+        out.vfe_polling_period_ms = poll_ms;
+        out.vfe_vars_read = true;
+        Some(())
+    })();
+    if status.finish(ok).is_none() {
+        out.clear_vfe_vars();
     }
 }
 
