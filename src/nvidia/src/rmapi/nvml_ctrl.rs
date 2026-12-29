@@ -8178,8 +8178,9 @@ impl TeslaDomainSteps {
 /// Maximum active entries decoded from VBIOS NAFLL Device Table 1.0 (P4/P40 + SYS/XBAR/LTC).
 pub const MAX_NAFLL_DEVICES: usize = 12;
 pub const MAX_ADC_DEVICES: usize = 12;
-/// Maximum Clock Programming Table 1.0 entries and slave subentries cached for `0x2080901f`.
-pub const MAX_CLK_PROGS: usize = 64;
+/// Maximum Clock Programming Table 1.0 entries (`BOARDOBJGRP_E255` = 255) and slave subentries
+/// (`NV2080_CTRL_CLK_PROG_1X_MASTER_MAX_SLAVE_ENTRIES` = 6) cached for `0x2080901f`.
+pub const MAX_CLK_PROGS: usize = 255;
 pub const MAX_CLK_PROG_SLAVES: usize = 6;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
