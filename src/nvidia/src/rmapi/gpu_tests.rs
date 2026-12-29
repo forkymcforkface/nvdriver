@@ -42797,19 +42797,19 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
             .find(|&&(k, _)| k == r)
             .map_or(0, |&(_, v)| v))
     };
-    for (gpc_mask, bad_req) in [(0xf, 0x40), (0xf, 0xa5a5_a5a5), (0b1011, 1 << 2)] {
+    for (gpc_mask, bad_req, b_default) in
+        [(0xf, 0x40, 0), (0xf, 0xa5a5_a5a5, 1), (0b1011, 1 << 2, 0)]
+    {
         let mut bad = std::vec![0xa5u8; 524];
         put_u32(&mut bad, 4, bad_req);
-        bad[8] = 0;
+        bad[8] = b_default;
+        let mut bad_want = bad.clone();
+        bad_want[0] = if b_default == 0 { 3 } else { 0xff };
         assert_eq!(
             adc_ctrl(&clocks, gpc_mask, rd_fuses, &mut bad),
             status::INVALID_DATA
         );
-        assert!(
-            bad[0] == 3
-                && bad[1..4].iter().all(|&b| b == 0xa5)
-                && bad[9..].iter().all(|&b| b == 0xa5)
-        );
+        assert_eq!(bad, bad_want);
     }
     let mut swept = std::vec![0xa5u8; 524];
     put_u32(&mut swept, 4, 0x3b);
