@@ -629,6 +629,14 @@ Existing entries keep their original numbers.
   and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
   first Quadro, and about the same time (within 3 %) on the second.
 
+### SD-4518: Pascal `0x208090a2` recalibrates ADC fuses live from BAR0 instead of cached init-time calibration
+- **Stock:** 580.178.04 `_nv021167rm` reads GP10x ADC fuses once at `OBJCLK` init and caches slope/intercept; `0x208090a2` (`_nv057510rm` -> `_nv012403rm`) returns cached values without BAR0 reads.
+- **nvdriver:** `clk_adc_devices_control_tesla` re-reads BAR0 fuses via `tesla_adc_calibrate` for `req_mask` on nonzero queries and normalizes any BAR0 PRI fault or provider error to `NV_ERR_NOT_SUPPORTED` (params untouched).
+- **Why:** `VbiosTeslaClocks` caches VBIOS ADC descriptors and fallback calibration, not BAR0-fused calibration words.
+- **Stock's likely reason:** GP10x ADC calibration fuses (`0x2164c`..`0x2166c`) are static OTP silicon values, so caching them once in `OBJCLK` init (`_nv021167rm`) avoids repeated BAR0 PRI reads on later `0x208090a2` calls (inferred from the init-time fuse decode vs in-memory control readout).
+- **Suspect it when:** a post-init BAR0 PRI/provider failure makes `0x208090a2` return `NV_ERR_NOT_SUPPORTED` where stock serves cached init-time calibration.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`clk_adc_devices_control_tesla`, `stock divergence SD-4518`). **Status:** open.
+
 ---
 
 ## Memory and BAR1
@@ -5395,10 +5403,3 @@ Existing entries keep their original numbers.
 - **Suspect it when:** sustained prefill workloads on GP102 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu`.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
-
-### SD-4518: Pascal `0x208090a2` recalibrates ADC fuses live from BAR0 instead of cached init-time calibration
-- **Stock:** 580.178.04 `_nv021167rm` reads GP10x ADC fuses once at `OBJCLK` init and caches slope/intercept; `0x208090a2` (`_nv057510rm` -> `_nv012403rm`) returns cached values without BAR0 reads.
-- **nvdriver:** `clk_adc_devices_control_tesla` re-reads BAR0 fuses via `tesla_adc_calibrate` for `req_mask` on nonzero queries and normalizes any BAR0 PRI fault or provider error to `NV_ERR_NOT_SUPPORTED` (params untouched).
-- **Why:** `VbiosTeslaClocks` caches VBIOS ADC descriptors and fallback calibration, not BAR0-fused calibration words.
-- **Suspect it when:** a post-init BAR0 PRI/provider failure makes `0x208090a2` return `NV_ERR_NOT_SUPPORTED` where stock serves cached init-time calibration.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`clk_adc_devices_control_tesla`, `stock divergence SD-4518`). **Status:** open.

@@ -7506,7 +7506,7 @@ fn adc_fuse_reg(id: u8) -> u32 {
 }
 
 fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, NvStatus> {
-    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+    let devs = clocks.adc_devices();
     let mut obj_mask = 0u32;
     for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
         if d[2] != 3 && adc_fuse_reg(d[2]) == 0 {
@@ -7526,7 +7526,6 @@ fn tesla_adc_calibrate(
     mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     cal: &mut [[u32; 2]; MAX_ADC_DEVICES],
 ) -> Result<u8, NvStatus> {
-    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
     let mut rd = |r, m| {
         let w = read_bar0(r)?;
         let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
@@ -7538,16 +7537,15 @@ fn tesla_adc_calibrate(
     let fuse_rev = rd(0x2_164c, 0x3)? as u8;
     let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
     let base_ok = base[0] != 0 && base[1] != 0;
-    for (i, &[_, _, id]) in devs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| tesla_adc_selected(d, gpc_mask, slot_mask))
-    {
-        let (s, ic) = if id == 3 {
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, slot_mask) {
+            continue;
+        }
+        let (s, ic) = if d[2] == 3 {
             (Some(base[0]), Some(base[1]))
         } else {
-            let raw = rd(adc_fuse_reg(id), 0x7f_ffff)?;
-            let d = adc_fuse_decode(id, fuse_rev, raw);
+            let raw = rd(adc_fuse_reg(d[2]), 0x7f_ffff)?;
+            let d = adc_fuse_decode(d[2], fuse_rev, raw);
             let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
             let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
             (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
@@ -7576,7 +7574,6 @@ pub fn clk_adc_devices_info_tesla(
         let obj_mask = tesla_adc_obj_mask(clocks, gpc_mask)?;
         let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
         let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, obj_mask, read_bar0, &mut cal)?;
-        let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
         let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
         zero_slice(params);
         let fl = u32::from(clocks.adc_flags);
@@ -7587,11 +7584,11 @@ pub fn clk_adc_devices_info_tesla(
         ];
         apply_words(params, &hdr);
         let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
-        for (i, &[slot, rail, id]) in devs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| tesla_adc_active(d, gpc_mask))
-        {
+        for (i, d) in clocks.adc_devices().iter().enumerate() {
+            if !tesla_adc_active(d, gpc_mask) {
+                continue;
+            }
+            let [slot, rail, id] = *d;
             let shared = naflls.iter().fold(0u32, |m, n| {
                 let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
                 m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
@@ -7650,13 +7647,11 @@ pub fn clk_adc_devices_control_tesla(
     // `_nv016988rm` -> `_nv016989rm` (`super.type`, `type` = V10, `overrideMode = 1` `USE_HW_REQ`)
     // then copies 12 B `[0, slope, intercept]` (`dev[0x78..0x84]`) into `entry[0x04..0x10]`,
     // leaving `entry[3]` and unrequested slots untouched.
-    let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
-    for (i, &[slot, _, _]) in devs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| tesla_adc_selected(d, gpc_mask, req_mask))
-    {
-        let at = 0x0c + usize::from(slot) * 0x10;
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, req_mask) {
+            continue;
+        }
+        let at = 0x0c + usize::from(d[0]) * 0x10;
         (params[at], params[at + 1], params[at + 2]) = (1, 1, 1);
         let words = [(at + 4, 0), (at + 8, cal[i][0]), (at + 12, cal[i][1])];
         apply_words(params, &words);
@@ -9075,6 +9070,10 @@ impl VbiosTeslaClocks {
         for prog in &mut self.clk_progs {
             crate::le::idx::zero(prog);
         }
+    }
+
+    fn adc_devices(&self) -> &[[u8; 3]] {
+        &self.adc_devices[..usize::from(self.adc_count).min(MAX_ADC_DEVICES)]
     }
 
     fn clear_nafll(&mut self) {

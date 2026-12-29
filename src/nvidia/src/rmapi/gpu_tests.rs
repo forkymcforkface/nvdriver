@@ -42760,8 +42760,7 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
         #[rustfmt::skip]
         let c = Call { caller: s.who, escape: escape::RM_CONTROL, control_node: true };
         #[rustfmt::skip]
-        let r = capability_control(&mut s.node, e, &c, [s.client, s.subdevice], CMD_CLK_90A2, b, &mut []);
-        r
+        return capability_control(&mut s.node, e, &c, [s.client, s.subdevice], CMD_CLK_90A2, b, &mut []);
     };
     let req_buf = |req: u32, b_default: u8| {
         let mut b = std::vec![0xa5u8; 524];
@@ -42775,8 +42774,8 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
         for &slot in slots {
             let at = 0x0c + slot * 0x10;
             (want[at], want[at + 1], want[at + 2]) = (1, 1, 1);
-            for (off, val) in [(4, 0), (8, cal[slot].0), (12, cal[slot].1)] {
-                put_u32(&mut want, at + off, val);
+            for (o, v) in [(4, 0), (8, cal[slot].0), (12, cal[slot].1)] {
+                put_u32(&mut want, at + o, v);
             }
         }
         want
@@ -42806,17 +42805,19 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
         want[0] = if b_default == 0 { 3 } else { 0xff };
         assert!(adc_ctrl(&clocks, gpc_mask, |_| panic!(), &mut buf) == st && buf == want);
     }
-    let mut swept = req_buf(0x3b, 0);
+    let (mut swept, mut fb) = (req_buf(0x3b, 0), req_buf(0x3f, 0));
     let swept_want = build_want(&swept, 3, &P4_ADC_CAL, &[0, 1, 3, 4, 5]);
     assert!(adc_ctrl(&clocks, 0b1011, rd_fuses, &mut swept) == status::OK && swept == swept_want);
     // Subset req_mask skips unrequested ADC fuse reads; requesting the faulted slot fails closed.
     let fault_s2 = |r| rd_fuses(r).map(|w| if r == 0x2_1658 { 0xbadf_1100 } else { w });
-    let mut sub01 = req_buf(0x03, 0);
-    let sub01_want = build_want(&sub01, 3, &P4_ADC_CAL, &[0, 1]);
+    let (mut sub01, mut sub2, ns) = (req_buf(0x03, 0), req_buf(0x04, 0), status::NOT_SUPPORTED);
+    let (sub01_want, sub2_pre) = (build_want(&sub01, 3, &P4_ADC_CAL, &[0, 1]), sub2.clone());
     assert!(adc_ctrl(&clocks, 0xf, fault_s2, &mut sub01) == status::OK && sub01 == sub01_want);
-    let (mut sub2, ns) = (req_buf(0x04, 0), status::NOT_SUPPORTED);
-    let sub2_pre = sub2.clone();
     assert!(adc_ctrl(&clocks, 0xf, fault_s2, &mut sub2) == ns && sub2 == sub2_pre);
+    // Zero base fuse (0x2_1650 -> 0) falls back to VBIOS calibration for all requested slots.
+    let fb_want = build_want(&fb, 3, &[(10_000, 450_000); 6], &[0, 1, 2, 3, 4, 5]);
+    let zero_base = |r| rd_fuses(r).map(|w| if r == 0x2_1650 { 0 } else { w });
+    assert!(adc_ctrl(&clocks, 0xf, zero_base, &mut fb) == status::OK && fb == fb_want);
     // Tesla P40 (GP102, 6 GPCs -> 8 active ADCs, obj_mask=0xff) calibrated output via dispatch.
     let (mut p40_rom, p4_rom) = (P40_ROM.prom(), p4_adc_rom());
     p40_rom[0x10e] = 0x18;
@@ -42841,14 +42842,13 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
     let mut p40_buf = req_buf(0xff, 0);
     let p40_want = build_want(&p40_buf, 3, &p40_cal, &[0, 1, 2, 3, 4, 5, 6, 7]);
     assert!(ask(&mut p40, &mut eng, &mut p40_buf) == 0 && p40_buf == p40_want);
-    // Fail-closed paths leave params untouched: short buf, PRI/provider error, bad id, empty, floorsweep, virtual, no NAFLL/ADC.
+    // Fail-closed paths leave params untouched.
     let unt = |b: &[u8]| b.iter().all(|&x| x == 0xa5);
-    let mut short = std::vec![0xa5u8; 523];
+    let (mut short, mut vbuf) = (std::vec![0xa5u8; 523], std::vec![0xa5u8; 524]);
     assert!(ask(&mut p4, &mut eng, &mut short) == status::INVALID_ARGUMENT.0);
     assert!(adc_ctrl(&clocks, 0xf, |_| panic!(), &mut short) == status::INVALID_PARAM_STRUCT);
-    assert!(unt(&short));
     let (mut u, pre) = (req_buf(0x3f, 0), req_buf(0x3f, 0));
-    assert!(adc_ctrl(&clocks, 0xf, |_| Ok(0xbadf_1100), &mut u) == ns && u == pre);
+    assert!(adc_ctrl(&clocks, 0xf, |_| Ok(0xbadf_1100), &mut u) == ns && u == pre && unt(&short));
     assert!(adc_ctrl(&clocks, 0xf, |_| Err(status::INVALID_STATE), &mut u) == ns && u == pre);
     let (mut bad, mut empty, mut gpc0) = (clocks, clocks, clocks);
     (bad.adc_devices[0][2], empty.adc_count, gpc0.adc_count) = (0xfe, 0, 1);
@@ -42857,7 +42857,6 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
         assert!(adc_ctrl(c, m, |_| panic!(), &mut u) == ns && u == pre);
     }
     eng.bar0.clear();
-    let mut vbuf = std::vec![0xa5u8; 524];
     p4.facts().props.is_virtual = true;
     assert!(ask(&mut p4, &mut eng, &mut vbuf) == 0 && unt(&vbuf));
     let mut nn = clocks;
