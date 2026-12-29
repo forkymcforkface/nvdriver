@@ -43020,6 +43020,13 @@ fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
     assert_eq!(p4.control(CMD_CLK_90B2, &mut buf), 0);
     assert_eq!(buf, want);
 
+    // Tesla P40 (GP102) dispatches 0x208090b2 through the same VBIOS-backed path.
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
+    let mut p40_buf = std::vec![0xa5u8; 236];
+    put_u32(&mut p40_buf, 4, 0x3f);
+    assert_eq!(p40.control(CMD_CLK_90B2, &mut p40_buf), 0);
+    assert_eq!(p40_buf, want);
+
     // Proper subset mask (0x15) populates only slots 0, 2, 4; empty mask (0) writes version only.
     let mut sub = std::vec![0xa5u8; 236];
     put_u32(&mut sub, 4, 0x15);

@@ -7759,7 +7759,7 @@ pub fn clk_adc_devices_info_tesla(
             (0x0c, ((fl >> 4) & 0xf) | ((fl & 7) << 8) | (u32::from(fuse_rev) << 16)),
         ];
         apply_words(params, &hdr);
-        let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
+        let naflls = clocks.nafll_devices();
         for (i, d) in clocks.adc_devices().iter().enumerate() {
             if !tesla_adc_active(d, gpc_mask) {
                 continue;
@@ -7836,7 +7836,7 @@ pub fn clk_adc_devices_control_tesla(
 }
 
 fn tesla_nafll_masks(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> (u32, u32, u32) {
-    let devs = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
+    let devs = clocks.nafll_devices();
     let (mut obj_mask, mut lut_mask, mut lut_sec_mask) = (0u32, 0u32, 0u32);
     for dev in devs {
         if dev[0] >= 32 || usize::from(dev[1]) >= TESLA_CLK_DOMAIN_MASKS.len() {
@@ -7876,7 +7876,7 @@ pub fn clk_nafll_devices_info_tesla(
     if obj_mask == 0 {
         return status::NOT_SUPPORTED;
     }
-    let devs = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
+    let devs = clocks.nafll_devices();
     zero_slice(params);
     #[rustfmt::skip]
     let hdr = [
@@ -9348,6 +9348,11 @@ impl VbiosTeslaClocks {
 
     fn adc_devices(&self) -> &[[u8; 3]] {
         &self.adc_devices[..usize::from(self.adc_count).min(MAX_ADC_DEVICES)]
+    }
+
+    /// Active VBIOS NAFLL device entries decoded from NAFLL Device Table 1.0.
+    pub fn nafll_devices(&self) -> &[[u8; 16]] {
+        &self.nafll_devices[..usize::from(self.nafll_count).min(MAX_NAFLL_DEVICES)]
     }
 
     fn clear_nafll(&mut self) {
