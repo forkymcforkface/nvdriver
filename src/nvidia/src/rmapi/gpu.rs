@@ -4146,7 +4146,7 @@ impl GpuFacts {
     }
 
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
-    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8`/`a9` in stock's 2x domains. NVML
     /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
     /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
     /// others. `0x20809019` holds the GPC mask, so that must have been read. `0x2080a097` follows
@@ -5052,6 +5052,7 @@ fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvSt
         CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
         CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        ctrl_ext4::CMD_PERF_A0A9 => nvml::perf_pstates_control_tesla(clocks, params),
         CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
         _ => return None,
     })
@@ -17387,6 +17388,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CMD_PERF_VPSTATES_GET_CONTROL
             | CMD_PERF_PSTATES_GET_INFO
             | CMD_PERF_PSTATES_GET_STATUS
+            | ctrl_ext4::CMD_PERF_A0A9
             | CMD_PERF_GET_PSTATES20_BOOST
                 if gpu.tesla_clocks().is_some() =>
             {

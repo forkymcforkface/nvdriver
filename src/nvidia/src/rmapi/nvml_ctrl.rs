@@ -7104,6 +7104,45 @@ pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     status::OK
 }
 
+/// `0x2080a0a9` `_nv058502rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_CONTROL`, 17676 bytes) on a
+/// Tesla P40 and P4 (`PSTATES_30` `_nv015375rm` -> `_nv050914rm` -> `_nv017919rm` -> `_nv015071rm`
+/// stride `0x228` from `0x0c`, per-P-state `_nv015358rm` -> `_nv053287rm` -> `_nv053286rm`):
+/// validates the caller mask at `+0x04` against `0x9` (slot 0 = P8, slot 3 = P0) before touching
+/// `params` (`INVALID_ARGUMENT` on unsupported bits), sets `params[0] = 4` and `params[8] = 0x30`,
+/// preserves the caller mask and unrequested slots, and writes `[type=3, type=3]` plus 9
+/// 16-byte clock entries (`[clk_type, min, max, nom]`) from `+0x08` for each requested P-state.
+#[inline(never)]
+pub fn perf_pstates_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    const SIZE: usize = 17676;
+    const SUPPORTED_MASK: u32 = 0x9;
+    if params.len() < SIZE {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = crate::le::idx::u32(params, 4);
+    if (mask & !SUPPORTED_MASK) != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    params[0] = 0x04;
+    params[8] = 0x30;
+    for (state, slot) in [(0usize, 0usize), (1, 3)] {
+        if (mask & (1u32 << slot)) == 0 {
+            continue;
+        }
+        let base = 0x0c + slot * 0x228;
+        params[base] = 3;
+        params[base + 1] = 3;
+        for (domain, &flags) in TESLA_CLOCK_FLAGS.iter().enumerate() {
+            let [min, max, nom] = tesla_clock_row(clocks, state, domain);
+            let row = base + 8 + domain * 0x10;
+            params[row] = flags as u8;
+            put(params, row + 4, min);
+            put(params, row + 8, max);
+            put(params, row + 12, nom);
+        }
+    }
+    status::OK
+}
+
 /// `0x2080a0a4` on a Tesla P40 and P4 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
 /// (stride 0x108), per domain four u16 MHz from byte 6. The words at 0x38 and 0x3c are the
 /// table's header bytes 9, 10 and 8, 6, 7, 11. The P40 capture stops at byte 65536; the rest is
