@@ -42859,7 +42859,7 @@ fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
     let cleared = |t: &super::nvml_ctrl::VbiosTeslaClocks| {
         t.read
             && !t.freq_ctrl_read
-            && t.freq_controllers[0] == [0; 38]
+            && t.freq_controllers.iter().all(|c| *c == [0; 38])
             && (
                 t.freq_ctrl_sampling_ms,
                 t.freq_ctrl_continuous,
