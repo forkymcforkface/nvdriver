@@ -10759,6 +10759,215 @@ pub fn pmgr_pwr_devices_info(devs: &VbiosPwrDevices, params: &mut [u8]) -> NvSta
     status::OK
 }
 
+/// Wire size of `0x2080a618` (`_nv058593rm` -> `_nv051701rm`, `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`).
+pub const LEN_PMGR_PWR_POLICY_GET_INFO: usize = 8_620;
+
+/// Decoded VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`, `_nv000255rm`) ready to serve
+/// `0x2080a618` (`_nv058593rm` -> `_nv051701rm`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VbiosPwrPolicyTable {
+    pub read: bool,
+    pub version: u8,
+    /// `[policy_mask, dom_grp_mask, limit_mask, rel_mask]`.
+    pub masks: [u32; 4],
+    pub policy_idxs: [u8; 19],
+    /// Packed 32-byte slots: 8 LE `u32` words `[head, min, rated, max, p0, p1, intg0, intg1]`.
+    pub entries: [u8; 32 * 32],
+    /// Packed 4-byte LE `u32` slots: `rm_type | (policy_idx << 8) | (weight_fxp4_12 << 16)`.
+    pub rels: [u8; 32 * 4],
+}
+
+impl VbiosPwrPolicyTable {
+    pub const EMPTY: Self = Self {
+        read: false,
+        version: 0,
+        masks: [0; 4],
+        policy_idxs: [0xff; 19],
+        entries: [0; 32 * 32],
+        rels: [0; 32 * 4],
+    };
+
+    pub const fn is_valid(&self) -> bool {
+        self.read && self.masks[0] != 0
+    }
+
+    /// Clears `self` in place without synthesizing `memset`.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        self.copy_from(&Self::EMPTY);
+    }
+
+    /// Copies `src` into `self` without synthesizing `memcpy`.
+    #[inline(never)]
+    pub fn copy_from(&mut self, src: &Self) {
+        (self.read, self.version, self.masks) = (src.read, src.version, src.masks);
+        crate::le::idx::copy(&mut self.policy_idxs, &src.policy_idxs);
+        crate::le::idx::copy(&mut self.entries, &src.entries);
+        crate::le::idx::copy(&mut self.rels, &src.rels);
+    }
+}
+
+/// Decodes VBIOS Power Policy Table 2.0 (`BIT 'P'` `+0x2c`, `_nv000255rm`) into `out` for
+/// `0x2080a618`. Returns `true` with `out.read == false` when absent or version `0x1x`;
+/// resets `out` and returns `false` on PROM/PRI faults, empty v2.0 tables, or unsupported entries.
+#[inline(never)]
+pub fn try_read_prom_vbios_pwr_policy_table_into(
+    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosPwrPolicyTable,
+) -> bool {
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        use crate::le::idx::put_u32;
+        let header = s.find_bit(&mut try_rd32, pri, true)?;
+        let mut rd = s.pri(pri, &mut try_rd32);
+        let Some(base) = prom_pwr_policy_table(&mut rd, header)? else {
+            return Some(());
+        };
+        let [ver, hsz, esz, ecnt] =
+            core::array::from_fn(|i| u32::from(prom_u8(&mut rd, base + i as u32)));
+        let fam = (ver as u8) & 0xf0;
+        if fam == 0x10 {
+            return Some(());
+        }
+        let rel_base = base.checked_add(hsz)?.checked_add(ecnt.checked_mul(esz)?)?;
+        (fam == 0x20 && hsz >= 7 && esz >= 22 && ecnt <= 32 && rel_base <= PROM_BYTES)
+            .then_some(())?;
+        out.version = 0x20;
+        for &(slot, off, req) in &[(1, 9, 11), (0, 10, 11), (2, 13, 31), (3, 14, 31)] {
+            if hsz >= req {
+                out.policy_idxs[slot] = prom_u8(&mut rd, base + off);
+            }
+        }
+        let [rsz, rcnt] = if hsz >= 9 {
+            [7, 8].map(|o| u32::from(prom_u8(&mut rd, base + o)))
+        } else {
+            [0, 0]
+        };
+        let rel_end = rel_base.checked_add(rcnt.checked_mul(rsz)?)?;
+        (rcnt == 0 || (rcnt <= 32 && rsz >= 4 && rel_end <= PROM_BYTES)).then_some(())?;
+        for slot in 0..ecnt {
+            let eo = base + hsz + slot * esz;
+            let f0 = prom_u8(&mut rd, eo);
+            let (rm_type, grp) = match f0 & 0x0f {
+                0 | 7 => continue,
+                1 => (0, 2),
+                2 => (1, 1),
+                3 => (2, 1),
+                4 => (3, 2),
+                5 => (4, 2),
+                _ => return None,
+            };
+            let e = &mut out.entries[slot as usize * 32..];
+            let ch = u32::from(prom_u8(&mut rd, eo + 1));
+            let head =
+                rm_type | (ch << 8) | (u32::from((f0 >> 4) & 1) << 16) | (u32::from(f0) << 24);
+            put_u32(e, 0, head);
+            for i in 0..5 {
+                put_u32(e, 4 + 4 * i, prom_u32(&mut rd, eo + 2 + 4 * i as u32));
+            }
+            if esz > 0x28 && (prom_u8(&mut rd, eo + 34) & 2) != 0 {
+                put_u32(e, 24, prom_u32(&mut rd, eo + 35));
+                put_u32(e, 28, u32::from(prom_u16(&mut rd, eo + 39)));
+            }
+            out.masks[0] |= 1u32 << slot;
+            out.masks[grp] |= 1u32 << slot;
+        }
+        for r in 0..rcnt {
+            let ro = rel_base + r * rsz;
+            let rc = prom_u8(&mut rd, ro) & 0x0f;
+            if rc == 0 {
+                continue;
+            }
+            (rc == 1).then_some(())?;
+            let rel = (u32::from(prom_u8(&mut rd, ro + 1)) << 8)
+                | (u32::from(prom_u16(&mut rd, ro + 2)) << 16);
+            put_u32(&mut out.rels, r as usize * 4, rel);
+            out.masks[3] |= 1u32 << r;
+        }
+        (out.masks[0] != 0).then(|| out.read = true)
+    })();
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    out.reset();
+    false
+}
+
+/// Serves `0x2080a618` (`_nv058593rm` -> `_nv051701rm`, 8,620 B) from a decoded
+/// [`VbiosPwrPolicyTable`].
+#[inline(never)]
+pub fn pmgr_pwr_policy_info_with_vbios(table: &VbiosPwrPolicyTable, params: &mut [u8]) -> NvStatus {
+    use crate::le::idx::{copy, put_u16, put_u32};
+    if params.len() < LEN_PMGR_PWR_POLICY_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !table.is_valid() {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(params);
+    (params[0], params[1]) = (table.version, 1);
+    let [pm, dm, lm, rm] = table.masks;
+    for (o, v) in [(4, pm), (8, dm), (0x10, lm), (0x1cd8, rm)] {
+        put_u32(params, o, v);
+    }
+    let idx = &table.policy_idxs;
+    copy(&mut params[0x28..0x2b], &[idx[1], idx[0], idx[8]]);
+    copy(&mut params[0x44..0x57], &table.policy_idxs);
+    for slot in 0..32 {
+        if (pm >> slot) & 1 == 0 {
+            continue;
+        }
+        let ew = |w: usize| crate::le::idx::u32(&table.entries, slot * 32 + 4 * w);
+        let s = &mut params[PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE..];
+        let (e0, p0, p1) = (ew(0), ew(4), ew(5));
+        let (rm_type, f0) = (e0 as u8, (e0 >> 24) as u8);
+        let (b0, b1, b2) = (p0 as u8, (p0 >> 8) as u8, ((p0 >> 16) & 1) as u8);
+        s[0] = table.version;
+        put_u32(s, 4, e0 & 0x00ff_ffff);
+        for i in 0..3 {
+            put_u32(s, 8 + 4 * i, ew(1 + i));
+            put_u32(s, 0x14 + 4 * i, u32::MAX);
+        }
+        put_u32(s, 0x20, ew(6));
+        put_u16(s, 0x24, ew(7) as u16);
+        match rm_type {
+            0x00 => {
+                (s[0x65], s[0x66]) = (b0, b1);
+                put_u32(s, 0x84, p1);
+                let inf = (f0 & 0x20) != 0;
+                s[0x68] = u8::from(inf);
+                put_u16(s, 0x6a, if inf { (p0 >> 16) as u8 as u16 } else { !0 });
+                put_u16(s, 0x6c, if inf { (p0 >> 24) as u16 } else { !0 });
+                put_u32(s, 0xb0, u32::MAX);
+                s[0xd4] = 1;
+            }
+            0x01 | 0x02 => {
+                s[0x28] = (f0 >> 5) & 1;
+                put_u16(s, 0x34, p0 as u16);
+            }
+            0x03 => (s[0x28], s[0x29], s[0x2a]) = (b0, b1, b2),
+            0x04 => {
+                (s[0x28], s[0x2a]) = (b0, b2);
+                if b2 != 0 {
+                    s[0x29] = b1;
+                    put_u16(s, 0x2c, p1 as u16);
+                }
+            }
+            _ => {}
+        }
+    }
+    for r in 0..32 {
+        if (rm >> r) & 1 != 0 {
+            let rel = crate::le::idx::u32(&table.rels, r * 4);
+            put_u16(params, 0x1cdc + r * 36, rel as u16);
+            put_u16(params, 0x1ce2 + r * 36, (rel >> 16) as u16);
+        }
+    }
+    status::OK
+}
+
 /// Reads the primary TI INA3221 power monitor's PMGR I2C port, 7-bit address, and
 /// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
 /// reads with no stack ROM buffer.
@@ -18176,5 +18385,94 @@ mod tests {
             );
             assert!(short.iter().all(|&b| b == 0x5a));
         }
+    }
+
+    #[test]
+    fn vbios_pwr_policy_table_v20_matches_m10_and_fails_closed() {
+        use crate::le::idx::{copy, put_u32, u32 as rd32};
+        let mk = |tbl: &[u8]| {
+            let mut r = std::vec![0u8; 0x800];
+            bit_header_at(&mut r, 0x40, 12, 6, 1, true);
+            copy(&mut r[0x4c..0x52], &[b'P', 2, 0x9c, 0, 0x80, 0]);
+            if !tbl.is_empty() {
+                put_u32(&mut r, 0xac, 0x200);
+                copy(&mut r[0x200..0x200 + tbl.len()], tbl);
+            }
+            r
+        };
+        let mut m10 = std::vec![0u8; 371];
+        let hdr = [0x20, 31, 41, 8, 0, 0, 0, 4, 3, 2, 0xff, 0, 0, 4, 5];
+        copy(&mut m10[..15], &hdr);
+        let rows = [
+            (0x22u8, 3u8, [2_000u32, 64_000, 64_000, 0x300, 0]),
+            (0x03, 1, [1_000, 30_000, 30_000, 0xccd, 0]),
+            (0x01, 2, [26_500, 53_000, 53_000, 1, 0x1770]),
+            (0x04, 4, [1_000, 50_000, 50_000, 0x0001_0100, 0]),
+            (0x15, 5, [1_000, 12_000, 12_000, 0x0001_0203, 0x0405]),
+            (0x21, 6, [10_000, 40_000, 40_000, 0x0908_0201, 0x2222]),
+            (0x05, 7, [1_000, 10_000, 10_000, 0x0000_0203, 0x0405]),
+            (0x07, 0, [0; 5]),
+        ];
+        for (i, (f0, ch, ws)) in rows.into_iter().enumerate() {
+            (m10[31 + i * 41], m10[32 + i * 41]) = (f0, ch);
+            for (k, w) in ws.into_iter().enumerate() {
+                put_u32(&mut m10, 33 + i * 41 + 4 * k, w);
+            }
+        }
+        copy(&mut m10[147..154], &[2, 0x2b, 0x07, 0, 0x0c, 0x80, 0x10]);
+        let rels = [1, 0, 0xcd, 0x0c, 0, 9, 0xaa, 0xbb, 1, 1, 0, 0x10];
+        copy(&mut m10[359..371], &rels);
+        let parse = |r: &[u8], d: &mut VbiosPwrPolicyTable| {
+            try_read_prom_vbios_pwr_policy_table_into(try_prom_reader(r), false, d)
+        };
+        let rom_m10 = mk(&m10);
+        let (mut tbl, mut cp) = (VbiosPwrPolicyTable::EMPTY, VbiosPwrPolicyTable::EMPTY);
+        assert!(parse(&rom_m10, &mut tbl));
+        cp.copy_from(&tbl);
+        assert_eq!(cp, tbl);
+        let mut out = std::vec![0xa5u8; LEN_PMGR_PWR_POLICY_GET_INFO];
+        let call = |t: &VbiosPwrPolicyTable, b: &mut [u8]| pmgr_pwr_policy_info_with_vbios(t, b);
+        assert_eq!(call(&cp, &mut out), status::OK);
+        let offs = [
+            0, 4, 8, 0x10, 0x28, 0x44, 0x58, 0x5c, 0x60, 0x80, 0x8c, 0x140, 0x170, 0x224, 0x228,
+            0x22c, 0x240, 0x244, 0x284, 0x288, 0x28c, 0x2a4, 0x2d0, 0x2f4, 0x308, 0x32c, 0x3ec,
+            0x410, 0x414, 0x534, 0x538, 0x5d8, 0x5dc, 0x694, 0x1cd8, 0x1ce0, 0x1d00, 0x1d24,
+            0x1d28, 0x217c,
+        ];
+        let exps = [
+            0x120, 0x7f, 3, 0x7c, 0xff_ff02, 0x504_02ff, 0x20, 0x301, 0x7d0, 1, 0x300, 0x102,
+            0xccd, 0x200, 0x6784, 0xcf08, 0xc00_072b, 0x1080, 0x100, 0xffff0000, 0xffff, 0x1770,
+            0xffffffff, 1, 0x403, 0x1_0100, 0x1_0504, 0x1_0203, 0x0405, 0x8_0001, 9, 3, 0, 0, 5,
+            0xccd_0000, 0, 0x100, 0x10000000, 0,
+        ];
+        for (off, exp) in offs.into_iter().zip(exps) {
+            assert_eq!(rd32(&out, off), exp, "{off:#x}");
+        }
+        for ok in [&[][..], &[0x10, 8, 22, 0]] {
+            assert!(parse(&mk(ok), &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+        }
+        let (mut bad_cls, mut bad_rel, mut oob) = (rom_m10.clone(), rom_m10, mk(&[0x20, 7, 22, 1]));
+        (bad_cls[0x2c3], bad_rel[0x36f]) = (0x06, 0x02);
+        put_u32(&mut oob, 0xac, PROM_BYTES - 8);
+        let bad_h: &[&[u8]] = &[
+            &[0x30, 37, 46, 0],
+            &[0x20, 6, 22, 0],
+            &[0x20, 7, 21, 1],
+            &[0x20, 7, 22, 33],
+            &[0x20, 7, 22, 1, 0, 0, 0],
+            &[0x20, 9, 22, 0, 0, 0, 0, 3, 1],
+            &[0x20, 9, 22, 0, 0, 0, 0, 4, 33],
+        ];
+        for rom in bad_h.iter().map(|t| mk(t)).chain([oob, bad_cls, bad_rel]) {
+            cp.copy_from(&tbl);
+            assert!(!parse(&rom, &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+        }
+        cp.copy_from(&tbl);
+        let read_fn = try_read_prom_vbios_pwr_policy_table_into;
+        assert!(!read_fn(|_| None, false, &mut cp) && cp == VbiosPwrPolicyTable::EMPTY);
+        let mut keep = std::vec![0x5au8; LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(call(&cp, &mut keep), status::NOT_SUPPORTED);
+        assert_eq!(call(&tbl, &mut keep[..16]), status::INVALID_PARAM_STRUCT);
+        assert!(keep.iter().all(|&b| b == 0x5a));
     }
 }
