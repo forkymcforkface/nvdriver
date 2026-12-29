@@ -43356,8 +43356,7 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
         let esz = usize::from(hdr[2]);
         let need = VFE_OFF + usize::from(hdr[1]) + entries.len() * esz;
         rom.resize(rom.len().max((need + 3) & !3), 0);
-        rom[TeslaRom::PERF_TOKEN + 0x20..TeslaRom::PERF_TOKEN + 0x24]
-            .copy_from_slice(&(VFE_OFF as u32).to_le_bytes());
+        crate::le::idx::put_u32(rom, TeslaRom::PERF_TOKEN + 0x20, VFE_OFF as u32);
         rom[VFE_OFF..VFE_OFF + 7].copy_from_slice(&hdr);
         for (i, e) in entries.iter().enumerate() {
             let at = VFE_OFF + usize::from(hdr[1]) + i * esz;
@@ -43382,14 +43381,13 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
     set_req(&mut buf, 0xa5, 0x1ff, 0);
     assert!(p4.control(CMD_PERF_A0B3, &mut buf) == 0 && (buf[0], buf[0x26]) == (0xff, 0xc8));
     #[rustfmt::skip]
-    let exp: [(usize, u8, u32, u32, Option<(u32, u32)>); 9] = [
-        (0, 7, 0x44cf_5000, 0x4502_2a00, None), (1, 8, 0, 0x42d2_0000, Some((0x500, 0x500))),
-        (2, 9, 0x48db_ba00, 0x4989_5440, None), (3, 2, 0xff7f_ffff, 0x7f7f_ffff, None),
-        (4, 2, 0xff7f_ffff, 0x7f7f_ffff, None), (5, 2, 0xff7f_ffff, 0x7f7f_ffff, None),
-        (6, 7, 0xff7f_ffff, 0x7f7f_ffff, None), (7, 7, 0xff7f_ffff, 0x7f7f_ffff, None),
-        (8, 3, 0xff7f_ffff, 0x7f7f_ffff, None),
+    let exp: [(usize, u8, u32, u32); 9] = [
+        (0, 7, 0x44cf_5000, 0x4502_2a00), (1, 8, 0, 0x42d2_0000), (2, 9, 0x48db_ba00, 0x4989_5440),
+        (3, 2, 0xff7f_ffff, 0x7f7f_ffff), (4, 2, 0xff7f_ffff, 0x7f7f_ffff),
+        (5, 2, 0xff7f_ffff, 0x7f7f_ffff), (6, 7, 0xff7f_ffff, 0x7f7f_ffff),
+        (7, 7, 0xff7f_ffff, 0x7f7f_ffff), (8, 3, 0xff7f_ffff, 0x7f7f_ffff),
     ];
-    for (idx, ty, min_b, max_b, hyst) in exp {
+    for (idx, ty, min_b, max_b) in exp {
         let a = 0x28 + idx * 0x20;
         assert_eq!((buf[a], buf[a + 1]), (ty, ty));
         assert_eq!((w(&buf, a + 4), w(&buf, a + 8)), (min_b, max_b));
@@ -43399,9 +43397,7 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
             assert_eq!(&buf[a + 0x0c..a + 0x10], &[0xa5, 0, 0, 0xa5]);
             assert_eq!((w(&buf, a + 0x10), w(&buf, a + 0x14)), (0, 0));
         }
-        if let Some(h) = hyst {
-            assert_eq!((w(&buf, a + 0x18), w(&buf, a + 0x1c)), h);
-        }
+        assert!(ty != 8 || (w(&buf, a + 0x18), w(&buf, a + 0x1c)) == (0x500, 0x500));
     }
     assert!(buf[0x28 + 9 * 0x20..].iter().all(|&b| b == 0xa5));
     set_req(&mut buf, 0x5a, 0, 0);
@@ -43440,22 +43436,22 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
     let (t20, last) = (0x28 + 2 * 0x20, 0x28 + 254 * 0x20);
     assert!((buf[t20], buf[t20 + 0x0c]) == (0x12, 0));
     assert!((w(&buf, t20 + 0x18), w(&buf, t20 + 0x1c)) == (0x200, 0x400));
-    for (i, t) in [(3, 0x0a), (4, 0x0d), (5, 0x0f), (6, 0x11)] {
-        assert_eq!(buf[0x28 + i * 0x20], t);
-    }
+    assert!([3, 4, 5, 6].map(|i| buf[0x28 + i * 0x20]) == [0x0a, 0x0d, 0x0f, 0x11]);
     assert!((buf[last], w(&buf, last + 4), w(&buf, last + 8)) == (5, 0x3f00_0000, 0x3f80_0000));
     for (w0, w7) in [(1u32, 0u32), (0, 0x8000_0000)] {
         set_req(&mut buf, 0, w0, w7);
         assert!(p40.control(CMD_PERF_A0B3, &mut buf) == status::INVALID_ARGUMENT.0);
     }
     let cleared = |t: &VbiosTeslaClocks| {
-        assert!(t.read && !t.vfe_vars_read && t.vfe_polling_period_ms == 0);
+        assert!(t.read && t.rail_mask != 0 && !t.vfe_vars_read && t.vfe_polling_period_ms == 0);
         assert!(t.vfe_var_mask == [0; 32] && t.vfe_vars[0] == [0; 17]);
     };
-    let fault_addr = (0x30_0000 + (VFE_OFF + 7 + 4 * 25) as u64) & !3;
-    let (mut faulted, mut rd) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&rom));
-    read_prom_vbios_tesla_clocks(|a| (a != fault_addr).then(|| rd(a)).flatten(), &mut faulted);
-    cleared(&faulted);
+    for off in [TeslaRom::PERF_TOKEN + 0x20, (VFE_OFF + 107) & !3] {
+        let (mut f, mut rd) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&rom));
+        let skip = 0x30_0000 + off as u64;
+        read_prom_vbios_tesla_clocks(|a| (a != skip).then(|| rd(a)).flatten(), &mut f);
+        cleared(&f);
+    }
     let mut e17 = P4_ROM.prom();
     put_vfe(&mut e17, [0x30, 7, 17, 1, 24, 0, 1], &[&[1u8; 17]]);
     assert!(tesla_tables(&e17).vfe_vars_read);
@@ -43753,8 +43749,7 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
     for failure in [None, Some(0xbad0_0100)] {
         for failing in 0..reads {
             let mut inner = tesla_try_reader(rom);
-            let mut index = 0usize;
-            let mut fault_addr = 0u64;
+            let (mut index, mut fault_addr) = (0usize, 0u64);
             super::nvml_ctrl::read_prom_vbios_tesla_clocks(
                 |address| {
                     index += 1;
@@ -43769,14 +43764,17 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
                 &mut tables,
             );
             let optional_therm = fault_addr == 0x30_0000 + (TeslaRom::PERF_TOKEN + 0x94) as u64;
+            let optional_vfe = fault_addr == 0x30_0000 + (TeslaRom::PERF_TOKEN + 0x20) as u64;
             assert_eq!(
-                tables.read, optional_therm,
+                tables.read,
+                optional_therm || optional_vfe,
                 "read {failing} ({fault_addr:#x})"
             );
-            assert!(
-                !tables.therm_monitors_read,
+            assert_eq!(
+                tables.therm_monitors_read, optional_vfe,
                 "read {failing} ({fault_addr:#x})"
             );
+            assert!(!tables.vfe_vars_read, "read {failing} ({fault_addr:#x})");
         }
     }
     super::nvml_ctrl::read_prom_vbios_tesla_clocks(tesla_try_reader(rom), &mut tables);

@@ -9706,8 +9706,7 @@ pub fn read_prom_vbios_tesla_clocks(
             tables.image0_end,
             tables.expansion_delta,
         );
-        let vfe_raw = prom_u32(&mut rd32, token.0 + 0x20);
-        vfe_ptr = (vfe_raw != 0).then_some((vfe_raw, token.1, token.2));
+        vfe_ptr = Some((token.0 + 0x20, token.1, token.2));
         out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
@@ -9890,13 +9889,14 @@ fn read_tesla_freq_controllers(
 #[inline(never)]
 fn read_tesla_vfe_vars(
     try_rd32: &mut impl FnMut(u64) -> Option<u32>,
-    (raw, img_end, delta): (u32, u32, u32),
+    (ptr, img_end, delta): (u32, u32, u32),
     out: &mut VbiosTeslaClocks,
 ) {
     let mut status = PromReadStatus::default();
     let ok = (|| -> Option<()> {
         let mut rd32 = status.pri(true, try_rd32);
-        let base = adjust_prom_ptr(raw, img_end, delta).filter(|&a| a <= PROM_BYTES - 7)?;
+        let base = adjust_prom_ptr(prom_u32(&mut rd32, ptr), img_end, delta)
+            .filter(|&a| a <= PROM_BYTES - 7)?;
         let [ver, hsz_b, esz_b, ecnt_b] =
             core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
         let poll_ms = prom_u8(&mut rd32, base + 6);
