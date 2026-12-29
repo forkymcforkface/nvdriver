@@ -43044,12 +43044,13 @@ fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
     for (gpc_mask, bad_req) in [(0xf, 0x40), (0xf, 0xa5a5_a5a5), (0b1011, 1 << 2)] {
         let mut bad = std::vec![0xa5u8; 236];
         put_u32(&mut bad, 4, bad_req);
+        let mut bad_want = bad.clone();
+        bad_want[0] = 1;
         assert_eq!(
             nafll_ctrl(&clocks, gpc_mask, &mut bad),
             status::INVALID_DATA
         );
-        assert_eq!(bad[0], 1);
-        assert!(bad[1..4].iter().all(|&b| b == 0xa5) && bad[8..].iter().all(|&b| b == 0xa5));
+        assert_eq!(bad, bad_want);
     }
 
     // Valid floorswept mask (0x3b under gpc_mask=0b1011) populates slots 0,1,3,4,5 only.
