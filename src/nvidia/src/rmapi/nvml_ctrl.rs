@@ -5826,7 +5826,7 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
 fn pwr_policy_idx_dst<'a>(
     params: &'a mut [u8],
     map: &[(u8, usize)],
-) -> Result<(usize, usize, usize, &'a mut [u8]), NvStatus> {
+) -> Result<(usize, usize, usize, &'a mut [u8; PWR_POLICY_ENTRY_STRIDE]), NvStatus> {
     if params.len() < LEN_PMGR_PWR_POLICY_IDX_INFO_GET {
         return Err(status::INVALID_PARAM_STRUCT);
     }
@@ -5839,25 +5839,116 @@ fn pwr_policy_idx_dst<'a>(
         None => return Err(status::NOT_SUPPORTED),
     };
     let start = PWR_POLICY_ENTRY_BASE + slot * PWR_POLICY_ENTRY_STRIDE;
-    let dst = &mut params[4..LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
-    zero_slice(dst);
+    let dst = match params[4..].first_chunk_mut::<PWR_POLICY_ENTRY_STRIDE>() {
+        Some(dst) => dst,
+        None => return Err(status::INVALID_PARAM_STRUCT),
+    };
     Ok((slot, start, start + PWR_POLICY_ENTRY_STRIDE, dst))
+}
+
+/// Returns whether stock 580.178.04 `_nv053652rm` (`PWR_POLICY`) plus its policy subclass
+/// `getInfo` (`0x00` `_nv015785rm` + `_nv053583rm`/`_nv053580rm`, `0x03` `_nv015783rm`,
+/// `0x0b` `_nv015791rm` -> `_nv053646rm` + `_nv053584rm`) writes byte `off` of the 228-byte
+/// `NV2080_CTRL_PMGR_PWR_POLICY_INFO` struct; alignment padding and unused union tail bytes
+/// return `false` and stay untouched as in stock.
+fn pwr_policy_idx_byte_written(version: u8, policy_type: u8, static_flag: u8, off: usize) -> bool {
+    if off == 0
+        || (0x04..=0x06).contains(&off)
+        || (0x08..=0x25).contains(&off)
+        || (version > 0x2f && ((0xd8..=0xda).contains(&off) || (0xdc..=0xe1).contains(&off)))
+    {
+        return true;
+    }
+    match policy_type {
+        // TOTAL_GPU (`_nv015785rm` + `_nv053583rm` at +0x64 + `_nv053580rm` at +0xac)
+        0x00 => {
+            (0x2c..=0x63).contains(&off)
+                || (0x65..=0x6d).contains(&off)
+                || (0x70..=0x84).contains(&off)
+                || (static_flag == 0 && (0x85..=0x87).contains(&off))
+                || (0x88..=0xab).contains(&off)
+                || (0xad..=0xae).contains(&off)
+                || (0xb0..=0xd4).contains(&off)
+        }
+        // PROP_LIMIT (`_nv015783rm`): 3 u8 fields at +0x28..+0x2a
+        0x03 => (0x28..=0x2a).contains(&off),
+        // WORKLOAD_SINGLE_1X (`_nv015791rm` -> `_nv053646rm` + `_nv053584rm` at +0x35)
+        0x0b => {
+            off == 0x28
+                || (0x2c..=0x32).contains(&off)
+                || off == 0x34
+                || (0x36..=0x3c).contains(&off)
+        }
+        _ => false,
+    }
+}
+
+/// Zeroes only the stock-written field bytes of `dst` for `(version, policy_type, static_flag)`,
+/// leaving C-struct padding and unused union tail bytes untouched.
+pub(crate) fn zero_pwr_policy_idx_written(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    let mut zero_ranges = |ranges: &[(usize, usize)]| {
+        for &(off, len) in ranges {
+            crate::le::idx::zero(&mut dst[off..off + len]);
+        }
+    };
+    zero_ranges(&[(0x00, 1), (0x04, 3), (0x08, 0x1e)]);
+    if version > 0x2f {
+        zero_ranges(&[(0xd8, 3), (0xdc, 6)]);
+    }
+    match policy_type {
+        0x00 => {
+            zero_ranges(&[(0x2c, 0x38), (0x65, 9), (0xad, 2), (0xb0, 0x25)]);
+            if static_flag == 0 {
+                zero_ranges(&[(0x70, 0x3c)]);
+            } else {
+                zero_ranges(&[(0x70, 0x15), (0x88, 0x24)]);
+            }
+        }
+        0x03 => zero_ranges(&[(0x28, 3)]),
+        0x0b => zero_ranges(&[(0x28, 1), (0x2c, 7), (0x34, 1), (0x36, 7)]),
+        _ => {}
+    }
+}
+
+pub(crate) fn put_pwr_policy_idx_word(
+    dst: &mut [u8; PWR_POLICY_ENTRY_STRIDE],
+    off: usize,
+    word: u32,
+    version: u8,
+    policy_type: u8,
+    static_flag: u8,
+) {
+    for i in 0..4usize {
+        if off + i < PWR_POLICY_ENTRY_STRIDE
+            && pwr_policy_idx_byte_written(version, policy_type, static_flag, off + i)
+        {
+            dst[off + i] = (word >> (i * 8)) as u8;
+        }
+    }
 }
 
 /// `0x2080a61c` `_nv058595rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_INFO_GET`, 232 bytes):
 /// resolves `policyIdx = params[0]` (`0..=0x12`, `_nv015619rm`) against the semantic
 /// `policyIdxs[0..19]` table exposed by [`pmgr_pwr_policy_info_for_limits`] (`+0x44..+0x57`) and
-/// writes the matching 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO` (`_nv053652rm`) into
-/// `params[4..232]`, preserving `params[0..4]` and leaving `params` untouched on error.
+/// writes only the stock-populated fields of the 228-byte `NV2080_CTRL_PMGR_PWR_POLICY_INFO`
+/// (`_nv053652rm`) into `params[4..232]`, preserving `params[0..4]`, C-struct padding/union tail
+/// bytes, and the entire buffer on error.
 #[inline(never)]
 pub fn pmgr_pwr_policy_idx_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
     let (slot, start, end, dst) = match pwr_policy_idx_dst(params, &[(1, 4), (4, 15)]) {
         Ok(v) => v,
         Err(st) => return st,
     };
+    let policy_type = if slot == 4 { 0x03 } else { 0x0b };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
     for &(off, word) in &GV100_PWR_POLICY_INFO_WORDS {
         if off >= start && off + 4 <= end {
-            put(dst, off - start, word);
+            put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
         }
     }
     if slot == 4 {
@@ -5878,6 +5969,12 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
             Ok(v) => v,
             Err(st) => return st,
         };
+    let policy_type = if slot == GP100_PCIE_BOARD_POLICY {
+        0x00
+    } else {
+        0x0b
+    };
+    zero_pwr_policy_idx_written(dst, 0x30, policy_type, 0);
     let board = [limits.min_mw, limits.default_mw, limits.max_mw];
     for (index, kind, rated) in &GP100_PCIE_PWR_POLICIES {
         if *index == slot {
@@ -5886,7 +5983,13 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
             } else {
                 rated
             };
-            write_gp100_pwr_policy_entry(dst, 0, *kind, mw);
+            put_pwr_policy_idx_word(dst, 0, 0x30, 0x30, policy_type, 0);
+            put_pwr_policy_idx_word(dst, 0x04, *kind, 0x30, policy_type, 0);
+            for (i, &value) in mw.iter().enumerate() {
+                put(dst, 0x08 + 4 * i, value);
+                put(dst, 0x14 + 4 * i, u32::MAX);
+            }
+            put_pwr_policy_idx_word(dst, 0xd8, 1, 0x30, policy_type, 0);
             break;
         }
     }
@@ -5894,7 +5997,7 @@ pub fn gp100_pcie_pwr_policy_idx_info(limits: PwrLimits, params: &mut [u8]) -> N
         for (i, &word) in words.iter().enumerate() {
             let off = at + 4 * i;
             if off >= start && off + 4 <= end {
-                put(dst, off - start, word);
+                put_pwr_policy_idx_word(dst, off - start, word, 0x30, policy_type, 0);
             }
         }
     }

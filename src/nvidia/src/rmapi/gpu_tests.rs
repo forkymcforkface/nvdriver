@@ -17551,7 +17551,50 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
                 assert_eq!(st, 0, "idx={idx} slot={slot} pci={pci_id:#x}");
                 assert_eq!(&req[0..4], &[idx, 0x11, 0x22, 0x33]);
                 let base = 0x58 + (slot as usize) * 0xe4;
-                assert_eq!(&req[4..LEN], &a618[base..base + 0xe4]);
+                let expected = &a618[base..base + 0xe4];
+                // Zero-filled request matches the `0x2080a618` entry byte-for-byte.
+                let mut zreq = std::vec![0u8; LEN];
+                zreq[0] = idx;
+                assert_eq!(sub.control(CMD, &mut zreq), 0);
+                assert_eq!(&zreq[4..LEN], expected);
+                // Sentinel-filled request preserves stock-untouched padding/union bytes.
+                let untouched: &[std::ops::Range<usize>] = match expected[4] {
+                    0x00 => &[
+                        1..4,
+                        7..8,
+                        0x26..0x2c,
+                        0x64..0x65,
+                        0x6e..0x70,
+                        0xac..0xad,
+                        0xaf..0xb0,
+                        0xd5..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    0x03 => &[1..4, 7..8, 0x26..0x28, 0x2b..0xd8, 0xdb..0xdc, 0xe2..0xe4],
+                    0x0b => &[
+                        1..4,
+                        7..8,
+                        0x26..0x28,
+                        0x29..0x2c,
+                        0x33..0x34,
+                        0x35..0x36,
+                        0x3d..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    other => panic!("unexpected policy type {other:#x}"),
+                };
+                for off in 0..0xe4 {
+                    let keep = untouched.iter().any(|r| r.contains(&off));
+                    let want = if keep { 0xa5 } else { expected[off] };
+                    assert_eq!(
+                        req[4 + off],
+                        want,
+                        "idx={idx} slot={slot} type={:#x} off={off:#x} pci={pci_id:#x}",
+                        expected[4]
+                    );
+                }
             }
         }
         assert_eq!(ok_count, exp_ok, "pci={pci_id:#x}");
@@ -17570,6 +17613,49 @@ fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
             assert_eq!(buf, orig);
         }
     }
+    // Version 0x20 TOTAL_GPU (e.g. Maxwell) omits +0xd8..+0xe3, leaving the exact 30 bytes
+    // observed untouched on stock (`[1..3],[7],[26..2b],[64],[6e..6f],[ac],[af],[d5..e3]`).
+    let mut dst = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst, 0x20, 0x00, 0);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst, 0x00, 0x20, 0x20, 0x00, 0);
+    let kept: Vec<usize> = dst
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0xac, 0xaf, 0xd5,
+            0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(dst[0], 0x20);
+    // When `_nv053583rm` sees `bUseChannelIdxForStatic != 0` (`static_flag != 0`), it writes
+    // a single byte at `+0x84`, leaving `+0x85..+0x87` untouched while writing `+0x70..+0x84`
+    // and `+0x88..+0xac`.
+    let mut dst_static = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst_static, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x70, 0x11, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x84, 0x9988_7722, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x88, 0x33, 0x20, 0x00, 1);
+    let kept_static: Vec<usize> = dst_static
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept_static.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0x85, 0x86, 0x87,
+            0xac, 0xaf, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0,
+            0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(
+        (dst_static[0x70], dst_static[0x84], dst_static[0x88]),
+        (0x11, 0x22, 0x33)
+    );
     let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 3] = [
         (|b| pmgr_pwr_policy_idx_info_for_limits(P4, b), status::OK),
         (|b| gp100_pcie_pwr_policy_idx_info(P100, b), status::OK),
