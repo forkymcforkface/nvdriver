@@ -518,6 +518,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`pre_gsp_clk_domains_info`).
 - **Status:** open.
 
+### SD-4875: Pascal Tesla P4/P40 `0x2080a0a9` reports `0` µV for per-P-state `logicalVoltageuV`
+
+- **Stock:** 580.178.04 `_nv015060rm` (`pstateBoardObjGetControl_30`, `0x8a4120..0x8a42d5`) fills each present voltage rail entry at `slot_base + 0x10 + rail * 0x24` (`type = 2` at `+0x00`, `0` at `+0x01`, `voltOffsetuV` at `+0x0c`) and computes `logicalVoltageuV` at `+0x04` (`slot_base + 0x14 + rail * 0x24`) as the maximum over fixed-in-P-state programmable clock domains (filtered by `_nv015052rm`) of `_nv049911rm` -> `CLK_DOMAIN_30::freqToVolt` (`_nv012471rm`/`_nv012472rm`), which queries PMU-evaluated VFE/VF curve tables.
+- **nvdriver:** `perf_pstates_control_tesla` matches the exact PSTATES 3.0 layout (`+0x00` `[3, 3]`, `+0x10 + rail * 0x24` rail entries with `type = 2`, `+0x11 = 0`, `+0x1c = 0`, and `+0x98..+0x127` 9 clock rows) but writes `0` µV to `logicalVoltageuV` (`+0x14 + rail * 0x24`).
+- **Why:** The static VBIOS-backed query path has no live PMU `CLK_VF_POINT` / VFE equation evaluation on Pascal yet.
+- **Stock's likely reason:** Guess: RM exposes the live V/F-derived rail voltage floor alongside the editable voltage offset in `NV2080_CTRL_PERF_PSTATE_CONTROL_30`.
+- **Suspect it when:** a caller inspects `pstates[slot].data.v30.voltEntries[rail].logicalVoltageuV` (`slot_base + 0x14` for rail 0 on P40/P4, and `slot_base + 0x38` for rail 1 on P4 where `rail_mask == 3`) in `0x2080a0a9` and sees `0` instead of the die-specific P8/P0 µV value.
+- **Code:** `perf_pstates_control_tesla` in `src/nvidia/src/rmapi/nvml_ctrl.rs` (`stock divergence SD-4875`).
+- **Status:** open.
+
 ### SD-286: 620 userspace on GSP-RM 580 reads a clock's target as its actual clock
 
 - **Stock:** GSP-RM writes RUSD's `clkPublicDomainInfos` (the CPU-RM never does). In 620.85.02 each of the four

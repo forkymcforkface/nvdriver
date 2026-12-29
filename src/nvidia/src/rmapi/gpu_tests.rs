@@ -41317,9 +41317,13 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
     const LEN: usize = 17_676;
     const FLAGS: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
 
-    for (ids, rom) in [(P4_IDS, P4_ROM.prom()), (P40_IDS, P40_ROM.prom())] {
+    for (ids, rom, expected_rails) in [
+        (P4_IDS, P4_ROM.prom(), 0x3u32),
+        (P40_IDS, P40_ROM.prom(), 0x1u32),
+    ] {
         let tables = tesla_tables(&rom);
         assert!(tables.read);
+        assert_eq!(tables.rail_mask, expected_rails);
         let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
 
         // Cross-check against 0x2080a0a7 GET_INFO on the same subdevice.
@@ -41341,11 +41345,29 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
         {
             let base = 0x0c + slot * 0x228;
             assert_eq!((buf[base], buf[base + 1]), (3, 3));
-            assert_eq!(&buf[base + 2..base + 8], &[0xaa; 6]);
+            assert_eq!(&buf[base + 2..base + 0x10], &[0xaa; 14]);
+            // Present voltage rails (`tables.rail_mask`, P4 = 0x3, P40 = 0x1): type=2 at +0,
+            // +1=0, logicalVoltageuV at +4 (0 per SD-4875), voltOffsetuV at +12 (0).
+            for rail in 0..4usize {
+                let vent = base + 0x10 + rail * 0x24;
+                let end = (vent + 0x24).min(base + 0x98);
+                if (expected_rails & (1u32 << rail)) != 0 {
+                    assert_eq!(
+                        (buf[vent], buf[vent + 1], buf[vent + 2], buf[vent + 3]),
+                        (2, 0, 0xaa, 0xaa)
+                    );
+                    assert_eq!(word(&buf, vent + 4), 0);
+                    assert_eq!(&buf[vent + 8..vent + 12], &[0xaa; 4]);
+                    assert_eq!(word(&buf, vent + 12), 0);
+                    assert!(buf[vent + 16..end].iter().all(|&b| b == 0xaa));
+                } else {
+                    assert!(buf[vent..end].iter().all(|&b| b == 0xaa));
+                }
+            }
             for (dom, &fl) in FLAGS.iter().enumerate() {
                 let scale = if dom == 8 { 1 } else { 1000 };
                 let [min, max, nom] = tables.pstates[state][dom].map(|v| u32::from(v) * scale);
-                let row = base + 8 + dom * 0x10;
+                let row = base + 0x98 + dom * 0x10;
                 let irow = info_rows + dom * 0x1c;
                 assert_eq!(
                     (buf[row], buf[row + 1], buf[row + 2], buf[row + 3]),
@@ -41368,7 +41390,7 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
                     (min, max, nom)
                 );
             }
-            assert!(buf[base + 8 + 9 * 0x10..base + 0x228]
+            assert!(buf[base + 0x98 + 9 * 0x10..base + 0x228]
                 .iter()
                 .all(|&b| b == 0xaa));
         }
@@ -41397,6 +41419,7 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
                 let base = 0x0c + slot * 0x228;
                 if (mask & (1u32 << slot)) != 0 {
                     assert_eq!((sub_buf[base], sub_buf[base + 1]), (3, 3));
+                    assert_eq!((sub_buf[base + 0x10], sub_buf[base + 0x98]), (2, FLAGS[0]));
                 } else {
                     assert!(sub_buf[base..base + 0x228].iter().all(|&b| b == 0x55));
                 }
@@ -41430,10 +41453,14 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
         assert_eq!(perf_pstates_control_tesla(&tables, &mut over), status::OK);
         assert_eq!(&over[LEN..], &[0x44; 4]);
 
-        // Coupled switch-off (missing vbios_clocks or vbios_tesla_clocks) falls back untouched.
+        // Coupled switch-off (missing gpc_mask, vbios_clocks, or vbios_tesla_clocks) untouched.
         let mut bare = std::vec![0x99u8; LEN];
         put_u32(&mut bare, 4, 0x9);
         let bare_before = bare.clone();
+        sub.facts().gpc_mask = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+        sub.facts().gpc_mask = Some(0xf);
         sub.facts().vbios_clocks = None;
         assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
         assert_eq!(bare, bare_before);
@@ -41442,13 +41469,41 @@ fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
         assert_eq!(bare, bare_before);
     }
 
-    // Non-P4/P40 GP102 (10de:1b06) stays on ctrl_ext4 INVALID_STATE even with tables populated.
-    let mut other = tesla_subdevice(0x1320_00a1, 0x1b06_10de, &P40_ROM.prom());
-    let mut buf = std::vec![0x66u8; LEN];
-    put_u32(&mut buf, 4, 0x9);
-    let before = buf.clone();
-    assert_eq!(other.control(CMD, &mut buf), status::INVALID_STATE.0);
-    assert_eq!(buf, before);
+    // Rail-mask boundaries (0, 0xf, high bits masked to 4 rails): rail 3 ends at +0x8c < +0x98.
+    let mut custom = tesla_tables(&P40_ROM.prom());
+    for (rail_mask, active_rails) in [(0u32, 0u32), (0xf, 0xf), (0xffff_ffff, 0xf)] {
+        custom.rail_mask = rail_mask;
+        let mut rbuf = std::vec![0xbbu8; LEN];
+        put_u32(&mut rbuf, 4, 0x1);
+        assert_eq!(perf_pstates_control_tesla(&custom, &mut rbuf), status::OK);
+        let base = 0x0c;
+        assert_eq!(rbuf[base + 0x98], FLAGS[0]);
+        for rail in 0..4usize {
+            let vent = base + 0x10 + rail * 0x24;
+            let end = (vent + 0x24).min(base + 0x98);
+            if (active_rails & (1u32 << rail)) != 0 {
+                assert_eq!((rbuf[vent], rbuf[vent + 1]), (2, 0));
+                assert_eq!((word(&rbuf, vent + 4), word(&rbuf, vent + 12)), (0, 0));
+                assert!(rbuf[vent + 16..end].iter().all(|&b| b == 0xbb));
+            } else {
+                assert!(rbuf[vent..end].iter().all(|&b| b == 0xbb));
+            }
+        }
+    }
+
+    // Non-P4/P40 GP102, non-P4 GP104, and GV100 stay on ctrl_ext4 INVALID_STATE untouched.
+    for (pmc, dev) in [
+        (0x1320_00a1u32, 0x1b06_10deu32),
+        (0x1340_00a1, 0x1b80_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut other = tesla_subdevice(pmc, dev, &P40_ROM.prom());
+        let mut buf = std::vec![0x66u8; LEN];
+        put_u32(&mut buf, 4, 0x9);
+        let before = buf.clone();
+        assert_eq!(other.control(CMD, &mut buf), status::INVALID_STATE.0);
+        assert_eq!(buf, before);
+    }
 }
 
 /// `0x20809019` gives the mask of active GPCs. Without that mask all replies stay those of a board
