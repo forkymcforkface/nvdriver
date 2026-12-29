@@ -46602,10 +46602,9 @@ fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
         p[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
         p[0x10c..0x112].copy_from_slice(&[b'P', 2, sz as u8, (sz >> 8) as u8, 0x20, 2]);
         p[0x10b] = 0u8.wrapping_sub(p[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
-        for (min, slot, src, base) in [
-            (0x5c, 0x278, cooler, 0x400),
-            (0x60, 0x27c, pol, 0x500 + exp),
-        ] {
+        #[rustfmt::skip]
+        let slots = [(0x5c, 0x278, cooler, 0x400), (0x60, 0x27c, pol, 0x500 + exp)];
+        for (min, slot, src, base) in slots {
             if sz >= min && !src.is_empty() {
                 put_u32(&mut p, slot, base);
                 let at = (base + if base >= 0x800 { 0x800 } else { 0 }) as usize;
@@ -46651,13 +46650,8 @@ fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
     let act_prom = mk_prom(0x60, &act_c, &act_p, 0);
     assert!(parse(&act_prom, true, &mut pol) && pol.is_valid());
     let leaked: &'static VbiosFanPolicies = std::boxed::Box::leak(std::boxed::Box::new(pol));
-    let (st, out) = subdevice_control_with(
-        0x1340_00a1,
-        0x1bb3,
-        move |f| f.vbios_fan_policies = Some(VbiosTableRef::Static(leaked)),
-        crate::rmapi::ctrl_ext4::CMD_THERM_8532,
-        std::vec![0xa5; LEN],
-    );
+    #[rustfmt::skip]
+    let (st, out) = subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_fan_policies = Some(VbiosTableRef::Static(leaked)), super::ctrl_ext4::CMD_THERM_8532, std::vec![0xa5; LEN]);
     assert!(st == 0 && out[0] == 0xff && w(&out, 4) == 5 && w(&out, 8) == 5);
     assert!(out[1..4] == [0xa5; 3] && out[0x0c..0x10] == [1, 2, 0, 0xa5]);
     #[rustfmt::skip]
@@ -46678,7 +46672,11 @@ fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
         let r = mk_prom(0x60, &act_c, tbl, exp);
         assert!(parse(&r, pri, &mut dst) && dst.header == hdr && dst.entries[0] == ent);
     }
-    // 4. Short BIT 'P' tokens (`0x58`, `0x5c`) and zero policy pointer -> passive, no OOB read.
+    // 4. Short BIT 'P' tokens (`0x58`, `0x5c`), duplicate short trailing token, and zero policy ptr.
+    let mut dup = act_prom.clone();
+    (dup[0x10a], dup[0x10b]) = (2, dup[0x10b].wrapping_sub(1));
+    dup[0x112..0x118].copy_from_slice(&[b'P', 2, 0x58, 0, 0x20, 2]);
+    assert!(parse(&dup, true, &mut dst) && dst == pol);
     for (sz, z) in [(0x58u16, false), (0x5c, false), (0x60, true)] {
         let r = mk_prom(sz, &act_c, if z { &[] } else { &act_p }, 0);
         assert!(parse(&r, true, &mut dst) && dst.read && !dst.is_valid());

@@ -2797,11 +2797,12 @@ pub fn try_read_prom_vbios_fan_policies_into(
     let ok = (|| -> Option<()> {
         let header = s.find_bit(&mut try_rd32, pri, true)?;
         let mut rd = s.pri(pri, &mut try_rd32);
-        let (dptr, tok_sz) = prom_token_in_header(&mut rd, header, PERF_V2, 0)?;
-        out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
-        if tok_sz < 0x5c {
+        let Some((dptr, tok_sz)) = prom_token_in_header(&mut rd, header, PERF_V2, 0x5c) else {
+            prom_token_in_header(&mut rd, header, PERF_V2, 0)?;
+            out.read = true;
             return Some(());
-        }
+        };
+        out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
         let (end, delta) = prom_expansion_rom_delta(&mut rd);
         let loc = (dptr, end, delta);
         let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
