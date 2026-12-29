@@ -41580,30 +41580,34 @@ fn tesla_p4_clk_progs_control_matches_stock_0x2080901f() {
     ] {
         assert!(unt(&call_mask(&mut p4, mask, st)[0x24..]));
     }
-    // Full BOARDOBJGRP_E255 (255 entries, indices 0..=254) capacity check.
-    let (mut rom255, mut e255) = (rom.clone(), entries.clone());
+    // Full BOARDOBJGRP_E255 (255 entries, indices 0..=254) capacity + P40 routing check.
+    let (mut rom255, mut e255) = (P40_ROM.prom(), entries.clone());
     rom255.resize(0x2800, 0);
     e255.resize(255, (0x00, 0));
     e255[254] = (0x11, 405);
     write_clock_prog_table(&mut rom255, PROG_OFF, SUB, &e255);
     set_sub(&mut rom255, 254, 0, 0x04, 810);
-    let mut p4_255 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom255);
-    let c255 = p4_255.facts().tesla_clocks().unwrap();
+    let mut p40_255 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom255);
+    let c255 = p40_255.facts().tesla_clocks().unwrap();
     assert!(c255.clk_progs_read && c255.clk_prog_count == 255);
-    let g255 = call_mask(&mut p4_255, [1, 0, 1, 0, 0, 0, 0, 1 << 30], ok);
+    let g255 = call_mask(&mut p40_255, [1, 0, 1, 0, 0, 0, 0, 1 << 30], ok);
     assert_eq!(slot(&g255, 64), &raw_entry(3, 0x31, &[0xff; 12]));
     assert_eq!(slot(&g255, 254), &raw_entry(4, 0x32, &E0_SL));
 
     let mut short = std::vec![0xa5u8; 19_415];
     assert!(p4.control(CMD_CLK_901F, &mut short) == status::INVALID_ARGUMENT.0 && unt(&short));
+    // Fault entry 5 sub 0 and entry 32 sub 3 (sub_off=0xeb6, high byte of ratio u16 in 0xeb8).
     let sub_addr = 0x30_0000 + ((PROG_OFF + 8 + 5 * STRIDE + 5) & !3) as u64;
+    let hi_addr = 0x30_0000 + (PROG_OFF + 8 + 32 * STRIDE + 5 + 3 * 3 + 2) as u64;
     use super::nvml_ctrl::{read_prom_vbios_tesla_clocks as rd_clocks, VbiosTeslaClocks};
-    for fail in [None, Some(0xbad0_0100)] {
-        let mut r = tesla_try_reader(&rom);
-        let mut f = VbiosTeslaClocks::EMPTY;
-        rd_clocks(|a| if a == sub_addr { fail } else { r(a) }, &mut f);
-        assert!(f.read && f.clock_steps_read && !f.clk_progs_read);
-        assert!((f.clk_prog_count, f.clk_progs[0][0]) == (0, 0));
+    for addr in [sub_addr, hi_addr] {
+        for fail in [None, Some(0xbad0_0100)] {
+            let mut r = tesla_try_reader(&rom);
+            let mut f = VbiosTeslaClocks::EMPTY;
+            rd_clocks(|a| if a == addr { fail } else { r(a) }, &mut f);
+            assert!(f.read && f.clock_steps_read && !f.clk_progs_read);
+            assert!((f.clk_prog_count, f.clk_progs[0][0]) == (0, 0));
+        }
     }
     #[rustfmt::skip]
     let bads = [(PROG_OFF + 5, 7u8), (PROG_OFF + 8 + 13 * STRIDE, 3), (PROG_OFF + 8 + 13 * STRIDE, 0x30)];

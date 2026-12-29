@@ -6752,6 +6752,10 @@ pub fn clk_domains_control_tesla(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+const fn is_master_clk_prog_kind(kind: u8) -> bool {
+    kind == 3 || kind == 4
+}
+
 /// `0x2080901f` (`NV2080_CTRL_CMD_CLK_CLK_PROGS_GET_CONTROL`, 19416 B) on Tesla P4/P40 from VBIOS
 /// Clock Programming Table 1.0 (`_nv057560rm` -> `_nv017919rm` -> `_nv012210rm` -> `_nv012783rm`
 /// -> `_nv020754rm` / `_nv020752rm` / `_nv020768rm` / `_nv020769rm` / `_nv020770rm`).
@@ -6789,7 +6793,7 @@ pub fn clk_progs_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> 
         let kind = prog[0];
         let e = &mut params[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c];
         (e[0], e[1]) = (kind, kind);
-        if kind == 3 || kind == 4 {
+        if is_master_clk_prog_kind(kind) {
             crate::le::idx::zero(&mut e[0x08..0x30]);
             if kind == 3 {
                 crate::le::idx::fill(&mut e[0x31..0x3d], 0xff);
@@ -8794,16 +8798,13 @@ fn read_tesla_clk_progs_ctrl(
             let prog = &mut out.clk_progs[idx as usize];
             crate::le::idx::zero(prog);
             prog[0] = kind;
-            if kind == 3 || kind == 4 {
+            if is_master_clk_prog_kind(kind) {
                 for s in 0..scnt {
                     let sub_off = entry_off + bsz + s * ssz;
                     let base = 1 + (s as usize) * 3;
                     prog[base] = prom_u8(&mut rd32, sub_off);
-                    let word = if kind == 3 {
-                        u16::from(prom_u8(&mut rd32, sub_off + 1))
-                    } else {
-                        prom_u16(&mut rd32, sub_off + 1) & 0x3fff
-                    };
+                    let word =
+                        prom_u16(&mut rd32, sub_off + 1) & if kind == 3 { 0xff } else { 0x3fff };
                     (prog[base + 1], prog[base + 2]) = (word as u8, (word >> 8) as u8);
                 }
             }
