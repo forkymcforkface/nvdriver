@@ -377,6 +377,20 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){return p ? p->dsn : 0;}
 void fixture_pci_set_dsn(struct nv_rs_pci *p,u64 dsn){p->dsn=dsn;}
+int nv_rs_pci_upstream_identity(struct nv_rs_pci *p,u64 *bdf_key_out,u32 *vid_did_out,u64 *dsn_out)
+{
+ (void)p;
+ if(bdf_key_out)*bdf_key_out=(1ULL<<63)|0x0010ULL;
+ if(vid_did_out)*vid_did_out=0x80861234u;
+ if(dsn_out)*dsn_out=0;
+ return 0;
+}
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did,u64 expected_dsn)
+{
+ (void)expected_dsn;
+ if(expected_vid_did==0||expected_vid_did==~0u)return -22;
+ return 0;
+}
 static atomic_bool fixture_dma_revoked;
 static atomic_uint fixture_dma_revoke_after;
 void fixture_suspend_dma_revoke(bool revoked)

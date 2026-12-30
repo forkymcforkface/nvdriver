@@ -8022,8 +8022,38 @@ pub(crate) fn any_active() -> bool {
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
+/// Runs the opt-in GA10x PCIe link-speed stage once `ga10x_gsp::boot` has passed attach
+/// preflight (GMC family, WPR2-already-up, DMA, init) and is ready to launch firmware.
+///
+/// # Safety
+/// `ctx` must point to a live `GpuLease` valid for the duration of this synchronous call.
+unsafe fn run_ga10x_pcie_gen_hook(ctx: *const c_void, pci: *mut c_void) -> Result<(), i32> {
+    // SAFETY: Caller guarantees `ctx` is a valid `&GpuLease` for the duration of `ga10x_gsp::boot`.
+    let lease = unsafe { &*(ctx.cast::<crate::gpu::GpuLease>()) };
+    // SAFETY: `lease` is active for this first-open sequence and no register lock is held.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    if let Some((before, target, after)) = crate::adapter_start::run_generic_pcie_gen_stage(
+        lease,
+        pci,
+        &mut guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+        ga10x_gsp::sleep_us,
+    )? {
+        ga10x_gsp::note(
+            pci,
+            b"PCIe link speed override (before, target, after)\0",
+            before as u64,
+            target as u64,
+            after as u64,
+            0,
+        );
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn boot(
+    lease: &crate::gpu::GpuLease,
     pci: *mut c_void,
     gpu_id: u32,
 ) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
@@ -8114,6 +8144,20 @@ fn boot(
     // LibOS / WPR2 setup) started nothing on the falcons and is no boot attempt
     let mut firmware_started = false;
     let r = (|| -> Result<(Heap<Ga10xGpu>, Result<(), i32>), (i32, bool, u32)> {
+        // Always recover any pending PCIe rollback from an earlier failed open before
+        // allocating GSP state or checking attach preflight, while deferring fresh opt-in
+        // link training until `ga10x_gsp::boot` passes attach preflight (GMC/WPR2/DMA/init).
+        {
+            // SAFETY: `lease` is active for this first-open sequence and no register lock is held.
+            let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| (e, false, 0))?;
+            let _ = crate::adapter_start::try_restore_pending_legacy_pcie(
+                lease,
+                pci,
+                &mut guard,
+                ga10x_gsp::sleep_us,
+            )
+            .map_err(|e| (e, false, 0))?;
+        }
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
         // SAFETY: `Events` is valid all-zero (atomics, null pointers, integer primitives).
@@ -8127,18 +8171,32 @@ fn boot(
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
         }
-        let Some(state) = ga10x_gsp::alloc_state() else {
+        let Some(mut state) = ga10x_gsp::alloc_state() else {
             ga10x_gsp::free(g.scratch);
             return Err((ENOMEM, false, 0));
         };
+        // SAFETY: `lease` outlives the synchronous `ga10x_gsp::boot` call below; on `Ok` or
+        // `Err` with `retained = Some`, `clear_pcie_gen_hook` runs immediately, and `Err` with
+        // `retained = None` drops/frees `state`. `run_ga10x_pcie_gen_hook` retains neither pointer.
+        unsafe {
+            ga10x_gsp::set_pcie_gen_hook(
+                &mut state,
+                core::ptr::from_ref(lease).cast(),
+                run_ga10x_pcie_gen_hook,
+            );
+        }
         g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
-            Ok(gsp) => gsp.into_raw(),
+            Ok(mut gsp) => {
+                ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
+                gsp.into_raw()
+            }
             Err(failed) => {
                 firmware_started =
                     failed.launch_reached || failed.dma_leaked || failed.pending_hbm != 0;
                 ga10x_gsp::free(g.scratch);
                 g.scratch = ptr::null_mut();
-                if let Some(gsp) = failed.retained {
+                if let Some(mut gsp) = failed.retained {
+                    ga10x_gsp::clear_pcie_gen_hook(&mut gsp);
                     g.gsp = gsp.into_raw();
                     slot.gpu.store(h.into_raw(), Ordering::Relaxed);
                 }
@@ -8509,18 +8567,22 @@ fn sync_acpi_power_initial(pci: *mut c_void) {
 /// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
 /// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
-fn open_vbios(pci: *mut c_void, gpu_id: u32) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
+fn open_vbios(
+    lease: &crate::gpu::GpuLease,
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
     if get(gpu_id).is_none() {
-        return boot(pci, gpu_id);
+        return boot(lease, pci, gpu_id);
     }
     let mut vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
     vbios.reopened = true;
     Ok(vbios)
 }
 
-pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
+pub(crate) fn open(lease: &crate::gpu::GpuLease, pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    let vbios = open_vbios(pci, gpu_id)?;
+    let vbios = open_vbios(lease, pci, gpu_id)?;
     ga10x_gsp::note(
         pci,
         b"VBIOS facts: version|OEM<<32, power min|default<<32 mW, max mW|ECC gate<<32 (0 none 1 no 2 yes), P0 MCLK kHz|SKU<<32\0",

@@ -26,6 +26,15 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
 static uint8_t fixture_pci_bus, fixture_pci_dev, fixture_pci_func;
 void fixture_pci_bdf_set(uint8_t bus, uint8_t dev, uint8_t func)
 { fixture_pci_bus = bus; fixture_pci_dev = dev; fixture_pci_func = func; }
+int nv_rs_pci_upstream_restore_target_gen(void *pci, u32 gen, u64 expected_bdf_key,
+                                          u32 expected_vid_did, u64 expected_dsn)
+{
+    (void)pci; (void)gen;
+    if (!expected_bdf_key || !expected_vid_did || expected_vid_did == ~0U ||
+        expected_dsn == ~0ULL)
+        return -22;
+    return 0;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = fixture_pci_bus; *dev = fixture_pci_dev; *func = fixture_pci_func; return true;
