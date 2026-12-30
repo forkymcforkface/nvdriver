@@ -14,7 +14,7 @@ use super::gp106_mclk::{
 };
 use super::pcie_bif::NV_XVE_PRIV_XV_0;
 use super::registers::RegisterIo;
-use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED};
+use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED, OK};
 use nv_rs_abi::NvStatus;
 
 pub const GP104_MAX_FBP_COUNT: usize = 4;
@@ -125,6 +125,44 @@ fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatu
     Ok(val)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollbackFailure {
+    pub addr: u32,
+    pub status: NvStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104LatchError {
+    pub status: NvStatus,
+    rollback_failures: [RollbackFailure; MAX_ROLLBACK_ENTRIES],
+    rollback_failed_count: usize,
+}
+
+impl Gp104LatchError {
+    pub const fn clean(status: NvStatus) -> Self {
+        Self {
+            status,
+            rollback_failures: [RollbackFailure {
+                addr: 0,
+                status: OK,
+            }; MAX_ROLLBACK_ENTRIES],
+            rollback_failed_count: 0,
+        }
+    }
+
+    pub const fn rollback_incomplete(&self) -> bool {
+        self.rollback_failed_count > 0
+    }
+
+    pub const fn rollback_failed_count(&self) -> usize {
+        self.rollback_failed_count
+    }
+
+    pub fn failed_restorations(&self) -> &[RollbackFailure] {
+        &self.rollback_failures[..self.rollback_failed_count.min(MAX_ROLLBACK_ENTRIES)]
+    }
+}
+
 struct RollbackLog {
     entries: [(u32, u32); MAX_ROLLBACK_ENTRIES],
     len: usize,
@@ -136,6 +174,15 @@ impl RollbackLog {
             entries: [(0, 0); MAX_ROLLBACK_ENTRIES],
             len: 0,
         }
+    }
+
+    fn ensure_capacity(&self, addr: u32) -> Result<(), NvStatus> {
+        if self.len < MAX_ROLLBACK_ENTRIES
+            || self.entries.iter().take(self.len).any(|&(a, _)| a == addr)
+        {
+            return Ok(());
+        }
+        Err(NvStatus::INVALID_ARGUMENT)
     }
 
     fn record_once(&mut self, addr: u32, prev: u32) -> Result<(), NvStatus> {
@@ -150,24 +197,29 @@ impl RollbackLog {
         Ok(())
     }
 
-    fn rollback<R: RegisterIo>(&self, io: &mut R) {
+    fn rollback<R: RegisterIo>(&self, io: &mut R, orig: NvStatus) -> Gp104LatchError {
+        let mut err = Gp104LatchError::clean(orig);
         for &(addr, prev) in self.entries.iter().take(self.len).rev() {
-            let _ = io.write32(addr, prev);
+            if let Err(status) = io.write32(addr, prev) {
+                if err.rollback_failed_count < MAX_ROLLBACK_ENTRIES {
+                    err.rollback_failures[err.rollback_failed_count] =
+                        RollbackFailure { addr, status };
+                    err.rollback_failed_count += 1;
+                }
+            }
         }
+        err
     }
 }
 
-fn with_rollback<R: RegisterIo, T, F>(io: &mut R, op: F) -> Result<(T, usize), NvStatus>
+fn with_rollback<R: RegisterIo, T, F>(io: &mut R, op: F) -> Result<(T, usize), Gp104LatchError>
 where
     F: FnOnce(&mut R, &mut RollbackLog) -> Result<T, NvStatus>,
 {
     let mut log = RollbackLog::new();
     match op(io, &mut log) {
         Ok(val) => Ok((val, log.len)),
-        Err(status) => {
-            log.rollback(io);
-            Err(status)
-        }
+        Err(status) => Err(log.rollback(io, status)),
     }
 }
 
@@ -179,12 +231,12 @@ fn rmw_tracked<R: RegisterIo>(
     set: u32,
 ) -> Result<u32, NvStatus> {
     let prev = read32_checked(io, addr)?;
+    if let Some(journal) = log.as_deref() {
+        journal.ensure_capacity(addr)?;
+    }
     io.write32(addr, latch_rmw(prev, clear, set))?;
     if let Some(journal) = log {
-        if let Err(status) = journal.record_once(addr, prev) {
-            let _ = io.write32(addr, prev);
-            return Err(status);
-        }
+        journal.record_once(addr, prev)?;
     }
     Ok(prev)
 }
@@ -246,8 +298,8 @@ pub fn program_substate_timing<R: RegisterIo, D: FnMut(u32)>(
     cfg: &Gp104LatchConfig,
     fields: (u32, u32, u32, u32),
     delay: D,
-) -> Result<u32, NvStatus> {
-    validate_substate_cfg(cfg)?;
+) -> Result<u32, Gp104LatchError> {
+    validate_substate_cfg(cfg).map_err(Gp104LatchError::clean)?;
     Ok(with_rollback(io, |io, log| substate_step(io, log, cfg, fields, delay))?.0)
 }
 
@@ -279,8 +331,8 @@ pub fn program_fbpa_rank<R: RegisterIo>(
     fbp_mask: u32,
     rank_bits: u32,
     broadcast: bool,
-) -> Result<(), NvStatus> {
-    let mask = validate_gp104_fbp_mask(fbp_mask)?;
+) -> Result<(), Gp104LatchError> {
+    let mask = validate_gp104_fbp_mask(fbp_mask).map_err(Gp104LatchError::clean)?;
     with_rollback(io, |io, log| {
         fbpa_rank_step(io, log, mask, rank_bits, broadcast)
     })
@@ -289,16 +341,18 @@ pub fn program_fbpa_rank<R: RegisterIo>(
 
 /// Executes the full GP104 GDDR5 host clock-latch, substate poll, and 4-FBP rank sequence.
 ///
-/// Any read/write failure, PRI fault (`0xbad*` / `0xffff_ffff`), or substate poll timeout
-/// rolls back all previously modified registers in reverse order before returning the error.
+/// Any read/write failure, PRI fault (`0xbad*` / `0xffff_ffff`), or substate poll timeout attempts
+/// to roll back all previously modified registers in reverse order. If any restoration write
+/// fails, remaining restorations are still attempted and every failed restoration is reported in
+/// [`Gp104LatchError::failed_restorations`] alongside the original transition error.
 pub fn execute_latch_and_rank_sequence<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     direction: MclkTransitionDirection,
     cfg: &Gp104LatchConfig,
     delay: D,
-) -> Result<Gp104LatchOutcome, NvStatus> {
-    let mask = validate_gp104_fbp_mask(cfg.fbp_mask)?;
-    validate_substate_cfg(cfg)?;
+) -> Result<Gp104LatchOutcome, Gp104LatchError> {
+    let mask = validate_gp104_fbp_mask(cfg.fbp_mask).map_err(Gp104LatchError::clean)?;
+    validate_substate_cfg(cfg).map_err(Gp104LatchError::clean)?;
     let (rmw, timing, rank_bits) = match direction {
         MclkTransitionDirection::SafeToP0 => {
             (&CLOCK_LATCH_RMW, SUBSTATE_TIMING_FIELDS, FBPA_RANK_P0_VALUE)
@@ -331,7 +385,7 @@ pub fn latch_safe_to_p0<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     cfg: &Gp104LatchConfig,
     delay: D,
-) -> Result<Gp104LatchOutcome, NvStatus> {
+) -> Result<Gp104LatchOutcome, Gp104LatchError> {
     execute_latch_and_rank_sequence(io, MclkTransitionDirection::SafeToP0, cfg, delay)
 }
 
@@ -340,7 +394,7 @@ pub fn unlatch_p0_to_safe<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     cfg: &Gp104LatchConfig,
     delay: D,
-) -> Result<Gp104LatchOutcome, NvStatus> {
+) -> Result<Gp104LatchOutcome, Gp104LatchError> {
     execute_latch_and_rank_sequence(io, MclkTransitionDirection::P0ToSafe, cfg, delay)
 }
 
@@ -357,9 +411,10 @@ mod tests {
         regs: BTreeMap<u32, u32>,
         reads: Vec<u32>,
         writes: Vec<(u32, u32)>,
+        write_attempts: usize,
         auto_clear_a20_on_poll: Option<u32>,
         a20_poll_reads: u32,
-        fail_write_at_idx: Option<(usize, NvStatus)>,
+        fail_write_attempts: Vec<(usize, NvStatus)>,
         pri_fault_on_read: Option<(u32, u32)>,
     }
 
@@ -408,11 +463,14 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if let Some((idx, status)) = self.fail_write_at_idx {
-                if idx == self.writes.len() {
-                    self.fail_write_at_idx = None;
-                    return Err(status);
-                }
+            let attempt = self.write_attempts;
+            self.write_attempts += 1;
+            if let Some(&(_, status)) = self
+                .fail_write_attempts
+                .iter()
+                .find(|&&(i, _)| i == attempt)
+            {
+                return Err(status);
             }
             self.regs.insert(offset, value);
             self.writes.push((offset, value));
@@ -544,7 +602,7 @@ mod tests {
         let mut d = Vec::new();
         assert_eq!(
             latch_safe_to_p0(&mut to, &cfg, |us| d.push(us)),
-            Err(TIMEOUT)
+            Err(Gp104LatchError::clean(TIMEOUT))
         );
         assert_eq!(d, std::vec![5, 5]);
         assert_eq!(to.regs[&NV_XP_B900], 0x53ff_0000);
@@ -561,15 +619,18 @@ mod tests {
     }
 
     #[test]
-    fn validation_not_supported_pri_fault_and_mid_fbp_rollback() {
+    fn validation_pri_fault_and_rollback_failure_reporting() {
         let p0 = |io: &mut MockLatchIo, c: &Gp104LatchConfig| latch_safe_to_p0(io, c, |_| {});
-        let einval = Err(NvStatus::INVALID_ARGUMENT);
+        let einval = Err(Gp104LatchError::clean(NvStatus::INVALID_ARGUMENT));
         let mut io = MockLatchIo::safe_defaults();
         let mut bad = Gp104LatchConfig {
             substate_supported: false,
             ..Default::default()
         };
-        assert_eq!(p0(&mut io, &bad), Err(NOT_SUPPORTED));
+        assert_eq!(
+            p0(&mut io, &bad),
+            Err(Gp104LatchError::clean(NOT_SUPPORTED))
+        );
         bad.substate_supported = true;
         bad.fbp_mask = 0x10;
         assert_eq!(p0(&mut io, &bad), einval);
@@ -581,17 +642,67 @@ mod tests {
         let mut f_io = MockLatchIo::safe_defaults();
         f_io.pri_fault_on_read = Some((0x908050, 0xbadf_5000));
         let cfg = Gp104LatchConfig::default();
-        assert_eq!(p0(&mut f_io, &cfg), Err(INVALID_STATE));
-        assert_eq!(f_io.regs[&0x900050], 0xff00_04e3);
-        assert_eq!(f_io.regs[&0x904050], 0xff00_04e7);
-        assert_eq!(f_io.regs[&NV_XP_B900], 0x53ff_0000);
-        assert_eq!(f_io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(
+            p0(&mut f_io, &cfg),
+            Err(Gp104LatchError::clean(INVALID_STATE))
+        );
+        assert_eq!(
+            (f_io.regs[&0x900050], f_io.regs[&0x904050]),
+            (0xff00_04e3, 0xff00_04e7)
+        );
+        assert_eq!(
+            (f_io.regs[&NV_XP_B900], f_io.regs[&LATCH_SUBSTATE_88A10]),
+            (0x53ff_0000, 0x0864_0864)
+        );
         assert!(!f_io.reads.contains(&0x90c050));
 
+        // Fail forward write #5 (0x88a20) and rollback writes for 0x88a10 (#6) and 0x8b980 (#8):
+        // reverse rollback must still attempt 0x8b900 and 0x88150 and report every failed restore.
         let mut w_io = MockLatchIo::safe_defaults();
-        w_io.fail_write_at_idx = Some((5, GENERIC));
-        assert_eq!(p0(&mut w_io, &cfg), Err(GENERIC));
-        assert_eq!(w_io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        w_io.fail_write_attempts = std::vec![(5, GENERIC), (6, TIMEOUT), (8, INVALID_STATE)];
+        let err = p0(&mut w_io, &cfg).unwrap_err();
+        assert_eq!(err.status, GENERIC);
+        assert!(err.rollback_incomplete());
+        assert_eq!(err.rollback_failed_count(), 2);
+        assert_eq!(
+            err.failed_restorations(),
+            &[
+                RollbackFailure {
+                    addr: LATCH_SUBSTATE_88A10,
+                    status: TIMEOUT
+                },
+                RollbackFailure {
+                    addr: NV_XP_B980,
+                    status: INVALID_STATE
+                },
+            ]
+        );
+        assert_eq!(w_io.regs[&LATCH_SUBSTATE_88A10], 0x081e_081e);
         assert_eq!(w_io.regs[&NV_XP_B900], 0x53ff_0000);
+        assert_eq!(w_io.regs[&NV_XVE_PRIV_XV_0], 0xe000_0195);
+
+        // Full rollback journal fails before writing the overflow register and reports restore errors.
+        let mut full = MockLatchIo {
+            fail_write_attempts: std::vec![(MAX_ROLLBACK_ENTRIES, GENERIC)],
+            ..Default::default()
+        };
+        let jerr = with_rollback(&mut full, |io, log| {
+            for i in 0..=MAX_ROLLBACK_ENTRIES {
+                rmw_tracked(io, Some(log), 0x1000 + (i as u32) * 4, 0, 1)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(jerr.status, NvStatus::INVALID_ARGUMENT);
+        assert!(!full
+            .regs
+            .contains_key(&(0x1000 + (MAX_ROLLBACK_ENTRIES as u32) * 4)));
+        assert_eq!(
+            jerr.failed_restorations(),
+            &[RollbackFailure {
+                addr: 0x1000 + ((MAX_ROLLBACK_ENTRIES - 1) as u32) * 4,
+                status: GENERIC,
+            }]
+        );
     }
 }
