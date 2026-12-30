@@ -4,10 +4,19 @@
 use crate::rmapi::status::{
     INVALID_ADDRESS, INVALID_CHANNEL, INVALID_OBJECT, INVALID_STATE, NO_MEMORY,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const CONTEXT_BYTES: u32 = 0x1000;
 pub const CONTEXT_ALIGNMENT: u32 = 0x100;
+
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_owner_id() -> Result<u64, NvStatus> {
+    NEXT_OWNER_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)
+}
 
 /// `_nv043743rm` selects both a `cpuCacheAttrib` (`0`=cached, `1`=uncached, `2`=default)
 /// and an ordered MEMDESC placement list.
@@ -47,6 +56,21 @@ impl Gp104ContextLayout {
     }
 }
 
+/// Context descriptor recorded for `(channel, engine)` together with the
+/// accounting identity of the [`Gp104EncoderOwner`] load that created it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordedContext<D> {
+    pub descriptor: D,
+    pub owner_id: u64,
+    pub load_generation: u64,
+}
+
+impl<D> RecordedContext<D> {
+    const fn owned_by(&self, owner_id: u64, load_generation: u64) -> bool {
+        self.owner_id == owner_id && self.load_generation == load_generation
+    }
+}
+
 /// Operations supplied by the channel's memory and PFIFO owners. Context lookups
 /// and records refer to the shared channel-group context keyed by Falcon engine.
 pub trait Gp104VideoContextMemory {
@@ -57,7 +81,7 @@ pub trait Gp104VideoContextMemory {
         &mut self,
         channel: Self::Channel,
         engine: u32,
-    ) -> Result<Option<Self::Descriptor>, NvStatus>;
+    ) -> Result<Option<RecordedContext<Self::Descriptor>>, NvStatus>;
 
     fn describe(
         &mut self,
@@ -83,7 +107,7 @@ pub trait Gp104VideoContextMemory {
         &mut self,
         channel: Self::Channel,
         engine: u32,
-        descriptor: Self::Descriptor,
+        record: RecordedContext<Self::Descriptor>,
     ) -> Result<(), NvStatus>;
 
     /// Existing descriptors are reusable only after confirmed mapping.
@@ -162,6 +186,7 @@ enum LoadState {
 /// loading and its retained class list contains the requested class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gp104ReadyMedia {
+    owner_id: u64,
     descriptor: u32,
     class: u32,
     layout: Gp104ContextLayout,
@@ -169,6 +194,10 @@ pub struct Gp104ReadyMedia {
 }
 
 impl Gp104ReadyMedia {
+    pub const fn owner_id(self) -> u64 {
+        self.owner_id
+    }
+
     pub const fn descriptor(self) -> u32 {
         self.descriptor
     }
@@ -200,6 +229,7 @@ fn registered_classes_for_engine<'a>(
 /// State of one of GP104's two MSENC Falcons. The caller accounts for Falcon
 /// attach, load and unload independently of per-channel contexts.
 pub struct Gp104EncoderOwner<B> {
+    owner_id: u64,
     instance: u8,
     layout: Gp104ContextLayout,
     classes: Option<B>,
@@ -215,14 +245,26 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         if instance >= 2 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let layout = Gp104ContextLayout::from_selector(pte_selector)?;
         Ok(Self {
+            owner_id: next_owner_id()?,
             instance,
-            layout: Gp104ContextLayout::from_selector(pte_selector)?,
+            layout,
             classes: None,
             state: LoadState::Unloaded,
             load_generation: 0,
             active_contexts: 0,
         })
+    }
+
+    pub const fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+
+    fn has_class(&self, class: u32) -> bool {
+        self.classes
+            .as_ref()
+            .is_some_and(|classes| classes.as_ref().contains(&class))
     }
 
     /// Class-list portion of Falcon StateLoad. Both queries see the same
@@ -291,19 +333,16 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         0xe97b_6c00 | (self.instance as u32)
     }
 
-    /// Produce an admission token tied to the retained original class, layout,
-    /// and current load generation. Context operations borrow this owner via
-    /// [`Self::media_contexts`] so retirement cannot proceed while any context
-    /// is live and stale tokens from earlier loads are rejected.
+    /// Produce an admission token tied to this owner lifetime, retained
+    /// original class, layout, and current load generation. Context operations
+    /// borrow this owner via [`Self::media_contexts`] so retirement cannot
+    /// proceed while any context is live and foreign or stale tokens are rejected.
     pub fn ready_media(&self, class: u32) -> Option<Gp104ReadyMedia> {
-        let has_class = self
-            .classes
-            .as_ref()
-            .is_some_and(|classes| classes.as_ref().contains(&class));
-        if self.state != LoadState::Loaded || !has_class {
+        if self.state != LoadState::Loaded || !self.has_class(class) {
             return None;
         }
         Some(Gp104ReadyMedia {
+            owner_id: self.owner_id,
             descriptor: self.engine_key(),
             class,
             layout: self.layout,
@@ -314,20 +353,17 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
     /// Borrow an exclusive media-context handle backed by this encoder's
     /// single `active_contexts` counter. Fails with `INVALID_STATE` if the
     /// encoder is not currently `Loaded`, or if `ready` belongs to a different
-    /// engine instance or an earlier load generation.
+    /// owner instance, engine instance, layout, or earlier load generation.
     pub fn media_contexts(
         &mut self,
         ready: Gp104ReadyMedia,
     ) -> Result<Gp104MediaContextOwner<'_, B>, NvStatus> {
-        let has_class = self
-            .classes
-            .as_ref()
-            .is_some_and(|classes| classes.as_ref().contains(&ready.class));
         if self.state != LoadState::Loaded
+            || self.owner_id != ready.owner_id
             || self.engine_key() != ready.descriptor
             || self.load_generation != ready.generation
             || self.layout != ready.layout
-            || !has_class
+            || !self.has_class(ready.class)
         {
             return Err(INVALID_STATE);
         }
@@ -347,11 +383,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         if self.state != LoadState::Loaded {
             return Err(INVALID_STATE);
         }
-        if !self
-            .classes
-            .as_ref()
-            .is_some_and(|classes| classes.as_ref().contains(&class))
-        {
+        if !self.has_class(class) {
             return Err(INVALID_OBJECT);
         }
         if fixed_context {
@@ -363,6 +395,8 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             channel,
             engine,
             self.layout,
+            self.owner_id,
+            self.load_generation,
             &mut self.active_contexts,
         )
     }
@@ -379,7 +413,14 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             return Ok(());
         }
         let engine = self.engine_key();
-        release_context(memory, channel, engine, &mut self.active_contexts)
+        release_context(
+            memory,
+            channel,
+            engine,
+            self.owner_id,
+            self.load_generation,
+            &mut self.active_contexts,
+        )
     }
 }
 
@@ -415,6 +456,8 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104MediaContextOwner<'_, B> {
             channel,
             self.ready.descriptor,
             self.ready.layout,
+            self.ready.owner_id,
+            self.ready.generation,
             &mut self.owner.active_contexts,
         )
     }
@@ -428,6 +471,8 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104MediaContextOwner<'_, B> {
             memory,
             channel,
             self.ready.descriptor,
+            self.ready.owner_id,
+            self.ready.generation,
             &mut self.owner.active_contexts,
         )
     }
@@ -438,10 +483,15 @@ fn allocate_context<M: Gp104VideoContextMemory>(
     channel: M::Channel,
     engine: u32,
     layout: Gp104ContextLayout,
+    owner_id: u64,
+    load_generation: u64,
     active_contexts: &mut u32,
 ) -> Result<(), NvStatus> {
-    if let Some(descriptor) = memory.lookup(channel, engine)? {
-        return if memory.reusable(descriptor) {
+    if let Some(recorded) = memory.lookup(channel, engine)? {
+        if !recorded.owned_by(owner_id, load_generation) || *active_contexts == 0 {
+            return Err(INVALID_STATE);
+        }
+        return if memory.reusable(recorded.descriptor) {
             Ok(())
         } else {
             Err(INVALID_STATE)
@@ -452,11 +502,16 @@ fn allocate_context<M: Gp104VideoContextMemory>(
         .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
     let (cpu_cache, placements) = layout.placement();
     let descriptor = memory.describe(CONTEXT_BYTES, CONTEXT_ALIGNMENT, cpu_cache)?;
+    let record = RecordedContext {
+        descriptor,
+        owner_id,
+        load_generation,
+    };
     let result = memory
         .attach_gpu(descriptor)
         .and_then(|()| memory.allocate(descriptor, placements))
         .and_then(|()| memory.clear_cpu(descriptor, CONTEXT_BYTES))
-        .and_then(|()| memory.record(channel, engine, descriptor));
+        .and_then(|()| memory.record(channel, engine, record));
     if let Err(error) = result {
         memory.free(descriptor);
         memory.destroy(descriptor);
@@ -482,18 +537,20 @@ fn release_context<M: Gp104VideoContextMemory>(
     memory: &mut M,
     channel: M::Channel,
     engine: u32,
+    owner_id: u64,
+    load_generation: u64,
     active_contexts: &mut u32,
 ) -> Result<(), NvStatus> {
-    let Some(descriptor) = memory.lookup(channel, engine)? else {
+    let Some(recorded) = memory.lookup(channel, engine)? else {
         return Ok(());
     };
-    if *active_contexts == 0 {
+    if !recorded.owned_by(owner_id, load_generation) || *active_contexts == 0 {
         return Err(INVALID_STATE);
     }
     memory.detach(channel, engine)?;
     memory.forget(channel, engine);
-    memory.free(descriptor);
-    memory.destroy(descriptor);
+    memory.free(recorded.descriptor);
+    memory.destroy(recorded.descriptor);
     *active_contexts -= 1;
     Ok(())
 }
@@ -531,7 +588,7 @@ mod tests {
     struct Memory {
         calls: Vec<Step>,
         fail: Option<Step>,
-        recorded: bool,
+        recorded: Option<RecordedContext<u32>>,
         reusable: bool,
         retained_va_on_map_err: Option<u64>,
     }
@@ -551,10 +608,10 @@ mod tests {
         type Channel = u32;
         type Descriptor = u32;
 
-        fn lookup(&mut self, ch: u32, eng: u32) -> Result<Option<u32>, NvStatus> {
+        fn lookup(&mut self, ch: u32, eng: u32) -> Result<Option<RecordedContext<u32>>, NvStatus> {
             assert_eq!((ch, eng), (CHANNEL, ENGINE));
             self.step(Step::Lookup)?;
-            Ok(self.recorded.then_some(DESCRIPTOR))
+            Ok(self.recorded)
         }
         fn describe(&mut self, bytes: u32, align: u32, cpu_cache: u32) -> Result<u32, NvStatus> {
             assert_eq!((bytes, align, cpu_cache), (0x1000, 0x100, 2));
@@ -578,19 +635,24 @@ mod tests {
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
             self.step(Step::UnmapCpu)
         }
-        fn record(&mut self, ch: u32, eng: u32, desc: u32) -> Result<(), NvStatus> {
-            assert_eq!((ch, eng, desc), (CHANNEL, ENGINE, DESCRIPTOR));
-            assert!(!self.recorded);
+        fn record(
+            &mut self,
+            ch: u32,
+            eng: u32,
+            record: RecordedContext<u32>,
+        ) -> Result<(), NvStatus> {
+            assert_eq!((ch, eng, record.descriptor), (CHANNEL, ENGINE, DESCRIPTOR));
+            assert!(self.recorded.is_none());
             self.step(Step::Record)?;
-            self.recorded = true;
+            self.recorded = Some(record);
             Ok(())
         }
-        fn reusable(&mut self, _: u32) -> bool {
-            self.recorded && self.reusable
+        fn reusable(&mut self, desc: u32) -> bool {
+            self.recorded.is_some_and(|r| r.descriptor == desc) && self.reusable
         }
         fn map_gpu(&mut self, ch: u32, eng: u32) -> Result<(), ContextMapError> {
             assert_eq!((ch, eng), (CHANNEL, ENGINE));
-            assert!(self.recorded);
+            assert!(self.recorded.is_some());
             match self.step(Step::MapGpu) {
                 Ok(()) => {
                     self.reusable = true;
@@ -604,19 +666,19 @@ mod tests {
         }
         fn detach(&mut self, ch: u32, eng: u32) -> Result<(), NvStatus> {
             assert_eq!((ch, eng), (CHANNEL, ENGINE));
-            assert!(self.recorded);
+            assert!(self.recorded.is_some());
             self.step(Step::Detach)
         }
         fn forget(&mut self, ch: u32, eng: u32) {
             assert_eq!((ch, eng), (CHANNEL, ENGINE));
-            assert!(self.recorded);
+            assert!(self.recorded.is_some());
             self.calls.push(Step::Forget);
-            self.recorded = false;
+            self.recorded = None;
             self.reusable = false;
         }
         fn free(&mut self, desc: u32) {
             assert_eq!(desc, DESCRIPTOR);
-            assert!(!self.recorded);
+            assert!(self.recorded.is_none());
             self.calls.push(Step::Free);
         }
         fn destroy(&mut self, desc: u32) {
@@ -812,7 +874,10 @@ mod tests {
                 } else {
                     TIMEOUT
                 };
-                assert_eq!((res, mem.calls, mem.recorded), (Err(st), exp, false));
+                assert_eq!(
+                    (res, mem.calls, mem.recorded.is_some()),
+                    (Err(st), exp, false)
+                );
                 owner.retire().unwrap();
                 continue;
             }
@@ -828,14 +893,14 @@ mod tests {
             mem.fail = Some(Detach);
             assert_eq!(owner.release(&mut mem, CHANNEL, false), Err(TIMEOUT));
             assert_eq!(
-                (&mem.calls[..], mem.recorded),
+                (&mem.calls[..], mem.recorded.is_some()),
                 (&[Lookup, Detach][..], true)
             );
             mem.calls.clear();
             mem.fail = None;
             assert_eq!(owner.release(&mut mem, CHANNEL, false), Ok(()));
             assert_eq!(
-                (&mem.calls[..], mem.recorded),
+                (&mem.calls[..], mem.recorded.is_some()),
                 (&[Lookup, Detach, Forget, Free, Destroy][..], false)
             );
             owner.retire().unwrap();
@@ -850,15 +915,25 @@ mod tests {
         idle_mem.fail = Some(Lookup);
         assert_eq!(owner.release(&mut idle_mem, CHANNEL, false), Err(TIMEOUT));
         let mut underflow = Memory {
-            recorded: true,
+            recorded: Some(RecordedContext {
+                descriptor: DESCRIPTOR,
+                owner_id: owner.owner_id(),
+                load_generation: 1,
+            }),
+            reusable: true,
             ..Memory::default()
         };
+        assert_eq!(
+            owner.allocate(&mut underflow, Some(CHANNEL), CLASS, false),
+            Err(INVALID_STATE)
+        );
+        underflow.calls.clear();
         assert_eq!(
             owner.release(&mut underflow, CHANNEL, false),
             Err(INVALID_STATE)
         );
         assert_eq!(
-            (&underflow.calls[..], underflow.recorded),
+            (&underflow.calls[..], underflow.recorded.is_some()),
             (&[Lookup][..], true)
         );
         owner.active_contexts = u32::MAX;
@@ -874,8 +949,13 @@ mod tests {
         let mut owner2 = loaded_owner();
         let ready = owner2.ready_media(CLASS).unwrap();
         assert_eq!(
-            (ready.descriptor(), ready.class(), ready.generation()),
-            (ENGINE, CLASS, 1)
+            (
+                ready.owner_id(),
+                ready.descriptor(),
+                ready.class(),
+                ready.generation()
+            ),
+            (owner2.owner_id(), ENGINE, CLASS, 1)
         );
         let mut retained = Memory {
             fail: Some(MapGpu),
@@ -890,7 +970,7 @@ mod tests {
                 Err(INVALID_OBJECT)
             );
             assert_eq!(media.allocate(&mut retained, CHANNEL, CLASS), Err(TIMEOUT));
-            assert!(!media.is_idle() && retained.recorded);
+            assert!(!media.is_idle() && retained.recorded.is_some());
             assert_eq!(
                 media.allocate(&mut retained, CHANNEL, CLASS),
                 Err(INVALID_STATE)
@@ -901,7 +981,7 @@ mod tests {
         {
             let mut media = owner2.media_contexts(ready).unwrap();
             assert_eq!(media.release(&mut retained, CHANNEL), Ok(()));
-            assert!(media.is_idle() && !retained.recorded);
+            assert!(media.is_idle() && retained.recorded.is_none());
         }
 
         // Two sequential handles from a copied ready token share the single owner counter:
@@ -920,7 +1000,7 @@ mod tests {
             assert_eq!(media_b.allocate(&mut shared_mem, CHANNEL, CLASS), Ok(()));
             assert!(!media_b.is_idle());
             assert_eq!(media_b.release(&mut shared_mem, CHANNEL), Ok(()));
-            assert!(media_b.is_idle() && !shared_mem.recorded);
+            assert!(media_b.is_idle() && shared_mem.recorded.is_none());
         }
         {
             let mut media_a = owner2.media_contexts(ready_a).unwrap();
@@ -972,5 +1052,189 @@ mod tests {
         assert_eq!(sel3.media_contexts(tok_sel1).err(), Some(INVALID_STATE));
         let tok_sel1_copy = tok_sel1;
         assert!(sel1.media_contexts(tok_sel1_copy).is_ok());
+    }
+
+    #[derive(Default)]
+    struct SharedMemory {
+        next_desc: u32,
+        entries: Vec<(u32, u32, RecordedContext<u32>, bool)>,
+        detached: Vec<(u32, u32)>,
+        freed: Vec<u32>,
+    }
+
+    impl Gp104VideoContextMemory for SharedMemory {
+        type Channel = u32;
+        type Descriptor = u32;
+
+        fn lookup(&mut self, ch: u32, eng: u32) -> Result<Option<RecordedContext<u32>>, NvStatus> {
+            Ok(self
+                .entries
+                .iter()
+                .find(|(c, e, _, _)| *c == ch && *e == eng)
+                .map(|(_, _, rec, _)| *rec))
+        }
+        fn describe(&mut self, _: u32, _: u32, _: u32) -> Result<u32, NvStatus> {
+            self.next_desc += 1;
+            Ok(100 + self.next_desc)
+        }
+        fn attach_gpu(&mut self, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn allocate(&mut self, _: u32, _: &[ContextAperture]) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn clear_cpu(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            ch: u32,
+            eng: u32,
+            record: RecordedContext<u32>,
+        ) -> Result<(), NvStatus> {
+            self.entries.push((ch, eng, record, false));
+            Ok(())
+        }
+        fn reusable(&mut self, desc: u32) -> bool {
+            self.entries
+                .iter()
+                .any(|(_, _, rec, ok)| rec.descriptor == desc && *ok)
+        }
+        fn map_gpu(&mut self, ch: u32, eng: u32) -> Result<(), ContextMapError> {
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|(c, e, _, _)| *c == ch && *e == eng)
+            {
+                entry.3 = true;
+            }
+            Ok(())
+        }
+        fn detach(&mut self, ch: u32, eng: u32) -> Result<(), NvStatus> {
+            self.detached.push((ch, eng));
+            Ok(())
+        }
+        fn forget(&mut self, ch: u32, eng: u32) {
+            self.entries.retain(|(c, e, _, _)| !(*c == ch && *e == eng));
+        }
+        fn free(&mut self, desc: u32) {
+            self.freed.push(desc);
+        }
+        fn destroy(&mut self, _: u32) {}
+    }
+
+    #[test]
+    fn gp104_owner_lifetime_binding_and_shared_memory_accounting() {
+        const CH_A: u32 = 17;
+        const CH_B: u32 = 23;
+
+        // 1. Two independently constructed owners with identical (instance, selector, class, gen)
+        //    get distinct owner IDs and reject each other's Gp104ReadyMedia tokens.
+        let mut owner_a = loaded_owner();
+        let mut owner_b = loaded_owner();
+        assert_ne!(owner_a.owner_id(), owner_b.owner_id());
+        let tok_a = owner_a.ready_media(CLASS).unwrap();
+        let tok_b = owner_b.ready_media(CLASS).unwrap();
+        assert_eq!(tok_a.generation(), 1);
+        assert_eq!(tok_b.generation(), 1);
+        assert_eq!(owner_b.media_contexts(tok_a).err(), Some(INVALID_STATE));
+        assert_eq!(owner_a.media_contexts(tok_b).err(), Some(INVALID_STATE));
+
+        // 2. Reconstructed owner (load_generation restarts 0 -> 1) rejects token from dropped owner.
+        let dropped_tok = {
+            let ephemeral = loaded_owner();
+            ephemeral.ready_media(CLASS).unwrap()
+        };
+        let mut reconstructed = loaded_owner();
+        assert_ne!(reconstructed.owner_id(), dropped_tok.owner_id());
+        assert_eq!(
+            reconstructed.media_contexts(dropped_tok).err(),
+            Some(INVALID_STATE)
+        );
+
+        // 3. Shared memory backend: owner B cannot reuse or release owner A's descriptor.
+        let mut shared = SharedMemory::default();
+        assert_eq!(
+            owner_a.allocate(&mut shared, Some(CH_A), CLASS, false),
+            Ok(())
+        );
+        assert_eq!(owner_a.retire(), Err(NvStatus::STATE_IN_USE));
+
+        assert_eq!(
+            owner_b.allocate(&mut shared, Some(CH_A), CLASS, false),
+            Err(INVALID_STATE)
+        );
+        {
+            let mut media_b = owner_b.media_contexts(tok_b).unwrap();
+            assert!(media_b.is_idle());
+            assert_eq!(
+                media_b.allocate(&mut shared, CH_A, CLASS),
+                Err(INVALID_STATE)
+            );
+            assert!(media_b.is_idle());
+            assert_eq!(media_b.release(&mut shared, CH_A), Err(INVALID_STATE));
+        }
+        assert!(shared.detached.is_empty() && shared.freed.is_empty());
+
+        // 4. Even when owner B owns another active context (CH_B), it cannot release owner A's
+        //    CH_A descriptor or corrupt its own active_contexts accounting.
+        assert_eq!(
+            owner_b.allocate(&mut shared, Some(CH_B), CLASS, false),
+            Ok(())
+        );
+        assert_eq!(owner_b.retire(), Err(NvStatus::STATE_IN_USE));
+        assert_eq!(
+            owner_b.release(&mut shared, CH_A, false),
+            Err(INVALID_STATE)
+        );
+        {
+            let mut media_b = owner_b.media_contexts(tok_b).unwrap();
+            assert!(!media_b.is_idle());
+            assert_eq!(media_b.release(&mut shared, CH_A), Err(INVALID_STATE));
+            assert!(!media_b.is_idle());
+        }
+        assert!(shared.detached.is_empty() && shared.freed.is_empty());
+        assert_eq!(owner_b.retire(), Err(NvStatus::STATE_IN_USE));
+
+        // Each owner cleanly releases only its own context and can then retire.
+        assert_eq!(owner_b.release(&mut shared, CH_B, false), Ok(()));
+        owner_b.retire().unwrap();
+        assert_eq!(owner_a.release(&mut shared, CH_A, false), Ok(()));
+        owner_a.retire().unwrap();
+        assert!(shared.entries.is_empty());
+
+        // 5. A stale-generation record belonging to the same owner_id is rejected even while
+        //    that owner has another live context in its newer generation.
+        owner_a
+            .load_registered_classes([(CLASS, ENGINE)].into_iter(), &[], |c| {
+                Some(std::vec![0u32; c])
+            })
+            .unwrap();
+        owner_a.finish_load(|| Ok(())).unwrap();
+        assert_eq!(
+            owner_a.allocate(&mut shared, Some(CH_B), CLASS, false),
+            Ok(())
+        );
+        shared.entries.push((
+            CH_A,
+            ENGINE,
+            RecordedContext {
+                descriptor: 999,
+                owner_id: owner_a.owner_id(),
+                load_generation: 1,
+            },
+            true,
+        ));
+        assert_eq!(
+            owner_a.allocate(&mut shared, Some(CH_A), CLASS, false),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(
+            owner_a.release(&mut shared, CH_A, false),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(owner_a.retire(), Err(NvStatus::STATE_IN_USE));
+        assert_eq!(owner_a.release(&mut shared, CH_B, false), Ok(()));
+        owner_a.retire().unwrap();
     }
 }
