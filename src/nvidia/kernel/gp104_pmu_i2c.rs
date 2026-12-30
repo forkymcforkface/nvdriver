@@ -867,6 +867,9 @@ fn finish_wpr_unload_recovery(
     unload_ok: bool,
     wpr_has_gr: bool,
 ) -> Result<(), i32> {
+    // Fails closed: if the register lock is unavailable, returns -5 even when
+    // the unload succeeded, so the caller never reports a clean stop without
+    // having reconciled WPR1 and PGRAPH state under the lock.
     // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
     if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
         let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -1349,6 +1352,8 @@ impl Session {
             let existing = match existing_wpr {
                 Ok(Ok(region)) => region,
                 _ => {
+                    // Any pending record, including a deferred PGRAPH restore, keeps
+                    // the start unresolved: PGRAPH may still be gated or enabled.
                     return Err(if !rec.is_clean() {
                         StartError::Unresolved(-5)
                     } else {
@@ -1845,6 +1850,9 @@ fn build_sec2_mapping(layout: &CarveLayout, hs_len: u32) -> Result<gp106_sec2::M
     .map_err(|_| -22)
 }
 
+/// GP104 GR preflight. Packs with GP104 GR records must also carry a netlist
+/// descriptor with a valid decoded size; packs without one are refused (-22 on
+/// GR init) rather than booted without GR init.
 fn gp104_gr_preflight_ok(pack: &Pack<'_>) -> bool {
     wpr_blob::has_all_gp104_gr_records(pack)
         && wpr_blob::Firmware::Gp104.scratch_bytes(pack, None).is_ok()
