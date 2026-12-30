@@ -1,0 +1,597 @@
+//! GP104 GDDR5 4-FBP host clock-latch and safe-to-P0 rank sequencing.
+//!
+//! Derived from 580.178.04 `nv-kernel.o_binary` (`chip HAL 0x1f`, GP104):
+//! - OBJBIF (`_nv005948rm`/`_nv005949rm`): `0x328` `_nv017309rm` (`0x88150[26:25]`),
+//!   `0x728` `_nv017074rm` (`0x8b980[23:16]`), `0x538` `_nv017833rm` (`0x8b900[31:26]`),
+//!   `0x630` `_nv017819rm` (`0x88a10` substate timing + `0x88a20[0]` trigger/poll).
+//! - OBJFB (`_nv005936rm`): `0x6d0` `_nv045584rm` (unicast `0x900000 + fbp*0x4000`,
+//!   broadcast `0x9a0000`), `0x790` `_nv045532rm` (per-active-FBP `0x50` rank `[12:8]`).
+
+use super::bar0_poll::{is_pri_fault_word, poll_until_checked};
+use super::gp106_mclk::{
+    latch_rmw, substate_timing_value, CLOCK_LATCH_RMW, CLOCK_RESTORE_RMW, LATCH_SUBSTATE_88A10,
+    LATCH_SUBSTATE_88A20, SUBSTATE_TIMING_FIELDS, SUBSTATE_TIMING_P8_FIELDS,
+};
+use super::pcie_bif::NV_XVE_PRIV_XV_0;
+use super::registers::RegisterIo;
+use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED};
+use nv_rs_abi::NvStatus;
+
+pub const GP104_MAX_FBP_COUNT: usize = 4;
+pub const GP104_FULL_FBP_MASK: u32 = 0x0f;
+pub const NV_XP_B900: u32 = 0x0008_b900;
+pub const NV_XP_B980: u32 = 0x0008_b980;
+pub const NV_XVE_XV_0_TRANSITION_GATE_MASK: u32 = 0x0600_0000;
+pub const NV_XP_B980_LINK_GATE_MASK: u32 = 0x00ff_0000;
+pub const NV_XP_B980_LINK_GATE_BIT: u32 = 0x0002_0000;
+pub const NV_XP_B900_LATCH_MASK: u32 = 0xfc00_0000;
+pub const SUBSTATE_TRIGGER_BIT: u32 = 0x0000_0001;
+pub const FBPA_BROADCAST_050: u32 = 0x009a_0050;
+pub const FBPA_RANK_FIELD_MASK: u32 = 0x0000_1f00;
+pub const FBPA_RANK_SAFE_VALUE: u32 = 0x0000_0400;
+pub const FBPA_RANK_P0_VALUE: u32 = 0x0000_1000;
+const MAX_ROLLBACK_ENTRIES: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FbpaAddrMode {
+    Broadcast,
+    Unicast(u8),
+    UnicastAlt(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkTransitionDirection {
+    SafeToP0,
+    P0ToSafe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104LatchConfig {
+    pub fbp_mask: u32,
+    pub broadcast_rank: bool,
+    pub substate_supported: bool,
+    pub poll_max_iters: u32,
+    pub poll_delay_us: u32,
+}
+
+impl Default for Gp104LatchConfig {
+    fn default() -> Self {
+        Self {
+            fbp_mask: GP104_FULL_FBP_MASK,
+            broadcast_rank: false,
+            substate_supported: true,
+            poll_max_iters: 1000,
+            poll_delay_us: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104LatchOutcome {
+    pub direction: MclkTransitionDirection,
+    pub fbp_mask: u32,
+    pub substate_ctrl_after: u32,
+    pub rank_bits_written: u32,
+    pub steps_written: usize,
+}
+
+/// Computes the FBPA register address per `_nv045584rm` (`0x4f8ea0`) for up to 4 GP104 FBPs.
+pub const fn fbpa_reg_addr(mode: FbpaAddrMode, reg_offset: u32) -> Result<u32, NvStatus> {
+    let off = reg_offset & 0x3fff;
+    match mode {
+        FbpaAddrMode::Broadcast => Ok(0x009a_0000 + off),
+        FbpaAddrMode::Unicast(fbp) if (fbp as usize) < GP104_MAX_FBP_COUNT => {
+            Ok((((fbp as u32) + 0x240) << 14) + off)
+        }
+        FbpaAddrMode::UnicastAlt(fbp) if (fbp as usize) < GP104_MAX_FBP_COUNT => {
+            Ok((((fbp as u32) + 0x260) << 14) + off)
+        }
+        _ => Err(NvStatus::INVALID_ARGUMENT),
+    }
+}
+
+/// Validates a non-empty GP104 4-FBP active partition mask (`bits 0..4`).
+pub const fn validate_gp104_fbp_mask(fbp_mask: u32) -> Result<u32, NvStatus> {
+    if fbp_mask == 0 || (fbp_mask & !GP104_FULL_FBP_MASK) != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(fbp_mask)
+}
+
+/// Encodes `_nv017833rm` fallback fields into `NV_XP_B900[31:26]`.
+pub const fn xp_b900_latch_bits(hi_nibble: u8, lo_2bits: u8) -> u32 {
+    (((lo_2bits as u32) << 26) & 0x0c00_0000) | ((hi_nibble as u32) << 28)
+}
+
+/// Selects the FBPA `0x50` rank field `[12:8]` per `_nv045532rm` (`0x4f8abc`).
+pub const fn fbpa_rank_value(pstate_level: u32) -> u32 {
+    if pstate_level >= 1 && pstate_level <= 32 {
+        FBPA_RANK_P0_VALUE
+    } else {
+        FBPA_RANK_SAFE_VALUE
+    }
+}
+
+/// Applies the rank field `[12:8]` while preserving all other FBPA `0x50` bits.
+pub const fn apply_fbpa_rank(old: u32, rank_bits: u32) -> u32 {
+    latch_rmw(old, FBPA_RANK_FIELD_MASK, rank_bits & FBPA_RANK_FIELD_MASK)
+}
+
+fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(offset)?;
+    if is_pri_fault_word(val) {
+        return Err(INVALID_STATE);
+    }
+    Ok(val)
+}
+
+struct RollbackLog {
+    entries: [(u32, u32); MAX_ROLLBACK_ENTRIES],
+    len: usize,
+}
+
+impl RollbackLog {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0); MAX_ROLLBACK_ENTRIES],
+            len: 0,
+        }
+    }
+
+    fn record_once(&mut self, addr: u32, prev: u32) -> Result<(), NvStatus> {
+        if self.entries.iter().take(self.len).any(|&(a, _)| a == addr) {
+            return Ok(());
+        }
+        if self.len >= MAX_ROLLBACK_ENTRIES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.entries[self.len] = (addr, prev);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn rollback<R: RegisterIo>(&self, io: &mut R) {
+        for &(addr, prev) in self.entries.iter().take(self.len).rev() {
+            let _ = io.write32(addr, prev);
+        }
+    }
+}
+
+fn with_rollback<R: RegisterIo, T, F>(io: &mut R, op: F) -> Result<(T, usize), NvStatus>
+where
+    F: FnOnce(&mut R, &mut RollbackLog) -> Result<T, NvStatus>,
+{
+    let mut log = RollbackLog::new();
+    match op(io, &mut log) {
+        Ok(val) => Ok((val, log.len)),
+        Err(status) => {
+            log.rollback(io);
+            Err(status)
+        }
+    }
+}
+
+fn rmw_tracked<R: RegisterIo>(
+    io: &mut R,
+    log: Option<&mut RollbackLog>,
+    addr: u32,
+    clear: u32,
+    set: u32,
+) -> Result<u32, NvStatus> {
+    let prev = read32_checked(io, addr)?;
+    io.write32(addr, latch_rmw(prev, clear, set))?;
+    if let Some(journal) = log {
+        if let Err(status) = journal.record_once(addr, prev) {
+            let _ = io.write32(addr, prev);
+            return Err(status);
+        }
+    }
+    Ok(prev)
+}
+
+/// `_nv017309rm` (`0x106a10`, GP104 slot `0x328`): RMW `NV_XVE_PRIV_XV_0` bits `[26:25]`.
+pub fn set_xv_transition_gate<R: RegisterIo>(io: &mut R, enable: bool) -> Result<u32, NvStatus> {
+    let m = NV_XVE_XV_0_TRANSITION_GATE_MASK;
+    rmw_tracked(io, None, NV_XVE_PRIV_XV_0, m, if enable { m } else { 0 })
+}
+
+/// `_nv017074rm` (`0x10b950`, GP104 slot `0x728`): RMW `NV_XP_B980` bits `[23:16]`.
+pub fn set_xp_link_gate<R: RegisterIo>(io: &mut R, keep_enabled: bool) -> Result<u32, NvStatus> {
+    let set = if keep_enabled {
+        0
+    } else {
+        NV_XP_B980_LINK_GATE_BIT
+    };
+    rmw_tracked(io, None, NV_XP_B980, NV_XP_B980_LINK_GATE_MASK, set)
+}
+
+/// `_nv017833rm` (`0x10c550`, GP104 slot `0x538`): RMW `NV_XP_B900` bits `[31:26]`.
+pub fn set_xp_latch_mode<R: RegisterIo>(io: &mut R, hi: u8, lo: u8) -> Result<u32, NvStatus> {
+    let set = xp_b900_latch_bits(hi, lo);
+    rmw_tracked(io, None, NV_XP_B900, NV_XP_B900_LATCH_MASK, set)
+}
+
+fn validate_substate_cfg(cfg: &Gp104LatchConfig) -> Result<(), NvStatus> {
+    if !cfg.substate_supported {
+        return Err(NOT_SUPPORTED);
+    }
+    if cfg.poll_max_iters == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+fn substate_step<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    log: &mut RollbackLog,
+    cfg: &Gp104LatchConfig,
+    f: (u32, u32, u32, u32),
+    delay: D,
+) -> Result<u32, NvStatus> {
+    let timing = substate_timing_value(0, f.0, f.1, f.2, f.3);
+    rmw_tracked(io, Some(log), LATCH_SUBSTATE_88A10, 0x1fff_1fff, timing)?;
+    rmw_tracked(io, Some(log), LATCH_SUBSTATE_88A20, 0, SUBSTATE_TRIGGER_BIT)?;
+    poll_until_checked(
+        cfg.poll_max_iters,
+        cfg.poll_delay_us,
+        || read32_checked(io, LATCH_SUBSTATE_88A20),
+        |w| (w & SUBSTATE_TRIGGER_BIT) == 0,
+        delay,
+    )
+}
+
+/// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): write `0x88a10`, trigger `0x88a20[0]`, and poll.
+pub fn program_substate_timing<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    cfg: &Gp104LatchConfig,
+    fields: (u32, u32, u32, u32),
+    delay: D,
+) -> Result<u32, NvStatus> {
+    validate_substate_cfg(cfg)?;
+    Ok(with_rollback(io, |io, log| substate_step(io, log, cfg, fields, delay))?.0)
+}
+
+fn fbpa_rank_step<R: RegisterIo>(
+    io: &mut R,
+    log: &mut RollbackLog,
+    fbp_mask: u32,
+    rank_bits: u32,
+    broadcast: bool,
+) -> Result<(), NvStatus> {
+    let set = rank_bits & FBPA_RANK_FIELD_MASK;
+    if broadcast {
+        let addr = fbpa_reg_addr(FbpaAddrMode::Broadcast, 0x50)?;
+        rmw_tracked(io, Some(log), addr, FBPA_RANK_FIELD_MASK, set)?;
+        return Ok(());
+    }
+    for fbp in 0..GP104_MAX_FBP_COUNT {
+        if (fbp_mask & (1 << fbp)) != 0 {
+            let addr = fbpa_reg_addr(FbpaAddrMode::Unicast(fbp as u8), 0x50)?;
+            rmw_tracked(io, Some(log), addr, FBPA_RANK_FIELD_MASK, set)?;
+        }
+    }
+    Ok(())
+}
+
+/// `_nv045532rm` (`0x4f8a90`): updates FBPA `0x50` rank `[12:8]` across up to 4 active GP104 FBPs.
+pub fn program_fbpa_rank<R: RegisterIo>(
+    io: &mut R,
+    fbp_mask: u32,
+    rank_bits: u32,
+    broadcast: bool,
+) -> Result<(), NvStatus> {
+    let mask = validate_gp104_fbp_mask(fbp_mask)?;
+    with_rollback(io, |io, log| {
+        fbpa_rank_step(io, log, mask, rank_bits, broadcast)
+    })
+    .map(|_| ())
+}
+
+/// Executes the full GP104 GDDR5 host clock-latch, substate poll, and 4-FBP rank sequence.
+///
+/// Any read/write failure, PRI fault (`0xbad*` / `0xffff_ffff`), or substate poll timeout
+/// rolls back all previously modified registers in reverse order before returning the error.
+pub fn execute_latch_and_rank_sequence<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    direction: MclkTransitionDirection,
+    cfg: &Gp104LatchConfig,
+    delay: D,
+) -> Result<Gp104LatchOutcome, NvStatus> {
+    let mask = validate_gp104_fbp_mask(cfg.fbp_mask)?;
+    validate_substate_cfg(cfg)?;
+    let (rmw, timing, rank_bits) = match direction {
+        MclkTransitionDirection::SafeToP0 => {
+            (&CLOCK_LATCH_RMW, SUBSTATE_TIMING_FIELDS, FBPA_RANK_P0_VALUE)
+        }
+        MclkTransitionDirection::P0ToSafe => (
+            &CLOCK_RESTORE_RMW,
+            SUBSTATE_TIMING_P8_FIELDS,
+            FBPA_RANK_SAFE_VALUE,
+        ),
+    };
+    let (substate_ctrl_after, steps_written) = with_rollback(io, |io, log| {
+        for &(addr, clear, set) in rmw.iter() {
+            rmw_tracked(io, Some(log), addr, clear, set)?;
+        }
+        let a20 = substate_step(io, log, cfg, timing, delay)?;
+        fbpa_rank_step(io, log, mask, rank_bits, cfg.broadcast_rank)?;
+        Ok(a20)
+    })?;
+    Ok(Gp104LatchOutcome {
+        direction,
+        fbp_mask: mask,
+        substate_ctrl_after,
+        rank_bits_written: rank_bits,
+        steps_written,
+    })
+}
+
+/// Convenience wrapper for the GP104 safe/P8 -> P0 clock-latch and 4-FBP rank sequence.
+pub fn latch_safe_to_p0<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    cfg: &Gp104LatchConfig,
+    delay: D,
+) -> Result<Gp104LatchOutcome, NvStatus> {
+    execute_latch_and_rank_sequence(io, MclkTransitionDirection::SafeToP0, cfg, delay)
+}
+
+/// Convenience wrapper for the GP104 P0 -> safe/P8 clock un-latch and 4-FBP safe rank restore.
+pub fn unlatch_p0_to_safe<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    cfg: &Gp104LatchConfig,
+    delay: D,
+) -> Result<Gp104LatchOutcome, NvStatus> {
+    execute_latch_and_rank_sequence(io, MclkTransitionDirection::P0ToSafe, cfg, delay)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::rmapi::status::{GENERIC, TIMEOUT};
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    #[derive(Default)]
+    struct MockLatchIo {
+        regs: BTreeMap<u32, u32>,
+        reads: Vec<u32>,
+        writes: Vec<(u32, u32)>,
+        auto_clear_a20_on_poll: Option<u32>,
+        a20_poll_reads: u32,
+        fail_write_at_idx: Option<(usize, NvStatus)>,
+        pri_fault_on_read: Option<(u32, u32)>,
+    }
+
+    impl MockLatchIo {
+        fn safe_defaults() -> Self {
+            let regs = BTreeMap::from([
+                (NV_XVE_PRIV_XV_0, 0xe000_0195),
+                (NV_XP_B980, 0x0200_a043),
+                (NV_XP_B900, 0x53ff_0000),
+                (LATCH_SUBSTATE_88A10, 0x0864_0864),
+                (LATCH_SUBSTATE_88A20, 0x0000_0600),
+                (FBPA_BROADCAST_050, 0xff00_04e3),
+                (0x900050, 0xff00_04e3),
+                (0x904050, 0xff00_04e7),
+                (0x908050, 0xff00_04f1),
+                (0x90c050, 0xff00_04f5),
+            ]);
+            Self {
+                regs,
+                auto_clear_a20_on_poll: Some(1),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl RegisterIo for MockLatchIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((off, fault)) = self.pri_fault_on_read {
+                if off == offset {
+                    self.reads.push(offset);
+                    return Ok(fault);
+                }
+            }
+            let mut val = *self.regs.get(&offset).unwrap_or(&0);
+            if offset == LATCH_SUBSTATE_88A20 && (val & SUBSTATE_TRIGGER_BIT) != 0 {
+                self.a20_poll_reads += 1;
+                if let Some(n) = self.auto_clear_a20_on_poll {
+                    if self.a20_poll_reads >= n {
+                        val &= !SUBSTATE_TRIGGER_BIT;
+                        self.regs.insert(offset, val);
+                    }
+                }
+            }
+            self.reads.push(offset);
+            Ok(val)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if let Some((idx, status)) = self.fail_write_at_idx {
+                if idx == self.writes.len() {
+                    self.fail_write_at_idx = None;
+                    return Err(status);
+                }
+            }
+            self.regs.insert(offset, value);
+            self.writes.push((offset, value));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fbpa_address_and_mask_validation_match_nv045584rm() {
+        let einval = Err(NvStatus::INVALID_ARGUMENT);
+        assert_eq!(fbpa_reg_addr(FbpaAddrMode::Broadcast, 0x50), Ok(0x9a0050));
+        for fbp in 0..4u8 {
+            let s = (fbp as u32) * 0x4000;
+            let (u, ua) = (FbpaAddrMode::Unicast(fbp), FbpaAddrMode::UnicastAlt(fbp));
+            assert_eq!(fbpa_reg_addr(u, 0x50), Ok(0x900050 + s));
+            assert_eq!(fbpa_reg_addr(ua, 0x50), Ok(0x980050 + s));
+        }
+        assert_eq!(fbpa_reg_addr(FbpaAddrMode::Unicast(4), 0x50), einval);
+        assert_eq!(validate_gp104_fbp_mask(0), einval);
+        assert_eq!(validate_gp104_fbp_mask(0x1f), einval);
+        assert_eq!(validate_gp104_fbp_mask(0x0d), Ok(0x0d));
+        assert_eq!(fbpa_rank_value(0), FBPA_RANK_SAFE_VALUE);
+        assert_eq!(fbpa_rank_value(1), FBPA_RANK_P0_VALUE);
+        assert_eq!(fbpa_rank_value(32), FBPA_RANK_P0_VALUE);
+        assert_eq!(fbpa_rank_value(33), FBPA_RANK_SAFE_VALUE);
+    }
+
+    #[test]
+    fn leaf_primitives_match_580_178_04_bif_handlers() {
+        let mut io = MockLatchIo::safe_defaults();
+        assert_eq!(set_xv_transition_gate(&mut io, true), Ok(0xe000_0195));
+        assert_eq!(io.regs[&NV_XVE_PRIV_XV_0], 0xe600_0195);
+        assert_eq!(set_xv_transition_gate(&mut io, false), Ok(0xe600_0195));
+        assert_eq!(io.regs[&NV_XVE_PRIV_XV_0], 0xe000_0195);
+        assert_eq!(set_xp_link_gate(&mut io, false), Ok(0x0200_a043));
+        assert_eq!(io.regs[&NV_XP_B980], 0x0202_a043);
+        assert_eq!(set_xp_link_gate(&mut io, true), Ok(0x0202_a043));
+        assert_eq!(io.regs[&NV_XP_B980], 0x0200_a043);
+        assert_eq!(set_xp_latch_mode(&mut io, 0x0a, 0x02), Ok(0x53ff_0000));
+        assert_eq!(io.regs[&NV_XP_B900], 0xabff_0000);
+        assert_eq!(
+            apply_fbpa_rank(0xff00_04e3, FBPA_RANK_P0_VALUE),
+            0xff00_10e3
+        );
+        let cfg = Gp104LatchConfig::default();
+        let sub = program_substate_timing(&mut io, &cfg, SUBSTATE_TIMING_FIELDS, |_| {});
+        assert_eq!(sub, Ok(0x600));
+        assert!(program_fbpa_rank(&mut io, 0x0f, FBPA_RANK_P0_VALUE, false).is_ok());
+    }
+
+    #[test]
+    fn safe_to_p0_writes_exact_latch_and_4fbp_rank_order() {
+        let mut io = MockLatchIo::safe_defaults();
+        let mut delays = Vec::new();
+        let cfg = Gp104LatchConfig::default();
+        let out = latch_safe_to_p0(&mut io, &cfg, |us| delays.push(us)).unwrap();
+        assert_eq!(out.direction, MclkTransitionDirection::SafeToP0);
+        assert_eq!(out.fbp_mask, 0x0f);
+        assert_eq!(out.substate_ctrl_after, 0x600);
+        assert_eq!(out.rank_bits_written, FBPA_RANK_P0_VALUE);
+        assert!(delays.is_empty());
+        let r = [
+            0x88150, 0x8b980, 0x88150, 0x8b900, 0x88a10, 0x88a20, 0x88a20, 0x900050, 0x904050,
+            0x908050, 0x90c050,
+        ];
+        assert_eq!(io.reads, r);
+        let w = [
+            (0x88150, 0xe000_0195),
+            (0x8b980, 0x0200_a043),
+            (0x88150, 0xe000_0195),
+            (0x8b900, 0xabff_0000),
+            (0x88a10, 0x081e_081e),
+            (0x88a20, 0x0000_0601),
+            (0x900050, 0xff00_10e3),
+            (0x904050, 0xff00_10e7),
+            (0x908050, 0xff00_10f1),
+            (0x90c050, 0xff00_10f5),
+        ];
+        assert_eq!(io.writes, w);
+    }
+
+    #[test]
+    fn p0_to_safe_round_trip_and_sparse_or_broadcast_fbp_masks() {
+        let mut io = MockLatchIo::safe_defaults();
+        let cfg = Gp104LatchConfig {
+            fbp_mask: 0b1010,
+            ..Default::default()
+        };
+        latch_safe_to_p0(&mut io, &cfg, |_| {}).unwrap();
+        assert_eq!(io.regs[&0x900050], 0xff00_04e3);
+        assert_eq!(io.regs[&0x904050], 0xff00_10e7);
+        assert_eq!(io.regs[&0x908050], 0xff00_04f1);
+        assert_eq!(io.regs[&0x90c050], 0xff00_10f5);
+        io.a20_poll_reads = 0;
+        let out = unlatch_p0_to_safe(&mut io, &cfg, |_| {}).unwrap();
+        assert_eq!(out.direction, MclkTransitionDirection::P0ToSafe);
+        assert_eq!(io.regs[&NV_XP_B900], 0x53ff_0000);
+        assert_eq!(io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(io.regs[&0x904050], 0xff00_04e7);
+        assert_eq!(io.regs[&0x90c050], 0xff00_04f5);
+
+        let mut bc = MockLatchIo::safe_defaults();
+        let bc_cfg = Gp104LatchConfig {
+            broadcast_rank: true,
+            ..Default::default()
+        };
+        latch_safe_to_p0(&mut bc, &bc_cfg, |_| {}).unwrap();
+        assert_eq!(bc.regs[&FBPA_BROADCAST_050], 0xff00_10e3);
+        assert_eq!(bc.regs[&0x900050], 0xff00_04e3);
+    }
+
+    #[test]
+    fn substate_poll_delays_and_timeout_triggers_reverse_rollback() {
+        let mut io = MockLatchIo::safe_defaults();
+        io.auto_clear_a20_on_poll = Some(3);
+        let mut cfg = Gp104LatchConfig {
+            poll_max_iters: 4,
+            poll_delay_us: 7,
+            ..Default::default()
+        };
+        let mut delays = Vec::new();
+        latch_safe_to_p0(&mut io, &cfg, |us| delays.push(us)).unwrap();
+        assert_eq!(delays, std::vec![7, 7]);
+
+        let mut to = MockLatchIo::safe_defaults();
+        to.auto_clear_a20_on_poll = None;
+        cfg.poll_max_iters = 3;
+        cfg.poll_delay_us = 5;
+        let mut d = Vec::new();
+        assert_eq!(
+            latch_safe_to_p0(&mut to, &cfg, |us| d.push(us)),
+            Err(TIMEOUT)
+        );
+        assert_eq!(d, std::vec![5, 5]);
+        assert_eq!(to.regs[&NV_XP_B900], 0x53ff_0000);
+        assert_eq!(to.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(to.regs[&LATCH_SUBSTATE_88A20], 0x600);
+        let rb = [
+            (0x88a20, 0x600),
+            (0x88a10, 0x0864_0864),
+            (0x8b900, 0x53ff_0000),
+            (0x8b980, 0x0200_a043),
+            (0x88150, 0xe000_0195),
+        ];
+        assert_eq!(&to.writes[to.writes.len() - 5..], &rb);
+    }
+
+    #[test]
+    fn validation_not_supported_pri_fault_and_mid_fbp_rollback() {
+        let p0 = |io: &mut MockLatchIo, c: &Gp104LatchConfig| latch_safe_to_p0(io, c, |_| {});
+        let einval = Err(NvStatus::INVALID_ARGUMENT);
+        let mut io = MockLatchIo::safe_defaults();
+        let mut bad = Gp104LatchConfig {
+            substate_supported: false,
+            ..Default::default()
+        };
+        assert_eq!(p0(&mut io, &bad), Err(NOT_SUPPORTED));
+        bad.substate_supported = true;
+        bad.fbp_mask = 0x10;
+        assert_eq!(p0(&mut io, &bad), einval);
+        bad.fbp_mask = 0x0f;
+        bad.poll_max_iters = 0;
+        assert_eq!(p0(&mut io, &bad), einval);
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+
+        let mut f_io = MockLatchIo::safe_defaults();
+        f_io.pri_fault_on_read = Some((0x908050, 0xbadf_5000));
+        let cfg = Gp104LatchConfig::default();
+        assert_eq!(p0(&mut f_io, &cfg), Err(INVALID_STATE));
+        assert_eq!(f_io.regs[&0x900050], 0xff00_04e3);
+        assert_eq!(f_io.regs[&0x904050], 0xff00_04e7);
+        assert_eq!(f_io.regs[&NV_XP_B900], 0x53ff_0000);
+        assert_eq!(f_io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert!(!f_io.reads.contains(&0x90c050));
+
+        let mut w_io = MockLatchIo::safe_defaults();
+        w_io.fail_write_at_idx = Some((5, GENERIC));
+        assert_eq!(p0(&mut w_io, &cfg), Err(GENERIC));
+        assert_eq!(w_io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(w_io.regs[&NV_XP_B900], 0x53ff_0000);
+    }
+}
