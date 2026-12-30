@@ -1,6 +1,7 @@
 //! Shared `no_std` BAR0/MMIO PRI-fault classification and bounded polling helpers.
 
-use crate::rmapi::status::TIMEOUT;
+use super::registers::RegisterIo;
+use crate::rmapi::status::{INVALID_STATE, TIMEOUT};
 use nv_rs_abi::NvStatus;
 
 /// Returns `true` for PCIe bus-loss (`0xffff_ffff`) or NVIDIA PRI error
@@ -11,6 +12,16 @@ use nv_rs_abi::NvStatus;
 #[inline]
 pub const fn is_pri_fault_word(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
+}
+
+/// Reads a BAR0 register via `io` and fails closed with `INVALID_STATE` on
+/// PCIe bus-loss or NVIDIA PRI-error words ([`is_pri_fault_word`]).
+pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(offset)?;
+    if is_pri_fault_word(val) {
+        return Err(INVALID_STATE);
+    }
+    Ok(val)
 }
 
 /// Polls a register through `read` until `ready(word)` returns `true`.
