@@ -223,14 +223,14 @@ where
     }
 }
 
-fn rmw_tracked<R: RegisterIo>(
+fn write_rmw_with_prev<R: RegisterIo>(
     io: &mut R,
     log: Option<&mut RollbackLog>,
     addr: u32,
+    prev: u32,
     clear: u32,
     set: u32,
 ) -> Result<u32, NvStatus> {
-    let prev = read32_checked(io, addr)?;
     if let Some(journal) = log.as_deref() {
         journal.ensure_capacity(addr)?;
     }
@@ -239,6 +239,17 @@ fn rmw_tracked<R: RegisterIo>(
         journal.record_once(addr, prev)?;
     }
     Ok(prev)
+}
+
+fn rmw_tracked<R: RegisterIo>(
+    io: &mut R,
+    log: Option<&mut RollbackLog>,
+    addr: u32,
+    clear: u32,
+    set: u32,
+) -> Result<u32, NvStatus> {
+    let prev = read32_checked(io, addr)?;
+    write_rmw_with_prev(io, log, addr, prev, clear, set)
 }
 
 /// `_nv017309rm` (`0x106a10`, GP104 slot `0x328`): RMW `NV_XVE_PRIV_XV_0` bits `[26:25]`.
@@ -312,8 +323,20 @@ fn fbpa_rank_step<R: RegisterIo>(
 ) -> Result<(), NvStatus> {
     let set = rank_bits & FBPA_RANK_FIELD_MASK;
     if broadcast {
-        let addr = fbpa_reg_addr(FbpaAddrMode::Broadcast, 0x50)?;
-        rmw_tracked(io, Some(log), addr, FBPA_RANK_FIELD_MASK, set)?;
+        let mut entries = [(0u32, 0u32); GP104_MAX_FBP_COUNT];
+        for (fbp, slot) in entries.iter_mut().enumerate() {
+            let addr = fbpa_reg_addr(FbpaAddrMode::Unicast(fbp as u8), 0x50)?;
+            *slot = (addr, read32_checked(io, addr)?);
+        }
+        let first = entries[0].1;
+        if entries[1..].iter().all(|&(_, v)| v == first) {
+            let addr = fbpa_reg_addr(FbpaAddrMode::Broadcast, 0x50)?;
+            write_rmw_with_prev(io, Some(log), addr, first, FBPA_RANK_FIELD_MASK, set)?;
+            return Ok(());
+        }
+        for &(addr, prev) in &entries {
+            write_rmw_with_prev(io, Some(log), addr, prev, FBPA_RANK_FIELD_MASK, set)?;
+        }
         return Ok(());
     }
     for fbp in 0..GP104_MAX_FBP_COUNT {
@@ -487,6 +510,12 @@ mod tests {
                 return Err(status);
             }
             self.regs.insert(offset, value);
+            if offset == FBPA_BROADCAST_050 {
+                for fbp in 0..GP104_MAX_FBP_COUNT {
+                    let uaddr = fbpa_reg_addr(FbpaAddrMode::Unicast(fbp as u8), 0x50).unwrap();
+                    self.regs.insert(uaddr, value);
+                }
+            }
             self.writes.push((offset, value));
             Ok(())
         }
@@ -586,18 +615,54 @@ mod tests {
         assert_eq!(io.regs[&0x904050], 0xff00_04e7);
         assert_eq!(io.regs[&0x90c050], 0xff00_04f5);
 
-        let mut bc = MockLatchIo::safe_defaults();
+        // Broadcast with differing per-FBP copies falls back to unicast writes to preserve bits.
+        let mut bc_diff = MockLatchIo::safe_defaults();
         let bc_cfg = Gp104LatchConfig {
             broadcast_rank: true,
             ..Default::default()
         };
+        latch_safe_to_p0(&mut bc_diff, &bc_cfg, |_| {}).unwrap();
+        assert!(!bc_diff.writes.iter().any(|&(a, _)| a == FBPA_BROADCAST_050));
+        assert_eq!(bc_diff.regs[&0x900050], 0xff00_10e3);
+        assert_eq!(bc_diff.regs[&0x904050], 0xff00_10e7);
+        assert_eq!(bc_diff.regs[&0x908050], 0xff00_10f1);
+        assert_eq!(bc_diff.regs[&0x90c050], 0xff00_10f5);
+
+        // Even if only the rank field differs on one FBP, fall back to unicast so rollback is exact.
+        let mut bc_rank_diff = MockLatchIo::safe_defaults();
+        for addr in [0x900050, 0x904050, 0x908050] {
+            bc_rank_diff.regs.insert(addr, 0xff00_04e3);
+        }
+        bc_rank_diff.regs.insert(0x90c050, 0xff00_08e3);
+        assert!(program_fbpa_rank(
+            &mut bc_rank_diff,
+            GP104_FULL_FBP_MASK,
+            FBPA_RANK_P0_VALUE,
+            true
+        )
+        .is_ok());
+        assert!(!bc_rank_diff
+            .writes
+            .iter()
+            .any(|&(a, _)| a == FBPA_BROADCAST_050));
+
+        // Broadcast writes 0x9a0050 only when all four unicast words are equal.
+        let mut bc = MockLatchIo::safe_defaults();
+        for addr in [0x900050, 0x904050, 0x908050, 0x90c050] {
+            bc.regs.insert(addr, 0xff00_04e3);
+        }
         latch_safe_to_p0(&mut bc, &bc_cfg, |_| {}).unwrap();
-        assert_eq!(bc.regs[&FBPA_BROADCAST_050], 0xff00_10e3);
-        assert_eq!(bc.regs[&0x900050], 0xff00_04e3);
+        assert!(bc.writes.contains(&(FBPA_BROADCAST_050, 0xff00_10e3)));
+        for addr in [0x900050, 0x904050, 0x908050, 0x90c050] {
+            assert_eq!(bc.regs[&addr], 0xff00_10e3);
+        }
         assert!(
             program_fbpa_rank(&mut bc, GP104_FULL_FBP_MASK, FBPA_RANK_SAFE_VALUE, true).is_ok()
         );
         assert_eq!(bc.regs[&FBPA_BROADCAST_050], 0xff00_04e3);
+        for addr in [0x900050, 0x904050, 0x908050, 0x90c050] {
+            assert_eq!(bc.regs[&addr], 0xff00_04e3);
+        }
     }
 
     #[test]
