@@ -8420,6 +8420,53 @@ pub fn clk_freq_controllers_control_tesla(
     status::OK
 }
 
+/// `0x2080a0b5` (`NV2080_CTRL_CMD_PERF_VFE_EQUS_GET_INFO`, `28,936` B = `0x106 + 2048 * 14` + 2 B)
+/// from VBIOS VFE Table 3.0 (`_nv058545rm` -> `_nv060258rm` -> `_nv017920rm` -> `_nv016460rm` ->
+/// `_nv060241rm`/`_nv060242rm` + `_nv016429rm`/`_nv016431rm`/`_nv016430rm`).
+#[inline(never)]
+pub fn perf_vfe_equs_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x7108 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !clocks.vfe_equs_read {
+        return status::NOT_SUPPORTED;
+    }
+    params[0] = 0xff;
+    crate::le::idx::copy(&mut params[4..36], &clocks.vfe_equ_mask);
+    params[35] &= 0x7f;
+    crate::le::idx::zero(&mut params[36..0x104]);
+    for b in 0..32usize {
+        let mask_b = clocks.vfe_equ_mask[b];
+        if mask_b == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            let idx = b * 8 + bit;
+            if (mask_b & (1u8 << bit)) == 0 || idx >= MAX_VFE_EQUS {
+                continue;
+            }
+            let at = 0x106 + idx * 14;
+            let row = &clocks.vfe_equs[idx];
+            let rm_type = row[0];
+            params[at] = rm_type;
+            params[at + 1] = rm_type;
+            params[at + 2] = row[1];
+            params[at + 4] = row[2];
+            params[at + 5] = row[3];
+            params[at + 6] = row[4];
+            if matches!(rm_type, 1 | 2 | 4) {
+                params[at + 10] = row[5];
+                params[at + 11] = row[6];
+            }
+            if matches!(rm_type, 1 | 2) {
+                params[at + 12] = row[7];
+                params[at + 13] = row[8];
+            }
+        }
+    }
+    status::OK
+}
+
 /// Row flags of `0x2080a0a7` / `0x2080a0a8` per domain (3 fixed, 5 or 6 a range), the same in
 /// both captures.
 const TESLA_CLOCK_FLAGS: [u32; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
@@ -9890,6 +9937,10 @@ const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 pub const MAX_FREQ_CONTROLLERS: usize = 32;
 /// Maximum VFE variables in `BOARDOBJGRP_E255` (`0..=254`, `_nv013100rm` / `_nv016530rm`).
 pub const MAX_VFE_VARS: usize = 255;
+/// Maximum VFE equations cached from VBIOS VFE Table 3.0 (`0..=254`, `_nv013056rm` / `0x2080a0b5`).
+/// Pascal Tesla P4/P40 VBIOSes stay below 255 equations and omit Ampere+ `kind == 7`; wider
+/// `BOARDOBJGRP_E2048` (`> 255` entries), `kind == 7`, and empty tables fail closed.
+pub const MAX_VFE_EQUS: usize = 255;
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
 /// (`gpu::GpuFacts::tesla_clocks`). The nine domains are in the order of the Clock Domains table,
@@ -9960,6 +10011,11 @@ pub struct VbiosTeslaClocks {
     pub vfe_polling_period_ms: u8,
     pub vfe_var_mask: [u8; 32],
     pub vfe_vars: [[u8; 17]; MAX_VFE_VARS],
+    /// VFE Table 3.0 (`BIT 'P'` v2 `+0x20`) equations for `0x2080a0b5`:
+    /// `[rm_type, var_idx, nxt_lo, nxt_hi, output_type, idx0_lo, idx0_hi, idx1_lo, idx1_hi]`.
+    pub vfe_equs_read: bool,
+    pub vfe_equ_mask: [u8; 32],
+    pub vfe_equs: [[u8; 9]; MAX_VFE_EQUS],
 }
 
 impl VbiosTeslaClocks {
@@ -10000,6 +10056,9 @@ impl VbiosTeslaClocks {
         vfe_polling_period_ms: 0,
         vfe_var_mask: [0; 32],
         vfe_vars: [[0; 17]; MAX_VFE_VARS],
+        vfe_equs_read: false,
+        vfe_equ_mask: [0; 32],
+        vfe_equs: [[0; 9]; MAX_VFE_EQUS],
     };
 
     #[inline(never)]
@@ -10067,6 +10126,14 @@ impl VbiosTeslaClocks {
         }
     }
 
+    fn clear_vfe_equs(&mut self) {
+        self.vfe_equs_read = false;
+        crate::le::idx::zero(&mut self.vfe_equ_mask);
+        for row in &mut self.vfe_equs {
+            crate::le::idx::zero(row);
+        }
+    }
+
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
@@ -10104,6 +10171,7 @@ impl VbiosTeslaClocks {
         self.clear_therm_monitors();
         self.clear_freq_ctrl();
         self.clear_vfe_vars();
+        self.clear_vfe_equs();
     }
 }
 
@@ -10177,6 +10245,7 @@ pub fn read_prom_vbios_tesla_clocks(
     out.clear_therm_monitors();
     out.clear_freq_ctrl();
     out.clear_vfe_vars();
+    out.clear_vfe_equs();
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut status = PromReadStatus::default();
     let mut rd32 = status.pri(true, &mut try_rd32);
@@ -10340,6 +10409,9 @@ pub fn read_prom_vbios_tesla_clocks(
         }
         if let Some(vfe) = vfe_ptr {
             read_tesla_vfe_vars(&mut try_rd32, vfe, out);
+            if out.vfe_vars_read {
+                read_tesla_vfe_equs(&mut try_rd32, vfe, out);
+            }
         }
     }
 }
@@ -10563,6 +10635,121 @@ fn read_tesla_vfe_vars(
     })();
     if status.finish(ok).is_none() {
         out.clear_vfe_vars();
+    }
+}
+
+/// Decodes VFE Table 3.0 equations (`BIT 'P'` v2 `+0x20`, `_nv013056rm`) for `0x2080a0b5`;
+/// fails closed without disturbing `out.read` or `out.vfe_vars_read`.
+#[inline(never)]
+fn read_tesla_vfe_equs(
+    try_rd32: &mut impl FnMut(u64) -> Option<u32>,
+    (ptr, img_end, delta): (u32, u32, u32),
+    out: &mut VbiosTeslaClocks,
+) {
+    out.clear_vfe_equs();
+    let mut status = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let mut rd32 = status.pri(true, try_rd32);
+        let base = adjust_prom_ptr(prom_u32(&mut rd32, ptr), img_end, delta)
+            .filter(|&a| a <= PROM_BYTES - 7)?;
+        let [ver, hsz_b, ves_b, vcnt_b, ees_b, ecnt_b, poll_ms] =
+            core::array::from_fn(|i| prom_u8(&mut rd32, base + i as u32));
+        let [hsz, ves, vcnt, ees] = [hsz_b, ves_b, vcnt_b, ees_b].map(u32::from);
+        let ok = (ver & 0xf0) == 0x30
+            && hsz >= 7
+            && (ves == 0x11 || ves >= 0x19)
+            && ees >= 0x17
+            && poll_ms != 0;
+        let vars_end = base.checked_add(hsz)?.checked_add(vcnt.checked_mul(ves)?)?;
+        if !ok || vars_end > PROM_BYTES {
+            return None;
+        }
+        let ext_idx = hsz > 10 && (prom_u8(&mut rd32, base + 9) & 1) != 0;
+        let ecnt = if ext_idx {
+            u32::from(ecnt_b) | (u32::from(prom_u8(&mut rd32, base + 10)) << 8)
+        } else {
+            u32::from(ecnt_b)
+        };
+        let end = vars_end.checked_add(ecnt.checked_mul(ees)?)?;
+        if ecnt == 0 || ecnt > MAX_VFE_EQUS as u32 || end > PROM_BYTES {
+            return None;
+        }
+        let u8_idx = |v: u8| if v == 0xff { u16::MAX } else { u16::from(v) };
+        let pair_idx = |lo: u32, hi: Option<u32>| match hi {
+            Some(hi) => (
+                ((lo & 0xff) | ((hi & 0xff) << 8)) as u16,
+                (((lo >> 8) & 0xff) | (hi & 0xff00)) as u16,
+            ),
+            None => (u8_idx(lo as u8), u8_idx((lo >> 8) as u8)),
+        };
+        let mut active = 0usize;
+        for slot in 0..ecnt {
+            let off = vars_end + slot * ees;
+            let [kind, var_idx, nxt_lo] =
+                core::array::from_fn(|i| prom_u8(&mut rd32, off + i as u32));
+            let flags = if ees >= 0x18 {
+                prom_u8(&mut rd32, off + 23)
+            } else {
+                0
+            };
+            let out_type = flags & 0x0f;
+            // `_nv013056rm` validates `outputType` (`0..=4 | 6..=14`) before inspecting `kind`.
+            if matches!(out_type, 5 | 15) {
+                return None;
+            }
+            if matches!(kind, 0 | 4 | 5) {
+                continue;
+            }
+            let nxt = if ext_idx {
+                let nxt_hi = if ees >= 0x19 {
+                    prom_u8(&mut rd32, off + 24)
+                } else {
+                    0
+                };
+                u16::from(nxt_lo) | (u16::from(nxt_hi) << 8)
+            } else {
+                u8_idx(nxt_lo)
+            };
+            let (rm_type, idx0, idx1) = match kind {
+                1 => (3u8, 0u16, 0u16),
+                2 => {
+                    let p0 = prom_u32(&mut rd32, off + 11);
+                    let (i0, i1) = pair_idx(p0, ext_idx.then(|| prom_u32(&mut rd32, off + 15)));
+                    (2, i0, i1)
+                }
+                3 => {
+                    let p1 = prom_u32(&mut rd32, off + 15);
+                    if ((p1 >> 16) & 0x0f) > 2 {
+                        return None;
+                    }
+                    let (i0, i1) = pair_idx(p1, ext_idx.then(|| prom_u32(&mut rd32, off + 19)));
+                    (1, i0, i1)
+                }
+                6 => {
+                    let p0 = prom_u32(&mut rd32, off + 11);
+                    (4, if ext_idx { p0 as u16 } else { u8_idx(p0 as u8) }, 0)
+                }
+                _ => return None,
+            };
+            let idx = slot as usize;
+            out.vfe_equ_mask[idx / 8] |= 1u8 << (idx % 8);
+            let row = &mut out.vfe_equs[idx];
+            row[0] = rm_type;
+            row[1] = var_idx;
+            crate::le::idx::put_u16(row, 2, nxt);
+            row[4] = out_type;
+            crate::le::idx::put_u16(row, 5, idx0);
+            crate::le::idx::put_u16(row, 7, idx1);
+            active += 1;
+        }
+        if active == 0 {
+            return None;
+        }
+        out.vfe_equs_read = true;
+        Some(())
+    })();
+    if status.finish(ok).is_none() {
+        out.clear_vfe_equs();
     }
 }
 
