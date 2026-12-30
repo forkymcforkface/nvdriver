@@ -10835,17 +10835,22 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
+    // Stock divergence SD-85: preflight declared extent before inspecting fan tables.
+    fn extent_fits(&self) -> bool {
+        crate::gpu::rom_bit::table_extent_fits(
+            PROM_BYTES as usize,
+            self.ptr as usize,
+            self.header_size as usize,
+            self.entry_size as usize,
+            self.count as usize,
+        )
+    }
+
     fn v1_fits(&self, min_entry: u32) -> bool {
         self.version & 0xf0 == 0x10
             && self.header_size >= 4
             && self.entry_size >= min_entry
-            && crate::gpu::rom_bit::table_extent_fits(
-                PROM_BYTES as usize,
-                self.ptr as usize,
-                self.header_size as usize,
-                self.entry_size as usize,
-                self.count as usize,
-            )
+            && self.extent_fits()
     }
 
     /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
@@ -10884,6 +10889,135 @@ impl PerfGroupTable {
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         self.fan_cooler_mask(rd32).map(|m| m != 0)
     }
+
+    /// `_nv000200rm` -> `_nv013030rm` (1.x, `esz >= 0x21`) / `_nv013031rm` (2.x, `esz >= 0x33`);
+    /// both fail (`0x40`) on `> 1` policy when `OBJPMU+0x92b` (`multi`) is clear.
+    fn fan_policies_built(&self, rd32: &mut impl FnMut(u64) -> u32, multi: bool) -> Option<bool> {
+        let min_esz = match self.version & 0xf0 {
+            0x10 => 0x21,
+            0x20 => 0x33,
+            _ => return None,
+        };
+        if self.header_size < 4 || self.entry_size < min_esz || !self.extent_fits() {
+            return None;
+        }
+        let (mut count, mut entry) = (0u32, self.ptr + self.header_size);
+        for idx in 0..self.count {
+            if prom_u8(rd32, entry) == 1 {
+                if idx >= 32 || (!multi && count != 0) {
+                    return None;
+                }
+                count += 1;
+            }
+            entry += self.entry_size;
+        }
+        Some(count != 0)
+    }
+}
+pub const MAX_VBIOS_FAN_TESTS: usize = 32;
+pub const LEN_FAN_TEST_GET_INFO: usize = 196;
+/// Decoded VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 slot `0x64`) for `0x2080853e` (`_nv057647rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosFanTests {
+    pub test_mask: u32,
+    pub entries: [u8; MAX_VBIOS_FAN_TESTS * 4],
+}
+impl VbiosFanTests {
+    pub const EMPTY: Self = Self {
+        test_mask: 0,
+        entries: [0; MAX_VBIOS_FAN_TESTS * 4],
+    };
+}
+#[inline(never)]
+pub fn reset_vbios_fan_tests(out: &mut VbiosFanTests) {
+    out.test_mask = 0;
+    crate::le::idx::zero(&mut out.entries);
+}
+#[inline(never)]
+pub fn copy_vbios_fan_tests(dst: &mut VbiosFanTests, src: &VbiosFanTests) {
+    dst.test_mask = src.test_mask;
+    crate::le::idx::copy(&mut dst.entries, &src.entries);
+}
+/// Decodes VBIOS Fan Test Table 1.0 (`_nv027163rm` -> `_nv027043rm` -> `_nv027079rm` ->
+/// `_nv027174rm`/`_nv000201rm`/`_nv013324rm`). `allow_multi_policy` mirrors `OBJPMU+0x92b`
+/// (`false` on Maxwell/Pascal/Volta, `true` on Turing+).
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_tests_into(
+    pri: bool,
+    allow_multi_policy: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosFanTests,
+) -> bool {
+    reset_vbios_fan_tests(out);
+    let mut s = PromReadStatus::default();
+    let Some(header) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
+    let ok = {
+        let mut r = s.pri(pri, &mut rd);
+        (|| -> Option<()> {
+            // `_nv037435rm` only populates Fan Test Table (`+0x64`) when `BIT 'P'` v2 `sz >= 0x68`.
+            let Some(loc) = prom_bit_perf_group_in(&mut r, header, 0x68)? else {
+                return Some(());
+            };
+            let Some(c) = PerfGroupTable::at_slot(&mut r, loc, 0x58)? else {
+                return Some(());
+            };
+            let cmask = c.fan_cooler_mask(&mut r)?;
+            if cmask == 0 {
+                return Some(());
+            }
+            let Some(p) = PerfGroupTable::at_slot(&mut r, loc, 0x5c)? else {
+                return Some(());
+            };
+            if !p.fan_policies_built(&mut r, allow_multi_policy)? {
+                return Some(());
+            }
+            let Some(t) = PerfGroupTable::at_slot(&mut r, loc, 0x64)? else {
+                return Some(());
+            };
+            if !t.v1_fits(5) {
+                return None;
+            }
+            for idx in 0..t.count as usize {
+                let off = t.ptr + t.header_size + (idx as u32) * t.entry_size;
+                if prom_u8(&mut r, off) != 1 {
+                    continue;
+                }
+                let data = prom_u32(&mut r, off + 1);
+                let (cidx, tol, ms) = (data & 0xff, (data >> 8) & 0xff, data >> 16);
+                if idx >= 32 || cidx >= 32 || (cmask & (1u32 << cidx)) == 0 || tol > 100 || ms == 0
+                {
+                    return None;
+                }
+                put(&mut out.entries, idx * 4, data);
+                out.test_mask |= 1u32 << idx;
+            }
+            Some(())
+        })()
+    };
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    reset_vbios_fan_tests(out);
+    false
+}
+/// `0x2080853e` (`NV2080_CTRL_CMD_FAN_TEST_GET_INFO`, 196 B, `_nv057647rm`).
+#[inline(never)]
+pub fn fan_test_get_info(tests: Option<&VbiosFanTests>, params: &mut [u8]) -> NvStatus {
+    if params.len() < LEN_FAN_TEST_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = tests.map_or(0, |t| t.test_mask);
+    put(params, 0, mask);
+    for idx in 0..MAX_VBIOS_FAN_TESTS {
+        if let Some(t) = tests.filter(|_| (mask & (1u32 << idx)) != 0) {
+            let (base, src) = (4 + idx * 6, idx * 4);
+            params[base] = 1;
+            crate::le::idx::copy(&mut params[base + 2..base + 6], &t.entries[src..src + 4]);
+        }
+    }
+    status::OK
 }
 
 /// The board power limits of the VBIOS and the policy that they come from.

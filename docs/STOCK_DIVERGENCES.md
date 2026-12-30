@@ -3519,11 +3519,11 @@ Existing entries keep their original numbers.
 ### SD-85 — Fan Cooler Table extent is checked before classification
 
 - **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
-- **nvdriver**: Rejects an extent outside the PROM window before inspecting entries. A fully bounded table is confirmed passive at any count when every entry type was read successfully and none is active. A failed PROM read or a table above 32 rows with an active type returns unknown.
-- **Why**: An active prefix cannot establish a valid cooler group from an oversized or truncated declaration. Confirmed passivity suppresses the legacy PWM fallback.
+- **nvdriver**: Rejects an extent outside the PROM window before inspecting entries across the fan cooler, policy, and fan-test tables. A fully bounded table is confirmed passive at any count when every entry type was read successfully and none is active. A failed PROM read or a table above 32 rows with an active type returns unknown (and leaves fan tests unpublished).
+- **Why**: An active prefix cannot establish a valid cooler, policy, or fan-test group from an oversized or truncated declaration. Confirmed passivity suppresses the legacy PWM fallback.
 - **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
-- **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
-- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability or rejects an otherwise active fan-test table.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`, `fan_cooler_mask`, `fan_policies_built`, `try_read_prom_vbios_fan_tests_into`).
 - **Status**: Open.
 
 ### SD-145: a GV100 fan that nvdriver does not drive is not reported

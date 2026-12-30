@@ -3306,6 +3306,9 @@ pub struct GpuFacts {
     /// VBIOS Fan Policy Table 1.0 (`BIT 'P'` `+0x5c`) decoded for `0x20808532`.
     pub vbios_fan_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanPolicies>>,
+    /// Decoded VBIOS Fan Test Table 1.0 (`BIT 'P'` v2 slot `0x64`) for `0x2080853e`.
+    pub vbios_fan_tests:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanTests>>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
     /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
@@ -3699,6 +3702,7 @@ impl GpuFacts {
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             vbios_fan_policies: None,
+            vbios_fan_tests: None,
             vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
@@ -19152,6 +19156,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::fan_policy_get_info(None, params),
             },
+            // 0x2080853e `_nv057647rm`: NV2080_CTRL_CMD_FAN_TEST_GET_INFO (196 B).
+            ctrl_ext4::CMD_THERM_853E if let Some(tests) = gpu.vbios_fan_tests => {
+                tests.with_table(|t| crate::rmapi::nvml_ctrl::fan_test_get_info(t, params))
+            }
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
             CMD_GR_INFO
             | ctrl_ext6::CMD_GR_1228

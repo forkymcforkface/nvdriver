@@ -46948,3 +46948,141 @@ fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
         assert!(!parse_pol(rd_f, true, &mut dst) && dst == VbiosFanPolicies::EMPTY);
     }
 }
+
+#[test]
+fn vbios_fan_test_get_info_decodes_and_validates_fan_chain() {
+    use super::ctrl_ext4::CMD_THERM_853E;
+    use super::nvml_ctrl as nc;
+    use crate::le::idx::{put_u32 as p32, u32 as w32};
+    let build = |sz: u16, c: &[u8], p: &[u8], t: &[u8], exp: bool| {
+        let (mut r, d) = (std::vec![0u8; 0x3000], usize::from(exp) * 0x1000);
+        for &(b, ct, last) in &[(0usize, 0u8, 0u8), (0x1000, 3, 0x80)][..usize::from(exp) * 2] {
+            r[b..b + 2].copy_from_slice(&[0x55, 0xaa]);
+            r[b + 0x20..b + 0x24].copy_from_slice(b"PCIR");
+            (r[b + 0x18], r[b + 0x30], r[b + 0x34], r[b + 0x35]) = (0x20, 8, ct, last);
+        }
+        r[0x80..0x8c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0x56]);
+        r[0x8c..0x92].copy_from_slice(&[b'P', 2, sz as u8, (sz >> 8) as u8, 0, 1]);
+        for (slot, off, bytes) in [(0x58usize, 0x200, c), (0x5c, 0x300, p), (0x64, 0x400, t)] {
+            if usize::from(sz) >= slot + 4 && !bytes.is_empty() {
+                p32(&mut r, 0x100 + slot, (off + d) as u32);
+                r[off + 2 * d..off + 2 * d + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        r
+    };
+    let rd = |r: &[u8], a: u64| {
+        let o = a.checked_sub(0x30_0000)? as usize;
+        r.get(o..o + 4).map(|s| w32(s, 0))
+    };
+    let dec_r =
+        |r: &[u8], m, o: &mut _| nc::try_read_prom_vbios_fan_tests_into(true, m, |a| rd(r, a), o);
+    let run =
+        |sz, c: &[u8], p: &[u8], t: &[u8], m, o: &mut _| dec_r(&build(sz, c, p, t, false), m, o);
+    let mk_tbl = |ver: u8, esz: u8, types: &[u8], rpm: bool| {
+        let mut t = std::vec![0u8; 4 + types.len() * usize::from(esz)];
+        t[..4].copy_from_slice(&[ver, 4, esz, types.len() as u8]);
+        for (i, &ty) in types.iter().enumerate() {
+            let b = 4 + i * usize::from(esz);
+            t[b] = ty;
+            let _ = rpm.then(|| p32(&mut t, b + 14, (5000 << 16) | 1000));
+        }
+        t
+    };
+    let mk_test = |rows: &[(u8, u8, u8, u16)]| {
+        let mut t = std::vec![0u8; 4 + rows.len() * 5];
+        t[..4].copy_from_slice(&[0x10, 4, 5, rows.len() as u8]);
+        for (i, &(ty, cidx, tol, ms)) in rows.iter().enumerate() {
+            t[4 + i * 5..9 + i * 5].copy_from_slice(&[ty, cidx, tol, ms as u8, (ms >> 8) as u8]);
+        }
+        t
+    };
+    // 1. Real Tesla P4 passive tables + `Gp100Subdevice::control(CMD_THERM_853E)` fallback.
+    let (p4_c, mut p4_p) = (mk_tbl(0x10, 0x1a, &[0], false), std::vec![0u8; 0x3a]);
+    p4_p[..6].copy_from_slice(&[0x10, 5, 0x35, 1, 0xff, 0]);
+    let z = nc::VbiosFanTests::EMPTY;
+    let p4_t = [0x10, 4, 5, 1, 0, 0, 10, 0x10, 0x27];
+    let (mut dec, mut out) = (z, std::vec![0xaau8; nc::LEN_FAN_TEST_GET_INFO]);
+    dec.test_mask = 0xdead;
+    assert!(run(0x9c, &p4_c, &p4_p, &p4_t, false, &mut dec) && dec == z);
+    let mut dev = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let set_tbl = |d: &mut Gp100Subdevice, v: nc::VbiosFanTests| {
+        let p: &'static nc::VbiosFanTests = std::boxed::Box::leak(std::boxed::Box::new(v));
+        let f = d.node.gpus.facts_mut(d.gpu_id).unwrap();
+        f.vbios_fan_tests = Some(nc::VbiosTableRef::Static(p));
+    };
+    for v in [None, Some(dec)] {
+        let _ = v.map(|t| set_tbl(&mut dev, t));
+        out.fill(0xaa);
+        assert_eq!(dev.control(CMD_THERM_853E, &mut out), status::OK.0);
+        assert!(w32(&out, 0) == 0 && out[4..].iter().all(|&b| b == 0xaa));
+    }
+    out.fill(0xaa);
+    assert!(nc::fan_test_get_info(None, &mut out) == status::OK && w32(&out, 0) == 0);
+    assert!(out[4..].iter().all(|&b| b == 0xaa));
+    // 2. Active-fan multi-entry (Policy 1.0 + expansion ROM), RM dispatch, padding & short buf.
+    let cool = mk_tbl(0x10, 0x16, &[0, 2, 1], true);
+    let pol1 = mk_tbl(0x10, 0x21, &[0, 1], false);
+    let pol2 = mk_tbl(0x20, 0x33, &[1], false);
+    let (r0, r1) = ((0, 0, 10, 1), (1, 1, 15, 5000));
+    let (tests, mut act, mut cp) = (mk_test(&[r0, r1, (2, 1, 10, 1), (1, 2, 100, 1)]), z, z);
+    let exp = build(0x9c, &cool, &pol1, &tests, true);
+    assert!(dec_r(&exp, false, &mut act) && act.test_mask == 0b1010);
+    nc::copy_vbios_fan_tests(&mut cp, &act);
+    set_tbl(&mut dev, cp);
+    out.fill(0x55);
+    assert_eq!(dev.control(CMD_THERM_853E, &mut out), status::OK.0);
+    assert!(w32(&out, 0) == 0b1010 && out[10..16] == [1, 0x55, 1, 15, 0x88, 0x13]);
+    assert_eq!(&out[22..28], &[1, 0x55, 2, 100, 1, 0]);
+    let mut rest = out[4..10].iter().chain(&out[16..22]).chain(&out[28..]);
+    assert!(rest.all(|&b| b == 0x55));
+    let mut short = std::vec![0x77u8; nc::LEN_FAN_TEST_GET_INFO - 1];
+    let st = dev.control(CMD_THERM_853E, &mut short);
+    assert!(st == status::INVALID_ARGUMENT.0 && short.iter().all(|&b| b == 0x77));
+    let s2 = nc::fan_test_get_info(Some(&act), &mut short);
+    assert!(s2 == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0x77));
+    // 3. Policy 2.0, multi-policy OBJPMU+0x92b gate, trailing skipped >=32, duplicate 'P' token.
+    let mut r33 = std::vec![(0u8, 0u8, 10u8, 1000u16); 33];
+    r33[0] = (1, 1, 0, 250);
+    let mut p2_rom = build(0x9c, &cool, &pol2, &mk_test(&r33), false);
+    assert!(dec_r(&p2_rom, false, &mut dec) && dec.test_mask == 1);
+    (p2_rom[0x8a], p2_rom[0x8b]) = (2, p2_rom[0x8b].wrapping_sub(1));
+    p2_rom[0x92..0x98].copy_from_slice(&[b'P', 2, 0x64, 0, 0, 1]);
+    assert!(dec_r(&p2_rom, false, &mut dec) && dec.test_mask == 1);
+    let chk = |sz, c: &[u8], p: &[u8], t: &[u8], m, ok, mask| {
+        let mut d = act;
+        assert!(run(sz, c, p, t, m, &mut d) == ok && d.test_mask == mask && (mask != 0 || d == z));
+    };
+    let mp1 = mk_tbl(0x10, 0x21, &[1, 1], false);
+    let mp2 = mk_tbl(0x20, 0x33, &[1, 0, 1], false);
+    for mp in [&mp1, &mp2] {
+        chk(0x9c, &cool, mp, &tests, false, false, 0);
+        chk(0x9c, &cool, mp, &tests, true, true, 0b1010);
+    }
+    let (bc, e): (&[u8], &[u8]) = (&[0x20, 4, 0x16, 1, 1], &[]);
+    let (c, p, t) = (&cool[..], &pol1[..], &tests[..]);
+    for sz in [0x58u16, 0x5c, 0x60, 0x64] {
+        chk(sz, bc, p, t, false, true, 0);
+    }
+    for (c, p, t) in [(e, p, t), (c, e, t), (c, p, e)] {
+        chk(0x9c, c, p, t, false, true, 0);
+    }
+    // 4. Rejections (`_nv013324rm`, bad ver/esz, active idx >= 32, mid-table PRI fault rollback).
+    r33[32] = (1, 1, 10, 1000);
+    let (mut bv, mut be) = (tests.clone(), tests.clone());
+    (bv[0], be[2]) = (0x20, 4);
+    let (b0, b1) = ((1, 0, 10, 1), (1, 0xff, 10, 1));
+    for row in [b0, b1, (1, 1, 101, 1), (1, 1, 10, 0)] {
+        chk(0x9c, c, p, &mk_test(&[row]), false, false, 0);
+    }
+    for t in [mk_test(&r33), bv, be] {
+        chk(0x9c, c, p, &t, false, false, 0);
+    }
+    let flat = build(0x9c, &cool, &pol1, &tests, false);
+    for fault in [None, Some(0xbadf_0100)] {
+        dec = act;
+        // Cutoff `0x30_0414` lets row 1 commit to `dec.entries` before row 3 faults, testing rollback.
+        let rd_f = |a| rd(&flat, a).filter(|_| a < 0x30_0414).or(fault);
+        assert!(!nc::try_read_prom_vbios_fan_tests_into(true, false, rd_f, &mut dec) && dec == z);
+    }
+}
