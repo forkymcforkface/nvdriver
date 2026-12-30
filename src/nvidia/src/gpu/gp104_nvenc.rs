@@ -112,6 +112,18 @@ impl EngineRegisters {
         Ok(())
     }
 
+    fn wait_dmatrf_idle<S: ResetIo>(self, io: &mut S) -> Result<(), NvStatus> {
+        // Poll `DMATRFCMD` (`base + 0x118`) until bit 1 (`IDLE`) sets before starting the CPU.
+        io.timeout_start()?;
+        while io.read32(self.falcon + 0x118)? & 2 == 0 {
+            let status = io.timeout_check(DMATRF_CHECK_LINE)?;
+            if status != NvStatus::OK {
+                return Err(status);
+            }
+        }
+        Ok(())
+    }
+
     /// GP104 `Falcon+0xd0` (`_nv028401rm` -> `_nv028531rm` `MAILBOX0 = 0`, then
     /// `_nv028400rm`) using the non-virtual framebuffer aperture.
     ///
@@ -174,10 +186,12 @@ impl EngineRegisters {
         io.write32(base + 0x11c, segments.data_offset)?;
         io.write32(base + 0x118, 0x6600)?;
         for offset in (0..segments.code_bytes).step_by(256) {
+            self.wait_dmatrf_not_full(io)?;
             io.write32(base + 0x114, offset)?;
             io.write32(base + 0x11c, segments.code_offset + offset)?;
             io.write32(base + 0x118, 0x6610)?;
         }
+        self.wait_dmatrf_idle(io)?;
         io.write32(base + falcon::BOOTVEC, 0)?;
         // `_nv028764rm` with the selected +0x1d0 `_nv028761rm`.
         let cpu_control = io.read32(base + falcon::CPUCTL)?;
@@ -308,6 +322,10 @@ mod tests {
         cpuctl: u32,
         dmactl_scrub_polls: u32,
         dmatrf_busy_polls: u32,
+        dmatrf_idle_polls: u32,
+        dmatrf_busy_on_write: u32,
+        dmatrf_idle_on_write: u32,
+        dmatrf_writes: u32,
         timeout_status: Option<NvStatus>,
     }
 
@@ -348,8 +366,11 @@ mod tests {
                     if self.dmatrf_busy_polls > 0 {
                         self.dmatrf_busy_polls -= 1;
                         1
-                    } else {
+                    } else if self.dmatrf_idle_polls > 0 {
+                        self.dmatrf_idle_polls -= 1;
                         0
+                    } else {
+                        2
                     }
                 }
                 0x1c812c | 0x1cc12c => self.hwcfg1,
@@ -366,6 +387,16 @@ mod tests {
                 self.pmc_enable = value | self.pmc_sticky_mask;
             } else if register == 0x1c8048 || register == 0x1cc048 {
                 self.itfen = value;
+            } else if register == 0x1c8118 || register == 0x1cc118 {
+                self.dmatrf_writes += 1;
+                if self.dmatrf_busy_on_write != 0 && self.dmatrf_writes == self.dmatrf_busy_on_write
+                {
+                    self.dmatrf_busy_polls += 1;
+                }
+                if self.dmatrf_idle_on_write != 0 && self.dmatrf_writes == self.dmatrf_idle_on_write
+                {
+                    self.dmatrf_idle_polls += 1;
+                }
             }
             Ok(())
         }
@@ -424,17 +455,19 @@ mod tests {
         let mut expected = Vec::from([
             (false, 0x1c8108, 0x1010), (true, 0x1c8040, 0), (false, 0x1c8818, 0),
             (true, 0x1c8818, 4), (true, 0x1c810c, 1), (false, 0x1c8118, 1),
-            (false, 0x1c8118, 0), (true, 0x1c8110, 0x3f0000), (true, 0x1c8114, 0),
+            (false, 0x1c8118, 2), (true, 0x1c8110, 0x3f0000), (true, 0x1c8114, 0),
             (true, 0x1c811c, 0x1ab00), (true, 0x1c8118, 0x6600),
         ]);
         for offset in [0, 0x100, 0x200, 0x300, 0x400] {
             expected.extend([
+                (false, 0x1c8118, 2),
                 (true, 0x1c8114, offset),
                 (true, 0x1c811c, offset),
                 (true, 0x1c8118, 0x6610),
             ]);
         }
         expected.extend([
+            (false, 0x1c8118, 2),
             (true, 0x1c8104, 0),
             (false, 0x1c8100, 0),
             (true, 0x1c8100, 2),
@@ -515,6 +548,52 @@ mod tests {
             Err(falcon::TIMEOUT)
         );
         assert!(!to_io.ops.iter().any(|&(w, r, _)| w && r == 0x1cc110));
+
+        // Multi-chunk IMEM (> 8 FIFO entries): per-chunk FULL poll + final IDLE wait before STARTCPU.
+        let multi = ImageSegments::parse(&segment_bytes([0, 0xa00, 0xa00, 0x100]), 0xb00).unwrap();
+        let mut multi_io = Trace {
+            dmatrf_busy_on_write: 5,
+            dmatrf_idle_on_write: 11,
+            ..Trace::with_ready(0)
+        };
+        enc1.boot_framebuffer(&mut multi_io, 0x4000_0000, &multi, 0x40)
+            .unwrap();
+        assert_eq!(multi_io.dmatrf_writes, 11);
+        assert_eq!(
+            multi_io.checked_lines,
+            Vec::from([DMATRF_CHECK_LINE, DMATRF_CHECK_LINE])
+        );
+
+        // Mid-loop FULL timeout and final IDLE timeout both abort before BOOTVEC / CPUCTL_STARTCPU.
+        let mut mid_to = Trace {
+            dmatrf_busy_on_write: 2,
+            timeout_status: Some(falcon::TIMEOUT),
+            ..Trace::with_ready(0)
+        };
+        assert_eq!(
+            enc1.boot_framebuffer(&mut mid_to, 0x4000_0000, &multi, 0x40),
+            Err(falcon::TIMEOUT)
+        );
+        assert_eq!(mid_to.dmatrf_writes, 2);
+        assert!(!mid_to
+            .ops
+            .iter()
+            .any(|&(w, r, _)| w && (r == 0x1cc104 || r == 0x1cc100)));
+
+        let mut idle_to = Trace {
+            dmatrf_idle_on_write: 2,
+            timeout_status: Some(falcon::TIMEOUT),
+            ..Trace::with_ready(0)
+        };
+        assert_eq!(
+            enc1.boot_framebuffer(&mut idle_to, 0x4000_0000, &segments, 0x40),
+            Err(falcon::TIMEOUT)
+        );
+        assert_eq!(idle_to.dmatrf_writes, 2);
+        assert!(!idle_to
+            .ops
+            .iter()
+            .any(|&(w, r, _)| w && (r == 0x1cc104 || r == 0x1cc100)));
     }
 
     #[test]
