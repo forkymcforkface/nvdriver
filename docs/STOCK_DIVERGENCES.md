@@ -452,6 +452,28 @@ Existing entries keep their original numbers.
   comment `stock divergence SD-213`.
 - **Status:** open.
 
+### SD-5144: GP104 `acr_pre_init_locked_gp104` omits `OBJACR+0x118` (`_nv016737rm`) display-fuse and DPU BAR0 check
+
+- **Stock:** 580.178.04 GP104 (`chip HAL 0x1f`) `OBJACR PreInitLocked` (`_nv016961rm`) calls
+  `OBJACR+0x118` (`_nv016737rm`) between `OBJACR+0x108` (`_nv016734rm`) and `OBJACR+0x100`
+  (`_nv016960rm`). `_nv016737rm` queries `OBJFUSE+0x150` (`_nv028946rm`, fuse `0xff00_003b` at
+  `0x2_1c04`) as a display-presence gate, returning any non-OK fuse status before `+0x100`; when
+  display is present it reads DPU BAR0 `0x627100` and conditionally sets `OBJACR+0x384`. On
+  headless boards display is fused off and `+0x118` returns `NV_OK` without touching `OBJACR+0x384`.
+- **nvdriver:** `acr_pre_init_locked_gp104` runs `OBJACR+0x108` (`gp104_acr_slot_108`) directly
+  followed by `OBJACR+0x100` (`acr_pre_init_locked`), skipping `OBJACR+0x118` (`_nv016737rm`) and
+  leaving `OBJACR+0x384` unmodelled.
+- **Why:** Keeps `lsfm_mask::acr_pre_init_locked_gp104` a pure `RegisterIo` model focused on
+  `OBJACR+0x37b` and `OBJACR+0x383` without pulling display/DPU BAR0 `0x627100` and fuse `0x2_1c04`
+  reads into the LSFM enable-mask path (no-op on headless GP104 boards such as Tesla P4).
+- **Stock's likely reason (guess):** `_nv016737rm` gates DPU/display-specific ACR state
+  (`OBJACR+0x384`) on display-enabled GP104 SKUs before computing LSFM enable masks.
+- **Suspect it when:** A display-capable GP104 board needs `OBJACR+0x384` for DPU/display ACR
+  bootstrap or expects a fuse `0x2_1c04` failure to abort `OBJACR PreInitLocked` before `+0x100`.
+- **Code:** `src/nvidia/src/gpu/lsfm_mask.rs` (`acr_pre_init_locked_gp104`, comment
+  `stock divergence SD-5144`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
@@ -593,7 +615,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** sets the fixed override (3) in all four domains. XBAR, SYS and NVD follow the GPC target at 95, 93 and
   90 %, rounded down in whole MHz as in stock (`docs/gv100-fabric-clocks.md`), but not below 555 MHz and not above 1380,
   1410 and 1350 MHz. The percentages are constants, not read from the VBIOS. The voltage for a GPC clock comes from
-  constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
+  constants made for V100-SXM2 boards; the curve of the card can only raise it, and only above 1290 MHz
+  (SD-5031). While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. The open-loop thermal targets also honor an explicit fabric limit while it is in
   effect. A retry of a reduction required by that limit cannot raise clocks, even if a GPC sample is lower than the
@@ -633,6 +656,32 @@ Existing entries keep their original numbers.
   mV by at most about 1 %. With a private build that has these fabric clocks and lowers the rail with the clock (712.5
   and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
   first Quadro, and about the same time (within 3 %) on the second.
+
+### SD-5031: above 1290 MHz the curve of a GV100 can raise the rail
+
+- **Stock:** the PMU takes the rail of every GPC clock from the V/F curve of the card (PERF table `0x20`, VFE
+  equations over voltage, temperature and the speed fuse of the die). It moves a fuse value outside the range of the
+  VBIOS to the end of that range, and uses the VBIOS default where the fuse has none. It clocks in a closed loop.
+- **nvdriver:** for a GPC clock above 1290 MHz the rail is the higher of the constants of SD-200 and the curve of the
+  card plus 43.75 mV. The CPU evaluates the curve of the GPC domain, at its worst temperature from 0 to 81 C. It
+  counts only if the PMU gave the fuse of this die (not blank), the value is in the range of the VBIOS and
+  `v100_p0_volt_uv` is not set; else voltage and clocks are those of every card. A clock that the rail or the ceiling
+  (the VBIOS maximum, 1,050 mV) does not carry runs lower, by this rule never below 1290 MHz. Up to 1290 MHz the
+  curve changes nothing, also where it asks for more than the rail. At the start the rail goes up in two steps,
+  because the PMU reads the fuse only after it got the power groups.
+- **Why:** the constants were made on V100-SXM2 boards. A slow die needs more: by the VBIOS of a V100 PCIe 937.5 mV
+  at 1425 MHz for the slowest die that it allows, where the constants give 837.5 mV. A fuse that the driver does not
+  have would make every die the slowest one. The margin is the one of the constants on one V100-SXM2 card at 1425 MHz;
+  for other cards and clocks it is inferred, and no test has shown that it is needed or enough.
+- **Stock's likely reason:** a closed loop can lower a clock when the rail droops. This is read from the design.
+- **Suspect it when:** a clock above 1290 MHz runs lower than asked (`GV100 P0 GPC NDIV request capped`), or a GV100
+  takes more power or has a higher rail there than before. The curve does not show that a die is stable.
+- **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs` (`floor_uv`, `cap`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`cap_on_rail`, `runtime_startup_card_rail`), `src/nvidia/src/gpu/gv100_p0_boost.rs` (`vid_duty_on_card`); comment
+  `stock divergence SD-5031`.
+- **Status:** open. Commit `5b281e75a` ran at 1380 MHz on a Tesla V100 PCIe (fuse 1959) and a Quadro GV100 (fuse
+  1885), both with the rail that the curve gives, 825 mV. No higher clock ran, no later commit ran, and no card ran the
+  check of the settled rail on a board whose PWM the CPU writes.
 
 ### SD-4518: Pascal `0x208090a2` recalibrates ADC fuses live from BAR0 instead of cached init-time calibration
 - **Stock:** 580.178.04 `_nv021167rm` reads GP10x ADC fuses once at `OBJCLK` init and caches slope/intercept; `0x208090a2` (`_nv057510rm` -> `_nv012403rm`) returns cached values without BAR0 reads.
@@ -1820,8 +1869,8 @@ Existing entries keep their original numbers.
   program is idle when it has channels on the GPU and for 5 s none of them, those of its process and of the RM client
   that owns the memory, was busy in its status register or got new work (`GP_PUT`). With the option on, all channels are
   sampled once a second while there are any, and again for each move. A channel that cannot be read, also one whose
-  USERD is in system memory, keeps its program's memory in place. On Ampere and later, whose status register is another
-  one, none can be read: nothing moves there. Nor does memory in a space that another RM client holds, whose channels
+  USERD is in system memory, keeps its program's memory in place. GA10x has the status in the channel RAM of each runlist;
+  on GA100, Ada and later its busy bit is not measured, so nothing moves there. Nor does memory in a space that another RM client holds, whose channels
   nobody has judged. All channels of that space stop (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`),
   the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
   returns in the same way when a channel of its program was seen in use and there is room: to its old place if that is
@@ -1829,7 +1878,7 @@ Existing entries keep their original numbers.
   256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
   programs in use take no memory from each other. Memory that `gtt_evict=1` moved while nothing mapped it returns in the
   same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
-  call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
+  call for longer. On GV100, GA100, Ada and later, where nobody can tell that a program works, it stays in system
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
   only to its old place. No memory returns after a try to bring it back has failed, be it the copy or the page table
   entries (it would hold up the memory after it), or after it got a user other than its mappings in one GPU VA space.
@@ -2374,6 +2423,34 @@ Existing entries keep their original numbers.
   of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
+
+### SD-5145: Pascal compute preemption requests for CILP fall back to CTA by default
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`[A]`): `_nv006052rm` maps GP100 to chip index `0x1d`; `_nv005887rm`
+  installs the `0x20801210` body `_nv033514rm` at `+0xdf8` and `_nv033715rm` at `+0xe08`. `_nv033715rm` writes the
+  requested compute mode to MAIN `+0x84` (`0x66d79a`/`0x66d7a1`) and accepts modes up to 2 (CILP).
+- **nvdriver**: the `0x20801210` handler `set_gp107_compute_preemption` is not wired in production: production
+  engines do not override `uses_pascal_runtime_ramfc`, so the control takes the legacy stub and returns OK for a
+  compute mode up to 2 (`INVALID_ARGUMENT` above) without invoking `set_gp107_compute_preemption`. The `gp100_cilp`
+  parameter and production opt-in wiring are deferred. When the handler does run, it maps a CILP (2) request to CTA
+  (1) (`RMFailOnNoCILP=0`) unless `gp100_cilp` is on, the GPU is a GP100, and the signed Pascal graphics owner is
+  active (`pascal_cilp::cilp_allowed`, default off). With a MAIN image it stores and writes the effective CTA mode
+  and returns OK; without a MAIN image it only stages the mode in the TSG and does not write MAIN.
+- **Why**: PR #332 saw FECS wedge in CILP save on GP102 when two concurrent CUDA processes timesliced on GR0
+  mid-kernel; CTA lets FECS drain executing thread blocks before saving MAIN. CILP stays opt-in for GP100 until that
+  save path is verified.
+- **Stock's likely reason**: Guess: GP10x supports CILP and userspace requests it; the public gp10b path writes CILP
+  (2) to MAIN `0x84` alone.
+- **Suspect it when**: A CUDA program asks for compute mode CILP (2) and the request returns OK without changing
+  compute preemption (the legacy stub answered and `0x20801210` never reached `set_gp107_compute_preemption`);
+  once the handler is wired, when the request gets CTA (long kernels pause only between thread blocks), or a CILP
+  save wedges FECS with `FECS_CTXSW_STATUS_1=0x342` and `SM_PREEMPT_CTL=0x20` while two CUDA processes timeslice on
+  GR0 mid-kernel.
+- **Code**: `src/nvidia/src/rmapi/channel.rs` (`set_gp107_compute_preemption`, `Engine::uses_pascal_runtime_ramfc`,
+  `Engine::gp100_cilp`, comment `stock divergence SD-5145`), `src/nvidia/src/rmapi/gpu.rs` (`0x20801210` dispatch),
+  `src/nvidia/src/gpu/pascal_cilp.rs` (`requested_compute_mode`, `main_compute_mode`, `cilp_allowed`).
+- **Status**: Open. Handler and helpers are unwired in production; `gp100_cilp` defaults off and its parameter and
+  production opt-in wiring are deferred.
 
 ## Timer
 
@@ -4529,6 +4606,34 @@ Existing entries keep their original numbers.
   comments `stock divergence SD-3278`).
 - **Status:** open.
 
+### SD-5141: Power Policy 2.0 (`0x2080a618`) keeps disabled `TOTAL_GPU` PFF words (`+0x40/+0x44`) zeroed instead of copying stock stack-union residue
+
+- **Stock:** 580.178.04 `_nv000255rm` zeroes its stack-allocated `0x588`-byte `policyData` union
+  once before the VBIOS Power Policy Table 2.0 entry loop (`0x29de68`), not per entry. When a
+  Table 2.0 `PWR_POLICY_TOTAL_GPU` (`rm_type == 0x00`, class `1`) slot follows a slot that
+  populated union storage at `r12+0x348..0x37c`, `_nv000255rm` never writes the disabled
+  `TOTAL_GPU` Piecewise Frequency Floor (`pff`) fields (`bFlooringEnabled == 0`). `_nv053518rm`
+  (`0x9831d3..0x98323f`) -> `_nv015785rm` (`0x981df5..0x981dfd`) then copies those stale
+  stack-union words into the `TOTAL_GPU` `pff` sub-struct at slot-relative `+0x40`/`+0x44`
+  (absolute `0x260 = 0x1000_0ccd`, `0x264 = 0x3` in Slot 2 on 4-die Tesla M10 `GM107`; note that
+  slot-relative `+0x20`/`+0x24`, absolute `0x240`/`0x244`, are the separate integral-control words
+  from `eo+35..+41` when `flags1 & 2 != 0`).
+- **nvdriver:** `pmgr_pwr_policy_info_with_vbios` zeroes the output buffer before writing decoded
+  fields, and its `rm_type == 0x00` (`PWR_POLICY_TOTAL_GPU`) arm leaves the disabled Table 2.0
+  `pff` words (`s[0x40..0x48]`, absolute `0x260`/`0x264` in Slot 2) zeroed.
+- **Why:** Reproducing stale stack-union carryover from an earlier VBIOS entry is undefined
+  behavior and leaks bytes across unrelated policy union variants.
+- **Stock's likely reason (guess):** `_nv000255rm` reuses one stack `policyData` union across
+  parsed VBIOS entries and skips initializing the `TOTAL_GPU` `pff` fields in Table 2.0 when
+  `bFlooringEnabled` is `0`, leaving prior entry bytes in shared union storage.
+- **Suspect it when:** A byte-for-byte diff of `0x2080a618` against stock `580.x` shows non-zero
+  words at `PWR_POLICY_TOTAL_GPU` (`rm_type == 0x00`) slot-relative `+0x40`/`+0x44` (e.g.,
+  absolute `0x260`/`0x264` in Slot 2) matching union bytes from an earlier policy slot while PFF
+  is disabled.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_info_with_vbios`,
+  `rm_type == 0x00` arm, comment `stock divergence SD-5141`).
+- **Status:** open (intentional clean-room divergence).
+
 ## Linux hwmon observation
 
 ### SD-4987 — The RUSD hwmon observer runs only while sysfs reads are recent
@@ -4700,8 +4805,8 @@ Existing entries keep their original numbers.
 - **Stock:** on GM107 `0x2080a0a7` gives version `0x20`. NVML then takes the maximum and the supported
   clocks from `0x2080a060`, `0x2080a06b`, `0x2080a0a0` and `0x2080a0be`, the applications clocks from `0x2080a026`, and
   asks for the doubled clocks GPC2CLK and SYS2CLK that `0x20809064` names.
-- **nvdriver, GM107 whose clock tables were read:** these controls and `0x20809004`, `0x20809040`, `0x2080a097`,
-  `0x2080a079` and `0x20809029` answer in stock's form, all together. The clocks come from the VBIOS: P-state table 4.0
+- **nvdriver, GM107 whose clock tables were read:** these controls and `0x20809001`, `0x20809004`, `0x20809040`,
+  `0x2080a097`, `0x2080a079` and `0x20809029` answer in stock's form, all together. The clocks come from the VBIOS: P-state table 4.0
   (memory clock), BOOST 1.1 and CSTEP 1.0 (graphics and video), Virtual P-state 1.0 (rated and boost clock). These words
   still differ:
   - `0x2080a06b`: the voltages of GPC2CLK and the ranges of the clock offsets are 0.
@@ -4713,6 +4818,8 @@ Existing entries keep their original numbers.
     P5, word 8 has only the virtual P-states `0x200`, `0x400` and `0x800`; stock names more.
   - `0x2080a0be`: the voltages of the steps are 0.
   - `0x2080a097`: word `0x48c` is 1. Stock's word was not seen on GM107.
+  - `0x20809001` has no display clocks: `0xdd030` and `0x9d010`, as on a Tesla M10. Stock on a Quadro K1200 has `0xdd7f0`
+    and `0x9d050`. CUDA looks there only for the graphics and the memory clock.
   - `0x20809004` still takes the plain clocks (GPCCLK and others), which stock refuses. NVML does not ask for them.
   - `0x20809019`, `0x2080901a`, `0x2080a0a4`, `0x2080a0a6` and `0x2080a0a8` keep the newer form. NVML does not send them after
     version `0x20` (Tesla M10).
@@ -4728,7 +4835,8 @@ Existing entries keep their original numbers.
 - **Why:** the controls depend on each other. They must change together, and only GM107 was compared with stock.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
 - **Suspect it when:** `nvidia-smi -q` shows other Max Clocks, Applications Clocks or Supported Clocks on a Maxwell or
-  Pascal board, or a Max Customer Boost on a Maxwell board.
+  Pascal board, or a Max Customer Boost on a Maxwell board, or when
+  CUDA gives error 500 for the clock rate.
 - **Code:** `src/nvidia/src/rmapi/gm107_clocks.rs`; `read_prom_gm107_clocks`, `prom_vpstate_v10_khz`, `prom_max_clocks`,
   `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in `src/nvidia/src/rmapi/nvml_ctrl.rs`;
   `gm107_clock_table` and `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`;

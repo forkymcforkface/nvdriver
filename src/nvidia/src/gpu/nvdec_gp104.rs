@@ -21,7 +21,7 @@
 //!   retry, `SD-5158c`); `unload` refuses active channels (`STATE_IN_USE`, `SD-5158d`), retries
 //!   pending rollback (`SD-5158c`), and clears `ITFEN`.
 
-use super::bar0_poll::{poll_until_checked, read32_checked};
+use super::bar0_poll::{read32_checked, Wait, WaitError};
 use super::clock_gating::{self, Inputs as ClockGatingInputs, Services as ClockGatingServices};
 use super::nvdec_hs_inputs::{GP104_BUNDLE_260, GP104_NVDEC_BASE, GP104_NVDEC_BASE2};
 use super::nvdec_hs_run::{
@@ -130,16 +130,24 @@ pub fn wait_for_halt<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     max_polls: u32,
     delay_us: u32,
-    delay: D,
+    mut delay: D,
 ) -> Result<u32, NvStatus> {
     let reg = regs.falcon + CPUCTL;
-    poll_until_checked(
-        max_polls,
-        delay_us,
-        || read32_checked(io, reg),
+    Wait {
+        tries: max_polls,
+        step_us: delay_us,
+    }
+    .until(
+        io,
+        |io| Ok(read32_checked(io, reg)?),
+        |_, us| delay(us),
         |w| (w & CPUCTL_HALTED) != 0,
-        delay,
     )
+    .map_err(|error| match error {
+        WaitError::Status(status) => status,
+        WaitError::TimeOver(_) => TIMEOUT,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
+    })
 }
 
 /// Maps `MC_ENGINE_IDX_NVDEC` (`0x41`) to `NV2080_NOTIFIERS_NVDEC0` (`0x44`) (`_nv046983rm`).

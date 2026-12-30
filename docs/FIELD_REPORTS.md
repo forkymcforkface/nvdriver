@@ -39,6 +39,27 @@ python3 tools/collect_field_report.py
 python3 tools/collect_field_report.py --include-dmesg --json
 ```
 
+Use `--telemetry BDF` to include negotiated PCIe link speed and width from
+Linux PCI sysfs. On supported PCIe GV100 devices, this also includes one client
+VRAM snapshot and one HBM2 sample. Use the full PCI address from
+`python3 tools/nvdriver_status.py --discover`. Repeat the option for additional
+devices. By default the report collects no telemetry samples.
+
+```sh
+python3 tools/collect_field_report.py --telemetry 0000:04:00.0 --json
+```
+
+JSON includes a `telemetry` list with the full BDF and typed samples for each
+requested device. Markdown shows the value, unit and state. A cold, unsupported
+or interrupted read appears as a gap. A measured zero remains visible.
+
+The report accepts explicitly specified BDFs even when discovery is incomplete.
+Discovery returns verified peers alongside permission errors. For an explicit
+telemetry read that is denied, the report keeps the `denied` state, a null
+value and the symbolic errno in JSON.
+
+For a standalone link reading, use `nvdriver_status.py --pcie-link BDF`.
+
 ### Benchmark results
 
 Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark

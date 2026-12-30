@@ -1215,11 +1215,6 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
-#[inline]
-const fn is_legacy_flush_pri_error(word: u32) -> bool {
-    (word & 0xfff0_0000) == 0xbad0_0000
-}
-
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
 /// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
@@ -1233,8 +1228,8 @@ pub fn fb_flush_wait(
 ) -> Bar1Result {
     // The wait's result once a read settles it, `None` while busy.
     let mut settled = || match read() {
-        u32::MAX => Some(Err(ETIMEDOUT)),
-        v if is_legacy_flush_pri_error(v) => Some(Err(EIO)),
+        v if super::bar0_poll::is_bus_loss_word(v) => Some(Err(ETIMEDOUT)),
+        v if super::bar0_poll::is_pri_error_word(v) => Some(Err(EIO)),
         v if v & FB_FLUSH_BUSY == 0 => Some(Ok(())),
         _ => None,
     };
