@@ -1374,10 +1374,6 @@ impl Session {
                     (sec2_root, true, rec.wpr_has_gr_clients(), fuse)
                 }
                 ExistingWpr::ForeignLocked => {
-                    if rec.wpr_unresolved() || rec.wpr_owned() {
-                        rec.set_wpr_obligation(false);
-                        guard.set_gp104_pmu_i2c_recovery(rec);
-                    }
                     reconcile_pgraph_restore_under_guard(&mut guard)
                         .map_err(StartError::Unresolved)?;
                     // Pre-existing/foreign locked WPR1: this session did not
@@ -2672,8 +2668,8 @@ impl<R: RegisterIo> gr_golden::Io for GrIo<'_, R> {
         }
     }
     fn delay_us(&mut self, us: u32) {
-        // SAFETY: thread-safe busy-wait delay helper.
         if !self.io_err {
+            // SAFETY: thread-safe busy-wait delay helper.
             unsafe { nv_rs_os_busy_us(us) };
         }
     }
@@ -2776,12 +2772,7 @@ fn enable_pgraph_for_acr_unload(
     if pmc & NV_PMC_ENABLE_PGRAPH != 0 {
         return Ok(false);
     }
-    let enabled = {
-        let mut bus = Bus(guard);
-        write_pmc_enable(&mut bus, pmc | NV_PMC_ENABLE_PGRAPH, true)
-            && wait_pgraph_falcon_scrub(&mut bus)
-    };
-    if enabled {
+    if enable_pgraph_if_disabled(&mut Bus(guard)) {
         return Ok(true);
     }
     if !keep_pgraph_enabled {
