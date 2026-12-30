@@ -440,13 +440,14 @@ pub fn acr_pre_init_locked(acr: &mut Acr, pmu: Option<&Pmu>) -> Result<bool, Err
 
 /// GP104 `OBJACR+0x108` (`_nv016734rm`, bound by `_nv005947rm` for chip HAL
 /// 0x1f): reads [`GP104_ACR_108_REGISTER`] (`0x10_e5f8`) and returns whether
-/// bits `23:20` ([`GP104_ACR_108_MASK`]) are non-zero (stored in `OBJACR+0x383`).
+/// bits `23:20` ([`GP104_ACR_108_MASK`]) are non-zero. Stock stores that bit in
+/// `OBJACR+0x383`; this model has no such `Acr` field and only returns it.
 pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvStatus> {
     Ok(services.read32(GP104_ACR_108_REGISTER)? & GP104_ACR_108_MASK != 0)
 }
 
-/// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` and
-/// `OBJACR+0x383`: runs `OBJACR+0x108` (`_nv016734rm`, [`gp104_acr_slot_108`])
+/// GP104 `OBJACR PreInitLocked` (`_nv016961rm`) as far as `OBJACR+0x37b` is
+/// modelled: runs `OBJACR+0x108` (`_nv016734rm`, [`gp104_acr_slot_108`])
 /// before `OBJACR+0x100` (`_nv016960rm`, [`acr_pre_init_locked`]).
 ///
 /// On GP104, `OBJACR+0x118` binds `_nv016737rm`, which queries `OBJFUSE+0x150`
@@ -457,7 +458,8 @@ pub fn gp104_acr_slot_108<S: RegisterIo>(services: &mut S) -> Result<bool, NvSta
 /// off and `+0x118` returns `NV_OK`). It is omitted here to avoid display/DPU
 /// BAR0 `0x627100` and fuse `0x2_1c04` reads in this pure `RegisterIo` model
 /// (stock divergence SD-5144).
-/// Returns `(continue_to_130, byte_383)`.
+/// Returns `(continue_to_130, byte_383)`, where `byte_383` is the bit from
+/// [`gp104_acr_slot_108`] for the caller to use. It is not written to `acr`.
 pub fn acr_pre_init_locked_gp104<S: RegisterIo>(
     services: &mut S,
     acr: &mut Acr,
