@@ -44474,15 +44474,25 @@ fn tesla_p4_freq_controllers_control_matches_stock_0x20809027() {
         assert_eq!(&b_short[0x10 + 0x04..0x10 + 0x0c], &[0; 8]);
     }
 
-    // PROM fault on entry 1 cap/hyst read (`off + 26`) after entry 0 succeeds rolls back cleanly.
+    // PROM fault on entry 1 cap-only word (`off + 28`, 0x30_0d44) after `off + 22` max-delta
+    // and entry 0 succeed rolls back cleanly.
     let mut reader = tesla_try_reader(&rom);
     let mut cap_fault = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
-    let fault_word = 0x30_0000 + (((FC + 6 + 34 + 26) as u64) & !3);
+    let fault_word = 0x30_0000 + (((FC + 6 + 34 + 28) as u64) & !3);
+    let mut hit_cap_fault = false;
     super::nvml_ctrl::read_prom_vbios_tesla_clocks(
-        |a| (a != fault_word).then(|| reader(a)).flatten(),
+        |a| {
+            if a == fault_word {
+                hit_cap_fault = true;
+                None
+            } else {
+                reader(a)
+            }
+        },
         &mut cap_fault,
     );
     drop(reader);
+    assert!(hit_cap_fault);
     assert!(cap_fault.read && !cap_fault.freq_ctrl_read && cap_fault.freq_ctrl_count == 0);
     assert!(cap_fault.freq_controllers.iter().all(|c| *c == [0; 46]));
 
