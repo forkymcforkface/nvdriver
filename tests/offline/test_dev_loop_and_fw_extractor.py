@@ -1916,7 +1916,10 @@ class TestExtractGv100Firmware(unittest.TestCase):
                    0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
                    0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
                    0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
-                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
+                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8)),
+                   0x1146f18: ((0x23, 0x114b318), (0x18, 0x114b330),
+                               (0x31, 0x114b348), (0x32, 0x114b360),
+                               (0x0d, 0x114b378), (0x0e, 0x114b390))}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
         for number, bundle in enumerate(sorted(bundles)):
@@ -1936,7 +1939,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             rows = [struct.unpack_from("<8I", blob, 48 + 64 * index) for index in range(count)]
             for address, _, _, _, stored, _, offset, _ in rows:
                 self.assertEqual(blob[offset:offset + stored], address.to_bytes(4, "little"))
-            return [(address, bundle) for address, bundle, *_ in rows]
+            return [(address, bundle, tag) for address, bundle, tag, *_ in rows]
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1966,17 +1969,28 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     mod.main([*arguments, "--family", "gp100", "--check"])
 
         # The PMU image and layout stay the tagged records of their bundle, once.
-        tagged = [address for address, bundle in gp100 if bundle]
-        direct = [address for address, bundle in gp100 if not bundle]
+        tagged = [address for address, bundle, _ in gp100 if bundle]
+        direct = [address for address, bundle, _ in gp100 if not bundle]
         self.assertEqual(tagged[-2:], [0x114f6b0, 0x114f6c8])
         self.assertEqual(direct, [address for address in mod.GP100_WPR_DESCRIPTORS
                                   if address not in (0x114f6b0, 0x114f6c8)])
         self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
-        self.assertEqual(len({address for address, _ in gp100}), len(gp100))
-        self.assertEqual([address for address, bundle in gp104 if not bundle],
+        self.assertEqual(len({address for address, _, _ in gp100}), len(gp100))
+        self.assertEqual([address for address, bundle, _ in gp104 if not bundle],
                          list(mod.GP104_WPR_DESCRIPTORS + mod.GP104_NVENC_DESCRIPTORS))
         self.assertEqual(mod.GP104_NVENC_DESCRIPTORS, (0x114aca0, 0x114add8))
-        self.assertTrue(all(bundle for _, bundle in gp10x))
+        self.assertEqual(mod.GP104_NVDEC_HS_BUNDLE, 0x1146f18)
+        self.assertEqual(
+            [(tag, address) for address, bundle, tag in gp104
+             if bundle == mod.GP104_NVDEC_HS_BUNDLE],
+            [(0x23, 0x114b318), (0x18, 0x114b330), (0x31, 0x114b348),
+             (0x32, 0x114b360), (0x0d, 0x114b378), (0x0e, 0x114b390)],
+        )
+        self.assertTrue(
+            all((mod.GP104_NVDEC_HS_BUNDLE, tag) in mod.FAMILY_REQUIRED_TAGS["gp104-runtime"]
+                for tag in (0x23, 0x18, 0x31, 0x32, 0x0d, 0x0e))
+        )
+        self.assertTrue(all(bundle for _, bundle, _ in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):
         if not STOCK_OBJ.is_file():
@@ -2037,24 +2051,47 @@ class TestExtractGv100Firmware(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
+        def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
+            comp = zlib.compressobj(level=level, wbits=-15)
+            return comp.compress(data) + comp.flush()
+
+        expected_gp104_nvdec_hs = (
+            (0x23, 0x114b318, 3584, 0xb),
+            (0x18, 0x114b330, 36, 0xb),
+            (0x31, 0x114b348, 4, 0xa),
+            (0x32, 0x114b360, 4, 0xa),
+            (0x0d, 0x114b378, 16, 0xa),
+            (0x0e, 0x114b390, 16, 0xa),
+        )
+        self.assertEqual(mod.GP104_NVDEC_HS_ENTRIES, expected_gp104_nvdec_hs)
+        gp104_nvdec_specs = {
+            tag: (desc, size, flags) for tag, desc, size, flags in expected_gp104_nvdec_hs
+        }
+
         def make_recs(bundles, directs, required_tags=()):
             recs = []
             next_desc = 0x1000
             tags_by_bundle = {}
             for b, t in required_tags:
                 tags_by_bundle.setdefault(b, []).append(t)
-            for b in bundles:
+            for b in sorted(bundles):
                 for tag in tags_by_bundle.get(b, (1,)):
+                    if b == mod.GP104_NVDEC_HS_BUNDLE and tag in gp104_nvdec_specs:
+                        desc, decoded_size, flags = gp104_nvdec_specs[tag]
+                        raw = b"\x00" * decoded_size
+                        stored = raw_deflate(raw) if (flags & 1) else raw
+                    else:
+                        desc, decoded_size, flags, stored = next_desc, 4, 0, b"abcd"
+                        next_desc += 1
                     recs.append({
-                        "descriptor": next_desc,
+                        "descriptor": desc,
                         "bundle": b,
                         "tag": tag,
-                        "decoded_size": 4,
-                        "stored_bytes": 4,
-                        "flags": 0,
-                        "stored": b"abcd",
+                        "decoded_size": decoded_size,
+                        "stored_bytes": len(stored),
+                        "flags": flags,
+                        "stored": stored,
                     })
-                    next_desc += 1
             for d in directs:
                 recs.append({
                     "descriptor": d,
@@ -2095,10 +2132,6 @@ class TestExtractGv100Firmware(unittest.TestCase):
             proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("does not authenticate", proc.stderr)
-
-            def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
-                comp = zlib.compressobj(level=level, wbits=-15)
-                return comp.compress(data) + comp.flush()
 
             # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
             # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
@@ -2154,6 +2187,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             # Missing a required runtime tag (ACR load/unload or SEC2 loader) fails.
             for missing_bundle, missing_tag in (
                 (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11413c0, 0x23), (0x11410e8, 0x3b),
+                (mod.GP104_NVDEC_HS_BUNDLE, 0x23), (mod.GP104_NVDEC_HS_BUNDLE, 0x0e),
             ):
                 missing_tag_recs = [
                     r for r in valid_recs
@@ -2163,6 +2197,39 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 proc = run_verify(pack, "gp104-runtime")
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(hex(missing_tag), proc.stderr)
+
+            # Wrong descriptor ID, decoded size, or flags on GP104 NVDEC HS records fails.
+            for label, target_tag, patch in (
+                ("bad_descriptor", 0x23, {"descriptor": 0x2000013}),
+                ("bad_size", 0x31, {"decoded_size": 8, "stored": b"\x00" * 8, "stored_bytes": 8}),
+                ("bad_flags", 0x31, {"flags": 0x0}),
+            ):
+                with self.subTest(gp104_nvdec_hs_meta=label):
+                    bad_recs = [
+                        (dict(r, **patch)
+                         if r["bundle"] == mod.GP104_NVDEC_HS_BUNDLE and r["tag"] == target_tag
+                         else dict(r))
+                        for r in valid_recs
+                    ]
+                    pack.write_bytes(mod.pack_container(bad_recs))
+                    with self.assertRaisesRegex(SystemExit, "GP104 NVDEC HS tag .* metadata mismatch"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            # Duplicate (bundle, tag) with a distinct descriptor ID must be rejected so a second
+            # record cannot silently bypass the GP104 NVDEC HS metadata check.
+            dup_tag_recs = [dict(r) for r in valid_recs]
+            dup_tag_recs.append({
+                "descriptor": 0x2000099,
+                "bundle": mod.GP104_NVDEC_HS_BUNDLE,
+                "tag": 0x31,
+                "decoded_size": 8,
+                "stored_bytes": 8,
+                "flags": 0x0,
+                "stored": b"\x00" * 8,
+            })
+            pack.write_bytes(mod.pack_container(dup_tag_recs))
+            with self.assertRaisesRegex(SystemExit, r"duplicate bundle/tag \(0x1146f18, 0x31\)"):
+                mod.verify_pack(pack, "gp104-runtime")
 
             # Record count above runtime MAX_RECORDS (4096) is rejected.
             too_many_recs = [dict(r) for r in valid_recs]
@@ -2270,8 +2337,12 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
                 if fam == "gp100":
                     for r in fam_recs:
-                        if r["descriptor"] in (0x114f6b0, 0x114f6c8):
+                        if r["descriptor"] == 0x114f6b0:
                             r["bundle"] = 0x1143740
+                            r["tag"] = 0x12
+                        elif r["descriptor"] == 0x114f6c8:
+                            r["bundle"] = 0x1143740
+                            r["tag"] = 0x23
                 fam_pack.write_bytes(mod.pack_container(fam_recs))
                 mod.verify_pack(fam_pack, fam)
                 for missing_tag in (0x23, 0x18):
