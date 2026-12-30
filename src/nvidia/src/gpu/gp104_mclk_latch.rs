@@ -291,9 +291,20 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     f: (u32, u32, u32, u32),
     delay: D,
 ) -> Result<u32, NvStatus> {
+    let ctrl_before = read32_checked(io, LATCH_SUBSTATE_88A20)?;
+    if (ctrl_before & SUBSTATE_TRIGGER_BIT) != 0 {
+        return Err(INVALID_STATE);
+    }
     let timing = substate_timing_value(0, f.0, f.1, f.2, f.3);
     rmw_tracked(io, Some(log), LATCH_SUBSTATE_88A10, 0x1fff_1fff, timing)?;
-    rmw_tracked(io, Some(log), LATCH_SUBSTATE_88A20, 0, SUBSTATE_TRIGGER_BIT)?;
+    write_rmw_with_prev(
+        io,
+        Some(log),
+        LATCH_SUBSTATE_88A20,
+        ctrl_before,
+        0,
+        SUBSTATE_TRIGGER_BIT,
+    )?;
     poll_until_checked(
         cfg.poll_max_iters,
         cfg.poll_delay_us,
@@ -303,7 +314,8 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
-/// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): write `0x88a10`, trigger `0x88a20[0]`, and poll.
+/// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): verify `0x88a20[0]` is idle, write `0x88a10`,
+/// trigger `0x88a20[0]`, and poll.
 pub fn program_substate_timing<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     cfg: &Gp104LatchConfig,
@@ -580,7 +592,7 @@ mod tests {
         assert_eq!(out.steps_written, 10);
         assert!(delays.is_empty());
         let r = [
-            0x88150, 0x8b980, 0x88150, 0x8b900, 0x88a10, 0x88a20, 0x88a20, 0x900050, 0x904050,
+            0x88150, 0x8b980, 0x88150, 0x8b900, 0x88a20, 0x88a10, 0x88a20, 0x900050, 0x904050,
             0x908050, 0x90c050,
         ];
         assert_eq!(io.reads, r);
@@ -712,6 +724,32 @@ mod tests {
             (0x88150, 0xe000_0195),
         ];
         assert_eq!(&to.writes[to.writes.len() - 5..], &rb);
+
+        // Fail closed before touching 0x88a10 when 0x88a20[0] is already busy.
+        let mut busy = MockLatchIo::safe_defaults();
+        busy.auto_clear_a20_on_poll = None;
+        busy.regs.insert(LATCH_SUBSTATE_88A20, 0x0000_0601);
+        assert_eq!(
+            program_substate_timing(&mut busy, &cfg, SUBSTATE_TIMING_FIELDS, |_| {}),
+            Err(Gp104LatchError::clean(INVALID_STATE))
+        );
+        assert!(busy.writes.is_empty());
+        assert_eq!(busy.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(busy.regs[&LATCH_SUBSTATE_88A20], 0x0000_0601);
+
+        assert_eq!(
+            latch_safe_to_p0(&mut busy, &cfg, |_| {}),
+            Err(Gp104LatchError::clean(INVALID_STATE))
+        );
+        assert!(!busy
+            .writes
+            .iter()
+            .any(|&(a, _)| a == LATCH_SUBSTATE_88A10 || a == LATCH_SUBSTATE_88A20));
+        assert_eq!(busy.regs[&NV_XVE_PRIV_XV_0], 0xe000_0195);
+        assert_eq!(busy.regs[&NV_XP_B980], 0x0200_a043);
+        assert_eq!(busy.regs[&NV_XP_B900], 0x53ff_0000);
+        assert_eq!(busy.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
+        assert_eq!(busy.regs[&LATCH_SUBSTATE_88A20], 0x0000_0601);
     }
 
     #[test]
