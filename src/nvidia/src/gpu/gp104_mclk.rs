@@ -278,7 +278,7 @@ impl<const N: usize> OpBank<N> {
     }
     fn push(
         &mut self,
-        out: &mut Option<&mut Gp104ClockTable>,
+        ops: &mut [ShadowScript; MAX_SHADOW_OPS],
         op_cnt: &mut usize,
         ptr: u32,
     ) -> Result<u8, NvStatus> {
@@ -292,22 +292,54 @@ impl<const N: usize> OpBank<N> {
         }
         let idx = self.len;
         self.ptrs[idx] = ptr;
-        if let Some(t) = out.as_deref_mut() {
-            t.plan.ops[*op_cnt] = ShadowScript {
-                ptr: ptr as usize,
-                cmd: self.cmd,
-                priv_index: idx as u8,
-            };
-        }
+        ops[*op_cnt] = ShadowScript {
+            ptr: ptr as usize,
+            cmd: self.cmd,
+            priv_index: idx as u8,
+        };
         *op_cnt += 1;
         self.len += 1;
         Ok(idx as u8)
     }
 }
 
-fn parse_pass<R: FnMut(u32) -> Option<u32>>(
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn commit_staged(
+    out: &mut Gp104ClockTable,
+    mem: MemStrap,
+    cond_ptr: u32,
+    ops: &[ShadowScript; MAX_SHADOW_OPS],
+    op_cnt: usize,
+    ranges: &[Gp104MemClockRange; MAX_MEM_CLOCK_RANGES],
+    rng_cnt: usize,
+) {
+    out.plan.mem = mem;
+    (
+        out.plan.condition_table_ptr,
+        out.plan.op_count,
+        out.range_count,
+    ) = (cond_ptr, op_cnt, rng_cnt);
+    for (dst, &s) in out.plan.ops.iter_mut().zip(ops.iter()).take(op_cnt) {
+        (dst.ptr, dst.cmd, dst.priv_index) = (s.ptr, s.cmd, s.priv_index);
+    }
+    for (dst, &r) in out.ranges.iter_mut().zip(ranges.iter()).take(rng_cnt) {
+        dst.min_mhz = r.min_mhz;
+        dst.max_mhz = r.max_mhz;
+        dst.delay_script_ptr = r.delay_script_ptr;
+        dst.cmd_script_ptr = r.cmd_script_ptr;
+        dst.delay_priv_index = r.delay_priv_index;
+        dst.cmd_priv_index = r.cmd_priv_index;
+    }
+    clear_tail(out, op_cnt, rng_cnt);
+}
+
+/// Atomic single-pass parser for GP104 Memory Clock Table 1.1: stages ops and
+/// ranges on the stack (without `memset`/`memcpy` calls) and commits to `out`
+/// only after every VBIOS read and validation succeeds.
+pub fn parse_gp104_clock_table<R: FnMut(u32) -> Option<u32>>(
     img: &mut VbiosImage<R>,
-    mut out: Option<&mut Gp104ClockTable>,
+    out: &mut Gp104ClockTable,
 ) -> Result<(), NvStatus> {
     let perf = img.token(BitTokenId::Perf, 2..=2, 8).map_err(map_err)?;
     let table = img.pointer(&perf, 4).map_err(map_err)?;
@@ -353,6 +385,12 @@ fn parse_pass<R: FnMut(u32) -> Option<u32>>(
     let (mut op_cnt, mut rng_cnt) = (0, 0);
     let mut delays = OpBank::<{ DELAY_PRIV_MAX + 1 }>::new(DELAY_PRIV_MAX, false);
     let mut cmds = OpBank::<{ CMD_PRIV_MAX + 1 }>::new(CMD_PRIV_MAX, true);
+    let mut staged_ops = [ShadowScript {
+        ptr: 0,
+        cmd: false,
+        priv_index: 0,
+    }; MAX_SHADOW_OPS];
+    let mut staged_ranges = [Gp104MemClockRange::EMPTY; MAX_MEM_CLOCK_RANGES];
     let mut at = add(table, hdr_sz)?;
     for _ in 0..entry_cnt {
         let (min_mhz, max_mhz) = (r16(img, at, 0)? & 0x3fff, r16(img, at, 2)? & 0x3fff);
@@ -366,45 +404,38 @@ fn parse_pass<R: FnMut(u32) -> Option<u32>>(
             let d_ptr = res_scr(img, delay_list, d_idx, delay_cnt)?;
             let (mut d_priv, mut c_ptr, mut c_priv) = (None, 0, None);
             if d_ptr != 0 {
-                d_priv = Some(delays.push(&mut out, &mut op_cnt, d_ptr)?);
+                d_priv = Some(delays.push(&mut staged_ops, &mut op_cnt, d_ptr)?);
                 c_ptr = res_scr(img, cmd_list, usize::from(flags2 & 0x03), cmd_cnt)?;
                 if c_ptr != 0 {
-                    c_priv = Some(cmds.push(&mut out, &mut op_cnt, c_ptr)?);
+                    c_priv = Some(cmds.push(&mut staged_ops, &mut op_cnt, c_ptr)?);
                 }
             }
-            if let Some(t) = out.as_deref_mut() {
-                t.ranges[rng_cnt] = Gp104MemClockRange {
-                    min_mhz,
-                    max_mhz,
-                    delay_script_ptr: d_ptr,
-                    cmd_script_ptr: c_ptr,
-                    delay_priv_index: d_priv,
-                    cmd_priv_index: c_priv,
-                };
-            }
+            staged_ranges[rng_cnt] = Gp104MemClockRange {
+                min_mhz,
+                max_mhz,
+                delay_script_ptr: d_ptr,
+                cmd_script_ptr: c_ptr,
+                delay_priv_index: d_priv,
+                cmd_priv_index: c_priv,
+            };
             rng_cnt += 1;
         }
         at = next;
     }
 
-    if let Some(t) = out {
-        t.plan.mem = MemStrap {
+    commit_staged(
+        out,
+        MemStrap {
             data_count,
             xlat_ptr,
-        };
-        (t.plan.condition_table_ptr, t.plan.op_count, t.range_count) = (cond_ptr, op_cnt, rng_cnt);
-        clear_tail(t, op_cnt, rng_cnt);
-    }
+        },
+        cond_ptr,
+        &staged_ops,
+        op_cnt,
+        &staged_ranges,
+        rng_cnt,
+    );
     Ok(())
-}
-
-/// Two-pass parser for GP104 Memory Clock Table 1.1: validates in pass 1, populates `out` in place in pass 2.
-pub fn parse_gp104_clock_table<R: FnMut(u32) -> Option<u32>>(
-    image: &mut VbiosImage<R>,
-    out: &mut Gp104ClockTable,
-) -> Result<(), NvStatus> {
-    parse_pass(image, None)?;
-    parse_pass(image, Some(out))
 }
 
 #[cfg(test)]
@@ -572,7 +603,32 @@ mod tests {
         assert_eq!((parse_rom(&r, &mut state), &state), (Err(UNR), &sentinel));
         let mut r = base.clone(); (r[0x945], r[0x95d], r[0x919], r[0x358]) = (1, 2, 3, 0x71); w32(&mut r, 0x328, 0x358);
         assert_eq!((parse_rom(&r, &mut state), &state), (Err(NS), &sentinel));
-        let mut r = base; (r[0x973], r[0x914], r[0x34c]) = (0x0c, 4, 0x71); w32(&mut r, 0x30c, 0x34c);
+        let mut r = base.clone(); (r[0x973], r[0x914], r[0x34c]) = (0x0c, 4, 0x71); w32(&mut r, 0x30c, 0x34c);
         assert_eq!((parse_rom(&r, &mut state), &state), (Err(NS), &sentinel));
+
+        // Mid-table read failure after decoding slot 0 (0x360) into staging preserves `state` untouched.
+        let mut alt = base;
+        w32(&mut alt, 0x300, 0x360);
+        alt[0x360] = 0x71;
+        let mut saw_360 = false;
+        let mut flaky = VbiosImage::open(
+            |a: u32| {
+                if a == 0x360 {
+                    saw_360 = true;
+                }
+                if saw_360 && a == 0x344 {
+                    return None;
+                }
+                Some(r32(alt.get(a as usize..a as usize + 4)?, 0))
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(parse_gp104_clock_table(&mut flaky, &mut state), Err(UNR));
+        assert!(saw_360);
+        assert_eq!(state, sentinel);
+        assert_eq!(state.plan.ops[0].ptr, 0x340);
+        assert_eq!(parse_rom(&alt, &mut state), Ok(()));
+        assert_eq!(state.plan.ops[0].ptr, 0x360);
     }
 }
