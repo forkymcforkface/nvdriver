@@ -205,7 +205,9 @@ fn restore_masked<R: RegisterIo>(
 }
 
 /// Runtime GP104 `OBJBSP` (`NVDEC0`, `0xc2b0`) engine and channel-allocation state machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Not `Clone`/`Copy`: a copy would carry its own `alloc_count` and load state, so `unload`
+/// on the copy could bypass the `STATE_IN_USE` guard.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Gp104NvdecEngine {
     regs: Gp104NvdecRegisters,
     scrubbing_in_progress: bool,
