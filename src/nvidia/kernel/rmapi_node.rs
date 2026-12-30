@@ -5665,6 +5665,10 @@ fn reset_vbios_volt_devices_slot_locked(gpu_id: u32) {
 
 /// Publishes or clears `GpuFacts::vbios_volt_devices` atomically under `nv_rs_rmapi_node_lock`.
 ///
+/// Same shape as `publish_vbios_pwr_devices_storage`, kept as its own copy and keyed through
+/// `inforom_ecc_v41_slot_key`. Reason: avoid merge conflicts with open #3776 and #3795. Replace both
+/// copies with one shared helper once those PRs land.
+///
 /// # Safety
 /// `node` is null or a valid `Node` (`nv_rs_rm_api_lock` held).
 #[cfg(not(nv_rs_edu_guest))]
@@ -8346,9 +8350,10 @@ mod recovery_tests {
         // SAFETY: test `node` exclusively owned under `lock_test_engine_pool`.
         unsafe {
             publish_vbios_volt_devices_storage(core::ptr::null_mut(), gpu_id, Some(acpi_st));
-            assert_eq!(gpu_id, 0);
+            assert!(VBIOS_VOLT_DEVICES.all_owners_empty());
             publish_vbios_volt_devices_storage(node.node, 0x4646, Some(acpi_st));
-            assert!(!VBIOS_VOLT_DEVICES.contains_owner(0x4647));
+            assert!((*node.node).gpus.facts(0x4646).is_none());
+            assert!(VBIOS_VOLT_DEVICES.all_owners_empty());
             let activate = |retired_pages| {
                 let _guard = AcpiImageGuard::install(&acpi_rom);
                 let mut tables = super::LegacyVbiosTables::default();
