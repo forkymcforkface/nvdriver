@@ -326,6 +326,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         if self.state != LoadState::Loaded
             || self.engine_key() != ready.descriptor
             || self.load_generation != ready.generation
+            || self.layout != ready.layout
             || !has_class
         {
             return Err(INVALID_STATE);
@@ -951,5 +952,25 @@ mod tests {
             .unwrap();
         other.finish_load(|| Ok(())).unwrap();
         assert_eq!(other.media_contexts(fresh).err(), Some(INVALID_STATE));
+
+        // Same instance, class, and generation, but different context layout (selector 1 vs 3):
+        // reject mismatched layout token while keeping copied tokens from the same owner valid.
+        let mut sel1 = Gp104EncoderOwner::<Vec<u32>>::new(1, 1).unwrap();
+        sel1.load_registered_classes([(CLASS, sel1.engine_key())].into_iter(), &[], |c| {
+            Some(std::vec![0u32; c])
+        })
+        .unwrap();
+        sel1.finish_load(|| Ok(())).unwrap();
+        let tok_sel1 = sel1.ready_media(CLASS).unwrap();
+        let mut sel3 = Gp104EncoderOwner::<Vec<u32>>::new(1, 3).unwrap();
+        sel3.load_registered_classes([(CLASS, sel3.engine_key())].into_iter(), &[], |c| {
+            Some(std::vec![0u32; c])
+        })
+        .unwrap();
+        sel3.finish_load(|| Ok(())).unwrap();
+        assert_eq!(tok_sel1.generation(), 1);
+        assert_eq!(sel3.media_contexts(tok_sel1).err(), Some(INVALID_STATE));
+        let tok_sel1_copy = tok_sel1;
+        assert!(sel1.media_contexts(tok_sel1_copy).is_ok());
     }
 }
