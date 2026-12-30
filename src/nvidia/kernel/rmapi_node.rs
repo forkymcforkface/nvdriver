@@ -5586,61 +5586,28 @@ unsafe fn publish_vbios_pwr_devices_storage(
     gpu_id: u32,
     storage: Option<&VbiosPwrDevicesStorage>,
 ) {
-    use nv_rs_core::rmapi::nvml_ctrl::{copy_vbios_pwr_devices, reset_vbios_pwr_devices};
-    // SAFETY: caller provides a null or valid node under the RM API lock.
-    unsafe {
-        publish_vbios_devices(
-            node,
-            gpu_id,
-            (gpu_id != 0).then_some(gpu_id),
-            storage.map(VbiosPwrDevicesStorage::as_ref),
-            &VBIOS_PWR_DEVICES,
-            copy_vbios_pwr_devices,
-            reset_vbios_pwr_devices,
-            with_live_vbios_pwr_devices,
-            |facts| &mut facts.vbios_pwr_devices,
-        );
-    }
-}
-
-/// # Safety
-/// `node` is null or valid under the RM API lock.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn publish_vbios_devices<T: 'static>(
-    node: *mut Node,
-    gpu_id: u32,
-    key: Option<u32>,
-    storage: Option<&T>,
-    pool: &SyncVbiosPool<T, GP100_INFOROM_SLOTS>,
-    copy: fn(&mut T, &T),
-    reset: fn(&mut T),
-    with_table: fn(u32, u64, &mut dyn FnMut(Option<&T>)),
-    field: fn(&mut nv_rs_core::rmapi::gpu::GpuFacts) -> &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef<T>>,
-) {
-    use nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef;
-    // SAFETY: the node lock serializes facts access and publication.
+    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, copy_vbios_pwr_devices};
+    // SAFETY: acquires `nv_rs_rmapi_node_lock` for `facts_mut` and pool publication.
     let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
-    let Some(key) = key.filter(|_| !node.is_null()) else {
+    if gpu_id == 0 || node.is_null() {
         return;
-    };
-    // SAFETY: caller guarantees a valid node and the node lock is held.
+    }
+    // SAFETY: caller guarantees `node` is valid and serialized by `_node_guard`.
     let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
         return;
     };
-    let table = field(facts);
-    *table = None;
-    if let Some(src) = storage
-        && let Some(generation) = pool.publish(key, src, copy)
+    facts.vbios_pwr_devices = None;
+    if let Some(s) = storage
+        && let Some(generation) =
+            VBIOS_PWR_DEVICES.publish(gpu_id, s.as_ref(), copy_vbios_pwr_devices)
     {
-        *table = Some(VbiosTableRef::Live {
-            gpu_id: key,
+        facts.vbios_pwr_devices = Some(VbiosTableRef::Live {
+            gpu_id,
             generation,
-            with_table,
+            with_table: with_live_vbios_pwr_devices,
         });
     } else {
-        pool.reset_gpu(key, reset);
+        reset_vbios_pwr_devices_slot_locked(gpu_id);
     }
 }
 
@@ -5707,20 +5674,28 @@ unsafe fn publish_vbios_volt_devices_storage(
     gpu_id: u32,
     storage: Option<&VbiosVoltDevicesStorage>,
 ) {
-    use nv_rs_core::rmapi::nvml_ctrl::{copy_vbios_volt_devices, reset_vbios_volt_devices};
-    // SAFETY: caller provides a null or valid node under the RM API lock.
-    unsafe {
-        publish_vbios_devices(
-            node,
-            gpu_id,
-            inforom_ecc_v41_slot_key(gpu_id),
-            storage.map(VbiosVoltDevicesStorage::as_ref),
-            &VBIOS_VOLT_DEVICES,
-            copy_vbios_volt_devices,
-            reset_vbios_volt_devices,
-            with_live_vbios_volt_devices,
-            |facts| &mut facts.vbios_volt_devices,
-        );
+    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, copy_vbios_volt_devices};
+    // SAFETY: acquires `nv_rs_rmapi_node_lock` for `facts_mut` and pool publication.
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let Some(key) = inforom_ecc_v41_slot_key(gpu_id).filter(|_| !node.is_null()) else {
+        return;
+    };
+    // SAFETY: caller guarantees `node` is valid and serialized by `_node_guard`.
+    let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
+        return;
+    };
+    facts.vbios_volt_devices = None;
+    if let Some(s) = storage
+        && let Some(generation) =
+            VBIOS_VOLT_DEVICES.publish(key, s.as_ref(), copy_vbios_volt_devices)
+    {
+        facts.vbios_volt_devices = Some(VbiosTableRef::Live {
+            gpu_id: key,
+            generation,
+            with_table: with_live_vbios_volt_devices,
+        });
+    } else {
+        reset_vbios_volt_devices_slot_locked(gpu_id);
     }
 }
 
