@@ -325,14 +325,25 @@ fn fbpa_rank_step<R: RegisterIo>(
     Ok(())
 }
 
+fn validate_fbpa_rank_target(fbp_mask: u32, broadcast: bool) -> Result<u32, NvStatus> {
+    let mask = validate_gp104_fbp_mask(fbp_mask)?;
+    if broadcast && mask != GP104_FULL_FBP_MASK {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(mask)
+}
+
 /// `_nv045532rm` (`0x4f8a90`): updates FBPA `0x50` rank `[12:8]` across up to 4 active GP104 FBPs.
+///
+/// Broadcast mode (`0x9a0050`) requires the full 4-FBP mask (`GP104_FULL_FBP_MASK`); sparse masks
+/// are rejected before any register access so unselected partitions are never implicitly targeted.
 pub fn program_fbpa_rank<R: RegisterIo>(
     io: &mut R,
     fbp_mask: u32,
     rank_bits: u32,
     broadcast: bool,
 ) -> Result<(), Gp104LatchError> {
-    let mask = validate_gp104_fbp_mask(fbp_mask).map_err(Gp104LatchError::clean)?;
+    let mask = validate_fbpa_rank_target(fbp_mask, broadcast).map_err(Gp104LatchError::clean)?;
     with_rollback(io, |io, log| {
         fbpa_rank_step(io, log, mask, rank_bits, broadcast)
     })
@@ -345,13 +356,16 @@ pub fn program_fbpa_rank<R: RegisterIo>(
 /// to roll back all previously modified registers in reverse order. If any restoration write
 /// fails, remaining restorations are still attempted and every failed restoration is reported in
 /// [`Gp104LatchError::failed_restorations`] alongside the original transition error.
+/// Broadcast rank updates (`broadcast_rank: true`) require `fbp_mask == GP104_FULL_FBP_MASK`
+/// and reject sparse masks before any register access.
 pub fn execute_latch_and_rank_sequence<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     direction: MclkTransitionDirection,
     cfg: &Gp104LatchConfig,
     delay: D,
 ) -> Result<Gp104LatchOutcome, Gp104LatchError> {
-    let mask = validate_gp104_fbp_mask(cfg.fbp_mask).map_err(Gp104LatchError::clean)?;
+    let mask = validate_fbpa_rank_target(cfg.fbp_mask, cfg.broadcast_rank)
+        .map_err(Gp104LatchError::clean)?;
     validate_substate_cfg(cfg).map_err(Gp104LatchError::clean)?;
     let (rmw, timing, rank_bits) = match direction {
         MclkTransitionDirection::SafeToP0 => {
@@ -580,6 +594,10 @@ mod tests {
         latch_safe_to_p0(&mut bc, &bc_cfg, |_| {}).unwrap();
         assert_eq!(bc.regs[&FBPA_BROADCAST_050], 0xff00_10e3);
         assert_eq!(bc.regs[&0x900050], 0xff00_04e3);
+        assert!(
+            program_fbpa_rank(&mut bc, GP104_FULL_FBP_MASK, FBPA_RANK_SAFE_VALUE, true).is_ok()
+        );
+        assert_eq!(bc.regs[&FBPA_BROADCAST_050], 0xff00_04e3);
     }
 
     #[test]
@@ -637,6 +655,14 @@ mod tests {
         bad.fbp_mask = 0x0f;
         bad.poll_max_iters = 0;
         assert_eq!(p0(&mut io, &bad), einval);
+        bad.poll_max_iters = 1000;
+        bad.fbp_mask = 0b1010;
+        bad.broadcast_rank = true;
+        assert_eq!(p0(&mut io, &bad), einval);
+        assert_eq!(
+            program_fbpa_rank(&mut io, 0b1010, FBPA_RANK_P0_VALUE, true),
+            Err(Gp104LatchError::clean(NvStatus::INVALID_ARGUMENT))
+        );
         assert!(io.reads.is_empty() && io.writes.is_empty());
 
         let mut f_io = MockLatchIo::safe_defaults();
