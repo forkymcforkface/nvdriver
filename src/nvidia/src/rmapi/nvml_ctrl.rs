@@ -1127,10 +1127,10 @@ fn prom_factory_oc_in(
     )?;
 
     let mut out = VbiosFactoryOcOverlay::default();
-    // The Tesla P40 (device 1b38 in the PCIR of the image) takes its clocks from its own tables
-    // ([`read_prom_vbios_tesla_clocks`]), which have no rule for a delta: none is read for it.
+    // The Tesla P40 (1b38) and Tesla P4 (1bb3) take their clocks from their own tables
+    // ([`read_prom_vbios_tesla_clocks`]), which have no rule for a delta: none is read for them.
     let pcir = u32::from(prom_u16(&mut rd32, 0x18));
-    let takes_gpc_delta = gpc_div2 && prom_u16(&mut rd32, pcir + 6) != 0x1b38;
+    let takes_gpc_delta = gpc_div2 && !matches!(prom_u16(&mut rd32, pcir + 6), 0x1b38 | 0x1bb3);
 
     // Section 1: map overclockable MASTER domains in Clock Domains 3.0/3.5 (`usage == 1`
     // with non-zero signed 16-bit MHz delta bounds at entry `+3..+7`) to find the slots of
@@ -6179,6 +6179,18 @@ pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 300_000,
 };
 
+/// Tesla P4 (`GP104`, `10de:1bb3`) fallback board envelope: min 60 W, default 75 W, max 75 W,
+/// observed via stock `580.178.04` `nvidia-smi -q -d POWER` (`Min Power Limit: 60.00 W`,
+/// `Default Power Limit: 75.00 W`, `Max Power Limit: 75.00 W`, VBIOS `86.04.55.00.01`,
+/// Power Policy v3.0 `tgpPolicyIdx = 2`) [O].
+/// Used only when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read);
+/// live hardware loads VBIOS limits via `read_prom_vbios_pwr_limits`, matching stock behavior.
+pub const GP104_TESLA_P4_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 60_000,
+    default_mw: 75_000,
+    max_mw: 75_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
@@ -6187,6 +6199,8 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
         GP102_GTX_1080_TI_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 4 && dev == 0x1bb3 {
+        GP104_TESLA_P4_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6 | 0x1dba) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
@@ -14179,8 +14193,8 @@ mod tests {
             merged.map(|c| (c.p0_gpc_max_khz, c.boost_gpc_khz, c.cuda_max_gpc_khz)),
             Some((1_582_000, 1_582_000, 1_582_000))
         );
-        // A Tesla P40 takes no graphics delta: its own clock tables have no rule for one.
-        for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None)] {
+        // Tesla P40 (1b38) and Tesla P4 (1bb3) take no graphics delta: their own clock tables have no rule for one.
+        for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None), (0x1bb3, None)] {
             let mut rom = zotac1070;
             rom[0x46..0x48].copy_from_slice(&device.to_le_bytes());
             (rom[0x2800 + 11], rom[0x2800 + 16], rom[0x2800 + 21]) = (0, 0, 0);
@@ -18029,6 +18043,29 @@ mod tests {
         assert_eq!(
             pwr_limits_for_board(GP102_ARCH, GP102_P40_PCI),
             pwr_limits_for_arch(GP102_ARCH)
+        );
+        // Tesla P4 (GP104, 10de:1bb3) uses its 60..=75 W fallback envelope while other GP104
+        // boards (e.g. GTX 1080 10de:1b80) stay on the generic GP10x fallback.
+        const GP104_ARCH: [u32; 3] = [0x130, 4, 0xa1];
+        assert_eq!(
+            pwr_limits_for_board(GP104_ARCH, 0x1bb3_10de),
+            GP104_TESLA_P4_PWR_LIMITS
+        );
+        assert_eq!(
+            pwr_limits_for_board(GP104_ARCH, 0x1b80_10de),
+            pwr_limits_for_arch(GP104_ARCH)
+        );
+        let mut p4_facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        assert_eq!(p4_facts.pwr_limits(), GP104_TESLA_P4_PWR_LIMITS);
+        assert_eq!(p4_facts.power_limit_mw, 75_000);
+        assert_pwr_arb_cases(
+            &mut p4_facts,
+            &[
+                (75_000, true, 75_000),
+                (76_000, false, 75_000),
+                (59_000, false, 75_000),
+                (60_000, true, 60_000),
+            ],
         );
 
         // Before VBIOS limits are loaded, GpuFacts uses the 125..=300 W GTX 1080 Ti fallback
