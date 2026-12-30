@@ -197,6 +197,8 @@ impl RollbackLog {
     }
 
     fn rollback<R: RegisterIo>(&self, io: &mut R, orig: NvStatus) -> Gp104LatchError {
+        // stock divergence SD-5070: stock keeps partial writes on failure; this restores
+        // journaled writes in reverse order. See docs/STOCK_DIVERGENCES.md.
         let mut err = Gp104LatchError::clean(orig);
         for &(addr, prev) in self.entries.iter().take(self.len).rev() {
             if let Err(status) = io.write32(addr, prev) {
@@ -284,6 +286,9 @@ fn validate_substate_cfg(cfg: &Gp104LatchConfig) -> Result<(), NvStatus> {
     Ok(())
 }
 
+// stock divergence SD-5070: stock `_nv017819rm` writes `0x88a20 | 1` without a busy check;
+// this fails closed with `INVALID_STATE` when `0x88a20[0]` is already set. See
+// docs/STOCK_DIVERGENCES.md.
 fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     log: &mut RollbackLog,
@@ -314,8 +319,10 @@ fn substate_step<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
-/// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): verify `0x88a20[0]` is idle, write `0x88a10`,
-/// trigger `0x88a20[0]`, and poll.
+/// `_nv017819rm` (`0x10a330`, GP104 slot `0x630`): write `0x88a10`, trigger `0x88a20[0]`, and poll.
+///
+/// Unlike stock `_nv017819rm`, this port first checks that `0x88a20[0]` is idle and rolls back
+/// journaled writes on failure (stock divergence SD-5070; see `docs/STOCK_DIVERGENCES.md`).
 pub fn program_substate_timing<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
     cfg: &Gp104LatchConfig,
