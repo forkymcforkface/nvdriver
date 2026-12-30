@@ -166,6 +166,7 @@ impl Gp104LatchError {
 struct RollbackLog {
     entries: [(u32, u32); MAX_ROLLBACK_ENTRIES],
     len: usize,
+    writes: usize,
 }
 
 impl RollbackLog {
@@ -173,28 +174,26 @@ impl RollbackLog {
         Self {
             entries: [(0, 0); MAX_ROLLBACK_ENTRIES],
             len: 0,
+            writes: 0,
         }
     }
 
-    fn ensure_capacity(&self, addr: u32) -> Result<(), NvStatus> {
-        if self.len < MAX_ROLLBACK_ENTRIES
-            || self.entries.iter().take(self.len).any(|&(a, _)| a == addr)
-        {
-            return Ok(());
-        }
-        Err(NvStatus::INVALID_ARGUMENT)
-    }
-
-    fn record_once(&mut self, addr: u32, prev: u32) -> Result<(), NvStatus> {
+    fn reserve_slot(&self, addr: u32) -> Result<Option<usize>, NvStatus> {
         if self.entries.iter().take(self.len).any(|&(a, _)| a == addr) {
-            return Ok(());
+            return Ok(None);
         }
         if self.len >= MAX_ROLLBACK_ENTRIES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        self.entries[self.len] = (addr, prev);
-        self.len += 1;
-        Ok(())
+        Ok(Some(self.len))
+    }
+
+    fn commit_slot(&mut self, slot: Option<usize>, addr: u32, prev: u32) {
+        if let Some(idx) = slot {
+            self.entries[idx] = (addr, prev);
+            self.len = idx + 1;
+        }
+        self.writes += 1;
     }
 
     fn rollback<R: RegisterIo>(&self, io: &mut R, orig: NvStatus) -> Gp104LatchError {
@@ -218,7 +217,7 @@ where
 {
     let mut log = RollbackLog::new();
     match op(io, &mut log) {
-        Ok(val) => Ok((val, log.len)),
+        Ok(val) => Ok((val, log.writes)),
         Err(status) => Err(log.rollback(io, status)),
     }
 }
@@ -231,12 +230,13 @@ fn write_rmw_with_prev<R: RegisterIo>(
     clear: u32,
     set: u32,
 ) -> Result<u32, NvStatus> {
-    if let Some(journal) = log.as_deref() {
-        journal.ensure_capacity(addr)?;
-    }
+    let slot = match log.as_deref() {
+        Some(journal) => Some(journal.reserve_slot(addr)?),
+        None => None,
+    };
     io.write32(addr, latch_rmw(prev, clear, set))?;
-    if let Some(journal) = log {
-        journal.record_once(addr, prev)?;
+    if let (Some(journal), Some(slot)) = (log, slot) {
+        journal.commit_slot(slot, addr, prev);
     }
     Ok(prev)
 }
@@ -548,9 +548,11 @@ mod tests {
         assert_eq!(io.regs[&NV_XVE_PRIV_XV_0], 0xe600_0195);
         assert_eq!(set_xv_transition_gate(&mut io, false), Ok(0xe600_0195));
         assert_eq!(io.regs[&NV_XVE_PRIV_XV_0], 0xe000_0195);
-        assert_eq!(set_xp_link_gate(&mut io, false), Ok(0x0200_a043));
+        io.regs.insert(NV_XP_B980, 0x02a5_a043);
+        assert_eq!(set_xp_link_gate(&mut io, false), Ok(0x02a5_a043));
         assert_eq!(io.regs[&NV_XP_B980], 0x0202_a043);
-        assert_eq!(set_xp_link_gate(&mut io, true), Ok(0x0202_a043));
+        io.regs.insert(NV_XP_B980, 0x02a5_a043);
+        assert_eq!(set_xp_link_gate(&mut io, true), Ok(0x02a5_a043));
         assert_eq!(io.regs[&NV_XP_B980], 0x0200_a043);
         assert_eq!(set_xp_latch_mode(&mut io, 0x0a, 0x02), Ok(0x53ff_0000));
         assert_eq!(io.regs[&NV_XP_B900], 0xabff_0000);
@@ -574,6 +576,8 @@ mod tests {
         assert_eq!(out.fbp_mask, 0x0f);
         assert_eq!(out.substate_ctrl_after, 0x600);
         assert_eq!(out.rank_bits_written, FBPA_RANK_P0_VALUE);
+        assert_eq!(out.steps_written, io.writes.len());
+        assert_eq!(out.steps_written, 10);
         assert!(delays.is_empty());
         let r = [
             0x88150, 0x8b980, 0x88150, 0x8b900, 0x88a10, 0x88a20, 0x88a20, 0x900050, 0x904050,
@@ -602,14 +606,19 @@ mod tests {
             fbp_mask: 0b1010,
             ..Default::default()
         };
-        latch_safe_to_p0(&mut io, &cfg, |_| {}).unwrap();
+        let p0_out = latch_safe_to_p0(&mut io, &cfg, |_| {}).unwrap();
+        assert_eq!(p0_out.steps_written, io.writes.len());
+        assert_eq!(p0_out.steps_written, 8);
         assert_eq!(io.regs[&0x900050], 0xff00_04e3);
         assert_eq!(io.regs[&0x904050], 0xff00_10e7);
         assert_eq!(io.regs[&0x908050], 0xff00_04f1);
         assert_eq!(io.regs[&0x90c050], 0xff00_10f5);
         io.a20_poll_reads = 0;
+        let writes_before = io.writes.len();
         let out = unlatch_p0_to_safe(&mut io, &cfg, |_| {}).unwrap();
         assert_eq!(out.direction, MclkTransitionDirection::P0ToSafe);
+        assert_eq!(out.steps_written, io.writes.len() - writes_before);
+        assert_eq!(out.steps_written, 8);
         assert_eq!(io.regs[&NV_XP_B900], 0x53ff_0000);
         assert_eq!(io.regs[&LATCH_SUBSTATE_88A10], 0x0864_0864);
         assert_eq!(io.regs[&0x904050], 0xff00_04e7);
@@ -621,7 +630,9 @@ mod tests {
             broadcast_rank: true,
             ..Default::default()
         };
-        latch_safe_to_p0(&mut bc_diff, &bc_cfg, |_| {}).unwrap();
+        let bc_diff_out = latch_safe_to_p0(&mut bc_diff, &bc_cfg, |_| {}).unwrap();
+        assert_eq!(bc_diff_out.steps_written, bc_diff.writes.len());
+        assert_eq!(bc_diff_out.steps_written, 10);
         assert!(!bc_diff.writes.iter().any(|&(a, _)| a == FBPA_BROADCAST_050));
         assert_eq!(bc_diff.regs[&0x900050], 0xff00_10e3);
         assert_eq!(bc_diff.regs[&0x904050], 0xff00_10e7);
@@ -651,7 +662,9 @@ mod tests {
         for addr in [0x900050, 0x904050, 0x908050, 0x90c050] {
             bc.regs.insert(addr, 0xff00_04e3);
         }
-        latch_safe_to_p0(&mut bc, &bc_cfg, |_| {}).unwrap();
+        let bc_out = latch_safe_to_p0(&mut bc, &bc_cfg, |_| {}).unwrap();
+        assert_eq!(bc_out.steps_written, bc.writes.len());
+        assert_eq!(bc_out.steps_written, 7);
         assert!(bc.writes.contains(&(FBPA_BROADCAST_050, 0xff00_10e3)));
         for addr in [0x900050, 0x904050, 0x908050, 0x90c050] {
             assert_eq!(bc.regs[&addr], 0xff00_10e3);
