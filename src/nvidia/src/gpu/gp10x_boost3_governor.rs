@@ -824,21 +824,74 @@ impl FailClosedOutcome {
     }
 }
 
+/// Supported GP10x Boost 3.0 board families, centralizing PCI-ID classification,
+/// power-envelope bounds, and governor power bands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boost3Board {
+    Gp102,
+    TeslaP4,
+}
+
+impl Boost3Board {
+    pub const fn for_pci_id(pci_id: u32) -> Option<Self> {
+        match pci_id {
+            PCI_ID_GTX_1080_TI | PCI_ID_TESLA_P40 => Some(Self::Gp102),
+            PCI_ID_TESLA_P4 => Some(Self::TeslaP4),
+            _ => None,
+        }
+    }
+
+    pub const fn power_envelope_bounds_mw(self) -> (u32, u32, u32) {
+        match self {
+            Self::Gp102 => (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW),
+            Self::TeslaP4 => (
+                GP104_TESLA_P4_MIN_POWER_LIMIT_MW,
+                GP104_TESLA_P4_RATED_POWER_MW,
+                GP104_TESLA_P4_MAX_POWER_LIMIT_MW,
+            ),
+        }
+    }
+
+    pub const fn power_bands(self) -> Boost3PowerBands {
+        match self {
+            Self::Gp102 => Boost3PowerBands::GP102,
+            Self::TeslaP4 => Boost3PowerBands::TESLA_P4,
+        }
+    }
+
+    pub fn validate_power_envelope_mw(
+        self,
+        min_mw: u32,
+        rated_mw: u32,
+        max_mw: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let (min_floor, rated_cap, max_ceil) = self.power_envelope_bounds_mw();
+        if min_mw < min_floor
+            || min_mw > rated_mw
+            || rated_mw > max_mw
+            || max_mw > max_ceil
+            || min_mw > rated_cap
+        {
+            return None;
+        }
+        Some((min_mw, rated_mw.min(rated_cap), max_mw))
+    }
+}
+
+/// Converts a Tesla P4 INA3221 CH0 (`INPUT_PEX12V`) milliwatt reading into total board
+/// power (`VBIOS PWR_TOPO ch[0] TOTAL_GPU = ch[3] + ch[4]`) by adding the fixed 3 W
+/// `PEX3V3` slot estimate (`GP104_TESLA_P4_FIXED_PEX3V3_MW`).
+pub const fn tesla_p4_total_power_mw(ch0_pex12v_mw: u32) -> u32 {
+    ch0_pex12v_mw.saturating_add(GP104_TESLA_P4_FIXED_PEX3V3_MW)
+}
+
 /// The `(min, default, max)` power-limit envelope in mW of a VBIOS TOTAL_GPU policy entry,
 /// or `None` for one this driver does not accept. The default is the VBIOS rated power
 /// capped at `MAX_RATED_POWER_MW`. An entry whose minimum is above that cap is refused
 /// rather than clamped: a clamped minimum would advertise and accept limits the table
 /// itself excludes.
 pub fn power_envelope_mw(min_mw: u32, rated_mw: u32, max_mw: u32) -> Option<(u32, u32, u32)> {
-    if min_mw < MIN_POWER_LIMIT_MW
-        || min_mw > rated_mw
-        || rated_mw > max_mw
-        || max_mw > MAX_POWER_LIMIT_MW
-        || min_mw > MAX_RATED_POWER_MW
-    {
-        return None;
-    }
-    Some((min_mw, rated_mw.min(MAX_RATED_POWER_MW), max_mw))
+    Boost3Board::Gp102.validate_power_envelope_mw(min_mw, rated_mw, max_mw)
 }
 
 /// Board-scoped `(min, default, max)` power-limit envelope in mW for GP102 (`125..=350 W`)
@@ -849,21 +902,7 @@ pub fn power_envelope_mw_for_pci_id(
     rated_mw: u32,
     max_mw: u32,
 ) -> Option<(u32, u32, u32)> {
-    match pci_id {
-        PCI_ID_GTX_1080_TI | PCI_ID_TESLA_P40 => power_envelope_mw(min_mw, rated_mw, max_mw),
-        PCI_ID_TESLA_P4 => {
-            if min_mw < GP104_TESLA_P4_MIN_POWER_LIMIT_MW
-                || min_mw > rated_mw
-                || rated_mw > max_mw
-                || max_mw > GP104_TESLA_P4_MAX_POWER_LIMIT_MW
-                || min_mw > GP104_TESLA_P4_RATED_POWER_MW
-            {
-                return None;
-            }
-            Some((min_mw, rated_mw.min(GP104_TESLA_P4_RATED_POWER_MW), max_mw))
-        }
-        _ => None,
-    }
+    Boost3Board::for_pci_id(pci_id)?.validate_power_envelope_mw(min_mw, rated_mw, max_mw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1255,10 +1294,9 @@ impl Boost3PowerBands {
     };
 
     pub const fn for_pci_id(pci_id: u32) -> Option<Self> {
-        match pci_id {
-            PCI_ID_GTX_1080_TI | PCI_ID_TESLA_P40 => Some(Self::GP102),
-            PCI_ID_TESLA_P4 => Some(Self::TESLA_P4),
-            _ => None,
+        match Boost3Board::for_pci_id(pci_id) {
+            Some(board) => Some(board.power_bands()),
+            None => None,
         }
     }
 }
@@ -1911,9 +1949,23 @@ mod tests {
         le::idx::put_u32(&mut status, 0x10 + 0x14, 12_100_000);
         le::idx::put_u32(&mut status, 0x10 + 0x60 + 0x0c, 18_000);
         let pex12v_mw = parse_pmgr_channel_status_mw(GP104_TESLA_P4_INA3221, &status).unwrap();
-        assert_eq!(pex12v_mw + GP104_TESLA_P4_FIXED_PEX3V3_MW, 24_810);
+        assert_eq!(tesla_p4_total_power_mw(pex12v_mw), 24_810);
+        assert_eq!(tesla_p4_total_power_mw(u32::MAX), u32::MAX);
 
-        // Board band selection and 75 W / 60 W Tesla P4 governor dynamics.
+        // Board classification, band selection, and 75 W / 60 W Tesla P4 governor dynamics.
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_TESLA_P4),
+            Some(Boost3Board::TeslaP4)
+        );
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_GTX_1080_TI),
+            Some(Boost3Board::Gp102)
+        );
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_TESLA_P40),
+            Some(Boost3Board::Gp102)
+        );
+        assert_eq!(Boost3Board::for_pci_id(0x1b80_10de), None);
         let p4_bands = Boost3PowerBands::for_pci_id(PCI_ID_TESLA_P4).unwrap();
         assert_eq!(p4_bands, Boost3PowerBands::TESLA_P4);
         assert_eq!(
@@ -2036,6 +2088,50 @@ mod tests {
             .target_idx,
             2
         );
+        // Exact 20 W headroom boundary (55 W vs 75 W cap): still takes crisp +2 bins/tick.
+        let mut exact20 = Boost3Governor::new();
+        exact20.reset_at(10);
+        assert_eq!(
+            exact20
+                .step_with_floor_and_bands(
+                    Some(60),
+                    Some(55_000),
+                    Boost3FaultKind::None,
+                    40,
+                    10,
+                    0,
+                    39,
+                    75_000,
+                    84,
+                    false,
+                    p4_bands,
+                )
+                .target_idx,
+            12
+        );
+        // Exact 15 W headroom boundary (60 W vs 75 W cap): medium +1 bin / 2 ticks (not heavy 1/8).
+        let mut exact15 = Boost3Governor::new();
+        exact15.reset_at(10);
+        let e15_steps: std::vec::Vec<usize> = (0..3)
+            .map(|_| {
+                exact15
+                    .step_with_floor_and_bands(
+                        Some(60),
+                        Some(60_000),
+                        Boost3FaultKind::None,
+                        40,
+                        10,
+                        0,
+                        39,
+                        75_000,
+                        84,
+                        false,
+                        p4_bands,
+                    )
+                    .target_idx
+            })
+            .collect();
+        assert_eq!(e15_steps, [11, 11, 12]);
         // Medium headroom (58 W vs 75 W cap -> 17 W headroom, EMA >= 15 W): +1 bin every 2 ticks.
         let mut med = Boost3Governor::new();
         med.reset_at(10);
