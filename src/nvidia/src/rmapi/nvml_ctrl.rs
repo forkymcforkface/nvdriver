@@ -7545,6 +7545,31 @@ const fn is_master_clk_prog_kind(kind: u8) -> bool {
     kind == 3 || kind == 4
 }
 
+/// Writes master clock-programming slave entries (`kind == 3` 2-byte ratio slots at `ratio_off`,
+/// else 4-byte table slots at `table_off`) after filling the unused slot range with `0xff`.
+fn write_clk_prog_slaves(
+    e: &mut [u8],
+    ratio_off: usize,
+    table_off: usize,
+    kind: u8,
+    prog: &[u8],
+    scnt: usize,
+) {
+    if kind == 3 {
+        crate::le::idx::fill(&mut e[ratio_off..ratio_off + MAX_CLK_PROG_SLAVES * 2], 0xff);
+        for s in 0..scnt {
+            let b = CLK_PROG_SLAVES_OFF + s * 3;
+            (e[ratio_off + s * 2], e[ratio_off + s * 2 + 1]) = (prog[b], prog[b + 1]);
+        }
+    } else {
+        crate::le::idx::fill(&mut e[table_off..table_off + MAX_CLK_PROG_SLAVES * 4], 0xff);
+        for s in 0..scnt {
+            let (off, b) = (table_off + s * 4, CLK_PROG_SLAVES_OFF + s * 3);
+            (e[off], e[off + 1], e[off + 2], e[off + 3]) = (prog[b], 0, prog[b + 1], prog[b + 2]);
+        }
+    }
+}
+
 /// `0x2080901d` (`NV2080_CTRL_CMD_CLK_CLK_PROGS_GET_INFO`, 32680 B) on Tesla P4/P40 from VBIOS
 /// Clock Programming Table 1.0 (`_nv057561rm` -> `_nv012784rm` -> `_nv017920rm` -> `_nv012786rm`
 /// -> `_nv020757rm` / `_nv020755rm` / `_nv020777rm` / `_nv020778rm` / `_nv020779rm`, plus VF
@@ -7593,20 +7618,7 @@ pub fn clk_progs_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvS
             put(e, 0x28, p2);
             put(e, 0x2c, p3);
             put(e, 0x30, u32::from(delta_uv));
-            if kind == 3 {
-                crate::le::idx::fill(&mut e[0x35..0x41], 0xff);
-                for s in 0..scnt {
-                    let b = CLK_PROG_SLAVES_OFF + s * 3;
-                    (e[0x35 + s * 2], e[0x36 + s * 2]) = (prog[b], prog[b + 1]);
-                }
-            } else {
-                crate::le::idx::fill(&mut e[0x36..0x4e], 0xff);
-                for s in 0..scnt {
-                    let (off, b) = (0x36 + s * 4, CLK_PROG_SLAVES_OFF + s * 3);
-                    (e[off], e[off + 1], e[off + 2], e[off + 3]) =
-                        (prog[b], 0, prog[b + 1], prog[b + 2]);
-                }
-            }
+            write_clk_prog_slaves(e, 0x35, 0x36, kind, prog, scnt);
         }
     }
     let mut next_vf = 0u16;
@@ -7689,20 +7701,7 @@ pub fn clk_progs_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> 
         (e[0], e[1]) = (kind, kind);
         if is_master_clk_prog_kind(kind) {
             crate::le::idx::zero(&mut e[0x08..0x30]);
-            if kind == 3 {
-                crate::le::idx::fill(&mut e[0x31..0x3d], 0xff);
-                for s in 0..scnt {
-                    let b = CLK_PROG_SLAVES_OFF + s * 3;
-                    (e[0x31 + s * 2], e[0x32 + s * 2]) = (prog[b], prog[b + 1]);
-                }
-            } else {
-                crate::le::idx::fill(&mut e[0x32..0x4a], 0xff);
-                for s in 0..scnt {
-                    let (off, b) = (0x32 + s * 4, CLK_PROG_SLAVES_OFF + s * 3);
-                    (e[off], e[off + 1], e[off + 2], e[off + 3]) =
-                        (prog[b], 0, prog[b + 1], prog[b + 2]);
-                }
-            }
+            write_clk_prog_slaves(e, 0x31, 0x32, kind, prog, scnt);
         }
     }
     status::OK
