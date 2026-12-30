@@ -202,11 +202,15 @@ impl EngineRegisters {
         Ok(())
     }
 
+    fn reset_mask(reset_bit: u8) -> Result<u32, NvStatus> {
+        1u32.checked_shl(reset_bit.into()).ok_or(INVALID_ARGUMENT)
+    }
+
     /// `_nv046446rm` -> `_nv028773rm` -> `_nv028772rm` -> `_nv028467rm(false)`.
     /// Verifies the `PMC_ENABLE` bit actually cleared (returning `INVALID_STATE` if
     /// stuck) so the caller only releases the framebuffer image after observed reset.
     pub fn hold_reset<S: ResetIo>(self, io: &mut S, reset_bit: u8) -> Result<(), NvStatus> {
-        let mask = 1u32.checked_shl(reset_bit.into()).ok_or(INVALID_ARGUMENT)?;
+        let mask = Self::reset_mask(reset_bit)?;
         if io.read32(falcon::PMC_ENABLE)? & mask == 0 {
             return Ok(());
         }
@@ -224,8 +228,9 @@ impl EngineRegisters {
     /// returning the cached `_nv028484rm` version field.
     ///
     /// On any post-enable error (including incomplete IMEM/DMEM scrub on timeout),
-    /// attempts to re-assert [`Self::hold_reset`] before returning the error so the
-    /// engine is not left running in an uninitialized state.
+    /// re-asserts [`Self::hold_reset`] before returning so the engine is not left
+    /// running in an uninitialized state; if rollback itself fails (e.g., sticky
+    /// `PMC_ENABLE`), that error is propagated directly.
     pub fn reset_for_boot<S: ResetIo>(
         self,
         io: &mut S,
@@ -233,7 +238,7 @@ impl EngineRegisters {
         gpu_de0: u32,
         skip_scrub: bool,
     ) -> Result<u8, NvStatus> {
-        let mask = 1u32.checked_shl(reset_bit.into()).ok_or(INVALID_ARGUMENT)?;
+        let mask = Self::reset_mask(reset_bit)?;
         self.hold_reset(io, reset_bit)?;
         self.change_enable(io, mask, true)?;
         let result = (|| -> Result<u8, NvStatus> {
@@ -257,7 +262,7 @@ impl EngineRegisters {
             Ok(version)
         })();
         if result.is_err() {
-            let _ = self.hold_reset(io, reset_bit);
+            self.hold_reset(io, reset_bit)?;
         }
         result
     }
@@ -468,6 +473,27 @@ mod tests {
         assert!(io.ops.contains(&(true, 0x1cc128, 0x15a)));
         assert_eq!(io.ops.last(), Some(&(true, 0x1cc130, 2)));
 
+        // Uncached version == 0 reads HWCFG1 to select 40-bit vs 49-bit DMA ceiling.
+        let mut uncached40 = Trace::with_ready(0);
+        assert_eq!(
+            enc1.boot_framebuffer(&mut uncached40, 1u64 << 40, &segments, 0),
+            Err(INVALID_ARGUMENT)
+        );
+        assert_eq!(uncached40.ops, [(false, 0x1cc12c, 4), (false, 0x1cc12c, 4)]);
+        let mut uncached49 = Trace {
+            hwcfg1: 6,
+            ..Trace::with_ready(0)
+        };
+        enc1.boot_framebuffer(
+            &mut uncached49,
+            (0x15au64 << 40) | 0x4000_0000,
+            &segments,
+            0,
+        )
+        .unwrap();
+        assert_eq!(uncached49.ops.first(), Some(&(false, 0x1cc12c, 6)));
+        assert!(uncached49.ops.contains(&(true, 0x1cc128, 0x15a)));
+
         // IMEM overflow (> 0x10 * 256 = 0x1000) returns OUT_OF_RANGE before any DMA write.
         let big_segs =
             ImageSegments::parse(&segment_bytes([0, 0x1100, 0x1100, 0x100]), 0x1200).unwrap();
@@ -541,7 +567,7 @@ mod tests {
             assert_eq!(to.pmc_enable & (1 << 18), 0);
         }
 
-        // Sticky PMC_ENABLE bit fails hold_reset with INVALID_STATE.
+        // Sticky PMC_ENABLE bit fails hold_reset with INVALID_STATE and propagates out of reset_for_boot rollback.
         let mut sticky = Trace {
             pmc_enable: 1 << 18,
             pmc_sticky_mask: 1 << 18,
@@ -554,6 +580,19 @@ mod tests {
             ),
             (Err(INVALID_STATE), Err(INVALID_ARGUMENT))
         );
+        let mut sticky_rollback = Trace {
+            pmc_enable: 0,
+            pmc_sticky_mask: 1 << 18,
+            hwcfg1: 4,
+            dmactl_scrub_polls: 4,
+            timeout_status: Some(falcon::TIMEOUT),
+            ..Trace::default()
+        };
+        assert_eq!(
+            enc.reset_for_boot(&mut sticky_rollback, 18, 0x1234, false),
+            Err(INVALID_STATE)
+        );
+        assert_ne!(sticky_rollback.pmc_enable & (1 << 18), 0);
     }
 
     #[test]
