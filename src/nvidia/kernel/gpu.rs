@@ -92,6 +92,8 @@ pub(crate) struct PendingPmuVoltRestore {
 /// startup or park exit could not confirm SEC2 retirement, PMU stop/reset,
 /// PRAMIN restoration, or WPR1 unlock.
 ///
+/// Unresolved GP104 PMU-I2C hardware obligations (WPR1, PMU, SEC2, PRAMIN,
+/// or pending PGRAPH re-gating) carried across session failure and PCI rebind.
 /// Stored in compact scalar fields (`32` bytes) so `Cell` reads/writes never
 /// trigger LLVM `memcpy` emission in the kernel object.
 #[derive(Clone, Copy, Default)]
@@ -101,6 +103,7 @@ pub(crate) struct Gp104PmuI2cRecovery {
     sec2_saved_irq: u32,
     sec2_completion: u32,
     flags: u16,
+    gr_flags: u8,
 }
 
 impl Gp104PmuI2cRecovery {
@@ -129,6 +132,8 @@ impl Gp104PmuI2cRecovery {
     /// A cold-POST or ACR-unload DMA context is still retained on this binding
     /// and has not yet been drained by `close_dma()`.
     const DMA_RETAINED: u16 = 1 << 15;
+    /// `NV_PMC_ENABLE_PGRAPH` was ungated for ACR unload and still needs gating.
+    const PGRAPH_RESTORE_GATED: u8 = 1 << 0;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -153,6 +158,7 @@ impl Gp104PmuI2cRecovery {
                 | Self::SEC2_PRESENT
                 | Self::DMA_RETAINED)
             == 0
+            && (self.gr_flags & Self::PGRAPH_RESTORE_GATED) == 0
     }
 
     pub(crate) const fn wpr_unresolved(self) -> bool {
@@ -197,6 +203,18 @@ impl Gp104PmuI2cRecovery {
     pub(crate) fn set_wpr_obligation(&mut self, owned: bool) {
         self.set_wpr_owned(owned);
         self.set_wpr_unresolved(owned);
+    }
+
+    pub(crate) const fn pgraph_restore_gated(self) -> bool {
+        self.gr_flags & Self::PGRAPH_RESTORE_GATED != 0
+    }
+
+    pub(crate) fn set_pgraph_restore_gated(&mut self, value: bool) {
+        if value {
+            self.gr_flags |= Self::PGRAPH_RESTORE_GATED;
+        } else {
+            self.gr_flags &= !Self::PGRAPH_RESTORE_GATED;
+        }
     }
 
     pub(crate) const fn pmu_unresolved(self) -> bool {
@@ -311,6 +329,7 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
                 | Self::DMA_RETAINED);
+        self.gr_flags |= extra.gr_flags & Self::PGRAPH_RESTORE_GATED;
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -324,6 +343,7 @@ impl Gp104PmuI2cRecovery {
         dst.sec2_saved_irq = self.sec2_saved_irq;
         dst.sec2_completion = self.sec2_completion;
         dst.flags = self.flags;
+        dst.gr_flags = self.gr_flags;
     }
 
     #[inline(never)]
@@ -333,6 +353,7 @@ impl Gp104PmuI2cRecovery {
         self.sec2_saved_irq = 0;
         self.sec2_completion = 0;
         self.flags = 0;
+        self.gr_flags = 0;
     }
 }
 
@@ -3246,6 +3267,7 @@ const EMPTY_RETAINED_GP104: RetainedGp104Slot = RetainedGp104Slot {
         sec2_saved_irq: 0,
         sec2_completion: 0,
         flags: 0,
+        gr_flags: 0,
     },
 };
 
