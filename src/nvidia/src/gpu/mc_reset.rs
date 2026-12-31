@@ -199,6 +199,9 @@ pub const fn interrupt_enable_state(enable: u32, gpu_dec: u32) -> u32 {
 /// ORs `0x0200_0000` on GV100), and FIFO-backed reset-bit lookup (`CE0..=CE5` on GP104
 /// vs `CE0..=CE8` on GV100).
 ///
+/// No production caller yet: only the tests call this function, so the GP104
+/// `NV_PMC_ENABLE` translation is not wired into the load path.
+///
 /// For FIFO-backed engines, `fifo_reset_bit_by_mc_idx` returns `Ok(Some(bit))` to
 /// include `1 << (bit & 0x1f)`, `Ok(None)` when stock's FIFO lookup returned non-OK
 /// (logged and skipped while continuing the scan), or `Err(status)` to abort without
@@ -420,6 +423,9 @@ pub fn reset_engines<S: Services>(
 }
 
 /// GP104 (`chip HAL 0x1f`) `_nv043609rm(gpu, mc, engines, delay)`.
+///
+/// No production caller yet: `fifo/load.rs` and `adapter_start.rs` still use the
+/// GV100 path. Only the tests call this function.
 pub fn gp104_reset_engines<S: Services>(
     services: &mut S,
     inputs: Inputs,
