@@ -22,6 +22,7 @@ pub mod bar0_poll;
 pub mod base_load;
 pub mod base_post_load;
 pub mod base_pre_init;
+pub mod bringup;
 pub mod bus_stage;
 pub mod capability_contract;
 pub mod cbc_compbit;
@@ -164,6 +165,7 @@ pub mod gp10x_boost3_governor;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_lpwr;
 pub mod gp10x_mclk_p0;
+pub mod gpu_arch;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
 pub mod gr_golden;
@@ -194,11 +196,18 @@ pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_ucode;
 pub mod gsp_xid;
+pub mod gv100;
 pub mod gv100_adc_fuses;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
 pub mod gv100_pmu_tables;
+pub mod gv11b_acr;
+pub mod gv11b_bringup;
+pub mod gv11b_dvfs;
+pub mod gv11b_fb;
+pub mod gv11b_fw;
+pub mod gv11b_gr;
 pub mod hbm_clock;
 pub mod hbm_precharge;
 pub mod hbm_temperature;
@@ -215,6 +224,7 @@ pub mod intr_routing;
 pub mod intr_table;
 pub mod kchan;
 pub mod kepler_clk_1371c0;
+pub mod kepler_clk_137da4;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
@@ -222,7 +232,10 @@ pub mod kepler_gr_idle;
 pub mod kepler_hal_slot_map;
 #[cfg(test)]
 mod kepler_hal_slot_map_tests;
+pub mod kepler_mmio_rmw_8c;
 pub mod kepler_pclock_1371c4;
+pub mod kepler_reg_13780c;
+pub mod kepler_reg_writeback;
 pub mod kernel_mc;
 pub mod l2_cache;
 pub mod legacy_hal;
@@ -268,6 +281,8 @@ pub mod pf_construct;
 pub mod pf_reset;
 pub mod pmgr_i2c;
 pub mod pmu_bar2;
+/// Offline GV100 UNIT_CLK table parsing and SET encoding.
+pub mod pmu_clk_groups;
 pub mod pmu_clk_vf_status;
 pub mod pmu_command_memory;
 pub mod pmu_deferred;
@@ -297,6 +312,8 @@ pub mod pramin_plan;
 pub mod pstate40_table;
 pub mod rc_recovery;
 pub mod rc_watchdog;
+pub mod register_aperture;
+pub mod registers;
 pub mod registry_options;
 pub mod rm_ctrl_cache;
 pub mod rom;
@@ -344,9 +361,6 @@ pub mod video_falcon;
 pub mod vrr_gsync;
 pub mod wpr_blob;
 pub mod wpr_shadow;
-
-/// Offline GV100 UNIT_CLK table parsing and SET encoding.
-pub mod pmu_clk_groups;
 
 /// Exact original _nv006055 runtime-to-HAL selector. Callers must select the
 /// actual virtualization/firmware policy; PF monolithic is not a global default.
@@ -788,21 +802,3 @@ mod tests {
         assert_eq!(b.phase(tb), Ok(Phase::Constructed));
     }
 }
-
-pub mod bringup;
-pub mod kepler_clk_137da4;
-pub mod kepler_mmio_rmw_8c;
-
-pub mod register_aperture;
-pub mod registers;
-
-pub mod gpu_arch;
-pub mod gv100;
-pub mod gv11b_acr;
-pub mod gv11b_bringup;
-pub mod gv11b_dvfs;
-pub mod gv11b_fb;
-pub mod gv11b_fw;
-pub mod gv11b_gr;
-pub mod kepler_reg_13780c;
-pub mod kepler_reg_writeback;
