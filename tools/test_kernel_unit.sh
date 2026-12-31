@@ -14,13 +14,24 @@ cc=${CC:-cc}
 . ./tools/host_rlib_env.sh
 "$cc" -fPIC -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock \
     -c tests/dma-mock/ffi.c -o "$out/dma.o"
-"$cc" -fPIC -std=c2x -Wall -Wextra -Werror -pthread -Itests/dma-mock \
-    -c tests/kernel-unit/ffi.c -o "$out/kernel-unit.o"
+ffi_link_args=""
+ffi_count=0
+for src in tests/kernel-unit/ffi_*.c; do
+    [ -f "$src" ] || { echo "error: no tests/kernel-unit/ffi_*.c sources found" >&2; exit 1; }
+    stem=$(basename "$src" .c)
+    obj="$out/$stem.o"
+    "$cc" -fPIC -std=c2x -Wall -Wextra -Werror -pthread -Itests/dma-mock -Itests/kernel-unit \
+        -c "$src" -o "$obj"
+    ffi_link_args="$ffi_link_args -C link-arg=$obj"
+    ffi_count=$((ffi_count + 1))
+done
+[ "$ffi_count" -gt 0 ] || { echo "error: zero kernel-unit ffi objects compiled" >&2; exit 1; }
 
+# shellcheck disable=SC2086 # $ffi_link_args holds -C link-arg=<temp path without spaces>
 "$RUSTC" --edition=2024 --test --crate-name nv_rs_kernel --cfg 'feature="host"' \
     src/nvidia/kernel/lib.rs --extern nv_rs_abi="$HOST_RLIB_DIR/libnv_rs_abi.rlib" \
     --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" -L dependency="$HOST_RLIB_DIR" \
-    -C link-arg="$out/dma.o" -C link-arg="$out/kernel-unit.o" -C link-arg=-lpthread -o "$out/kernel-tests"
+    -C link-arg="$out/dma.o" $ffi_link_args -C link-arg=-lpthread -o "$out/kernel-tests"
 
 if [ "$#" -gt 0 ]; then
     "$out/kernel-tests" "$@" --test-threads=1
