@@ -1850,18 +1850,26 @@ fn build_sec2_mapping(layout: &CarveLayout, hs_len: u32) -> Result<gp106_sec2::M
     .map_err(|_| -22)
 }
 
+fn validated_gp104_netlist<'a>(
+    pack: &Pack<'a>,
+) -> Result<(nv_rs_core::gpu::firmware_pack::Record<'a>, usize), i32> {
+    let rec = pack
+        .descriptor(gp104_gr_boot::GP104_NETLIST_DESCRIPTOR)
+        .ok_or(-2)?;
+    let sz = rec.header.decoded_size as usize;
+    if !(1..=gp104_gr_boot::NETLIST_LIMITS.max_bytes).contains(&sz) {
+        return Err(-22);
+    }
+    Ok((rec, sz))
+}
+
 /// GP104 GR preflight. Packs with GP104 GR records must also carry a netlist
 /// descriptor with a valid decoded size; packs without one are refused (-22 on
 /// GR init) rather than booted without GR init.
 fn gp104_gr_preflight_ok(pack: &Pack<'_>) -> bool {
     wpr_blob::has_all_gp104_gr_records(pack)
         && wpr_blob::Firmware::Gp104.scratch_bytes(pack, None).is_ok()
-        && pack
-            .descriptor(gp104_gr_boot::GP104_NETLIST_DESCRIPTOR)
-            .is_some_and(|r| {
-                (1..=gp104_gr_boot::NETLIST_LIMITS.max_bytes)
-                    .contains(&(r.header.decoded_size as usize))
-            })
+        && validated_gp104_netlist(pack).is_ok()
 }
 
 fn is_gp104_boot0(boot0: u32) -> bool {
@@ -2685,13 +2693,7 @@ impl<R: RegisterIo> gr_golden::Io for GrIo<'_, R> {
 
 #[inline(never)]
 fn unpack_gp104_netlist(pack: &Pack<'_>, ws: &mut Workspace) -> Result<HeapBuf, i32> {
-    let rec = pack
-        .descriptor(gp104_gr_boot::GP104_NETLIST_DESCRIPTOR)
-        .ok_or(-2)?;
-    let sz = rec.header.decoded_size as usize;
-    if sz == 0 || sz > gp104_gr_boot::NETLIST_LIMITS.max_bytes {
-        return Err(-22);
-    }
+    let (rec, sz) = validated_gp104_netlist(pack)?;
     let mut buf = HeapBuf::alloc(sz).ok_or(-12)?;
     let lim = Limits {
         max_output: sz,
@@ -2767,7 +2769,8 @@ fn boot_gr_init(
 }
 
 /// Ungates `NV_PMC_ENABLE_PGRAPH` before stock `0x11413c0` ACR unload resets FECS/GPCCS.
-/// Returns `Ok(true)` when this call enabled PGRAPH (caller must restore), `Ok(false)` if already on.
+/// Returns `Ok(true)` when this call enabled PGRAPH (caller must restore), `Ok(false)` if already on
+/// and FECS/GPCCS IMEM/DMEM scrub has completed.
 fn enable_pgraph_for_acr_unload(
     guard: &mut LockedGpuRegisters,
     keep_pgraph_enabled: bool,
@@ -2778,7 +2781,11 @@ fn enable_pgraph_for_acr_unload(
         return Err(-5);
     }
     if pmc & NV_PMC_ENABLE_PGRAPH != 0 {
-        return Ok(false);
+        return if wait_pgraph_falcon_scrub(&mut Bus(guard)) {
+            Ok(false)
+        } else {
+            Err(-5)
+        };
     }
     if enable_pgraph_if_disabled(&mut Bus(guard)) {
         return Ok(true);
@@ -5030,9 +5037,20 @@ mod tests {
                     fixture_gp104_set_pmc_enable(0xbadf_5040);
                     assert_eq!(enable_pgraph_for_acr_unload(&mut guard, false), Err(-5));
                     fixture_gp104_set_pmc_enable(0x0010_0001 | NV_PMC_ENABLE_PGRAPH);
+                    fixture_gp104_set_gr_dmactl(
+                        legacy_hal::pre_gsp_boot::FALCON_DMACTL_SCRUBBING,
+                        0,
+                    );
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard, true), Err(-5));
+                    assert_eq!(
+                        fixture_gp104_pmc_enable_value(),
+                        0x0010_0001 | NV_PMC_ENABLE_PGRAPH
+                    );
+                    fixture_gp104_set_gr_dmactl(0, 0xbadf_5040);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard, false), Err(-5));
+                    fixture_gp104_set_gr_dmactl(0, 0);
                     assert_eq!(enable_pgraph_for_acr_unload(&mut guard, false), Ok(false));
                     fixture_gp104_set_pmc_enable(0x0010_0001);
-                    fixture_gp104_set_gr_dmactl(0, 0);
                     assert_eq!(enable_pgraph_for_acr_unload(&mut guard, false), Ok(true));
                     assert_eq!(
                         fixture_gp104_pmc_enable_value(),
@@ -5656,7 +5674,10 @@ mod tests {
                     assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Err(-16));
                     assert!(guard.gp104_pmu_i2c_recovery().pgraph_restore_enabled());
                     fixture_gp104_set_pmc_enable(0x0010_0101 | NV_PMC_ENABLE_PGRAPH);
-                    fixture_gp104_set_gr_dmactl(FALCON_DMACTL_SCRUBBING, 0);
+                    fixture_gp104_set_gr_dmactl(
+                        legacy_hal::pre_gsp_boot::FALCON_DMACTL_SCRUBBING,
+                        0,
+                    );
                     assert_eq!(reconcile_non_wpr_under_guard(&mut guard), Err(-16));
                     assert!(guard.gp104_pmu_i2c_recovery().pgraph_restore_enabled());
                     fixture_gp104_set_gr_dmactl(0, 0);
@@ -5667,6 +5688,59 @@ mod tests {
                             && fixture_gp104_pmc_enable_value()
                                 == (0x0010_0101 | NV_PMC_ENABLE_PGRAPH)
                     );
+                }
+                // Warm-reset scrub timeout with `NV_PMC_ENABLE_PGRAPH` still set (`PgraphRestore::Enable`):
+                // `Session::stop` must refuse ACR unload while FECS/GPCCS are still scrubbing rather than
+                // proceeding on `NV_PMC_ENABLE_PGRAPH != 0`, keeping PGRAPH enabled and retaining obligations.
+                {
+                    let unload_img = [0u8; 256];
+                    let unload_hdr = [0u8; 28];
+                    let patch_loc = [0u8; 4];
+                    let sig16 = [0xaau8; 16];
+                    let mut bl_hdr = [0u8; 16];
+                    idx::put_u32(&mut bl_hdr, 12, 0x100);
+                    let unload_pack_bytes = make_pack_from_rows(&[
+                        (0x9000_0010, ACR_UNLOAD_BUNDLE, 0x23, &unload_img),
+                        (0x9000_0011, ACR_UNLOAD_BUNDLE, 0x18, &unload_hdr),
+                        (0x9000_0012, ACR_UNLOAD_SIG_BUNDLE, 0x3b, &patch_loc),
+                        (0x9000_0013, ACR_UNLOAD_SIG_BUNDLE, 0x3d, &sig16),
+                        (0x9000_0014, ACR_UNLOAD_SIG_BUNDLE, 0x39, &sig16),
+                        (acr_unload::LOADER_HEADER, 0, 0, &bl_hdr),
+                        (acr_unload::LOADER_CODE, 0, 0, &unload_img),
+                    ]);
+                    let unload_pack = Pack::parse(&unload_pack_bytes).unwrap();
+                    fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                    fixture_gp104_set_pmc_enable(0x0010_0101 | NV_PMC_ENABLE_PGRAPH);
+                    fixture_gp104_set_gr_dmactl(
+                        legacy_hal::pre_gsp_boot::FALCON_DMACTL_SCRUBBING,
+                        0,
+                    );
+                    let mut sess = make_session_for_test(
+                        CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap(),
+                        None,
+                        true,
+                        None,
+                    );
+                    sess.inner_mut().gr_clients_staged = true;
+                    sess.inner_mut().pgraph_restore = PgraphRestore::Enable;
+                    assert_eq!(sess.stop(&lease, Some(&unload_pack)), Err(-5));
+                    assert_eq!(
+                        fixture_gp104_pmc_enable_value(),
+                        0x0010_0101 | NV_PMC_ENABLE_PGRAPH
+                    );
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let rec = guard.gp104_pmu_i2c_recovery();
+                    assert!(
+                        rec.wpr_unresolved()
+                            && rec.wpr_has_gr_clients()
+                            && rec.pgraph_restore_enabled()
+                            && !rec.pgraph_restore_gated()
+                    );
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard, true), Err(-5));
+                    fixture_gp104_set_gr_dmactl(0, 0);
+                    assert_eq!(enable_pgraph_for_acr_unload(&mut guard, true), Ok(false));
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
                 }
                 // Deferred PGRAPH reset-and-enable via `Session::stop` stays unresolved until
                 // a full reset+scrub succeeds, even if `NV_PMC_ENABLE_PGRAPH` is already set.
