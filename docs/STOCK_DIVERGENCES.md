@@ -7133,3 +7133,17 @@ Existing entries keep their original numbers.
 - **Suspect it when:** A GK104 graphics/compute channel faults or mis-schedules after `translate_ramfc_write` is wired in and expects non-zero RAMFC `0xac` or `0xb8`, or when a kernel-internal privileged channel genuinely requires `0xe4 = 0x20`.
 - **Code:** `src/nvidia/src/gpu/gk104_fifo.rs` (`translate_ramfc_write`, comment `stock divergence SD-5358`).
 - **Status:** open.
+
+### SD-5334: `gp106_sec2_control` fails closed on PCIe bus loss and enabled-state PRI errors, and skips faulted disabled-SEC2 writes
+
+- **Stock:** In 580.178.04 GP106 SEC2 reset, context binding, and halt polling (`_nv028759rm`, `_nv028467rm`, `_nv055862rm`, `_nv028785rm`, `_nv028782rm`), BAR0 control reads are consumed directly without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** Non-diagnostic control, RMW, poll, and `HWCFG1` reads in `bind_wait`, `bind`, `reset`, and `wait_halt` use `bar0_poll::read32_checked`, and `pulse`/`scrub` route `BASE + 0x3c0`, `BASE + 0x40`, and `BASE + 0x10c` through `read_sec2`:
+  - PCIe bus loss (`0xffff_ffff`) fails closed with `INVALID_STATE` (`0x40`) unconditionally, including while SEC2 is disabled in `PMC_ENABLE`.
+  - While SEC2 is enabled in `PMC_ENABLE`, PRI-error words (`0xbad0_0000..=0xbadf_ffff`) on `BASE + 0x3c0`, `BASE + 0x40`, and `BASE + 0x10c` also fail closed with `INVALID_STATE` (`0x40`).
+  - While SEC2 is disabled in `PMC_ENABLE`, PRI-error words return `Ok(None)`: `pulse` skips the `BASE + 0x3c0` RMW instead of fabricating `0` and writing `1`/`0` (except if the deassert read faults after a valid assert write, which fails closed with `INVALID_STATE`), `scrub` skips writing `BASE + 0x40` back, and the `BASE + 0x10c` scrub poll ends.
+  - Timeout diagnostic reads, `PMC_ENABLE` flush reads, and healthy register readbacks are unchanged.
+- **Why:** A lost GPU (`0xffff_ffff`) must never return `OK` or drive register writes, and a PRI error word must never corrupt `ResetFields`, satisfy `wait_halt`, be written back to `BASE + 0x40`, or fabricate full-word `1`/`0` writes to `BASE + 0x3c0`. Skipping writes on PRI error while SEC2 is held disabled in `PMC_ENABLE` keeps the `[true, false, true]` reset sequence able to proceed on GP10x parts whose disabled engine aperture answers with PRI error words (unverified on GP106 capture here; GV100 trace shows `DMACTL` readable across pulses).
+- **Stock's likely reason:** Guess: stock assumes the BAR0 aperture is healthy during SEC2 control sequences and relies on engine-disable ordering rather than per-read fault classification.
+- **Suspect it when:** `bind`, `reset`, or `wait_halt` returns `NV_ERR_INVALID_STATE` (`0x40`) on a PRI-error or `0xffff_ffff` readback, or when a disabled-SEC2 reset skips writing `BASE + 0x3c0`/`BASE + 0x40` without returning an error.
+- **Code:** `src/nvidia/src/gpu/gp106_sec2_control.rs` (`read_sec2`, `scrub`, `pulse`, `reset`, `bind_wait`, `bind`, `wait_halt`, comment `stock divergence SD-5334`).
+- **Status:** open.
