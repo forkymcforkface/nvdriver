@@ -869,3 +869,163 @@ fn quadro_gv100_vpr_enabled_predicate_reads_fuse_2167c_and_runs_scrubber() {
     assert!(io.trace.iter().any(|entry| entry == "fu:2167c"));
     assert!(io.trace.iter().any(|entry| entry == "r:2167c:1"));
 }
+
+#[test]
+fn scrub_predicate_and_vpr_index_fail_closed_on_pri_faults_and_bus_loss() {
+    let inputs = PredicateInputs {
+        nvdec: Some(Nvdec {
+            byte_50: false,
+            byte_423: false,
+        }),
+        sec2_byte_50: Some(false),
+        gpu: GpuFlags {
+            byte_915: true,
+            ..GpuFlags::default()
+        },
+        gpu_90e: false,
+        gpu_914: false,
+        gpu_91f: false,
+        gpu_4de4: 0,
+        max_vpr_index_writes: 16,
+    };
+    for bad in [0xbadf_5000, u32::MAX] {
+        // Fault on REG_1180FC.
+        let mut io_fc = model(&[], &[(REG_1180FC, &[bad])]);
+        assert_eq!(
+            scrub_predicate(&mut io_fc, inputs),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        // Fault on REG_1180F4.
+        let mut io_f4 = model(&[], &[(REG_1180FC, &[0x2070_61bf]), (REG_1180F4, &[bad])]);
+        assert_eq!(
+            scrub_predicate(&mut io_f4, inputs),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        // Fault on VPR_INDEX (u32::MAX would otherwise match index 3!).
+        let mut io_vi = model(
+            &[],
+            &[
+                (REG_1180FC, &[0x2070_61bf, 0x2070_61bf]),
+                (REG_1180F4, &[0x0000_1e00]),
+                (VPR_INDEX, &[bad]),
+            ],
+        );
+        assert_eq!(
+            scrub_predicate(&mut io_vi, inputs),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
+#[test]
+fn mc_reset_fails_closed_on_pri_fault_and_bus_loss_in_pmc_enable() {
+    for bad in [0xbad0_0100, u32::MAX] {
+        let mut io = model(&[], &[(PMC_ENABLE, &[bad])]);
+        // Engine index 1 maps to the non-zero PMC mask 0x1_0000.
+        assert_eq!(
+            mc_reset(&mut io, Some(1), true),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        // The RMW write is never issued after a faulty read.
+        assert!(!io.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
+
+#[test]
+fn direct_load_fails_closed_on_pri_fault_in_base2_readback() {
+    let mut pairs = SLOT_220.to_vec();
+    pairs.push(("bx", "f"));
+    let mut io = model(
+        &pairs,
+        &[
+            (0x200, &[0x1fec_5ff1]),
+            (0x8412c, &[0]),
+            (0x84040, &[7]),
+            (0x8410c, &[0]),
+            (0x84624, &[0xbadf_5000]),
+            (0x84100, &[0x50]),
+            (0x841c4, &[0xaabb_ccdd]),
+        ],
+    );
+    let mut state = falcon(&io);
+    let inputs = run_inputs(&io);
+    let image: Vec<u8> = (0..0x400u32).map(|value| value as u8).collect();
+    let layout = Layout([0x100, 8, 0x10, 6, 1, 0x200, 0x104, 0, 0]);
+    assert_eq!(
+        direct_load(&mut io, &mut state, &inputs, layout, &image),
+        Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+    );
+    // The BASE2_24 OR-write is never issued after a faulty read.
+    assert!(!io.trace.iter().any(|entry| entry.starts_with("w:84624:")));
+}
+
+#[test]
+fn run_fails_closed_on_pri_fault_in_slot_3d8_selection() {
+    // A 48-byte prefix and one empty 64-byte record: the smallest pack that
+    // `Pack::parse` accepts.
+    let mut firmware = [0u8; 112];
+    firmware[..8].copy_from_slice(b"NVRSFW01");
+    firmware[8] = 1;
+    firmware[12] = 1;
+    firmware[72] = 112;
+    let pack = Pack::parse(&firmware).unwrap();
+    for bad in [0xbad0_0000, u32::MAX] {
+        let mut pairs = SLOT_220.to_vec();
+        pairs.push(("nvdec", "1"));
+        pairs.push(("n50", "0"));
+        pairs.push(("n423", "0"));
+        // REG_1180FC reads 0, so the bundle selection needs no VBIOS input.
+        let mut io = model(&pairs, &[(REG_1180FC, &[0]), (REG_21644, &[bad])]);
+        let mut state = falcon(&io);
+        let inputs = run_inputs(&io);
+        let mut workspace = Box::new(Workspace::new());
+        let mut scratch = vec![0u8; 0xf00 + SCRATCH_TAIL_BYTES];
+        let mut memory = MemorySystem::default();
+        assert_eq!(
+            run(
+                &mut io,
+                &pack,
+                &mut workspace,
+                &mut scratch,
+                &mut state,
+                &mut memory,
+                inputs,
+            ),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        // Nothing is written once the slot selection has failed.
+        assert!(!io.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
+
+#[test]
+fn debug_fuse_read_fails_closed_on_pri_fault_and_bus_loss() {
+    for bad in [0xbad0_0000, u32::MAX] {
+        let mut io = model(&[], &[(REG_10AC08, &[bad])]);
+        // `run` propagates this before `firmware_signature::apply`.
+        assert_eq!(
+            read_debug_fuse(&mut io),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+    let mut io = model(&[], &[(REG_10AC08, &[1 << 20])]);
+    assert_eq!(read_debug_fuse(&mut io), Ok(true));
+}
+
+#[test]
+fn reset_phase_fails_closed_on_pri_fault_in_pmc_enable() {
+    // A failed engine lookup leaves no mask, so the PMC_ENABLE read is the
+    // first BAR0 access after the lookup.
+    let mut pairs = SLOT_220.to_vec();
+    pairs.push(("ia", "1"));
+    for bad in [0xbad0_0100, u32::MAX] {
+        let mut io = model(&pairs, &[(PMC_ENABLE, &[bad])]);
+        let mut state = falcon(&io);
+        let inputs = run_inputs(&io);
+        assert_eq!(
+            reset_phase_with(&mut io, &mut state, &inputs, false, &mut NvdecEngine),
+            Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!io.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
