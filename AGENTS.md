@@ -196,7 +196,7 @@ counts whether the first copy is old code or was added in the same commit.
   Then read the diff once for repeated blocks and rules (the same `if`/`clamp`/`store` sequence or the same
   validity test in two places), and check each new `fn` name against the tree (`rg 'fn <name>'`). The scan cannot
   tell a `#[cfg(test)]` module inside a production file from production code: judge those hits by where they are.
-- **Shared kernel files and fixtures.** A new shared file under `src/nvidia/kernel/` must be added to every `#[path]` include list that compiles one of its users (`tests/*/`, `tests/vm/rust_backing.rs`), and a new `#[no_mangle] nv_rs_*` export to the `-u` list in `src/nvidia/Makefile`.
+- **Shared kernel files and fixtures.** A new shared file under `src/nvidia/kernel/` must be added to every `#[path]` include list that compiles one of its users (`tests/*/`, `tests/vm/rust_backing.rs`). Linker `-u nv_rs_*` keeps are derived automatically from `#[unsafe(no_mangle)]` exports in `libnv_rs_kernel.a` by `tools/prepare_kernel_archive.py --exports-out $(OUT)/nv-rust.exports.rsp` — do not add a manual `-u` list back to `src/nvidia/Makefile`.
 
 ---
 

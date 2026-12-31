@@ -101,6 +101,44 @@ class KernelArchiveTest(unittest.TestCase):
             module.prepare(self.source, self.source)
         self.assertEqual(self.source.read_bytes(), original)
 
+    def test_exports_response_file_keeps_only_nv_rs_symbols_and_links(self):
+        self.archive([
+            (
+                "entry.o",
+                ".section .text.nv_rs_beta,\"ax\",@progbits\n.globl nv_rs_beta\nnv_rs_beta: ret\n"
+                ".section .text.nv_rs_alpha,\"ax\",@progbits\n.globl nv_rs_alpha\nnv_rs_alpha: ret\n"
+                ".section .text.other_sym,\"ax\",@progbits\n.globl other_sym\nother_sym: ret\n",
+            ),
+            ("compiler_builtins-any-hash.o", ".text\n.weak strlen\nstrlen: ret\n"),
+            ("compiler_builtins-nv.o", ".text\n.weak memcpy\nmemcpy: ret\n"),
+        ])
+        rsp = self.root / "nv-rust.exports.rsp"
+        kept = module.prepare(self.source, self.destination, exports_out=rsp)
+        self.assertEqual(kept, ["nv_rs_alpha", "nv_rs_beta"])
+        self.assertEqual(rsp.read_text(encoding="utf-8"), "-u nv_rs_alpha\n-u nv_rs_beta\n")
+        linked = self.root / "linked.o"
+        subprocess.run(
+            [
+                "ld", "-r", "--gc-sections", "--whole-archive",
+                str(self.destination), "--no-whole-archive", f"@{rsp}", "-o", str(linked),
+            ],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        symbols = self.symbols(linked)
+        self.assertIn("nv_rs_alpha T", symbols)
+        self.assertIn("nv_rs_beta T", symbols)
+        self.assertNotIn("other_sym T", symbols)
+        self.assertNotIn("strlen W", symbols)
+
+    def test_exports_response_file_refuses_empty_export_set(self):
+        self.archive([("entry.o", ".text\n.globl not_nv_rs\nnot_nv_rs: ret\n")])
+        rsp = self.root / "nv-rust.exports.rsp"
+        with self.assertRaisesRegex(ValueError, "no defined nv_rs_\\*"):
+            module.prepare(self.source, self.destination, exports_out=rsp)
+        self.assertFalse(rsp.exists())
+        self.assertFalse(self.destination.exists())
+
     def test_failed_objcopy_retries_the_kernel_link_recipe(self):
         for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py"):
             copy = self.root / name
@@ -112,6 +150,7 @@ class KernelArchiveTest(unittest.TestCase):
         self.archive([("entry.o", ".text\n.globl nv_rs_protocol_version\nnv_rs_protocol_version: ret\n")])
         archive = self.root / "libnv_rs_kernel.kernel.a"
         self.source.rename(archive)
+        (self.root / "nv-rust.exports.rsp").write_text("-u nv_rs_protocol_version\n", encoding="utf-8")
         product = self.root / "nv-rust.o_binary"
         rustc = self.root / "rustc-must-not-run"
         rustc.write_text("#!/bin/sh\nexit 1\n")

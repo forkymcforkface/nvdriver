@@ -87,13 +87,20 @@ int main(void)
 """
 
 
-def uvm_keep_symbols(makefile: str) -> set[str]:
-    # Collapse recipe continuations and ignore both full-line and shell comments.
+def makefile_uses_auto_exports(makefile: str) -> bool:
     recipes = "\n".join(line.partition("#")[0] for line in
                         makefile.replace("\\\n", " ").splitlines() if line.startswith("\t"))
-    keep_lists = re.findall(r"\$\(foreach name,([^,]+),\s*-u nv_rs_\$\(name\)\)", recipes)
-    return {f"nv_rs_{name}" for keep in keep_lists for name in keep.split()
-            if name.startswith("uvm_iface_")}
+    has_generator = bool(
+        re.search(
+            r"prepare_kernel_archive\.py[^\n]*--exports-out\s+\$\(OUT\)/nv-rust\.exports\.rsp",
+            recipes,
+        )
+    )
+    has_rsp_link = bool(re.search(r"@\$\(OUT\)/nv-rust\.exports\.rsp\b", recipes))
+    has_manual_list = bool(
+        re.search(r"\$\(foreach name,[^,]+,\s*-u nv_rs_\$\(name\)\)", recipes)
+    )
+    return has_generator and has_rsp_link and not has_manual_list
 
 
 class UvmIfaceExportsTests(unittest.TestCase):
@@ -116,14 +123,19 @@ class UvmIfaceExportsTests(unittest.TestCase):
                 with patch.object(Path, "read_text", read_mutated), self.assertRaisesRegex(AssertionError, "diverged"):
                     self.test_uvm_iface_symbol_parity_across_c_rust_and_makefile()
 
-    def test_only_active_linker_keep_entries_count(self):
-        sample = (
+    def test_only_active_auto_export_recipes_count(self):
+        good = (
             "# $(foreach name,uvm_iface_commented,-u nv_rs_$(name))\n"
-            "OTHER := uvm_iface_unrelated\n"
-            "\t$(LD) $(foreach name,uvm_iface_one \\\n"
+            "\tpython3 prepare_kernel_archive.py $< $@ --exports-out $(OUT)/nv-rust.exports.rsp\n"
+            "\t$(LD) -r @$(OUT)/nv-rust.exports.rsp -o $@\n"
+        )
+        self.assertTrue(makefile_uses_auto_exports(good))
+        bad = (
+            good
+            + "\t$(LD) $(foreach name,uvm_iface_one \\\n"
             "\tuvm_iface_two,-u nv_rs_$(name)) # uvm_iface_inline_comment\n"
         )
-        self.assertEqual(uvm_keep_symbols(sample), {"nv_rs_uvm_iface_one", "nv_rs_uvm_iface_two"})
+        self.assertFalse(makefile_uses_auto_exports(bad))
 
     def test_uvm_iface_symbol_parity_across_c_rust_and_makefile(self) -> None:
         c_src = strip_c_comments(UVM_EXPORTS_C.read_text(encoding="utf-8"))
@@ -134,16 +146,18 @@ class UvmIfaceExportsTests(unittest.TestCase):
         c_exports = set(re.findall(r"EXPORT_SYMBOL\(\s*(nv_rs_uvm_iface_\w+)\s*\)", c_src))
         rust_fns = set(
             re.findall(
-                r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_uvm_iface_\w+)\s*\(',
+                r'no_mangle[\s\S]{0,200}?pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_uvm_iface_\w+)\s*\(',
                 rust_src,
             )
         )
-        mk_u = uvm_keep_symbols(mk_src)
 
         self.assertGreaterEqual(len(c_exports), 76)
         self.assertEqual(c_externs, c_exports, "C extern declarations and EXPORT_SYMBOL list diverged")
         self.assertEqual(c_exports, rust_fns, "uvm_iface_exports.c and uvm_interface_ffi.rs diverged")
-        self.assertEqual(c_exports, mk_u, "uvm_iface_exports.c and src/nvidia/Makefile -u list diverged")
+        self.assertTrue(
+            makefile_uses_auto_exports(mk_src),
+            "src/nvidia/Makefile must derive -u nv_rs_* exports via prepare_kernel_archive.py --exports-out $(OUT)/nv-rust.exports.rsp with no manual foreach list",
+        )
 
     @unittest.skipUnless(shutil.which("cc"), "requires C compiler")
     def test_uvm_free_pages_exact_and_c_compilation(self) -> None:

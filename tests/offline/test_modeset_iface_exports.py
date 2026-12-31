@@ -13,17 +13,23 @@ MODESET_FFI_RS = REPO_ROOT / "src/nvidia/kernel/modeset_ffi.rs"
 NVIDIA_MAKEFILE = REPO_ROOT / "src/nvidia/Makefile"
 
 
-def _extract_makefile_keep_symbols(mk_src: str) -> set[str]:
+def _makefile_uses_auto_exports(mk_src: str) -> bool:
     active_lines = [line for line in mk_src.splitlines() if not line.lstrip().startswith("#")]
     joined = "\n".join(active_lines).replace("\\\n", " ")
-    kept: set[str] = set()
-    for match in re.finditer(
-        r"\$\(\s*foreach\s+(\w+)\s*,([^,]+),\s*-u\s+nv_rs_\$\(\1\)\s*\)",
-        joined,
-    ):
-        for name in match.group(2).split():
-            kept.add("nv_rs_" + name)
-    return kept
+    has_generator = bool(
+        re.search(
+            r"prepare_kernel_archive\.py[^\n]*--exports-out\s+\$\(OUT\)/nv-rust\.exports\.rsp",
+            joined,
+        )
+    )
+    has_rsp_link = bool(re.search(r"@\$\(OUT\)/nv-rust\.exports\.rsp\b", joined))
+    has_manual_list = bool(
+        re.search(
+            r"\$\(\s*foreach\s+\w+\s*,[^,]+,\s*-u\s+nv_rs_\$\(\w+\)\s*\)",
+            joined,
+        )
+    )
+    return has_generator and has_rsp_link and not has_manual_list
 
 
 def _strip_c_comments_and_extern_decls(src: str) -> str:
@@ -41,13 +47,16 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
         c_exports = set(re.findall(r"EXPORT_SYMBOL(?:_GPL)?\(\s*(nv_rs_\w+)\s*\)", c_src))
         rust_fns = set(
             re.findall(
-                r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_\w+)\s*\(',
+                r'no_mangle[\s\S]{0,200}?pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_\w+)\s*\(',
                 rust_src,
             )
         )
-        mk_u = _extract_makefile_keep_symbols(mk_src)
 
         self.assertGreaterEqual(len(c_externs), 150)
+        self.assertTrue(
+            _makefile_uses_auto_exports(mk_src),
+            "src/nvidia/Makefile must derive -u nv_rs_* exports via prepare_kernel_archive.py --exports-out $(OUT)/nv-rust.exports.rsp with no manual foreach list",
+        )
         self.assertEqual(
             c_externs - c_exports,
             set(),
@@ -56,17 +65,7 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
         self.assertEqual(
             c_externs - rust_fns,
             set(),
-            "C extern declarations in modeset_iface_exports.c missing from modeset_ffi.rs",
-        )
-        self.assertEqual(
-            c_externs - mk_u,
-            set(),
-            "C extern declarations in modeset_iface_exports.c missing from src/nvidia/Makefile -u list",
-        )
-        self.assertEqual(
-            rust_fns - mk_u,
-            set(),
-            "Rust FFI symbols in modeset_ffi.rs missing from src/nvidia/Makefile -u list",
+            "C extern declarations in modeset_iface_exports.c missing #[unsafe(no_mangle)] definitions in modeset_ffi.rs",
         )
 
         # Every Rust FFI function not exported to nvidia_rs_modeset.ko must still be referenced
@@ -86,14 +85,17 @@ class ModesetIfaceExportsParityTests(unittest.TestCase):
         )
 
     def test_helpers_ignore_makefile_comments_and_c_extern_decls(self) -> None:
-        sample_mk = (
+        good_mk = (
             "# $(foreach name,modeset_commented,-u nv_rs_$(name))\n"
-            "\t$(LD) -r $(foreach name,modeset_real nvkms_real,-u nv_rs_$(name)) -o $@\n"
+            "\tpython3 prepare_kernel_archive.py $< $@ --exports-out $(OUT)/nv-rust.exports.rsp\n"
+            "\t$(LD) -r @$(OUT)/nv-rust.exports.rsp -o $@\n"
         )
-        self.assertEqual(
-            _extract_makefile_keep_symbols(sample_mk),
-            {"nv_rs_modeset_real", "nv_rs_nvkms_real"},
+        self.assertTrue(_makefile_uses_auto_exports(good_mk))
+        manual_mk = (
+            good_mk
+            + "\t$(LD) -r $(foreach name,modeset_real nvkms_real,-u nv_rs_$(name)) -o $@\n"
         )
+        self.assertFalse(_makefile_uses_auto_exports(manual_mk))
 
         decl_only = (
             "/* nv_rs_modeset_retire_gpu() */\n"

@@ -17,7 +17,13 @@ import tempfile
 TOOL_TIMEOUT = 60
 
 
-def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> None:
+def prepare(
+    source: Path,
+    destination: Path,
+    ar: str = "ar",
+    nm: str = "nm",
+    exports_out: Path | None = None,
+) -> list[str]:
     if not source.is_file():
         raise FileNotFoundError(f"source archive not found: {source}")
     if source.resolve() == destination.resolve():
@@ -62,6 +68,24 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
             or members.count(member) != 1
         ):
             raise ValueError(f"cannot safely omit builtin member {member}: {sorted(exports[member])}")
+    removed_set = set(remove)
+    kept_nv_rs = sorted({
+        symbol
+        for member, symbols in exports.items()
+        if member not in removed_set
+        for symbol, kind in symbols
+        if symbol.startswith("nv_rs_") and kind in {"T", "W", "D", "R", "B"}
+    })
+    if exports_out is not None:
+        if exports_out.resolve() in (source.resolve(), destination.resolve()):
+            raise ValueError("exports response file must differ from source and destination")
+        if not kept_nv_rs:
+            raise ValueError(f"no defined nv_rs_* export symbols found in {source}")
+        exports_out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=exports_out.parent) as directory:
+            rsp_tmp = Path(directory) / "exports.rsp"
+            rsp_tmp.write_text("".join(f"-u {sym}\n" for sym in kept_nv_rs), encoding="utf-8")
+            rsp_tmp.replace(exports_out)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         temporary = Path(directory) / "kernel.a"
@@ -69,6 +93,7 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
         if remove:
             subprocess.run([ar, "d", str(temporary), *remove], check=True, timeout=TOOL_TIMEOUT)
         temporary.replace(destination)
+    return kept_nv_rs
 
 
 def main() -> None:
@@ -77,8 +102,9 @@ def main() -> None:
     parser.add_argument("destination", type=Path)
     parser.add_argument("--ar", default="ar")
     parser.add_argument("--nm", default="nm")
+    parser.add_argument("--exports-out", type=Path, default=None)
     args = parser.parse_args()
-    prepare(args.source, args.destination, args.ar, args.nm)
+    prepare(args.source, args.destination, args.ar, args.nm, args.exports_out)
 
 
 if __name__ == "__main__":
