@@ -232,6 +232,21 @@ fn empty_firmware_pack() -> Vec<u8> {
     firmware_pack(&[(1, &[])])
 }
 
+#[test]
+fn prepare_fails_closed_on_pri_fault_in_debug_fuse_read() {
+    let firmware = firmware_pack(&[(LOADER_CODE, &[0; 16])]);
+    let pack = Pack::parse(&firmware).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let mut scratch = vec![0u8; 0x2_0000];
+    for bad in [0xbadf_5000, u32::MAX] {
+        let mut io = model("fail=", &format!("{:x}={bad:x}", flcn::REG_10AC08), "", &[]);
+        assert_eq!(
+            prepare(&mut io, &pack, &mut workspace, &mut scratch).err(),
+            Some(Error::Provider(crate::rmapi::status::INVALID_STATE))
+        );
+    }
+}
+
 fn gv100_preos_model() -> Model {
     let mut io = gp104_cold_pmu();
     io.inputs.insert("vreal".into(), "1".into());

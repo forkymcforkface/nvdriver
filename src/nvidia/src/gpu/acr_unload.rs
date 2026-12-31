@@ -813,6 +813,29 @@ pub fn gv100_start_preos<S: Services>(
     .map(Some)
 }
 
+enum LaunchError {
+    McGate(Error),
+    Other(Error),
+}
+
+impl From<Error> for LaunchError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<NvStatus> for LaunchError {
+    fn from(status: NvStatus) -> Self {
+        Self::Other(Error::from(status))
+    }
+}
+
+impl From<flcn::Error> for LaunchError {
+    fn from(error: flcn::Error) -> Self {
+        Self::Other(Error::from(error))
+    }
+}
+
 /// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, wait, image_type, 0, 0).
 /// `scratch` holds the boot loader code and one small record. Without `wait_for_halt`
 /// (argument 8, a1b5bb) it returns after the start and leaves IRQSCLR alone.
@@ -829,6 +852,36 @@ fn launch<S: Services>(
     image_type: u32,
     wait_for_halt: bool,
 ) -> Result<NvStatus, Error> {
+    launch_inner(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        image_type,
+        wait_for_halt,
+    )
+    .map_err(|error| match error {
+        LaunchError::McGate(error) | LaunchError::Other(error) => error,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_inner<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+    image_type: u32,
+    wait_for_halt: bool,
+) -> Result<NvStatus, LaunchError> {
     pmu_state.dma_addresses_published = false;
     pmu_state.descriptor_written = false;
     let falcon = pmu();
@@ -855,7 +908,7 @@ fn launch<S: Services>(
         byte_3aa: false,
         ..*state
     };
-    acr_load::mc_gate(io, inputs.gpu_997)?;
+    acr_load::mc_gate(io, inputs.gpu_997).map_err(LaunchError::McGate)?;
     // Keep the launcher status and MMIO order. Use the observations for teardown.
     let hold = reset(io, &falcon, state, inputs, false)?;
     let release = reset(io, &falcon, state, inputs, true)?;
@@ -1044,7 +1097,7 @@ fn unlock<S: Services>(
         if inputs.memory_8ccf {
             io.memory_slot_f10()?;
         }
-        let status = launch(
+        let status = match launch_inner(
             io,
             pack,
             workspace,
@@ -1055,7 +1108,17 @@ fn unlock<S: Services>(
             &descriptor,
             IMAGE_TYPE,
             true,
-        )?;
+        ) {
+            Ok(status) => status,
+            Err(LaunchError::McGate(error)) => {
+                // mc_gate failed before any Falcon reset or DMA publish; release
+                // the allocation and keep the original read error.
+                pmu_state.word_f60 = NO_IMAGE;
+                let _ = acr_load::release(io, Some(allocation));
+                return Err(error);
+            }
+            Err(LaunchError::Other(error)) => return Err(error),
+        };
         if status != NvStatus::OK {
             break 'run status;
         }

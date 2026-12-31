@@ -7104,3 +7104,15 @@ Existing entries keep their original numbers.
 - **Suspect it when:** `scrub_predicate`, `direct_load`, `run`, `mc_reset`, or `reset_phase_with` (including SEC2 callers in `acr_load.rs` and `falcon_ls_start.rs`) returns `Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`).
 - **Code:** `src/nvidia/src/gpu/nvdec_hs_run.rs` (`vpr_index`, `range_8be0`, `mc_reset`, `reset_phase_with`, `direct_load`, `run`, comment `stock divergence SD-5326`); shared `reset_phase_with` callers in `src/nvidia/src/gpu/acr_load.rs` and `src/nvidia/src/gpu/falcon_ls_start.rs`.
 - **Status:** open.
+
+## ACR load
+
+### SD-5331: `acr_load` fails closed on PRI-fault or bus-loss words in debug-fuse, HWCFG, and `mc_gate` reads
+
+- **Stock:** In 580.178.04 `acr_load` (`write_region_image`, `prepare_image`, and `OBJMC+198` `_nv043581rm` `mc_gate`), BAR0 reads of `flcn::REG_10AC08`, the HWCFG comparison register in `write_region_image`, `PMC_DEVICE`, and `PMC_20C` are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** Those non-diagnostic reads go through `bar0_poll::read32_checked` and return `Error::Provider(INVALID_STATE)` (`0x40`) on PRI-fault or bus-loss readbacks. On `mc_gate` failure (before any Falcon reset or DMA publish), `acr_load::launch` and `acr_unload::unlock` release the already-allocated image (ignoring a secondary release error so the original read error is preserved).
+- **Why:** A PRI fault or bus loss must fail closed rather than selecting a debug image/signature, falsely reporting `Changed`/matching HWCFG bytes, or writing a fault word back into `PMC_20C`.
+- **Stock's likely reason:** Guess: stock assumes the BAR0 register aperture is healthy during ACR load/unload and treats fuse/PMC reads as plain scalar words.
+- **Suspect it when:** `acr_load::write_region_image`, `acr_load::prepare_image`, `acr_load::mc_gate`, `acr_load::run_hs`, or `acr_unload::unlock` returns `Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`) while reading `REG_10AC08`, the region HWCFG register, `PMC_DEVICE`, or `PMC_20C`.
+- **Code:** `src/nvidia/src/gpu/acr_load.rs` (`write_region_image`, `prepare_image`, `mc_gate`, `launch`, comment `stock divergence SD-5331`), `src/nvidia/src/gpu/acr_unload.rs` (`launch_inner`, `unlock`).
+- **Status:** open.
