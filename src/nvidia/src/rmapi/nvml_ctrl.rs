@@ -11039,12 +11039,14 @@ pub fn volt_rails_get_control_for_gpu(
 /// Maximum VOLT 3.x policy slots (`BOARDOBJGRP_E32`, `_nv016605rm` `0x9d4148`).
 pub const MAX_VBIOS_VOLT_POLICIES: usize = 32;
 
-/// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209` (`_nv058689rm`).
+/// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`/`0x2080b211`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltPolicies {
     pub obj_mask: u32,
     pub policy_type: [u8; MAX_VBIOS_VOLT_POLICIES],
     pub words_le: [u8; MAX_VBIOS_VOLT_POLICIES * 12],
+    /// `interSwitchDelayus` (`u16` LE per policy, `off + 5` in `_nv000276rm`) for types `2` and `4`.
+    pub inter_switch_delay_le: [u8; MAX_VBIOS_VOLT_POLICIES * 2],
 }
 
 impl VbiosVoltPolicies {
@@ -11052,6 +11054,7 @@ impl VbiosVoltPolicies {
         obj_mask: 0,
         policy_type: [0; MAX_VBIOS_VOLT_POLICIES],
         words_le: [0; MAX_VBIOS_VOLT_POLICIES * 12],
+        inter_switch_delay_le: [0; MAX_VBIOS_VOLT_POLICIES * 2],
     };
 }
 
@@ -11060,6 +11063,7 @@ pub fn reset_vbios_volt_policies(out: &mut VbiosVoltPolicies) {
     out.obj_mask = 0;
     crate::le::idx::zero(&mut out.policy_type);
     crate::le::idx::zero(&mut out.words_le);
+    crate::le::idx::zero(&mut out.inter_switch_delay_le);
 }
 
 #[inline(never)]
@@ -11067,6 +11071,7 @@ pub fn copy_vbios_volt_policies(dst: &mut VbiosVoltPolicies, src: &VbiosVoltPoli
     dst.obj_mask = src.obj_mask;
     crate::le::idx::copy(&mut dst.policy_type, &src.policy_type);
     crate::le::idx::copy(&mut dst.words_le, &src.words_le);
+    crate::le::idx::copy(&mut dst.inter_switch_delay_le, &src.inter_switch_delay_le);
 }
 
 /// Decodes VBIOS Voltage Policy Table 1.0 (`_nv000276rm` + `_nv060945rm`) after verifying the
@@ -11137,6 +11142,13 @@ pub fn try_read_prom_vbios_volt_policies_into(
             for (j, &val) in w.iter().enumerate() {
                 put(&mut out.words_le, idx * 12 + j * 4, val);
             }
+            if matches!(raw_type, 2 | 4) {
+                crate::le::idx::put_u16(
+                    &mut out.inter_switch_delay_le,
+                    idx * 2,
+                    prom_u16(&mut r, off + 5),
+                );
+            }
             out.policy_type[idx] = raw_type;
             out.obj_mask |= 1u32 << idx;
         }
@@ -11187,6 +11199,76 @@ pub fn volt_policies_get_info_for_gpu(
     match gpu.vbios_volt_policies {
         Some(h) => h.with_table(|t| volt_policies_get_info(t, params)),
         None => volt_policies_get_info(None, params),
+    }
+}
+
+/// `0x2080b211` (`NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_GET_CONTROL`, 520 B, `_nv058687rm` ->
+/// `_nv017919rm` -> `_nv012211rm` -> `_nv016603rm`).
+///
+/// `_nv017919rm` writes `super.type = 0xff` (`params[0]`, `_nv017926rm`) before validating the E32
+/// `objMask` (`params[4..8]`) as a subset of `p.obj_mask` (`_nv018067rm` -> `INVALID_DATA` `0x25`).
+/// For each selected policy `idx`, `_nv016603rm` indexes `0x08 + idx * 0x10` and dispatches:
+/// - Types `1` / `5` (`_nv060717rm`): `entry[0] = type`, `entry[1] = type`.
+/// - Type `2` (`_nv016616rm` -> `_nv060716rm`): `entry[0] = 2`, `offsetDeltaMin/Max = 0` (`+4`/`+8`),
+///   `interSwitchDelayus` (`+12`).
+/// - Type `3` (`_nv060716rm`): `entry[0] = 3`, `offsetDeltaMin/Max = 0` (`+4`/`+8`).
+/// - Type `4` (`_nv016615rm`): `entry[0] = 4`, `interSwitchDelayus` (`+6`).
+#[inline(never)]
+pub fn volt_policies_get_control(
+    policies: Option<&VbiosVoltPolicies>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x208 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(p) = policies.filter(|p| p.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    params[0] = 0xff;
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & !p.obj_mask) != 0 {
+        return status::INVALID_DATA;
+    }
+    for idx in 0..MAX_VBIOS_VOLT_POLICIES {
+        if (caller_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let base = 0x08 + idx * 0x10;
+        let ptype = p.policy_type[idx];
+        params[base] = ptype;
+        match ptype {
+            1 | 5 => params[base + 1] = ptype,
+            2 => {
+                put(params, base + 4, 0);
+                put(params, base + 8, 0);
+                crate::le::idx::copy(
+                    &mut params[base + 12..base + 14],
+                    &p.inter_switch_delay_le[idx * 2..idx * 2 + 2],
+                );
+            }
+            3 => {
+                put(params, base + 4, 0);
+                put(params, base + 8, 0);
+            }
+            4 => crate::le::idx::copy(
+                &mut params[base + 6..base + 8],
+                &p.inter_switch_delay_le[idx * 2..idx * 2 + 2],
+            ),
+            _ => {}
+        }
+    }
+    status::OK
+}
+
+/// `0x2080b211` dispatched from `GpuFacts::vbios_volt_policies`.
+#[inline(never)]
+pub fn volt_policies_get_control_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_volt_policies {
+        Some(h) => h.with_table(|t| volt_policies_get_control(t, params)),
+        None => volt_policies_get_control(None, params),
     }
 }
 

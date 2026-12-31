@@ -22338,6 +22338,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
             }
+            // `_nv058687rm` (`0x2080b211`, 520 B): VOLT 3.x Voltage Policy Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B211 => {
+                crate::rmapi::nvml_ctrl::volt_policies_get_control_for_gpu(gpu, params)
+            }
             // `_nv058691rm` (`0x2080b213`, 1036 B): VOLT 3.x Voltage Rail Table 1.0 control.
             ctrl_ext2::CMD_VOLT_B2_B213 => {
                 crate::rmapi::nvml_ctrl::volt_rails_get_control_for_gpu(gpu, params)
