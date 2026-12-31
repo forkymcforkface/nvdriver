@@ -121,6 +121,7 @@ mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;
 pub mod gp100_voltage;
 pub mod gp102_nonstall;
+pub mod gp104_ce;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
 pub mod gp104_mclk;
