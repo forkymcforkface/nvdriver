@@ -51,7 +51,7 @@
 use super::{
     acr_load::{self, DescriptorRequest, Error, Unsupported},
     acr_wpr_region,
-    bar0_poll::is_pri_fault_word,
+    bar0_poll::{is_pri_fault_word, read32_checked},
     clock_gating, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
@@ -302,7 +302,7 @@ pub fn prepare<'a, S: Services>(
         .checked_sub(loader + flcn::SMALL_RECORD_BYTES)
         .ok_or(Error::Buffer)?;
     let (scratch, rest) = scratch.split_at_mut(split);
-    let debug = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     let bytes = flcn::image_tags(pack, BUNDLE_IMAGE, debug)
         .and_then(|tags| flcn::tagged(pack, BUNDLE_IMAGE, tags.0))
         .map(|record| record.header.decoded_size)
@@ -795,7 +795,7 @@ pub fn gv100_start_preos<S: Services>(
     let value = flcn::rd(io, &falcon, flcn::MAILBOX0)?;
     flcn::wr(io, &falcon, flcn::MAILBOX0, value & !0x300)?;
     // Slot +50 of the object at Pmgr+2d8, _nv049479rm on a GV100.
-    let value = io.read32(REG_137650)?;
+    let value = read32_checked(io, REG_137650)?;
     io.write32(REG_137650, value | 1 << 24)?;
     io.delay_us(10)?;
     launch(
@@ -868,7 +868,7 @@ fn launch<S: Services>(
     let value = flcn::rd(io, &falcon, flcn::DMACTL)?;
     flcn::wr(io, &falcon, flcn::DMACTL, value & !1)?;
     // _nv052291rm.
-    let value = io.read32(REG_10AE24)?;
+    let value = read32_checked(io, REG_10AE24)?;
     io.write32(REG_10AE24, value | 0x80)?;
     // Set first: a transfer that fails part-way may have sent an address.
     pmu_state.dma_addresses_published = true;
@@ -959,7 +959,7 @@ fn unlock<S: Services>(
     }
     // _nv016965rm; PMU+3d8 reads the fuse word.
     let prepared = &mut image.prepared;
-    let debug_fuse = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug_fuse = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     firmware_signature::apply(
         prepared.image,
         &prepared.production_signature[..prepared.signature_bytes as usize],
