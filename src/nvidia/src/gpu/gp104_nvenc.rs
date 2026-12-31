@@ -13,7 +13,7 @@
 //! - `_nv046407rm` (`+0x1e8`) -> `_nv028543rm`: `(IRQSTAT & IRQMASK) != 0`.
 //! - `_nv046354rm`: class `0xc2b7` (`NVC2B7_VIDEO_ENCODER`), 12-byte alloc params (`instance` at `+8`).
 //! - `_nv046443rm` (`+0x290`) & `_nv046446rm` (`+0x298`): StateLoad/StateUnload with fail-closed rollback.
-use super::bar0_poll::{checked, is_pri_fault_word, Wait, WaitError};
+use super::bar0_poll::{is_masked_pending, is_pri_fault_word, poll_register};
 use super::nvdec_hs_run as falcon;
 use super::registers::RegisterIo;
 use super::video_falcon::FALCON_IDLESTATE;
@@ -81,26 +81,6 @@ fn validate_dma_bounds(
         return Err(INVALID_ARGUMENT);
     }
     Ok(())
-}
-
-fn poll_register<S: RegisterIo, D: FnMut(u32)>(
-    io: &mut S,
-    reg: u32,
-    max_polls: u32,
-    delay_us: u32,
-    mut delay: D,
-    ready: impl FnMut(u32) -> bool,
-) -> Result<u32, NvStatus> {
-    Wait {
-        tries: max_polls,
-        step_us: delay_us,
-    }
-    .until(io, |io| checked(io.read32(reg)?), |_, us| delay(us), ready)
-    .map_err(|err| match err {
-        WaitError::TimeOver(_) => falcon::TIMEOUT,
-        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
-        WaitError::Status(status) => status,
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,9 +512,11 @@ impl EngineRegisters {
 
     /// `_nv046407rm` (`OBJMSENC+0x1e8`) -> `_nv028543rm`: returns `(IRQSTAT & IRQMASK) != 0`.
     pub fn is_interrupt_pending<S: RegisterIo>(self, io: &mut S) -> Result<bool, NvStatus> {
-        let stat = read32_checked(io, self.falcon + FALCON_IRQSTAT)?;
-        let mask = read32_checked(io, self.falcon + FALCON_IRQMASK)?;
-        Ok((stat & mask) != 0)
+        is_masked_pending(
+            io,
+            self.falcon + FALCON_IRQSTAT,
+            self.falcon + FALCON_IRQMASK,
+        )
     }
 
     /// Polls `FALCON_IDLESTATE` (`base + 0x4c`) until zero, failing closed on PRI faults.

@@ -1,7 +1,7 @@
 //! Shared `no_std` BAR0/MMIO PRI-fault classification and bounded polling helpers.
 
 use super::registers::RegisterIo;
-use crate::rmapi::status::INVALID_STATE;
+use crate::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, TIMEOUT};
 use nv_rs_abi::NvStatus;
 
 /// Returns `true` for PCIe bus-loss (`0xffff_ffff`), indicating the GPU has
@@ -41,6 +41,18 @@ pub fn read32_checked<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvS
         return Err(INVALID_STATE);
     }
     Ok(val)
+}
+
+/// Returns `(read(stat_reg) & read(mask_reg)) != 0` via [`read32_checked`] on both reads,
+/// failing closed on PRI faults and bus loss (`_nv028543rm`, shared by NVENC and NVDEC).
+pub fn is_masked_pending<R: RegisterIo>(
+    io: &mut R,
+    stat_reg: u32,
+    mask_reg: u32,
+) -> Result<bool, NvStatus> {
+    let stat = read32_checked(io, stat_reg)?;
+    let mask = read32_checked(io, mask_reg)?;
+    Ok((stat & mask) != 0)
 }
 
 /// Why a wait ended without the awaited word.
@@ -109,6 +121,38 @@ impl Wait {
         }
         last
     }
+}
+
+/// Polls the BAR0 register `reg` with [`read32_checked`] until `ready` accepts it.
+///
+/// Zero `max_polls` is `INVALID_ARGUMENT` and touches no register. A timeout is `TIMEOUT`,
+/// and a PRI fault or bus loss on any read is `INVALID_STATE`.
+pub fn poll_register<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    reg: u32,
+    max_polls: u32,
+    delay_us: u32,
+    mut delay: D,
+    ready: impl FnMut(u32) -> bool,
+) -> Result<u32, NvStatus> {
+    if max_polls == 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    Wait {
+        tries: max_polls,
+        step_us: delay_us,
+    }
+    .until(
+        io,
+        |io| Ok(read32_checked(io, reg)?),
+        |_, us| delay(us),
+        ready,
+    )
+    .map_err(|error| match error {
+        WaitError::Status(status) => status,
+        WaitError::TimeOver(_) => TIMEOUT,
+        WaitError::ReadFailed(_) | WaitError::GpuGone => INVALID_STATE,
+    })
 }
 
 #[cfg(test)]
