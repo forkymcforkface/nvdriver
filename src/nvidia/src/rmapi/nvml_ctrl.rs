@@ -11057,6 +11057,278 @@ pub fn volt_rails_get_control_for_gpu(
     volt_rails_get_control(gpu.vbios_volt_rail_mask, params)
 }
 
+/// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltRails {
+    pub obj_mask: u32,
+    pub domain_hal: u8,
+    /// Per-rail packed LE fields (20 B/rail): `0..10` five `u16` VFE indices (`rel`, `alt_rel`,
+    /// `ov`, `vmin_margin` `+0x0c`, `entry10` `+0x0e`), `10` `pwr_equ_idx`, `11`
+    /// `volt_scale_exp_pwr_equ_idx`, `12` `volt_domain`, `16..20` `clk_domains_prog_mask`.
+    pub entries_le: [u8; 32 * 20],
+}
+
+impl VbiosVoltRails {
+    pub const EMPTY: Self = Self {
+        obj_mask: 0,
+        domain_hal: 0,
+        entries_le: [0; 32 * 20],
+    };
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        self.obj_mask = 0;
+        self.domain_hal = 0;
+        crate::le::idx::zero(&mut self.entries_le);
+    }
+}
+
+/// Resets a [`VbiosVoltRails`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_volt_rails(dst: &mut VbiosVoltRails) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosVoltRails`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_volt_rails(dst: &mut VbiosVoltRails, src: &VbiosVoltRails) {
+    dst.obj_mask = src.obj_mask;
+    dst.domain_hal = src.domain_hal;
+    crate::le::idx::copy(&mut dst.entries_le, &src.entries_le);
+}
+
+/// Decodes VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`, `_nv000277rm` -> `_nv000915rm`,
+/// `_nv060958rm`, and `_nv060773rm`) after verifying the `_nv060808rm` 3-group chain; resets `out`
+/// and fails closed on unmodelled entry formats (including `entry_size > 14`, which stock clamps to
+/// 14 B, or non-`0xff` byte `+12` requiring `_nv000354rm`), zero `bootVoltageuV`, or any read/PRI
+/// fault.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_rails_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosVoltRails,
+) -> bool {
+    use crate::gpu::gv100_pmu_tables::volt_domain_from_idx;
+    use crate::gpu::rom_bit::table_extent_fits;
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut rd, pri, true)?;
+        let (rails, mask) = {
+            let mut r = s.pri(pri, &mut rd);
+            let (rails, policies) = volt3x_tables_in(&mut r, header)??;
+            if !policies.policies_built(&mut r)? {
+                return None;
+            }
+            let [hs, es, n] =
+                [rails.header_size, rails.entry_size, rails.count].map(|v| v as usize);
+            // stock divergence SD-5239b: reject entry_size > 14 (stock clamps to 14 B); fail closed until modelled.
+            if rails.version & 0xf0 != 0x10 || hs < 5 || !(7..=14).contains(&es) || n == 0 {
+                return None;
+            }
+            if !table_extent_fits(PROM_BYTES as usize, rails.ptr as usize, hs, es, n) {
+                return None;
+            }
+            let mask = rails.rail_mask()?;
+            (rails, mask)
+        };
+        let es = rails.entry_size as usize;
+        let active = mask.count_ones() as usize;
+        out.domain_hal = rails.byte4;
+        for idx in 0..active {
+            let off = rails.ptr + rails.header_size + (idx as u32) * rails.entry_size;
+            let (boot_uv, raw_tail) = {
+                let mut r = s.pri(pri, &mut rd);
+                let boot_uv = prom_u32(&mut r, off);
+                let mut b = [0xffu8; 10];
+                for i in 4..es {
+                    b[i - 4] = prom_u8(&mut r, off + i as u32);
+                }
+                (boot_uv, b)
+            };
+            if boot_uv == 0 {
+                return None;
+            }
+            let dom = volt_domain_from_idx(rails.byte4, idx as u8);
+            if dom == 0 {
+                return None;
+            }
+            // stock divergence SD-5239c: non-0xff byte +12 invokes `_nv000354rm` in `_nv060774rm`; fail closed until modelled.
+            if es >= 13 && raw_tail[8] != 0xff {
+                return None;
+            }
+            let mut clk_mask = 0u32;
+            if es >= 14 && raw_tail[9] != 0xff {
+                if raw_tail[9] >= 32 {
+                    return None;
+                }
+                clk_mask = 1u32 << raw_tail[9];
+            }
+            let ext = |b: u8| if b == 0xff { u16::MAX } else { u16::from(b) };
+            let e = &mut out.entries_le[idx * 20..(idx + 1) * 20];
+            crate::le::idx::put_u16(e, 0, ext(raw_tail[0]));
+            crate::le::idx::put_u16(e, 2, ext(raw_tail[1]));
+            crate::le::idx::put_u16(e, 4, ext(raw_tail[2]));
+            // `_nv000915rm` maps entry +9 -> obj+0x32 -> info+0x0c and +10 -> obj+0x34 -> info+0x0e.
+            crate::le::idx::put_u16(e, 6, if es >= 10 { ext(raw_tail[5]) } else { u16::MAX });
+            crate::le::idx::put_u16(e, 8, if es >= 11 { ext(raw_tail[6]) } else { u16::MAX });
+            e[10] = if es >= 8 { raw_tail[3] } else { 0xff };
+            e[11] = if es >= 12 { raw_tail[7] } else { 0xff };
+            e[12] = dom;
+            put(e, 16, clk_mask);
+            out.obj_mask |= 1u32 << idx;
+        }
+        Some(())
+    })();
+    if ok.is_none() || s.failed || out.obj_mask == 0 {
+        out.reset();
+        return false;
+    }
+    true
+}
+
+/// Compact per-device `(domain, op)` snapshot extracted under `nv_rs_vbios_pool_mtx` so
+/// `volt_rails_get_info_for_gpu` never nests two `SyncVbiosPool::with_gpu` lock acquisitions.
+#[derive(Clone, Copy)]
+struct VoltRailDeviceSummary {
+    obj_mask: u32,
+    dom: [u8; 32],
+    op: [u8; 32],
+}
+
+impl VoltRailDeviceSummary {
+    const EMPTY: Self = Self {
+        obj_mask: 0,
+        dom: [0; 32],
+        op: [0; 32],
+    };
+
+    fn from_devices(devs: &VbiosVoltDevices) -> Self {
+        let mut s = Self::EMPTY;
+        s.obj_mask = devs.obj_mask;
+        for d_idx in 0..32 {
+            if (devs.obj_mask & (1u32 << d_idx)) == 0 {
+                continue;
+            }
+            let de = &devs.entries_le[d_idx * 56..(d_idx + 1) * 56];
+            s.dom[d_idx] = (crate::le::idx::u32(de, 0) >> 16) as u8;
+            s.op[d_idx] = crate::le::idx::u32(de, 4) as u8;
+        }
+        s
+    }
+}
+
+#[inline(never)]
+fn volt_rails_get_info_with_summary(
+    rails: Option<&VbiosVoltRails>,
+    dev_summary: Option<&VoltRailDeviceSummary>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x88c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(r) = rails.filter(|r| r.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut resolved = [(0xffu8, 0xffu8, 0u32); 32];
+    for idx in 0..32 {
+        if (r.obj_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let dom = r.entries_le[idx * 20 + 12];
+        let (mut dev_default, mut dev_ipc_vmin, mut dev_mask) = (0xffu8, 0xffu8, 0u32);
+        if let Some(devs) = dev_summary {
+            for d_idx in 0..32 {
+                if (devs.obj_mask & (1u32 << d_idx)) == 0 || devs.dom[d_idx] != dom {
+                    continue;
+                }
+                match devs.op[d_idx] {
+                    1 => {
+                        if dev_default != 0xff {
+                            return status::INVALID_STATE;
+                        }
+                        dev_default = d_idx as u8;
+                        dev_mask |= 1u32 << d_idx;
+                    }
+                    3 => {}
+                    4 => {
+                        if dev_ipc_vmin != 0xff {
+                            return status::INVALID_STATE;
+                        }
+                        dev_ipc_vmin = d_idx as u8;
+                    }
+                    _ => dev_mask |= 1u32 << d_idx,
+                }
+            }
+        }
+        resolved[idx] = (dev_default, dev_ipc_vmin, dev_mask);
+    }
+    zero_slice(&mut params[..0x88c]);
+    params[0] = 0xff;
+    put(params, 4, r.obj_mask);
+    params[8] = r.domain_hal;
+    for idx in 0..32 {
+        if (r.obj_mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let src = &r.entries_le[idx * 20..(idx + 1) * 20];
+        let (dev_default, dev_ipc_vmin, dev_mask) = resolved[idx];
+        let base = crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_BASE
+            + idx * crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_STRIDE;
+        params[base] = 2;
+        crate::le::idx::copy(&mut params[base + 6..base + 0x10], &src[0..10]);
+        params[base + 0x10] = src[10];
+        params[base + 0x11] = dev_default;
+        params[base + 0x12] = dev_ipc_vmin;
+        params[base + 0x13] = src[11];
+        put(params, base + 0x14, crate::le::idx::u32(src, 16));
+        put(params, base + 0x18, dev_mask);
+        params[base + crate::gpu::hwmon_telemetry::VOLT_RAIL_INFO_DOMAIN_OFF] = src[12];
+    }
+    status::OK
+}
+
+/// `0x2080b201` (`NV2080_CTRL_CMD_VOLT_VOLT_RAILS_GET_INFO`, `2,188` B, `_nv058692rm` ->
+/// `_nv060783rm` -> `_nv017920rm` -> `_nv060786rm` -> `_nv060754rm`).
+#[inline(never)]
+pub fn volt_rails_get_info(
+    rails: Option<&VbiosVoltRails>,
+    devices: Option<&VbiosVoltDevices>,
+    params: &mut [u8],
+) -> NvStatus {
+    let summary = devices.map(VoltRailDeviceSummary::from_devices);
+    volt_rails_get_info_with_summary(rails, summary.as_ref(), params)
+}
+
+/// `0x2080b201` dispatched from `GpuFacts::vbios_volt_rails` and `vbios_volt_devices`.
+/// Extracts `VoltRailDeviceSummary` in a separate lock acquisition because all `SyncVbiosPool`
+/// instances share the single non-recursive `nv_rs_vbios_pool_mtx`.
+#[inline(never)]
+pub fn volt_rails_get_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x88c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(rh) = gpu.vbios_volt_rails else {
+        return status::NOT_SUPPORTED;
+    };
+    // stock divergence SD-5239: GV100 runtime activation publishes the rail table without
+    // `VbiosVoltDevices`, leaving `dev_default`/`dev_ipc_vmin` at `0xff` and `voltDevMask` at `0`
+    // (see docs/STOCK_DIVERGENCES.md).
+    let mut summary = None;
+    if let Some(dh) = gpu.vbios_volt_devices {
+        dh.with_table(|devs| {
+            summary = devs.map(VoltRailDeviceSummary::from_devices);
+        });
+    }
+    let mut rc = status::NOT_SUPPORTED;
+    rh.with_table(|rails| {
+        rc = volt_rails_get_info_with_summary(rails, summary.as_ref(), params);
+    });
+    rc
+}
+
 /// Maximum VOLT 3.x policy slots (`BOARDOBJGRP_E32`, `_nv016605rm` `0x9d4148`).
 pub const MAX_VBIOS_VOLT_POLICIES: usize = 32;
 

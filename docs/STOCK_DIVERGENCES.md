@@ -6751,3 +6751,33 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a Pascal/Maxwell board whose VBIOS includes VFE variable kind `0x0a`/`0x0c` or references more than 32 total `BIT 'V'` VFIELD descriptors across 11+ multi-descriptor fuse IDs returns `NV_ERR_INVALID_STATE` (`0x40`) from `0x2080a0b1`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`tesla_vfe_vars`, `tesla_vfe_vfields`, comments `Stock divergence SD-5263`).
 - **Status:** open (Tesla P4/P40 VBIOS tables have neither kind `0x0a`/`0x0c` nor >32 VFIELD descriptors; add `_nv016485rm`/`_nv016488rm` or dynamic/larger storage if a board needs them).
+
+### SD-5239: `0x2080b201` (`VOLT_RAILS_GET_INFO`) leaves rail device fields at `0xff`/`0` on GV100 when `VbiosVoltDevices` is unpublished
+
+- **Stock:** 580.178.04 `_nv058654rm` populates each rail's `voltDevIdxDefault`, `voltDevIdxIpcVmin`, and `voltDevMask` fields from the live VOLT device table alongside the Voltage Rail Table 1.0 payload.
+- **nvdriver:** `volt_rails_get_info_with_summary` reads `gpu.vbios_volt_devices` when present, but GV100 runtime activation currently publishes `VbiosVoltRails` without `VbiosVoltDevices`, so `0x2080b201` returns `NV_OK` with `dev_default`/`dev_ipc_vmin` set to `0xff` and `voltDevMask` set to `0` on that path.
+- **Why:** Keeps PR `#5239` scoped to the `0x2080b201` Voltage Rail Table 1.0 decoder and handler without widening GV100 runtime device-table publication behavior.
+- **Stock's likely reason:** Guess: stock initializes both VOLT rail and device board-object groups together during `OBJVOLT` state init before serving `0x2080b201`.
+- **Suspect it when:** A GV100 client inspects `voltDevIdxDefault`, `voltDevIdxIpcVmin`, or `voltDevMask` from `0x2080b201` and sees `0xff`/`0` while the rail table itself is populated.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`volt_rails_get_info_with_summary` caller, comment `stock divergence SD-5239`).
+- **Status:** open.
+
+### SD-5239b: `try_read_prom_vbios_volt_rails_into` rejects Voltage Rail Table 1.0 entries longer than 14 bytes
+
+- **Stock:** The 580.178.04 Voltage Rail Table 1.0 parser clamps `entry_size > 14` to 14 bytes and continues decoding.
+- **nvdriver:** `try_read_prom_vbios_volt_rails_into` checks `!(7..=14).contains(&es)` and returns `false` (resetting `out`), so `0x2080b201` returns `NV_ERR_NOT_SUPPORTED` for tables with `entry_size > 14`.
+- **Why:** Fail closed on unmodelled entry formats until layouts longer than 14 bytes are modelled and verified.
+- **Stock's likely reason:** Guess: newer VBIOS revisions append trailing fields while keeping the first 14 bytes compatible with Voltage Rail Table 1.0 decoders.
+- **Suspect it when:** A board whose Voltage Rail Table 1.0 has `entry_size > 14` fails `0x2080b201` with `NV_ERR_NOT_SUPPORTED`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`try_read_prom_vbios_volt_rails_into`, comment `stock divergence SD-5239b`).
+- **Status:** open.
+
+### SD-5239c: `try_read_prom_vbios_volt_rails_into` rejects Voltage Rail Table 1.0 entries with a non-`0xff` byte at offset `+12`
+
+- **Stock:** In `_nv060774rm`, a non-`0xff` byte at entry offset `+12` invokes `_nv000354rm` and continues decoding.
+- **nvdriver:** `try_read_prom_vbios_volt_rails_into` checks `if es >= 13 && raw_tail[8] != 0xff` and returns `false` (resetting `out`), so `0x2080b201` returns `NV_ERR_NOT_SUPPORTED` for tables that populate byte `+12`.
+- **Why:** Fail closed until `_nv000354rm` and the byte-`+12` field behavior are modelled and verified.
+- **Stock's likely reason:** Guess: byte `+12` references an optional entry used only by some boards.
+- **Suspect it when:** A board whose Voltage Rail Table 1.0 entry has a non-`0xff` byte at offset `+12` fails `0x2080b201` with `NV_ERR_NOT_SUPPORTED`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`try_read_prom_vbios_volt_rails_into`, comment `stock divergence SD-5239c`).
+- **Status:** open.
