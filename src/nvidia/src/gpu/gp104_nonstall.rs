@@ -3,6 +3,7 @@ use crate::gpu::{
     bar0_poll::read32_checked,
     gv100::stall_routes::{Engine, Route, StallRoutes},
     registers::RegisterIo,
+    video_falcon::{FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_SWGEN1},
 };
 use crate::mmu::engine_cache::Published;
 use nv_rs_abi::NvStatus;
@@ -14,9 +15,6 @@ const PGRAPH_NONSTALL_INTR: u32 = 0x40_0120;
 const CE_INTR_STATUS_BASE: u32 = 0x10_4410;
 const CE_INTR_STRIDE: u32 = 0x80;
 const NONSTALL_BIT: u32 = 2;
-const FALCON_IRQSCLR_OFFSET: u32 = 4;
-const FALCON_IRQSTAT_OFFSET: u32 = 8;
-const FALCON_SWGEN1_BIT: u32 = 0x80;
 const NVENC0_BASE: u32 = 0x1c_8000;
 const NVENC1_BASE: u32 = 0x1c_c000;
 const SEC2_BASE: u32 = 0x8_7000;
@@ -126,8 +124,8 @@ pub fn dispatch(
                 47 => (SEC2_BASE, 14),
                 _ => (NVDEC0_BASE, 15),
             };
-            if read32_checked(io, base + FALCON_IRQSTAT_OFFSET)? & FALCON_SWGEN1_BIT != 0 {
-                io.write32(base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT)?;
+            if read32_checked(io, base + FALCON_IRQSTAT)? & FALCON_IRQ_SWGEN1 != 0 {
+                io.write32(base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1)?;
             }
             slot
         }
@@ -211,7 +209,7 @@ mod tests {
                 }
                 0x10_4410 | 0x10_4490 | 0x10_4510 | 0x10_4590 => Ok(NONSTALL_BIT),
                 0x10_440c | 0x10_448c | 0x10_450c | 0x10_458c => Ok(self.ce_enable),
-                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_SWGEN1_BIT),
+                0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => Ok(FALCON_IRQ_SWGEN1),
                 _ => Ok(0),
             }
         }
@@ -266,7 +264,7 @@ mod tests {
             assert_eq!(dispatch(&mut io, eng(id), &mut ev), Ok(()));
             assert_eq!(
                 io.last_write,
-                Some((base + FALCON_IRQSCLR_OFFSET, FALCON_SWGEN1_BIT))
+                Some((base + FALCON_IRQSCLR, FALCON_IRQ_SWGEN1))
             );
             assert_ne!(ev & (1 << slot), 0);
         }
@@ -318,7 +316,7 @@ mod tests {
                     PGRAPH_NONSTALL_INTR => NONSTALL_BIT,
                     0x10_4410 => NONSTALL_BIT,
                     0x10_440c => self.ce_enable,
-                    0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => FALCON_SWGEN1_BIT,
+                    0x1c_8008 | 0x1c_c008 | 0x8_7008 | 0x8_4008 => FALCON_IRQ_SWGEN1,
                     _ => 0,
                 })
             }
@@ -334,10 +332,10 @@ mod tests {
             (15, CE_INTR_STATUS_BASE, NONSTALL_BIT),
             (15, CE_INTR_STATUS_BASE - 4, NONSTALL_BIT),
             (15, PMC_INTR_NONSTALL, 0),
-            (38, NVENC0_BASE + FALCON_IRQSTAT_OFFSET, NONSTALL_BIT),
-            (39, NVENC1_BASE + FALCON_IRQSTAT_OFFSET, NONSTALL_BIT),
-            (47, SEC2_BASE + FALCON_IRQSTAT_OFFSET, NONSTALL_BIT),
-            (65, NVDEC0_BASE + FALCON_IRQSTAT_OFFSET, NONSTALL_BIT),
+            (38, NVENC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (39, NVENC1_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (47, SEC2_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
+            (65, NVDEC0_BASE + FALCON_IRQSTAT, NONSTALL_BIT),
         ];
         for (engine_id, fault_reg, ce_enable) in cases {
             for fault_val in [0xbadf_5000, u32::MAX] {

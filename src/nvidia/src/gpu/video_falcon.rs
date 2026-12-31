@@ -8,8 +8,13 @@ use super::bar0_poll::{is_bus_loss_word, is_pri_error_word};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
-/// GV100 Falcon register offsets relative to engine base.
+// GV100 Falcon register offsets relative to engine base.
+/// Falcon interrupt clear, status, mask, and host-destination offsets (`_nv028543rm`, `_nv028663rm`).
+pub const FALCON_IRQSCLR: u32 = 0x04;
+pub const FALCON_IRQSTAT: u32 = 0x08;
 pub const FALCON_IRQMCLR: u32 = 0x014;
+pub const FALCON_IRQMASK: u32 = 0x18;
+pub const FALCON_IRQDEST: u32 = 0x1c;
 pub const FALCON_MAILBOX0: u32 = 0x040;
 pub const FALCON_MAILBOX1: u32 = 0x044;
 pub const FALCON_IDLESTATE: u32 = 0x04c;
@@ -17,6 +22,15 @@ pub const FALCON_CPUCTL: u32 = 0x100;
 pub const FALCON_BOOTVEC: u32 = 0x104;
 pub const FALCON_DMACTL: u32 = 0x10c;
 pub const FALCON_SCTL: u32 = 0x240;
+
+/// Falcon interrupt bits (`dev_falcon_v4.h`, matching `pmu_irq_service`, `gp104_nvenc`,
+/// `nvdec_gp104`, and `gp104_nonstall`).
+pub const FALCON_IRQ_HALT: u32 = 1 << 4;
+pub const FALCON_IRQ_EXTERR: u32 = 1 << 5;
+pub const FALCON_IRQ_SWGEN0: u32 = 1 << 6;
+pub const FALCON_IRQ_SWGEN1: u32 = 1 << 7;
+/// Error interrupt bits triggering `ROBUST_CHANNEL_*_ERROR` reporting.
+pub const FALCON_IRQ_ERROR_MASK: u32 = FALCON_IRQ_HALT | FALCON_IRQ_EXTERR;
 
 pub const FALCON_CPUCTL_STARTCPU: u32 = 1 << 1;
 pub const FALCON_CPUCTL_HALTED: u32 = 1 << 4;

@@ -43,15 +43,10 @@ use crate::rmapi::status::{
 use nv_rs_abi::NvStatus;
 
 pub const GP104_NVDEC_CLASS: u32 = 0xc2b0;
-pub const FALCON_IRQSCLR: u32 = 0x04;
-pub const FALCON_IRQSTAT: u32 = 0x08;
-pub const FALCON_IRQMASK: u32 = 0x18;
-pub const FALCON_IRQDEST: u32 = 0x1c;
-pub const FALCON_IRQ_HALT: u32 = 1 << 4;
-pub const FALCON_IRQ_EXTERR: u32 = 1 << 5;
-pub const FALCON_IRQ_SWGEN0: u32 = 1 << 6;
-pub const FALCON_IRQ_SWGEN1: u32 = 1 << 7;
-pub const FALCON_IRQ_ERROR_MASK: u32 = FALCON_IRQ_HALT | FALCON_IRQ_EXTERR;
+pub use super::video_falcon::{
+    FALCON_IRQDEST, FALCON_IRQMASK, FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_ERROR_MASK,
+    FALCON_IRQ_EXTERR, FALCON_IRQ_HALT, FALCON_IRQ_SWGEN0, FALCON_IRQ_SWGEN1,
+};
 pub const FALCON_ITFEN_READY_MASK: u32 = 0x03;
 pub const FALCON_DMACTL_SCRUBBING_MASK: u32 = 0x06;
 pub const FALCON_DMACTL_REQUIRE_CTX: u32 = 0x01;

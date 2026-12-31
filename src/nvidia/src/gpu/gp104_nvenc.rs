@@ -49,18 +49,10 @@ pub const GP104_NVENC1_RC_ERROR_ID: u32 = 0x41;
 /// BLCG/SLCG table identifiers `(instance + 0x72) << 14` (`_nv046424rm`).
 pub const GP104_NVENC0_CG_TABLE: u32 = 0x1c_8000;
 pub const GP104_NVENC1_CG_TABLE: u32 = 0x1c_c000;
-/// Falcon interrupt clear, status, mask, and host-destination offsets (`_nv028543rm`, `_nv028663rm`).
-pub const FALCON_IRQSCLR: u32 = 0x04;
-pub const FALCON_IRQSTAT: u32 = 0x08;
-pub const FALCON_IRQMASK: u32 = 0x18;
-pub const FALCON_IRQDEST: u32 = 0x1c;
-/// Falcon interrupt bits (`dev_falcon_v4.h`, matching `pmu_irq_service` and `gp104_nonstall`).
-pub const FALCON_IRQ_HALT: u32 = 1 << 4;
-pub const FALCON_IRQ_EXTERR: u32 = 1 << 5;
-pub const FALCON_IRQ_SWGEN0: u32 = 1 << 6;
-pub const FALCON_IRQ_SWGEN1: u32 = 1 << 7;
-/// Error interrupt bits triggering `ROBUST_CHANNEL_MSENC{0,1}_ERROR` reporting.
-pub const FALCON_IRQ_ERROR_MASK: u32 = FALCON_IRQ_HALT | FALCON_IRQ_EXTERR;
+pub use super::video_falcon::{
+    FALCON_IRQDEST, FALCON_IRQMASK, FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_ERROR_MASK,
+    FALCON_IRQ_EXTERR, FALCON_IRQ_HALT, FALCON_IRQ_SWGEN0, FALCON_IRQ_SWGEN1,
+};
 
 /// Structured outcome of servicing one GP104 `OBJMSENC` interrupt (`_nv046422rm` -> `_nv028741rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
