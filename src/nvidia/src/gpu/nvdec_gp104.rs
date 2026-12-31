@@ -205,8 +205,14 @@ fn restore_masked<R: RegisterIo>(
 }
 
 /// Runtime GP104 `OBJBSP` (`NVDEC0`, `0xc2b0`) engine and channel-allocation state machine.
+///
 /// Not `Clone`/`Copy`: a copy would carry its own `alloc_count` and load state, so `unload`
 /// on the copy could bypass the `STATE_IN_USE` guard.
+///
+/// Ownership contract: `instance` identifies the NVDEC unit within a single GPU (`0` on GP104),
+/// not globally across GPUs. Multi-GPU hosts legitimately instantiate one `Gp104NvdecEngine`
+/// per physical GPU; each per-GPU device owner must construct and hold at most one instance
+/// for a given `(GPU, instance)` pair.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Gp104NvdecEngine {
     regs: Gp104NvdecRegisters,
@@ -383,6 +389,7 @@ impl Gp104NvdecEngine {
             *dmactl_cleared = true;
         }
 
+        let mut observed_running = !started;
         for iter in 0..cfg.max_polls {
             let cur = if iter == 0 && !started {
                 cpuctl
@@ -390,14 +397,21 @@ impl Gp104NvdecEngine {
                 read32_checked(io, base + CPUCTL)?
             };
             if (cur & CPUCTL_HALTED) != 0 {
-                return if read32_checked(io, base + FALCON_MAILBOX0)? == 0 {
-                    Ok(())
-                } else {
-                    Err(INVALID_STATE)
-                };
-            }
-            if read32_checked(io, base + FALCON_IDLESTATE)? == 0 {
-                return Ok(());
+                let mbox0 = read32_checked(io, base + FALCON_MAILBOX0)?;
+                if mbox0 != 0 {
+                    return Err(INVALID_STATE);
+                }
+                // Do not accept the driver's own zero MAILBOX0 write as startup confirmation
+                // when `STARTCPU` has not yet cleared `CPUCTL_HALTED`; require observing the
+                // Falcon running (`CPUCTL_HALTED == 0`) before treating a clean halt as ready.
+                if observed_running {
+                    return Ok(());
+                }
+            } else {
+                observed_running = true;
+                if read32_checked(io, base + FALCON_IDLESTATE)? == 0 {
+                    return Ok(());
+                }
             }
             if iter + 1 < cfg.max_polls {
                 delay(cfg.delay_us);
@@ -688,20 +702,35 @@ mod tests {
         .unwrap();
         assert_eq!((td, eng.is_acr_bootstrapped()), (2, false));
 
-        // Non-LS skips ACR/SCTL, writes CPUCTL (0x100) when ALIAS_EN=0, accepts MBOX0=0 halt.
+        // Non-LS skips ACR/SCTL, writes CPUCTL (0x100) when ALIAS_EN=0, accepts clean MBOX0=0
+        // halt only after observing the Falcon leave HALTED (`observed_running`).
         let (mut nl, mut m_nl) = (
             Gp104NvdecEngine::new(0, false, false).unwrap(),
             MockIo::default(),
         );
-        m_nl.seq(0x8_4100, &[CPUCTL_HALTED, CPUCTL_HALTED]);
+        m_nl.seq(0x8_4100, &[CPUCTL_HALTED, 0x0, CPUCTL_HALTED]);
+        m_nl.set(0x8_404c, 0x1);
         assert_eq!(
-            nl.alloc_channel(&mut m_nl, noop, c(0xc2b0, 0x100, 2), no_a),
+            nl.alloc_channel(&mut m_nl, noop, c(0xc2b0, 0x100, 3), no_a),
             Ok(1)
         );
         assert!(!m_nl.ops.iter().any(|o| o.1 == 0x8_4240));
         assert_eq!(m_nl.regs.get(&0x8_4100), Some(&CPUCTL_STARTCPU));
         assert_eq!(nl.free_channel(0xc2b0), Ok(0));
         nl.unload(&mut m_nl, no_a).unwrap();
+
+        // Delayed STARTCPU: still HALTED on poll 0 (with MBOX0=0), then starts and idles on poll 1.
+        let (mut dl, mut m_dl, mut dl_ds) = (
+            Gp104NvdecEngine::new(0, false, false).unwrap(),
+            MockIo::default(),
+            Vec::new(),
+        );
+        m_dl.seq(0x8_4100, &[CPUCTL_HALTED, CPUCTL_HALTED, 0x0]);
+        assert_eq!(
+            dl.alloc_channel(&mut m_dl, |u| dl_ds.push(u), c(0xc2b0, 0x100, 3), no_a),
+            Ok(1)
+        );
+        assert_eq!(dl_ds.as_slice(), &[3][..]);
 
         // Already-running Falcon polls IDLESTATE without touching start regs or iter-0 CPUCTL.
         let mut run = Gp104NvdecEngine::new(0, false, false).unwrap();
@@ -782,8 +811,14 @@ mod tests {
             assert!(!ms.ops.iter().any(|o| o.0 && o.1 == 0x8_4048));
         }
 
-        // Nonzero MAILBOX0 halt, idle timeout, and BOOTVEC write error roll back DMACTL + ITFEN.
-        for (mode, exp) in [(0u8, INVALID_STATE), (1, TIMEOUT), (2, INVALID_STATE)] {
+        // Nonzero MAILBOX0 halt, permanently halted (never starts), idle timeout, and BOOTVEC
+        // write error all fail closed and roll back DMACTL + ITFEN.
+        for (mode, exp) in [
+            (0u8, INVALID_STATE),
+            (1, TIMEOUT),
+            (2, INVALID_STATE),
+            (3, TIMEOUT),
+        ] {
             let mut e = Gp104NvdecEngine::new(0, true, false).unwrap();
             let (mut m, mut ds) = (MockIo::default(), Vec::new());
             m.set(0x8_4240, FALCON_SCTL_LSMODE);
@@ -798,9 +833,14 @@ mod tests {
                     m.seq(0x8_4100, &[CPUCTL_HALTED, 0x0, 0x0]);
                     m.set(0x8_404c, 0x1);
                 }
-                _ => {
+                2 => {
                     m.set(0x8_4100, CPUCTL_HALTED);
                     m.fail_w = Some(0x8_4104);
+                }
+                _ => {
+                    // Falcon never leaves HALTED after STARTCPU; driver's own zero MAILBOX0 write
+                    // must NOT satisfy readiness.
+                    m.seq(0x8_4100, &[CPUCTL_HALTED, CPUCTL_HALTED, CPUCTL_HALTED]);
                 }
             }
             let res = e.alloc_channel(&mut m, |u| ds.push(u), c(0xc2b0, 0x40, 2), ok_a);
@@ -811,6 +851,9 @@ mod tests {
                 Some(&(FALCON_DMACTL_REQUIRE_CTX | 0x10))
             );
             assert_eq!(m.regs.get(&0x8_4048), Some(&0x20));
+            if mode == 3 {
+                assert_eq!(ds, [3]);
+            }
             if mode == 1 {
                 assert_eq!(ds, [3]);
                 // Retry after STARTCPU timeout while Falcon is still running: must clear
