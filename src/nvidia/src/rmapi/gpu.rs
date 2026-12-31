@@ -20282,6 +20282,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext2::CMD_PERF_A0B1
+                if let Some(clocks) = gpu
+                    .tesla_clocks()
+                    .filter(|c| c.vfe_vars_read && c.vfe_var_info_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_PERF_A0B3
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
             {

@@ -8337,6 +8337,147 @@ pub fn perf_vfe_vars_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8])
     status::OK
 }
 
+fn for_each_vfe_var_index(clocks: &VbiosTeslaClocks, mut f: impl FnMut(usize) -> bool) {
+    for (b, &mask_b) in clocks.vfe_var_mask.iter().enumerate() {
+        if mask_b == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            let idx = b * 8 + bit;
+            if (mask_b & (1u8 << bit)) == 0 || idx >= MAX_VFE_VARS {
+                continue;
+            }
+            if !f(idx) {
+                return;
+            }
+        }
+    }
+}
+
+/// `0x2080a0b1` (`NV2080_CTRL_CMD_PERF_VFE_VARS_GET_INFO`, `51,040` B = `0x28 + 255 * 0xc8`)
+/// from VBIOS VFE Table 3.0 (`_nv058548rm` -> `_nv060260rm` -> `_nv017946rm` -> `_nv016534rm` ->
+/// `_nv060296rm`/`_nv060295rm`/`_nv016478rm.._nv016487rm`) and `BIT 'V'` (`_nv000270rm`).
+#[inline(never)]
+pub fn perf_vfe_vars_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0xc760 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !clocks.vfe_vars_read || !clocks.vfe_var_info_read {
+        return status::INVALID_STATE;
+    }
+    // Validate fuse VFIELD blocks before writing anything to `params`.
+    let mut vfields_ok = true;
+    for_each_vfe_var_index(clocks, |idx| {
+        if clocks.vfe_vars[idx][0] == 0x07 {
+            let p0 = crate::le::idx::u32(&clocks.vfe_var_info[idx], 0);
+            let c0 = vfe_vfield_count(clocks, p0 as u8);
+            let c1 = vfe_vfield_count(clocks, (p0 >> 8) as u8);
+            if c0 == 0 || c0 > 3 || c1 == 0 || c1 > 3 {
+                vfields_ok = false;
+                return false;
+            }
+        }
+        true
+    });
+    if !vfields_ok {
+        return status::INVALID_STATE;
+    }
+    params[0] = 0xff;
+    crate::le::idx::zero(&mut params[1..4]);
+    crate::le::idx::copy(&mut params[4..36], &clocks.vfe_var_mask);
+    params[35] &= 0x7f;
+    crate::le::idx::zero(&mut params[36..0x28]);
+    for_each_vfe_var_index(clocks, |idx| {
+        let at = 0x28 + idx * 0xc8;
+        crate::le::idx::zero(&mut params[at..at + 0xc8]);
+        let rm_type = clocks.vfe_vars[idx][0];
+        let raw = &clocks.vfe_var_info[idx];
+        let p0 = crate::le::idx::u32(raw, 0);
+        let p1 = crate::le::idx::u32(raw, 4);
+        let def_lo = crate::le::idx::u32(raw, 8);
+        let def_hi = crate::le::idx::u32(raw, 12);
+        // `_nv060296rm` -> `_nv018078rm`: super.type and type.
+        params[at] = rm_type;
+        params[at + 1] = rm_type;
+        match rm_type {
+            // `_nv016478rm` / `_nv016479rm` (DERIVED_PRODUCT / DERIVED_SUM).
+            0x02 | 0x03 => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = (p0 >> 8) as u8;
+            }
+            // `_nv016480rm` (SINGLE_CALLER_SPECIFIED).
+            0x05 => params[at + 0x01] = if (p0 & 1) != 0 { (p0 >> 8) as u8 } else { 0xff },
+            // `_nv016483rm` / `_nv016484rm` via `_nv060295rm` (SINGLE_SENSED_FUSE / _0D).
+            0x07 | 0x0d => {
+                let inv = (p0 & 0x0400_0000) != 0;
+                let scale = (p0 >> 16) as u8;
+                params[at + 0x18] = u8::from((p0 & 0x0200_0000) != 0);
+                crate::le::idx::put_u32(params, at + 0x1c, p1);
+                params[at + 0x34] = if inv { !scale } else { scale };
+                params[at + 0x35] = u8::from(inv);
+                params[at + 0x38] = ((p0 >> 24) & 1) as u8;
+                crate::le::idx::put_u32(params, at + 0x3c, def_lo);
+                crate::le::idx::put_u32(params, at + 0x40, def_hi);
+                params[at + 0x44] = p0 as u8;
+                params[at + 0x45] = (p0 >> 8) as u8;
+                if rm_type == 0x07 {
+                    write_vfe_vfield_block(clocks, p0 as u8, &mut params[at + 0x48..at + 0x88]);
+                    write_vfe_vfield_block(
+                        clocks,
+                        (p0 >> 8) as u8,
+                        &mut params[at + 0x88..at + 0xc8],
+                    );
+                }
+            }
+            // `_nv016487rm` (SINGLE_SENSED_TEMP).
+            0x08 => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = ((p0 >> 24) & 1) as u8;
+            }
+            // `_nv060296rm` only (SINGLE_FREQUENCY).
+            0x09 => {}
+            // `_nv016481rm` (SINGLE_VOLTAGE).
+            0x0a => params[at + 0x01] = p0 as u8,
+            // `_nv016482rm` (kind 0x08).
+            0x0b => {
+                params[at + 0x05] = p0 as u8;
+                params[at + 0x06] = ((p0 >> 8) & 0xf) as u8;
+                params[at + 0x07] = ((p0 >> 16) & 1) as u8;
+                crate::le::idx::put_u32(params, at + 0x08, p1);
+            }
+            // `_nv016486rm` (kind 0x0b).
+            0x11 => {
+                crate::le::idx::put_u16(params, at + 0x06, p0 as u16);
+                params[at + 0x08] = ((p0 >> 16) & 7) as u8;
+            }
+            _ => {}
+        }
+        true
+    });
+    status::OK
+}
+
+fn vfe_vfield_count(clocks: &VbiosTeslaClocks, id: u8) -> usize {
+    let n = usize::from(clocks.vfe_vfield_count).min(MAX_VFE_VFIELDS);
+    clocks.vfe_vfields[..n]
+        .iter()
+        .filter(|r| r[0] == id)
+        .count()
+}
+
+fn write_vfe_vfield_block(clocks: &VbiosTeslaClocks, id: u8, dst: &mut [u8]) {
+    let n = usize::from(clocks.vfe_vfield_count).min(MAX_VFE_VFIELDS);
+    let mut count = 0usize;
+    for row in &clocks.vfe_vfields[..n] {
+        if row[0] == id && count < 3 {
+            let off = 4 + count * 20;
+            crate::le::idx::copy(&mut dst[off..off + 20], &row[1..21]);
+            count += 1;
+        }
+    }
+    dst[0] = count as u8;
+}
+
 /// `0x20809027` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_CONTROL`, 5520 B) on Tesla P4/P40
 /// from VBIOS Frequency Controller Table 1.0 (`_nv057535rm` -> `_nv012678rm` -> `_nv017919rm` ->
 /// `_nv012676rm` -> `_nv012662rm` -> `_nv020389rm` -> `_nv018077rm`).
@@ -9826,6 +9967,8 @@ const PASCAL_UTILSCLK_KHZ: u32 = 108_000;
 pub const MAX_FREQ_CONTROLLERS: usize = 32;
 /// Maximum VFE variables in `BOARDOBJGRP_E255` (`0..=254`, `_nv013100rm` / `_nv016530rm`).
 pub const MAX_VFE_VARS: usize = 255;
+/// Maximum `BIT 'V'` VFIELD entries cached for `0x2080a0b1` `SINGLE_SENSED_FUSE` (`_nv000270rm`).
+pub const MAX_VFE_VFIELDS: usize = 32;
 /// Maximum VFE equations cached from VBIOS VFE Table 3.0 (`0..=254`, `_nv013056rm` / `0x2080a0b5`).
 /// Pascal Tesla P4/P40 VBIOSes stay below 255 equations and omit Ampere+ `kind == 7`; wider
 /// `BOARDOBJGRP_E2048` (`> 255` entries), `kind == 7`, and empty tables fail closed.
@@ -9900,6 +10043,12 @@ pub struct VbiosTeslaClocks {
     pub vfe_polling_period_ms: u8,
     pub vfe_var_mask: [u8; 32],
     pub vfe_vars: [[u8; 17]; MAX_VFE_VARS],
+    /// Raw VFE Table 3.0 per-variable fields `[p0(4), p1(4), def_lo(4), def_hi(4)]` for `0x2080a0b1`.
+    pub vfe_var_info_read: bool,
+    pub vfe_var_info: [[u8; 16]; MAX_VFE_VARS],
+    /// `BIT 'V'` v1 VFIELD descriptor slots `[id, 20-byte slot]` for `0x2080a0b1` fuse vars.
+    pub vfe_vfield_count: u8,
+    pub vfe_vfields: [[u8; 21]; MAX_VFE_VFIELDS],
     /// VFE Table 3.0 (`BIT 'P'` v2 `+0x20`) equations for `0x2080a0b5`:
     /// `[rm_type, var_idx, nxt_lo, nxt_hi, output_type, idx0_lo, idx0_hi, idx1_lo, idx1_hi]`.
     pub vfe_equs_read: bool,
@@ -9945,6 +10094,10 @@ impl VbiosTeslaClocks {
         vfe_polling_period_ms: 0,
         vfe_var_mask: [0; 32],
         vfe_vars: [[0; 17]; MAX_VFE_VARS],
+        vfe_var_info_read: false,
+        vfe_var_info: [[0; 16]; MAX_VFE_VARS],
+        vfe_vfield_count: 0,
+        vfe_vfields: [[0; 21]; MAX_VFE_VFIELDS],
         vfe_equs_read: false,
         vfe_equ_mask: [0; 32],
         vfe_equs: [[0; 9]; MAX_VFE_EQUS],
@@ -10008,9 +10161,21 @@ impl VbiosTeslaClocks {
 
     fn clear_vfe_vars(&mut self) {
         self.vfe_vars_read = false;
+        self.vfe_var_info_read = false;
         self.vfe_polling_period_ms = 0;
         crate::le::idx::zero(&mut self.vfe_var_mask);
         for row in &mut self.vfe_vars {
+            crate::le::idx::zero(row);
+        }
+        for row in &mut self.vfe_var_info {
+            crate::le::idx::zero(row);
+        }
+        self.clear_vfe_vfields();
+    }
+
+    fn clear_vfe_vfields(&mut self) {
+        self.vfe_vfield_count = 0;
+        for row in &mut self.vfe_vfields {
             crate::le::idx::zero(row);
         }
     }
@@ -10453,6 +10618,8 @@ fn tesla_vfe_vars(
     if matches!(entry_size, 0x12..=0x18) || out.vfe_polling_period_ms == 0 {
         return Err(VbiosError::Version);
     }
+    let mut info_ok = true;
+    let mut fuse_mask = 0u64;
     for (idx, off) in table.entries().enumerate() {
         let kind = image.u8(off)?;
         if kind == 0 {
@@ -10463,6 +10630,26 @@ fn tesla_vfe_vars(
             image.u32(off + 5)?,
             image.u32(off + 9)?,
         ];
+        let (mut p1, mut def_lo, mut def_hi) = (0, 0, 0);
+        if info_ok {
+            let extra = (|| -> Result<(u32, u32, u32), VbiosError> {
+                let p1 = image.u32(off + 13)?;
+                let (def_lo, def_hi) = if entry_size > 0x18 {
+                    (image.u32(off + 17)?, image.u32(off + 21)?)
+                } else if kind == 0x04 && (p0 & 0xfd) == 9 {
+                    (0x32000, 0)
+                } else if kind == 0x04 {
+                    (0x1000, 0)
+                } else {
+                    (0, 0)
+                };
+                Ok((p1, def_lo, def_hi))
+            })();
+            match extra {
+                Ok(v) => (p1, def_lo, def_hi) = v,
+                Err(_) => info_ok = false,
+            }
+        }
         let (rm_type, ex0, ex1) = match kind {
             0x01 => (0x05, 0, 0),
             0x02 => (0x09, 0, 0),
@@ -10478,17 +10665,114 @@ fn tesla_vfe_vars(
             0x0c => (0x12, (p0 >> 3) & 0x1fe0, (p0 >> 11) & 0x1fe0),
             _ => return Err(VbiosError::Version),
         };
+        // `_nv016485rm` (kind 0x0a) needs extra bytes >= 0x19; `_nv016488rm` (kind 0x0c) uses a
+        // chip-specific 0x1e00/0x9600 default; `_nv000072rm` rejects fuse IDs/versions > 0x37;
+        // `_nv013101rm` (kind 0x09) rejects IDs/versions > 0x72.
+        // Stock divergence SD-5263: disable `0x2080a0b1` (`info_ok = false`) if kind 0x0a/0x0c appears.
+        if matches!(kind, 0x0a | 0x0c)
+            || (kind == 0x04 && ((p0 as u8) > 0x37 || ((p0 >> 8) as u8) > 0x37))
+            || (kind == 0x09 && ((p0 as u8) > 0x72 || ((p0 >> 8) as u8) > 0x72))
+        {
+            info_ok = false;
+        } else if kind == 0x04 {
+            fuse_mask |= (1u64 << (p0 as u8)) | (1u64 << ((p0 >> 8) as u8));
+        }
         let row = out.vfe_vars.get_mut(idx).ok_or(VbiosError::Bounds)?;
         out.vfe_var_mask[idx / 8] |= 1u8 << (idx % 8);
         row[0] = rm_type;
         for (at, word) in [(1, min), (5, max), (9, ex0), (13, ex1)] {
             put(row, at, word);
         }
+        let info = &mut out.vfe_var_info[idx];
+        for (at, word) in [(0, p0), (4, p1), (8, def_lo), (12, def_hi)] {
+            put(info, at, word);
+        }
     }
     // A table without a variable counts as unusable.
     if out.vfe_var_mask.iter().all(|&mask| mask == 0) {
         return Err(VbiosError::Version);
     }
+    if info_ok && fuse_mask != 0 && tesla_vfe_vfields(image, fuse_mask, out).is_err() {
+        out.clear_vfe_vfields();
+        info_ok = false;
+    }
+    out.vfe_var_info_read = info_ok;
+    Ok(())
+}
+
+/// Reads `BIT 'V'` v1 VFIELD + VFIELD_REG descriptor slots (`_nv000270rm`) for the `fuse_mask`
+/// IDs referenced by `kind == 0x04` VFE entries (`0x2080a0b1`). Fails closed on any mismatch.
+#[inline(never)]
+fn tesla_vfe_vfields(
+    image: &mut VbiosImage<impl FnMut(u32) -> Option<u32>>,
+    fuse_mask: u64,
+    out: &mut VbiosTeslaClocks,
+) -> Result<(), VbiosError> {
+    let tok = image.token(BitTokenId::Virtual, 1..=1, 4)?;
+    let (fields_raw, regs_raw) = (
+        u32::from(image.u16(tok.at)?),
+        u32::from(image.u16(tok.at + 2)?),
+    );
+    if fields_raw == 0 || regs_raw == 0 {
+        return Err(VbiosError::Absent);
+    }
+    let fields_at = image.relocate(fields_raw)?;
+    let regs_at = image.relocate(regs_raw)?;
+    let [fv, fesz, fcnt] = image.bytes::<3>(fields_at)?;
+    let [rv, resz, rcnt] = image.bytes::<3>(regs_at)?;
+    if fv != 0x10 || rv != 0x10 || fesz < 3 || resz < 13 || fcnt == 0 || rcnt == 0 {
+        return Err(VbiosError::Version);
+    }
+    let mut counts = [0u8; 0x38];
+    let mut saved = 0usize;
+    for i in 0..u32::from(fcnt) {
+        let entry = fields_at
+            .checked_add(3 + i * u32::from(fesz))
+            .ok_or(VbiosError::Bounds)?;
+        let id = image.u8(entry)?;
+        if id > 0x37 || (fuse_mask & (1u64 << id)) == 0 {
+            continue;
+        }
+        let bits = u32::from(image.u16(entry + 1)?);
+        let (low, high, reg_idx) = (
+            (bits & 0x1f) as u8,
+            ((bits >> 5) & 0x1f) as u8,
+            (bits >> 10) & 0x3f,
+        );
+        if high < low || reg_idx >= u32::from(rcnt) {
+            return Err(VbiosError::Bounds);
+        }
+        let reg = regs_at
+            .checked_add(3 + reg_idx * u32::from(resz))
+            .ok_or(VbiosError::Bounds)?;
+        let flags = image.u8(reg)?;
+        let super_type = (flags >> 5) & 7;
+        let access_size = (flags >> 3) & 3;
+        if access_size != 2 || !matches!(super_type, 1 | 2) {
+            return Err(VbiosError::Version);
+        }
+        let data = image.bytes::<12>(reg + 1)?;
+        // Stock divergence SD-5263: bounded 32-entry aggregate cache (`MAX_VFE_VFIELDS`).
+        let slot = out.vfe_vfields.get_mut(saved).ok_or(VbiosError::Bounds)?;
+        crate::le::idx::zero(slot);
+        slot[0] = id;
+        slot[1] = super_type;
+        slot[5] = low;
+        slot[6] = high;
+        let copy_len = if super_type == 1 { 4 } else { 12 };
+        crate::le::idx::copy(&mut slot[9..9 + copy_len], &data[..copy_len]);
+        counts[usize::from(id)] = counts[usize::from(id)].saturating_add(1);
+        if counts[usize::from(id)] > 3 {
+            return Err(VbiosError::Bounds);
+        }
+        saved += 1;
+    }
+    for (id, &cnt) in counts.iter().enumerate() {
+        if (fuse_mask & (1u64 << id)) != 0 && cnt == 0 {
+            return Err(VbiosError::Absent);
+        }
+    }
+    out.vfe_vfield_count = saved as u8;
     Ok(())
 }
 

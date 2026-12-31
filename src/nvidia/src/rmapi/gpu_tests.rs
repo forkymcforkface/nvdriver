@@ -45940,6 +45940,321 @@ fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
 }
 
 #[test]
+fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
+    use super::nvml_ctrl::{
+        perf_vfe_vars_control_tesla, perf_vfe_vars_info_tesla, read_prom_vbios_tesla_clocks,
+        VbiosTeslaClocks,
+    };
+    use crate::rmapi::ctrl_ext2::CMD_PERF_A0B1;
+    use crate::rmapi::ctrl_ext4::CMD_PERF_A0B3;
+    const VFE_OFF: usize = 0x1000;
+    // Exact Tesla P4 (GP104) VFE Table 3.0 variable entries from board.rom @ 0x2ef45 (ver=0x30,
+    // hsz=7, esz=25, ecnt=9, poll=0xc8): 0/6/7=FUSE, 1=TEMP, 2=FREQ, 3/4/5=PRODUCT, 8=SUM.
+    #[rustfmt::skip]
+    const P4_VARS: [[u8; 25]; 9] = [
+        [4, 0x00, 0x50, 0xcf, 0x44, 0x00, 0x2a, 0x02, 0x45, 7, 8, 1, 0, 0x62, 6, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd2, 0x42, 0, 0x28, 0x28, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [2, 0x00, 0xba, 0xdb, 0x48, 0x40, 0x54, 0x89, 0x49, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [5, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [5, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [5, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+        [4, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 9, 10, 1, 0, 0, 0, 0, 0, 0, 0x20, 3, 0, 0, 0, 0, 0],
+        [4, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 11, 10, 1, 0, 0, 0, 0, 0, 0, 0x20, 3, 0, 0, 0, 0, 0],
+        [6, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0x7f, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0],
+    ];
+    let put_vfe = |rom: &mut Vec<u8>, hdr: [u8; 7], entries: &[&[u8]]| {
+        let esz = usize::from(hdr[2]);
+        let need = VFE_OFF + usize::from(hdr[1]) + entries.len() * esz;
+        rom.resize(rom.len().max((need + 3) & !3), 0);
+        crate::le::idx::put_u32(rom, TeslaRom::PERF_TOKEN + 0x20, VFE_OFF as u32);
+        rom[VFE_OFF..VFE_OFF + 7].copy_from_slice(&hdr);
+        for (i, e) in entries.iter().enumerate() {
+            let at = VFE_OFF + usize::from(hdr[1]) + i * esz;
+            rom[at..at + e.len()].copy_from_slice(e);
+        }
+    };
+    // Exact Tesla P4 BIT 'V' v1 VFIELD + VFIELD_REG tables from board.rom @ 0x3a9 (0x5090 / 0x5032).
+    const VF_OFF: usize = 0x1800;
+    const VR_OFF: usize = 0x1840;
+    let add_bit_v = |rom: &mut Vec<u8>, fields: &[[u8; 3]], regs: &[[u8; 13]]| {
+        let need = 0x1908usize.max((VR_OFF + 3 + regs.len() * 13 + 3) & !3);
+        rom.resize(rom.len().max(need), 0);
+        let dir = 0x100usize;
+        let cnt = rom[dir + 10];
+        let tok_off =
+            dir + usize::from(rom[dir + 8]) + usize::from(cnt) * usize::from(rom[dir + 9]);
+        rom[dir + 10] = cnt + 1;
+        let sum = rom[dir..dir + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[dir + 11] = 0u8.wrapping_sub(sum);
+        let vdata = 0x1900usize;
+        rom[tok_off..tok_off + 6].copy_from_slice(&[b'V', 1, 6, 0, 0, 0]);
+        rom[tok_off + 4..tok_off + 6].copy_from_slice(&(vdata as u16).to_le_bytes());
+        rom[vdata..vdata + 2].copy_from_slice(&(VF_OFF as u16).to_le_bytes());
+        rom[vdata + 2..vdata + 4].copy_from_slice(&(VR_OFF as u16).to_le_bytes());
+        rom[VF_OFF..VF_OFF + 3].copy_from_slice(&[0x10, 3, fields.len() as u8]);
+        for (i, f) in fields.iter().enumerate() {
+            rom[VF_OFF + 3 + i * 3..VF_OFF + 6 + i * 3].copy_from_slice(f);
+        }
+        rom[VR_OFF..VR_OFF + 3].copy_from_slice(&[0x10, 13, regs.len() as u8]);
+        for (i, r) in regs.iter().enumerate() {
+            rom[VR_OFF + 3 + i * 13..VR_OFF + 16 + i * 13].copy_from_slice(r);
+        }
+    };
+    #[rustfmt::skip]
+    const P4_VF: [[u8; 3]; 8] = [
+        [0x05, 0x80, 0x00], [0x07, 0x60, 0x05], [0x08, 0x40, 0x08], [0x09, 0x60, 0x0d],
+        [0x0a, 0x40, 0x10], [0x0b, 0xe0, 0x17], [0x0d, 0xf0, 0x1b], [0x0c, 0xe0, 0x19],
+    ];
+    #[rustfmt::skip]
+    const P4_VR: [[u8; 13]; 7] = [
+        [0x34, 0xb0, 0xeb, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xa8, 0x14, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xa0, 0x14, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xd4, 0x12, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xa4, 0x14, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xac, 0x12, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x34, 0xfc, 0x15, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    let w = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let mut buf = std::vec![0x77u8; 0xc760];
+    let mut no_vfe = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    assert!(no_vfe.control(CMD_PERF_A0B1, &mut buf) == status::INVALID_STATE.0);
+    assert!(buf.iter().all(|&b| b == 0x77));
+    assert_eq!(
+        perf_vfe_vars_info_tesla(&VbiosTeslaClocks::EMPTY, &mut buf),
+        status::INVALID_STATE
+    );
+    let mut rom = P4_ROM.prom();
+    let p4_refs = P4_VARS.each_ref().map(|e| &e[..]);
+    put_vfe(&mut rom, [0x30, 7, 25, 9, 24, 150, 0xc8], &p4_refs);
+    // Missing BIT 'V' keeps 0x2080a0b3 usable but fails closed on 0x2080a0b1.
+    let no_bit_v = tesla_tables(&rom);
+    assert!(no_bit_v.vfe_vars_read && !no_bit_v.vfe_var_info_read);
+    add_bit_v(&mut rom, &P4_VF, &P4_VR);
+    // Fault on a 25-byte variable row's added metadata words (off+13/off+17/off+21) keeps
+    // 0x2080a0b3 usable while marking 0x2080a0b1 unavailable.
+    for fault_word in [0x1014u64, 0x1018, 0x101c] {
+        let base = u64::from(crate::gpu::rom::PROM_BASE);
+        let mut meta_fault = VbiosTeslaClocks::EMPTY;
+        read_prom_vbios_tesla_clocks(
+            |addr| {
+                if addr == base + fault_word {
+                    None
+                } else {
+                    rom.get((addr - base) as usize..)
+                        .and_then(|s| s.get(..4))
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                }
+            },
+            &mut meta_fault,
+        );
+        assert!(
+            meta_fault.vfe_vars_read && !meta_fault.vfe_var_info_read,
+            "fault_word={fault_word:#x}"
+        );
+        let mut ctrl = [0u8; 0x2008];
+        ctrl[4] = 1;
+        assert_eq!(
+            perf_vfe_vars_control_tesla(&meta_fault, &mut ctrl),
+            status::OK
+        );
+        assert_eq!(ctrl[0x28], 7);
+        assert_eq!(
+            perf_vfe_vars_info_tesla(&meta_fault, &mut buf),
+            status::INVALID_STATE
+        );
+    }
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.control(CMD_PERF_A0B1, &mut buf) == 0);
+    assert_eq!(&buf[0..4], &[0xff, 0, 0, 0]);
+    assert_eq!((w(&buf, 4), buf[35]), (0x1ff, 0));
+    assert!(buf[8..0x28].iter().all(|&b| b == 0));
+    // Entry 0: FUSE (rm_type 7), p0=0x0001_0807, p1=0x662, def=0x1000, VFIELD 7/8 -> 0x214a8/0x214a0.
+    let e0 = 0x28;
+    assert_eq!((buf[e0], buf[e0 + 1], buf[e0 + 0x18]), (7, 7, 0));
+    assert_eq!(
+        (w(&buf, e0 + 0x1c), w(&buf, e0 + 0x3c), w(&buf, e0 + 0x40)),
+        (0x662, 0x1000, 0)
+    );
+    assert_eq!((buf[e0 + 0x34], buf[e0 + 0x35], buf[e0 + 0x38]), (1, 0, 0));
+    assert_eq!((buf[e0 + 0x44], buf[e0 + 0x45]), (7, 8));
+    assert_eq!(
+        (
+            buf[e0 + 0x48],
+            buf[e0 + 0x4c],
+            buf[e0 + 0x50],
+            buf[e0 + 0x51]
+        ),
+        (1, 1, 0, 11)
+    );
+    assert_eq!(w(&buf, e0 + 0x54), 0x0002_14a8);
+    assert_eq!(
+        (
+            buf[e0 + 0x88],
+            buf[e0 + 0x8c],
+            buf[e0 + 0x90],
+            buf[e0 + 0x91]
+        ),
+        (1, 1, 0, 2)
+    );
+    assert_eq!(w(&buf, e0 + 0x94), 0x0002_14a0);
+    // Entry 1: TEMP (rm_type 8), p0=0x0028_2800.
+    let e1 = 0x28 + 0xc8;
+    assert_eq!(
+        (buf[e1], buf[e1 + 1], buf[e1 + 0x05], buf[e1 + 0x06]),
+        (8, 8, 0, 0)
+    );
+    // Entry 2: FREQ (rm_type 9).
+    let e2 = 0x28 + 2 * 0xc8;
+    assert_eq!((buf[e2], buf[e2 + 1]), (9, 9));
+    assert!(buf[e2 + 2..e2 + 0xc8].iter().all(|&b| b == 0));
+    // Entries 3..=5: PRODUCT (rm_type 2), 6/7: FUSE (def=0x32000), 8: SUM (rm_type 3).
+    for (idx, ty, i0, i1) in [(3, 2, 0, 2), (4, 2, 0, 1), (5, 2, 1, 2), (8, 3, 6, 7)] {
+        let a = 0x28 + idx * 0xc8;
+        assert_eq!(
+            (buf[a], buf[a + 1], buf[a + 5], buf[a + 6]),
+            (ty, ty, i0, i1)
+        );
+    }
+    for (idx, fid, reg, high) in [
+        (6, 9u8, 0x0002_12d4u32, 11u8),
+        (7, 11u8, 0x0002_12acu32, 31u8),
+    ] {
+        let a = 0x28 + idx * 0xc8;
+        assert_eq!(
+            (buf[a], w(&buf, a + 0x3c), buf[a + 0x44], buf[a + 0x45]),
+            (7, 0x32000, fid, 10)
+        );
+        assert_eq!((buf[a + 0x48], buf[a + 0x4c], buf[a + 0x51]), (1, 1, high));
+        assert_eq!(w(&buf, a + 0x54), reg);
+        assert_eq!((buf[a + 0x88], buf[a + 0x8c], buf[a + 0x91]), (1, 1, 2));
+        assert_eq!(w(&buf, a + 0x94), 0x0002_14a4);
+    }
+    assert!(buf[0x28 + 9 * 0xc8..].iter().all(|&b| b == 0x77));
+    // Short buffer check (outer INVALID_ARGUMENT, direct INVALID_PARAM_STRUCT, buffer untouched).
+    let mut short = std::vec![0x99u8; 0xc75f];
+    assert!(p4.control(CMD_PERF_A0B1, &mut short) == status::INVALID_ARGUMENT.0);
+    let direct = perf_vfe_vars_info_tesla(&tesla_tables(&rom), &mut short);
+    assert!(direct == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0x99));
+    // Extra kinds (0x01, 0x07, 0x08, 0x09 incl. bit26 invert, 0x0b) + esz=17 FUSE defaults.
+    let mut e17 = P4_ROM.prom();
+    #[rustfmt::skip]
+    let k17: [(u8, u32, u32); 8] = [
+        (0x01, 0x0000_0501, 0),
+        (0x01, 0x0000_0500, 0),
+        (0x07, 2, 0),
+        (0x08, 0x0001_0a00, 0x1234_5678),
+        (0x09, 0x0703_0405, 0x0000_cafe),
+        (0x0b, 0x0003_1234, 0),
+        (0x04, 0x0000_0109, 0),
+        (0x04, 0x0000_0107, 0),
+    ];
+    let mut raw17 = [[0u8; 17]; 8];
+    for (i, (k, p0, p1)) in k17.into_iter().enumerate() {
+        raw17[i][0] = k;
+        raw17[i][9..13].copy_from_slice(&p0.to_le_bytes());
+        raw17[i][13..17].copy_from_slice(&p1.to_le_bytes());
+    }
+    let refs17: Vec<&[u8]> = raw17.iter().map(|e| &e[..]).collect();
+    put_vfe(&mut e17, [0x30, 7, 17, 8, 24, 0, 10], &refs17);
+    let mut vf17 = [[0u8; 3]; 3];
+    vf17[0] = [0x01, 0x40, 0x00]; // id 1, bits 0..2, reg 0
+    vf17[1] = [0x07, 0xe0, 0x01]; // id 7, bits 0..15, reg 0
+    vf17[2] = [0x09, 0xe0, 0x05]; // id 9, bits 0..15, reg 1 (INDEX_REG)
+    let vr17: [[u8; 13]; 2] = [
+        [0x34, 0xa8, 0x14, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0x54, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    ];
+    add_bit_v(&mut e17, &vf17, &vr17);
+    let mut dev17 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &e17);
+    assert!(dev17.control(CMD_PERF_A0B1, &mut buf) == 0);
+    assert_eq!((buf[0x28], buf[0x29]), (0x05, 0x05));
+    assert_eq!((buf[0x28 + 0xc8], buf[0x28 + 0xc8 + 1]), (0x05, 0xff));
+    assert_eq!((buf[0x28 + 2 * 0xc8], buf[0x28 + 2 * 0xc8 + 1]), (0x0a, 2));
+    let eb = 0x28 + 3 * 0xc8;
+    assert_eq!(
+        (buf[eb], buf[eb + 5], buf[eb + 6], buf[eb + 7]),
+        (0x0b, 0, 0x0a, 1)
+    );
+    assert_eq!(w(&buf, eb + 8), 0x1234_5678);
+    let ed = 0x28 + 4 * 0xc8;
+    assert_eq!(
+        (buf[ed], buf[ed + 0x18], w(&buf, ed + 0x1c)),
+        (0x0d, 1, 0xcafe)
+    );
+    assert_eq!(
+        (buf[ed + 0x34], buf[ed + 0x35], buf[ed + 0x38]),
+        (!3u8, 1, 1)
+    );
+    assert_eq!((w(&buf, ed + 0x3c), w(&buf, ed + 0x40)), (0, 0));
+    assert_eq!((buf[ed + 0x44], buf[ed + 0x45]), (5, 4));
+    let e11 = 0x28 + 5 * 0xc8;
+    assert_eq!(
+        (buf[e11], buf[e11 + 6], buf[e11 + 7], buf[e11 + 8]),
+        (0x11, 0x34, 0x12, 3)
+    );
+    let ef9 = 0x28 + 6 * 0xc8;
+    assert_eq!(
+        (
+            buf[ef9],
+            w(&buf, ef9 + 0x3c),
+            buf[ef9 + 0x44],
+            buf[ef9 + 0x45]
+        ),
+        (7, 0x32000, 9, 1)
+    );
+    assert_eq!(buf[ef9 + 0x4c], 2);
+    assert_eq!(
+        &buf[ef9 + 0x54..ef9 + 0x60],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    );
+    let ef7 = 0x28 + 7 * 0xc8;
+    assert_eq!(
+        (
+            buf[ef7],
+            w(&buf, ef7 + 0x3c),
+            buf[ef7 + 0x44],
+            buf[ef7 + 0x45]
+        ),
+        (7, 0x1000, 7, 1)
+    );
+    // Fail-closed: kinds 0x0a/0x0c, invalid fuse ID (>0x37), and kind 0x09 >0x72 keep
+    // 0x2080a0b3 usable while disabling 0x2080a0b1.
+    for (k, p0) in [
+        (0x0au8, 0u32),
+        (0x0cu8, 0u32),
+        (0x04u8, 0x38u32),
+        (0x09u8, 0x73u32),
+    ] {
+        let mut bad = P4_ROM.prom();
+        let mut row = [0u8; 29];
+        row[0] = k;
+        row[9..13].copy_from_slice(&p0.to_le_bytes());
+        put_vfe(&mut bad, [0x30, 7, 29, 1, 24, 0, 10], &[&row[..]]);
+        let t = tesla_tables(&bad);
+        assert!(t.vfe_vars_read && !t.vfe_var_info_read);
+        let mut d = tesla_subdevice(P4_IDS.0, P4_IDS.1, &bad);
+        let mut ctl = std::vec![0u8; 0x2008];
+        ctl[4] = 1;
+        assert!(d.control(CMD_PERF_A0B3, &mut ctl) == 0);
+        assert!(d.control(CMD_PERF_A0B1, &mut buf) == status::INVALID_STATE.0);
+    }
+    // Fault clears vfe_var_info_read, vfe_var_info, and vfe_vfield_count.
+    let (mut f, mut rd) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&rom));
+    let skip = 0x30_0000 + (TeslaRom::PERF_TOKEN + 0x20) as u64;
+    read_prom_vbios_tesla_clocks(|a| (a != skip).then(|| rd(a)).flatten(), &mut f);
+    assert!(
+        f.read
+            && !f.vfe_vars_read
+            && !f.vfe_var_info_read
+            && f.vfe_var_info[0] == [0; 16]
+            && f.vfe_vfield_count == 0
+    );
+}
+
+#[test]
 fn tesla_p4_and_p40_vfe_equs_info_from_vbios() {
     use crate::rmapi::ctrl_ext2::CMD_PERF_A0B5;
     use crate::rmapi::nvml_ctrl::{

@@ -6526,3 +6526,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** runtime PMU integration attempts to arm LPWR before GR bring-up finishes, or when comparing empty-card idle power before runtime wiring and MSCG residency work are complete.
 - **Code:** `src/nvidia/src/gpu/gp10x_lpwr.rs` (`LpwrGateController`, `build_lpwr_*`, `build_pg_ctrl_*`, `write_perf_state_notify_rpc`).
 - **Status:** open (standalone core module; runtime wiring follows Pascal PMU upstreaming).
+
+### SD-5263: `0x2080a0b1` disables info serialization for VFE variable kinds `0x0a`/`0x0c` and caps aggregate `BIT 'V'` VFIELD cache at 32 descriptors
+
+- **Stock (with source):** In 580.178.04 (`nv-kernel.o_binary` `_nv058548rm` -> `_nv060260rm` -> `_nv017946rm` -> `_nv016534rm` -> `_nv000270rm` [D]), `NV2080_CTRL_CMD_PERF_VFE_VARS_GET_INFO` (`0x2080a0b1`) serializes VFE variable kinds `0x0a` (`_nv016485rm`, requiring entry extra bytes `>= 0x19`) and `0x0c` (`_nv016488rm`, using chip-specific `0x1e00`/`0x9600` defaults) and allocates per-object `BIT 'V'` VFIELD descriptor blocks dynamically for referenced fuse IDs `0..=0x37` (up to 3 descriptors per ID, no fixed 32-entry aggregate limit).
+- **nvdriver:** `tesla_vfe_vars` sets `info_ok = false` (leaving `vfe_vars_read` intact for `0x2080a0b3`, while causing `0x2080a0b1` to return `INVALID_STATE`) when a board's VFE Table 3.0 contains kind `0x0a` or `0x0c`, and `tesla_vfe_vfields` caches at most `MAX_VFE_VFIELDS = 32` total descriptor slots across all referenced fuse IDs (setting `info_ok = false` via `VbiosError::Bounds` if more than 32 descriptors are referenced).
+- **Why:** Keep `0x2080a0b1` fail-closed rather than emitting incomplete/mis-serialized `0x0a`/`0x0c` payloads, and keep `VbiosTeslaClocks` fixed-size and compact in kernel/no-alloc paths without inflating stack or static struct footprint for tables that exceed 32 aggregate VFIELD descriptors.
+- **Stock's likely reason:** stock parses VFE variables into heap-allocated `BOARDOBJ` instances in full RM and supports chip-specific subclasses across the entire Maxwell–Blackwell table set.
+- **Suspect it when:** a Pascal/Maxwell board whose VBIOS includes VFE variable kind `0x0a`/`0x0c` or references more than 32 total `BIT 'V'` VFIELD descriptors across 11+ multi-descriptor fuse IDs returns `NV_ERR_INVALID_STATE` (`0x40`) from `0x2080a0b1`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`tesla_vfe_vars`, `tesla_vfe_vfields`, comments `Stock divergence SD-5263`).
+- **Status:** open (Tesla P4/P40 VBIOS tables have neither kind `0x0a`/`0x0c` nor >32 VFIELD descriptors; add `_nv016485rm`/`_nv016488rm` or dynamic/larger storage if a board needs them).
