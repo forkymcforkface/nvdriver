@@ -1280,14 +1280,11 @@ impl Session {
         };
         let is_gp104_gr =
             lease.boot().is_ok_and(|b| is_gp104_boot0(b.boot0)) && wpr_blob::has_any_gp104_gr_record(pack);
+        // The golden carve is only required when GR clients are staged; `boot_gr_init` refuses a
+        // missing carve (-28) at that point, so debug-fused packs that stage PMU and SEC2 only still start.
         let golden_base = is_gp104_gr
             .then(|| layout.golden_base(vram_bytes, pages, reserved_ranges))
             .flatten();
-        if is_gp104_gr && golden_base.is_none() {
-            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
-            unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
-            return Err(if prior_unresolved { StartError::Unresolved(-28) } else { StartError::Clean(-28) });
-        }
 
         let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).ok_or(
             if prior_unresolved {
