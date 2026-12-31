@@ -2612,7 +2612,10 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     );
     let _ = RegisterIo::write32(io.registers, base + 0x114, 0);
     let _ = RegisterIo::write32(io.registers, base + 0x11c, 0);
-    let _ = nv_rs_core::gpu::falcon_cpu::start(io.registers, base);
+    if let Err(err) = nv_rs_core::gpu::falcon_cpu::start(io.registers, base) {
+        notes.note(0x5649_0002, 0x8000_0000 | err.0);
+        return;
+    }
     if let Ok(itfen) = RegisterIo::read32(io.registers, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(io.registers, base + flcn::ITFEN, itfen | 3);
     }
@@ -2705,7 +2708,9 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + ls::IRQMSET, 0xfff2);
     let _ = RegisterIo::write32(regs, base + ls::IRQDEST, 0xfff2);
     let _ = RegisterIo::write32(regs, base + 0x104, 0); // BOOTVEC = 0
-    let _ = nv_rs_core::gpu::falcon_cpu::start(regs, base);
+    if let Err(err) = nv_rs_core::gpu::falcon_cpu::start(regs, base) {
+        return 0x8000_0000 | err.0;
+    }
     if let Ok(itfen) = RegisterIo::read32(regs, base + flcn::ITFEN) {
         let _ = RegisterIo::write32(regs, base + flcn::ITFEN, itfen | 3);
     }
