@@ -176,16 +176,29 @@ pub fn interface_enable<R: RegisterIo>(
 ) -> Result<u32, NvStatus> {
     let reg = regs.falcon + ITFEN;
     let prev = read32_checked(io, reg)?;
-    let next = (prev & !FALCON_ITFEN_READY_MASK) | if enable { FALCON_ITFEN_READY_MASK } else { 0 };
-    if next != prev {
-        io.write32(reg, next)?;
-    }
+    let set = if enable { FALCON_ITFEN_READY_MASK } else { 0 };
+    write_masked(io, reg, prev, FALCON_ITFEN_READY_MASK, set)?;
     Ok(prev)
 }
 
 fn verify_ls_mode<R: RegisterIo>(regs: Gp104NvdecRegisters, io: &mut R) -> Result<(), NvStatus> {
     if (read32_checked(io, regs.falcon + FALCON_SCTL)? & FALCON_SCTL_LSMODE) == 0 {
         return Err(INVALID_STATE);
+    }
+    Ok(())
+}
+
+/// Writes `(cur & !clear) | set` to `reg` only when it differs from `cur`.
+fn write_masked<R: RegisterIo>(
+    io: &mut R,
+    reg: u32,
+    cur: u32,
+    clear: u32,
+    set: u32,
+) -> Result<(), NvStatus> {
+    let next = (cur & !clear) | set;
+    if next != cur {
+        io.write32(reg, next)?;
     }
     Ok(())
 }
@@ -197,11 +210,7 @@ fn restore_masked<R: RegisterIo>(
     set: u32,
 ) -> Result<(), NvStatus> {
     let cur = read32_checked(io, reg)?;
-    let next = (cur & !clear) | set;
-    if next != cur {
-        io.write32(reg, next)?;
-    }
-    Ok(())
+    write_masked(io, reg, cur, clear, set)
 }
 
 /// Runtime GP104 `OBJBSP` (`NVDEC0`, `0xc2b0`) engine and channel-allocation state machine.
