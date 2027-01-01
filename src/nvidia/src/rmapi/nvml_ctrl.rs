@@ -8547,6 +8547,8 @@ pub fn perf_vfe_vars_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) ->
     crate::le::idx::copy(&mut params[4..36], &clocks.vfe_var_mask);
     params[35] &= 0x7f;
     crate::le::idx::zero(&mut params[36..0x28]);
+    // `_nv016533rm`: `1` when `pPerf == NULL || *(u8*)(pPerf + 0x7a5) == 0` (Pascal), else `2`.
+    params[0x26] = 1;
     for_each_vfe_var_index(clocks, |idx| {
         let at = 0x28 + idx * 0xc8;
         crate::le::idx::zero(&mut params[at..at + 0xc8]);
@@ -8575,6 +8577,13 @@ pub fn perf_vfe_vars_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) ->
                 crate::le::idx::put_u32(params, at + 0x1c, p1);
                 params[at + 0x34] = if inv { !scale } else { scale };
                 params[at + 0x35] = u8::from(inv);
+                // `_nv060314rm` (via `_nv016524rm`/`_nv016525rm`) sets `obj+0x220 = 1, obj+0x221 = 0`;
+                // `_nv060295rm` exports `obj+0x21e` as a dword to `params[at + 0x34..0x38]`.
+                // Note: `+0x05` (`obj+0x21c`), `+0x28` (`obj+0x21d`), and the mirrored u32 pairs
+                // `+0x0c`/`+0x2c` (`obj+0x208`) and `+0x14`/`+0x30` (`obj+0x210`) are populated by
+                // PMU state updates via `_nv016470rm`/`_nv016471rm` -> `_nv060266rm` and stay `0`
+                // until live fuse/PMU plumbing is wired.
+                params[at + 0x36] = 1;
                 params[at + 0x38] = ((p0 >> 24) & 1) as u8;
                 crate::le::idx::put_u32(params, at + 0x3c, def_lo);
                 crate::le::idx::put_u32(params, at + 0x40, def_hi);

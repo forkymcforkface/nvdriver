@@ -46761,7 +46761,8 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
     assert!(p4.control(CMD_PERF_A0B1, &mut buf) == 0);
     assert_eq!(&buf[0..4], &[0xff, 0, 0, 0]);
     assert_eq!((w(&buf, 4), buf[35]), (0x1ff, 0));
-    assert!(buf[8..0x28].iter().all(|&b| b == 0));
+    assert!(buf[8..0x26].iter().all(|&b| b == 0));
+    assert_eq!((buf[0x26], buf[0x27]), (1, 0));
     // Entry 0: FUSE (rm_type 7), p0=0x0001_0807, p1=0x662, def=0x1000, VFIELD 7/8 -> 0x214a8/0x214a0.
     let e0 = 0x28;
     assert_eq!((buf[e0], buf[e0 + 1], buf[e0 + 0x18]), (7, 7, 0));
@@ -46769,7 +46770,27 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (w(&buf, e0 + 0x1c), w(&buf, e0 + 0x3c), w(&buf, e0 + 0x40)),
         (0x662, 0x1000, 0)
     );
-    assert_eq!((buf[e0 + 0x34], buf[e0 + 0x35], buf[e0 + 0x38]), (1, 0, 0));
+    assert_eq!(
+        (
+            buf[e0 + 0x34],
+            buf[e0 + 0x35],
+            buf[e0 + 0x36],
+            buf[e0 + 0x37],
+            buf[e0 + 0x38]
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    // Offline/no-PMU contract: `_nv060266rm` / `_nv016470rm` fields remain 0.
+    assert_eq!((buf[e0 + 0x05], buf[e0 + 0x28]), (0, 0));
+    assert_eq!(
+        (
+            w(&buf, e0 + 0x0c),
+            w(&buf, e0 + 0x14),
+            w(&buf, e0 + 0x2c),
+            w(&buf, e0 + 0x30)
+        ),
+        (0, 0, 0, 0)
+    );
     assert_eq!((buf[e0 + 0x44], buf[e0 + 0x45]), (7, 8));
     assert_eq!(
         (
@@ -46817,6 +46838,17 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         assert_eq!(
             (buf[a], w(&buf, a + 0x3c), buf[a + 0x44], buf[a + 0x45]),
             (7, 0x32000, fid, 10)
+        );
+        assert_eq!((buf[a + 0x36], buf[a + 0x37]), (1, 0));
+        assert_eq!((buf[a + 0x05], buf[a + 0x28]), (0, 0));
+        assert_eq!(
+            (
+                w(&buf, a + 0x0c),
+                w(&buf, a + 0x14),
+                w(&buf, a + 0x2c),
+                w(&buf, a + 0x30)
+            ),
+            (0, 0, 0, 0)
         );
         assert_eq!((buf[a + 0x48], buf[a + 0x4c], buf[a + 0x51]), (1, 1, high));
         assert_eq!(w(&buf, a + 0x54), reg);
@@ -46876,8 +46908,14 @@ fn tesla_p4_and_p40_vfe_vars_info_from_vbios() {
         (0x0d, 1, 0xcafe)
     );
     assert_eq!(
-        (buf[ed + 0x34], buf[ed + 0x35], buf[ed + 0x38]),
-        (!3u8, 1, 1)
+        (
+            buf[ed + 0x34],
+            buf[ed + 0x35],
+            buf[ed + 0x36],
+            buf[ed + 0x37],
+            buf[ed + 0x38]
+        ),
+        (!3u8, 1, 1, 0, 1)
     );
     assert_eq!((w(&buf, ed + 0x3c), w(&buf, ed + 0x40)), (0, 0));
     assert_eq!((buf[ed + 0x44], buf[ed + 0x45]), (5, 4));
