@@ -7287,6 +7287,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/acr_load.rs` (`write_region_image`, `prepare_image`, `mc_gate`, `launch`, comment `stock divergence SD-5331`), `src/nvidia/src/gpu/acr_unload.rs` (`launch_inner`, `unlock`).
 - **Status:** open.
 
+### SD-5386: `gp106_acr_verify::check_mailbox` fails closed with `INVALID_STATE` on PRI-fault or bus-loss mailbox reads (and skips `MAILBOX1` when `MAILBOX0` faults)
+
+- **Stock:** In 580.178.04 `_nv016730rm` (`OBJACR+0x158`) and `_nv016938rm` (`OBJACR+0x1a0`), `MAILBOX0` (`0x87040`) and `MAILBOX1` (`0x87044`) are read unconditionally in order without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words, and any nonzero `MAILBOX0` returns `NV_ERR_GENERIC` (`0xffff`).
+- **nvdriver:** `check_mailbox` reads `MAILBOX0`, `MAILBOX1`, and the `0xb` secondary `MAILBOX1` read through `bar0_poll::read32_checked`, returning `Err(INVALID_STATE)` (`0x40`) on PRI-fault or bus-loss words. When `MAILBOX0 == 0` and `MAILBOX1` faults, this rejects a readback that previously returned `Ok((NvStatus::OK, _))`; when `MAILBOX0` itself faults (returning early before issuing the `MAILBOX1` read) or when `MAILBOX0 != 0` and `MAILBOX1` (or the `0xb` secondary `MAILBOX1` read) faults, it returns `Err(INVALID_STATE)` instead of `Ok((GENERIC, _))`.
+- **Why:** On a PRI fault or lost PCIe link, treating a fault word as an ordinary mailbox payload would either falsely report success (`OK` when `MAILBOX0 == 0` and `MAILBOX1` faults) or misreport transport/bus failure as `NV_ERR_GENERIC` (`0xffff`), and would issue further register reads against a faulted or absent SEC2 aperture.
+- **Stock's likely reason:** Guess: stock assumes the SEC2 BAR0 aperture is accessible after ACR execution and maps all nonzero `MAILBOX0` values to `NV_ERR_GENERIC`.
+- **Suspect it when:** `gp106_acr_verify::check_mailbox` returns `Err(NV_ERR_INVALID_STATE)` (`0x40`) instead of `Ok((OK, _))` (when `MAILBOX0 == 0` and `MAILBOX1` faults) or `Ok((0xffff, _))` (when `MAILBOX0` faults or when `MAILBOX0 != 0` and `MAILBOX1` / secondary `MAILBOX1` faults), or does not issue the `MAILBOX1` read after a faulted `MAILBOX0`.
+- **Code:** `src/nvidia/src/gpu/gp106_acr_verify.rs` (`check_mailbox`, comment `stock divergence SD-5386`).
+- **Status:** open.
+
 ## Kepler GK104 offline PFIFO / RAMFC helpers
 
 ### SD-5358: `gk104_fifo::translate_ramfc_write` clears only `0xac` bit 17, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged
