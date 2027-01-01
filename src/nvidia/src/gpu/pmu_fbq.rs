@@ -346,11 +346,7 @@ pub const fn classify_pmu_fan_load_reply(
 /// (`0xbad0_0000..=0xbadf_ffff`).
 #[inline]
 fn read32_checked<S: Io>(io: &mut S, offset: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(offset)?;
-    if super::bar0_poll::is_pri_fault_word(value) {
-        return Err(INVALID_STATE);
-    }
-    Ok(value)
+    super::bar0_poll::checked_read(|| io.read32(offset))
 }
 
 pub trait Io {
