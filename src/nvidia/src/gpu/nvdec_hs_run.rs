@@ -276,6 +276,8 @@ pub struct Inputs {
     pub nvdec: Option<Nvdec>,
     pub gpu: GpuFlags,
     pub clock: clock_gating::Inputs,
+    /// Chip HAL clock-gating table set selected for `NvdecEngine::slot_68`.
+    pub clock_table: clock_gating::ChipTable,
     /// Third argument of MemorySystem Load.
     pub load_flags: u32,
     /// Largest number of 32-bit words one IMEM transfer may write.
@@ -515,8 +517,8 @@ impl<S: Io> Engine<S> for NvdecEngine {
         Ok(())
     }
     fn slot_68(&mut self, io: &mut S, inputs: &Inputs) -> Result<(), Error> {
-        clock_gating::load_blcg(io, inputs.clock, NVDEC_TABLE)?;
-        clock_gating::load_slcg(io, inputs.clock, NVDEC_TABLE)?;
+        clock_gating::load_blcg_for(io, inputs.clock_table, inputs.clock, NVDEC_TABLE)?;
+        clock_gating::load_slcg_for(io, inputs.clock_table, inputs.clock, NVDEC_TABLE)?;
         Ok(())
     }
 }

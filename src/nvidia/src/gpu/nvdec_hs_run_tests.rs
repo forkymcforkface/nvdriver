@@ -222,6 +222,7 @@ fn run_inputs(model: &Model) -> Inputs {
         }),
         gpu: gpu_flags(model),
         clock: CLOCK,
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: model.inputs.get("flags").map_or(0, |_| model.n("flags")),
         max_imem_words: 0x4000,
         max_vpr_index_writes: 16,
@@ -797,6 +798,7 @@ fn physical_transcript_is_reproduced_from_the_container() {
             nvdec,
             gpu,
             clock: CLOCK,
+            clock_table: clock_gating::ChipTable::Gv100,
             load_flags: 0,
             max_imem_words: 0x340,
             max_vpr_index_writes: 1,
@@ -1027,5 +1029,74 @@ fn reset_phase_fails_closed_on_pri_fault_in_pmc_enable() {
             Err(Error::Provider(crate::rmapi::status::INVALID_STATE))
         );
         assert!(!io.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
+
+#[test]
+fn nvdec_engine_slot_68_dispatches_selected_chip_table() {
+    use crate::gpu::{clock_gating::ChipTable, nvdec_gp104};
+
+    for chip in [ChipTable::Gv100, ChipTable::Gp104] {
+        let mut io = model(&[("fs7", "0"), ("fs13", "0")], &[]);
+        let mut inputs = run_inputs(&io);
+        inputs.clock_table = chip;
+        NvdecEngine.slot_68(&mut io, &inputs).unwrap();
+
+        let mut direct = model(&[("fs7", "0"), ("fs13", "0")], &[]);
+        if chip == ChipTable::Gp104 {
+            nvdec_gp104::load_clock_gating(&mut direct, inputs.clock).unwrap();
+        } else {
+            clock_gating::load_blcg_for(&mut direct, chip, inputs.clock, NVDEC_TABLE).unwrap();
+            clock_gating::load_slcg_for(&mut direct, chip, inputs.clock, NVDEC_TABLE).unwrap();
+        }
+        assert_eq!(io.trace, direct.trace);
+
+        let descriptor = clock_gating::engine_descriptor_for(chip, NVDEC_TABLE);
+        let blcg = clock_gating::blcg_table_for(chip, NVDEC_TABLE);
+        let slcg = clock_gating::slcg_table_for(chip, NVDEC_TABLE);
+        let mut expected = vec![
+            format!("fs:7:{descriptor:x}:0"),
+            format!("rf:7:{descriptor:x}:1"),
+        ];
+        expected.extend(blcg.iter().map(|&(off, val)| format!("w:{off:x}:{val:x}")));
+        expected.push(format!("fs:13:{descriptor:x}:0"));
+        expected.push(format!("rf:13:{descriptor:x}:1"));
+        expected.extend(
+            slcg.iter()
+                .map(|&(off, prod, _)| format!("w:{off:x}:{prod:x}")),
+        );
+        assert_eq!(io.trace, expected);
+    }
+
+    // Disabled feature state (1) selects zero for BLCG and the disable column for SLCG.
+    for chip in [ChipTable::Gv100, ChipTable::Gp104] {
+        let mut io = model(&[("fs7", "1"), ("fs13", "1")], &[]);
+        let mut inputs = run_inputs(&io);
+        inputs.clock_table = chip;
+        NvdecEngine.slot_68(&mut io, &inputs).unwrap();
+
+        let mut direct = model(&[("fs7", "1"), ("fs13", "1")], &[]);
+        if chip == ChipTable::Gp104 {
+            nvdec_gp104::load_clock_gating(&mut direct, inputs.clock).unwrap();
+        } else {
+            clock_gating::load_blcg_for(&mut direct, chip, inputs.clock, NVDEC_TABLE).unwrap();
+            clock_gating::load_slcg_for(&mut direct, chip, inputs.clock, NVDEC_TABLE).unwrap();
+        }
+        assert_eq!(io.trace, direct.trace);
+
+        let descriptor = clock_gating::engine_descriptor_for(chip, NVDEC_TABLE);
+        let blcg = clock_gating::blcg_table_for(chip, NVDEC_TABLE);
+        let slcg = clock_gating::slcg_table_for(chip, NVDEC_TABLE);
+        let mut expected = vec![
+            format!("fs:7:{descriptor:x}:1"),
+            format!("rf:7:{descriptor:x}:0"),
+        ];
+        expected.extend(blcg.iter().map(|&(off, _)| format!("w:{off:x}:0")));
+        expected.push(format!("fs:13:{descriptor:x}:1"));
+        expected.extend(
+            slcg.iter()
+                .map(|&(off, _, dis)| format!("w:{off:x}:{dis:x}")),
+        );
+        assert_eq!(io.trace, expected);
     }
 }

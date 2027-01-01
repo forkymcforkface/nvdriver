@@ -412,6 +412,7 @@ fn disable<S: Io>(
                 gpu_22c8: None,
                 gpu_6d41: false,
             },
+            clock_table: clock_gating::ChipTable::Gv100,
             load_flags: 0,
             max_imem_words: 0,
             max_vpr_index_writes: 0,
