@@ -2359,47 +2359,6 @@ pub struct TsgGrMapping {
     pub live_repair_pending: bool,
 }
 
-/// Tracks an allocated Falcon video engine context buffer (NVDEC / NVENC) and its
-/// optional MMU v2 mapping so `video_object_free`, constructor rollback, and `instance_free`
-/// release both backing VRAM and mapping only after confirmed hardware retirement.
-#[derive(Clone, Copy)]
-pub struct VideoCtx {
-    pub channel: u32,
-    pub runlist: u32,
-    pub instance_addr: u64,
-    pub instance_aperture: Aperture,
-    pub class: u32,
-    /// Backing 4 KiB VRAM physical address allocated via `alloc_block()`.
-    pub ctx_phys: u64,
-    /// Page directory physical address (`pde3`) if the context was mapped into VA space, else 0.
-    pub pde3: u64,
-    /// Mapped virtual address if mapped into `pde3`, else 0 (physical `WFI_PTR`).
-    pub mapped_va: u64,
-    /// True once `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) and `NV_RAMFC_TARGET` (0xac)
-    /// have been confirmed cleared for this context.
-    pub wfi_cleared: bool,
-    /// True once the MMU mapping (if any) has been confirmed unmapped and TLB-invalidated.
-    pub unmap_confirmed: bool,
-    /// True when `video_object_free`, constructor rollback, or `instance_free` requested release.
-    pub release_requested: bool,
-}
-
-impl VideoCtx {
-    const fn expected_wfi_words(&self) -> (u32, u32) {
-        if self.mapped_va != 0 {
-            (
-                ((self.mapped_va as u32) & !0xfff) | 0x4,
-                ((self.mapped_va >> 32) as u32) & 0xff,
-            )
-        } else {
-            (
-                (self.ctx_phys as u32) & !0xfff,
-                ((self.ctx_phys >> 32) as u32) & 0xff,
-            )
-        }
-    }
-}
-
 /// Tracks each RM-managed channel instance block currently bound to a TSG's GR
 /// context (`NV_RAMIN_ENGINE_WFI_PTR`) so unconfirmed evictions retry cleanly
 /// without heap allocation at free time.
@@ -2936,8 +2895,6 @@ pub struct LiveEngine {
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
     pub tsg_gr_mappings: KernelVec<TsgGrMapping>,
     pub bound_gr_instances: KernelVec<BoundGrInstance>,
-    /// Allocated Falcon video engine contexts awaiting confirmed retirement on free/rollback.
-    pub video_ctxs: KernelVec<VideoCtx>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -3314,7 +3271,6 @@ impl LiveEngine {
             tsg_gr_ctxs: KernelVec::new(),
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
-            video_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -3495,7 +3451,6 @@ impl LiveEngine {
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
-            self.video_ctxs.clear_and_free();
             self.free_blocks.clear_and_free();
         }
         if clear_method_bufs {
@@ -4603,97 +4558,6 @@ impl LiveEngine {
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
         self.wr32(PRAMIN_WIN_REG, saved);
-    }
-
-    fn pramin_read_u32_checked(&self, phys: u64) -> Result<u32, NvStatus> {
-        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
-            return Err(status::INVALID_STATE);
-        }
-        let read = self
-            .pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
-            .and_then(|()| self.pci_read32_checked(PRAMIN_BASE + (phys & 0xffff)));
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
-        let value = read?;
-        restore?;
-        Ok(value)
-    }
-
-    /// Attempts to finish retiring a `VideoCtx` whose `release_requested` is set.
-    /// Returns `true` only when `ctx_phys` has been confirmed retired and released.
-    #[inline(never)]
-    fn retire_video_ctx_at(&mut self, idx: usize) -> bool {
-        let Some(mut ctx) = self.video_ctxs.as_slice().get(idx).copied() else {
-            return false;
-        };
-        if !ctx.release_requested || !self.active || self.pci.is_null() {
-            return false;
-        }
-        let sched = match self.preempt_and_disable_runlist(ctx.runlist) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        if !ctx.wfi_cleared {
-            let (exp_lo, exp_hi) = ctx.expected_wfi_words();
-            let wfi_res = self
-                .pramin_read64_checked(ctx.instance_addr + 0x210)
-                .and_then(|cur| {
-                    let cur_lo = cur as u32;
-                    let cur_hi = (cur >> 32) as u32;
-                    if (cur_lo == exp_lo && cur_hi == exp_hi) || (cur_lo == 0 && cur_hi == 0) {
-                        let cur_ac = self.pramin_read_u32_checked(ctx.instance_addr + 0xac)?;
-                        if cur_lo != 0 || cur_hi != 0 {
-                            self.pramin_write32_checked(ctx.instance_addr + 0x210, 0)?;
-                            self.pramin_write32_checked(ctx.instance_addr + 0x214, 0)?;
-                        }
-                        if (cur_ac & 0x1_0000) != 0 {
-                            self.pramin_write32_checked(
-                                ctx.instance_addr + 0xac,
-                                cur_ac & !0x1_0000,
-                            )?;
-                        }
-                        self.flush_bus_checked()
-                    } else {
-                        // A newer object replaced this channel's WFI slot; do not clobber it.
-                        Ok(())
-                    }
-                });
-            if wfi_res.is_ok() {
-                ctx.wfi_cleared = true;
-            }
-        }
-        if ctx.wfi_cleared && !ctx.unmap_confirmed {
-            if ctx.mapped_va != 0 && ctx.pde3 != 0 {
-                if self.unmap_in_pdb_checked(ctx.pde3, ctx.mapped_va, 0x1000, false) == status::OK {
-                    ctx.unmap_confirmed = true;
-                }
-            } else {
-                ctx.unmap_confirmed = true;
-            }
-        }
-        self.reenable_runlist(ctx.runlist, sched);
-        if ctx.wfi_cleared && ctx.unmap_confirmed {
-            let last = self.video_ctxs.len() - 1;
-            self.video_ctxs.as_mut_slice().swap(idx, last);
-            let _ = self.video_ctxs.pop();
-            self.release_block(ctx.ctx_phys);
-            true
-        } else {
-            self.video_ctxs.as_mut_slice()[idx] = ctx;
-            false
-        }
-    }
-
-    #[inline(never)]
-    fn retry_deferred_video_ctxs(&mut self, runlist: u32) {
-        let mut idx = 0usize;
-        while idx < self.video_ctxs.len() {
-            let entry = self.video_ctxs.as_slice()[idx];
-            if entry.release_requested && entry.runlist == runlist && self.retire_video_ctx_at(idx) {
-                continue;
-            }
-            idx += 1;
-        }
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
@@ -16150,19 +16014,6 @@ impl Engine for LiveEngine {
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.bound_gr_instances
             .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
-        let mut v_idx = 0usize;
-        let mut video_retired = true;
-        while v_idx < self.video_ctxs.len() {
-            let entry = self.video_ctxs.as_slice()[v_idx];
-            if entry.channel == channel && entry.instance_addr == instance.address {
-                self.video_ctxs.as_mut_slice()[v_idx].release_requested = true;
-                if self.retire_video_ctx_at(v_idx) {
-                    continue;
-                }
-                video_retired = false;
-            }
-            v_idx += 1;
-        }
         // Scrub any queued or backpressured unread replayable-fault entries referencing this
         // instance block before it can be recycled to a successor channel; each entry keeps
         // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
@@ -16186,12 +16037,11 @@ impl Engine for LiveEngine {
             }
             #[cfg(nv_rs_edu_guest)]
             let _ = gpu;
-            let retired = video_retired
-                && if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
-                    self.retire_gv100_mmu_fault_for_inst(instance.address)
-                } else {
-                    true
-                };
+            let retired = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                self.retire_gv100_mmu_fault_for_inst(instance.address)
+            } else {
+                true
+            };
             if retired {
                 self.release_block(instance.address);
             }
@@ -16894,16 +16744,10 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        class: u32,
+        _class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
-        }
-        if !self.video_ctxs.is_empty() {
-            self.retry_deferred_video_ctxs(runlist);
-        }
-        if !self.video_ctxs.reserve_one() {
-            return status::NO_MEMORY;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
         // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
@@ -16914,81 +16758,27 @@ impl Engine for LiveEngine {
             Ok(s) => s,
             Err(st) => return st,
         };
-        let Some(ctx_phys) = self.alloc_block() else {
+        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
             self.reenable_runlist(runlist, sched);
             return status::NO_MEMORY;
         };
-        if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
-            self.release_block(ctx_phys);
-            self.reenable_runlist(runlist, sched);
-            return st;
-        }
-        let pdb_raw = match self.pramin_read64_checked(instance.address + 0x200) {
-            Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-            Ok(_) => {
-                self.release_block(ctx_phys);
-                self.reenable_runlist(runlist, sched);
-                return status::INVALID_STATE;
-            }
-            Err(st) => {
-                self.release_block(ctx_phys);
-                self.reenable_runlist(runlist, sched);
-                return st;
-            }
-        };
-        let pdb_lo = pdb_raw as u32;
-        let pdb_hi = (pdb_raw >> 32) as u32;
+        self.pramin_zero(ctx_phys, 0x1000);
+        let pdb_lo = self.pramin_read32(instance.address + 0x200);
+        let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let mut mapped_pde3 = 0u64;
-        let mut mapped_va = 0u64;
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 && self.uses_mmu_v2() {
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
-                let pte_addr = pte4k + pte_idx * 8;
-                let pte_val = ((ctx_phys >> 12) << 8) | 0x01;
-                let map_res = self
-                    .pramin_write64_checked(pte_addr, pte_val)
-                    .and_then(|()| self.flush_bus_checked().map_err(|st| (st, true)))
-                    .and_then(|()| self.flush_tlb_checked(pde3).map_err(|st| (st, true)));
-                match map_res {
-                    Ok(()) => {
-                        mapped_pde3 = pde3;
-                        mapped_va = va;
-                        (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
-                    }
-                    Err((_, false)) => {
-                        self.retire_created_pt_links(pde3, &mut created_links.0);
-                        ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
-                    }
-                    Err((st, true)) => {
-                        let cleared = self.pramin_write64_checked(pte_addr, 0).is_ok()
-                            && self.flush_bus_checked().is_ok()
-                            && self.flush_tlb_checked(pde3).is_ok();
-                        if cleared {
-                            self.retire_created_pt_links(pde3, &mut created_links.0);
-                            ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
-                        } else {
-                            // Leaf PTE clear/invalidation did not confirm: quarantine the
-                            // ownership record so backing VRAM is never recycled while live.
-                            let _ = self.video_ctxs.push(VideoCtx {
-                                channel,
-                                runlist,
-                                instance_addr: instance.address,
-                                instance_aperture: instance.aperture,
-                                class,
-                                ctx_phys,
-                                pde3,
-                                mapped_va: va,
-                                wfi_cleared: true,
-                                unmap_confirmed: false,
-                                release_requested: true,
-                            });
-                            self.reenable_runlist(runlist, sched);
-                            return st;
-                        }
-                    }
+                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
+                self.flush_bus();
+                if self.flush_tlb(pde3) {
+                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                } else {
+                    self.pramin_write64(pte4k + pte_idx * 8, 0);
+                    self.retire_created_pt_links(pde3, &mut created_links.0);
+                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
                 }
             } else {
                 self.retire_created_pt_links(pde3, &mut created_links.0);
@@ -16997,150 +16787,13 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
-        let orig_wfi = match self.pramin_read64_checked(instance.address + 0x210) {
-            Ok(v) => v,
-            Err(st) => {
-                let unmap_ok = mapped_va == 0
-                    || self.unmap_in_pdb_checked(mapped_pde3, mapped_va, 0x1000, false)
-                        == status::OK;
-                if unmap_ok {
-                    self.release_block(ctx_phys);
-                } else {
-                    let _ = self.video_ctxs.push(VideoCtx {
-                        channel,
-                        runlist,
-                        instance_addr: instance.address,
-                        instance_aperture: instance.aperture,
-                        class,
-                        ctx_phys,
-                        pde3: mapped_pde3,
-                        mapped_va,
-                        wfi_cleared: true,
-                        unmap_confirmed: false,
-                        release_requested: true,
-                    });
-                }
-                self.reenable_runlist(runlist, sched);
-                return st;
-            }
-        };
-        let orig_ac = match self.pramin_read_u32_checked(instance.address + 0xac) {
-            Ok(v) => v,
-            Err(st) => {
-                let unmap_ok = mapped_va == 0
-                    || self.unmap_in_pdb_checked(mapped_pde3, mapped_va, 0x1000, false)
-                        == status::OK;
-                if unmap_ok {
-                    self.release_block(ctx_phys);
-                } else {
-                    let _ = self.video_ctxs.push(VideoCtx {
-                        channel,
-                        runlist,
-                        instance_addr: instance.address,
-                        instance_aperture: instance.aperture,
-                        class,
-                        ctx_phys,
-                        pde3: mapped_pde3,
-                        mapped_va,
-                        wfi_cleared: true,
-                        unmap_confirmed: false,
-                        release_requested: true,
-                    });
-                }
-                self.reenable_runlist(runlist, sched);
-                return st;
-            }
-        };
-        let commit_res = self
-            .pramin_write32_checked(instance.address + 0x210, wfi_lo)
-            .and_then(|()| self.pramin_write32_checked(instance.address + 0x214, wfi_hi))
-            .and_then(|()| self.pramin_write32_checked(instance.address + 0xac, orig_ac | 0x1_0000))
-            .and_then(|()| self.flush_bus_checked());
-        if let Err(st) = commit_res {
-            let rollback_ok = self
-                .pramin_write32_checked(instance.address + 0x210, orig_wfi as u32)
-                .is_ok()
-                && self
-                    .pramin_write32_checked(instance.address + 0x214, (orig_wfi >> 32) as u32)
-                    .is_ok()
-                && self
-                    .pramin_write32_checked(instance.address + 0xac, orig_ac)
-                    .is_ok()
-                && self.flush_bus_checked().is_ok();
-            let unmap_ok = if mapped_va == 0 {
-                true
-            } else if rollback_ok {
-                self.unmap_in_pdb_checked(mapped_pde3, mapped_va, 0x1000, false) == status::OK
-            } else {
-                false
-            };
-            if rollback_ok && unmap_ok {
-                self.release_block(ctx_phys);
-            } else {
-                let _ = self.video_ctxs.push(VideoCtx {
-                    channel,
-                    runlist,
-                    instance_addr: instance.address,
-                    instance_aperture: instance.aperture,
-                    class,
-                    ctx_phys,
-                    pde3: mapped_pde3,
-                    mapped_va,
-                    wfi_cleared: rollback_ok,
-                    unmap_confirmed: unmap_ok,
-                    release_requested: true,
-                });
-            }
-            self.reenable_runlist(runlist, sched);
-            return st;
-        }
-        let _ = self.video_ctxs.push(VideoCtx {
-            channel,
-            runlist,
-            instance_addr: instance.address,
-            instance_aperture: instance.aperture,
-            class,
-            ctx_phys,
-            pde3: mapped_pde3,
-            mapped_va,
-            wfi_cleared: false,
-            unmap_confirmed: mapped_va == 0,
-            release_requested: false,
-        });
+        self.pramin_write32(instance.address + 0x210, wfi_lo);
+        self.pramin_write32(instance.address + 0x214, wfi_hi);
+        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        self.flush_bus();
         self.reenable_runlist(runlist, sched);
         status::OK
-    }
-
-    fn video_object_free(
-        &mut self,
-        _gpu: u32,
-        channel: u32,
-        _runlist: u32,
-        instance: Instance,
-        class: u32,
-    ) {
-        if !self.active || self.pci.is_null() {
-            return;
-        }
-        let target = self
-            .video_ctxs
-            .iter()
-            .position(|c| {
-                c.channel == channel
-                    && c.instance_addr == instance.address
-                    && c.class == class
-                    && !c.release_requested
-            })
-            .or_else(|| {
-                self.video_ctxs.iter().position(|c| {
-                    c.channel == channel && c.instance_addr == instance.address && c.class == class
-                })
-            });
-        let Some(idx) = target else {
-            return;
-        };
-        self.video_ctxs.as_mut_slice()[idx].release_requested = true;
-        let _ = self.retire_video_ctx_at(idx);
     }
 
     #[inline(never)]
@@ -20705,19 +20358,6 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.video_object_alloc(gpu, channel, runlist, instance, class),
             None => status::OK,
-        }
-    }
-
-    fn video_object_free(
-        &mut self,
-        gpu: u32,
-        channel: u32,
-        runlist: u32,
-        instance: Instance,
-        class: u32,
-    ) {
-        if let Some(e) = self.by_gpu_mut(gpu) {
-            e.video_object_free(gpu, channel, runlist, instance, class);
         }
     }
     fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus {
@@ -46865,146 +46505,5 @@ mod tests {
             nv_rs_test_gr_reset_set_in_flight(false);
             nv_rs_test_gr_reset_arm(false, 0);
         }
-    }
-
-    #[test]
-    fn video_object_alloc_and_free_reuses_vram_and_quarantines_unconfirmed_unmap() {
-        let mock = MockPraminGuard::install();
-        let mut eng = LiveEngine::new();
-        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
-        eng.active = true;
-        eng.gpu_id = 0x100;
-        eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
-        eng.num_channels = 4096;
-        eng.vram_floor = floor;
-        eng.vram_cursor = cursor;
-        let (pde3, _pde0) = eng.uvm_create_vas().unwrap();
-        let inst = eng.alloc_block().unwrap();
-        let inst_obj = Instance {
-            address: inst,
-            aperture: Aperture::Video,
-        };
-        eng.pramin_write32(inst + 0x200, (pde3 as u32) | 0xc00);
-        eng.pramin_write32(inst + 0x204, (pde3 >> 32) as u32);
-        eng.pramin_write32(inst + 0x210, 0);
-        eng.pramin_write32(inst + 0x214, 0);
-        eng.pramin_write32(inst + 0xac, 0x42);
-
-        let gpu = 0x100;
-        let ch = 7u32;
-        let rl = 1u32;
-        let class = nv_rs_core::rmapi::channel::CLASS_NVDEC_GP104;
-        let va = 0x7f_fff0_0000u64 + u64::from(ch & 0xfff) * 0x1000;
-
-        // First alloc/free cycle allocates the backing 4 KiB block + V2 PT pages,
-        // writes WFI_PTR and RAMFC_TARGET bit 16, then clears and recycles the block.
-        assert_eq!(eng.video_object_alloc(gpu, ch, rl, inst_obj, class), status::OK);
-        assert_eq!(eng.video_ctxs.len(), 1);
-        let first_ctx = eng.video_ctxs.as_slice()[0].ctx_phys;
-        assert_eq!(
-            eng.pramin_read32(inst + 0x210),
-            ((va as u32) & !0xfff) | 0x4
-        );
-        assert_eq!(eng.pramin_read32(inst + 0xac), 0x42 | 0x1_0000);
-        let leaf = eng.walk_v2_pte4k_checked(pde3, va).unwrap().unwrap();
-        assert_ne!(mock.with(|m| m.read64(leaf + ((va >> 12) & 0x1ff) * 8)), 0);
-
-        let cursor_after_first = eng.vram_cursor;
-        eng.video_object_free(gpu, ch, rl, inst_obj, class);
-        assert!(eng.video_ctxs.is_empty());
-        assert_eq!(eng.pramin_read32(inst + 0x210), 0);
-        assert_eq!(eng.pramin_read32(inst + 0x214), 0);
-        assert_eq!(eng.pramin_read32(inst + 0xac), 0x42);
-        assert_eq!(eng.free_blocks.as_slice(), &[first_ctx]);
-        if let Some(leaf) = eng.walk_v2_pte4k_checked(pde3, va).unwrap() {
-            assert_eq!(mock.with(|m| m.read64(leaf + ((va >> 12) & 0x1ff) * 8)), 0);
-        }
-
-        // Repeated alloc/free cycles reuse the exact same backing block with zero VRAM growth.
-        for _ in 0..8 {
-            assert_eq!(eng.video_object_alloc(gpu, ch, rl, inst_obj, class), status::OK);
-            assert_eq!(eng.video_ctxs.as_slice()[0].ctx_phys, first_ctx);
-            assert_eq!(eng.vram_cursor, cursor_after_first);
-            eng.video_object_free(gpu, ch, rl, inst_obj, class);
-            assert!(eng.video_ctxs.is_empty());
-            assert_eq!(eng.free_blocks.as_slice(), &[first_ctx]);
-        }
-
-        // If TLB invalidation fails during video_object_free, keep ownership quarantined
-        // and do not recycle ctx_phys until retirement confirms (e.g. via instance_free).
-        assert_eq!(eng.video_object_alloc(gpu, ch, rl, inst_obj, class), status::OK);
-        mock.with(|m| m.fail_tlb_flush = true);
-        eng.video_object_free(gpu, ch, rl, inst_obj, class);
-        assert_eq!(eng.video_ctxs.len(), 1);
-        assert!(eng.video_ctxs.as_slice()[0].release_requested);
-        assert!(eng.video_ctxs.as_slice()[0].wfi_cleared);
-        assert!(!eng.video_ctxs.as_slice()[0].unmap_confirmed);
-        assert!(!eng.free_blocks.as_slice().contains(&first_ctx));
-
-        // Once hardware recovers, instance_free retries and releases both ctx_phys and inst.
-        mock.with(|m| m.fail_tlb_flush = false);
-        eng.instance_free(gpu, ch, inst_obj);
-        assert!(eng.video_ctxs.is_empty());
-        assert!(eng.free_blocks.as_slice().contains(&first_ctx));
-        assert!(eng.free_blocks.as_slice().contains(&inst));
-
-        eng.clear_and_free();
-    }
-
-    #[test]
-    fn video_object_alloc_rollback_on_wfi_write_failure_releases_backing_and_unmaps() {
-        let mock = MockPraminGuard::install();
-        let mut eng = LiveEngine::new();
-        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
-        eng.active = true;
-        eng.gpu_id = 0x100;
-        eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
-        eng.num_channels = 4096;
-        eng.vram_floor = floor;
-        eng.vram_cursor = cursor;
-        let (pde3, _pde0) = eng.uvm_create_vas().unwrap();
-        let inst = eng.alloc_block().unwrap();
-        let inst_obj = Instance {
-            address: inst,
-            aperture: Aperture::Video,
-        };
-        eng.pramin_write32(inst + 0x200, (pde3 as u32) | 0xc00);
-        eng.pramin_write32(inst + 0x204, (pde3 >> 32) as u32);
-        eng.pramin_write32(inst + 0x210, 0);
-        eng.pramin_write32(inst + 0x214, 0);
-        eng.pramin_write32(inst + 0xac, 0x55);
-
-        let ch = 3u32;
-        let va = 0x7f_fff0_0000u64 + u64::from(ch & 0xfff) * 0x1000;
-        mock.with(|m| {
-            m.fail_write_phys = Some(inst + 0xac);
-            m.fail_write_remaining = Some(1);
-        });
-        assert_ne!(
-            eng.video_object_alloc(
-                0x100,
-                ch,
-                1,
-                inst_obj,
-                nv_rs_core::rmapi::channel::CLASS_NVENC_GP104,
-            ),
-            status::OK
-        );
-        mock.with(|m| {
-            m.fail_write_phys = None;
-            m.fail_write_remaining = None;
-        });
-        assert!(eng.video_ctxs.is_empty());
-        assert_eq!(eng.pramin_read32(inst + 0x210), 0);
-        assert_eq!(eng.pramin_read32(inst + 0x214), 0);
-        assert_eq!(eng.pramin_read32(inst + 0xac), 0x55);
-        assert_eq!(eng.free_blocks.len(), 1);
-        if let Some(leaf) = eng.walk_v2_pte4k_checked(pde3, va).unwrap() {
-            assert_eq!(mock.with(|m| m.read64(leaf + ((va >> 12) & 0x1ff) * 8)), 0);
-        }
-
-        eng.clear_and_free();
     }
 }

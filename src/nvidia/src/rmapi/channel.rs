@@ -883,19 +883,6 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
-
-    /// Called when freeing a video engine object (`CLASS_NVDEC*` / `CLASS_NVENC*`) on a channel.
-    /// Releases the engine context backing VRAM and any MMU mapping only after confirmed
-    /// hardware retirement (runlist preempted, `WFI_PTR` cleared, mapping invalidated).
-    fn video_object_free(
-        &mut self,
-        _gpu: u32,
-        _channel: u32,
-        _runlist: u32,
-        _instance: Instance,
-        _class: u32,
-    ) {
-    }
     fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus;
 
     /// `kgrobjDestruct`: object count and, for the last object of the group, the context
@@ -4871,18 +4858,6 @@ impl<A: RmAlloc> Table<A> {
         if !is_gr_class(object.class) {
             // kcectxDestruct -> chandesIsolateOnDestruct.
             engine.channel_idle(channel.gpu, channel.id);
-            if matches!(
-                object.class,
-                CLASS_NVDEC_GP104 | CLASS_NVENC_GP104 | CLASS_NVDEC | CLASS_NVENC
-            ) {
-                engine.video_object_free(
-                    channel.gpu,
-                    channel.id,
-                    channel.runlist,
-                    channel.instance,
-                    object.class,
-                );
-            }
             return;
         }
         let Some(group) = self.group(client, channel.group) else {

@@ -714,11 +714,6 @@ impl Engine for RecordingEngine {
         ));
         self.result("video-alloc")
     }
-    fn video_object_free(&mut self, _: u32, channel: u32, runlist: u32, _: Instance, class: u32) {
-        self.log.push(format!(
-            "video-free ch={channel:x} runlist={runlist} class={class:x}"
-        ));
-    }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.gr_alloc_modes
             .push((object.channel, object.compute_preempt_mode));
@@ -6729,10 +6724,6 @@ fn pascal_video_classes_are_reported_and_gp10x_allocation_is_admitted() {
                         .channels
                         .object(world.client, handle)
                         .is_none());
-                    let free_log = world.engine.take();
-                    assert!(free_log.iter().any(|e| {
-                        e == &format!("video-free ch=0 runlist={want_rl} class={class:x}")
-                    }));
                 } else {
                     assert!(table.object(world.client, handle).is_none());
                     assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
