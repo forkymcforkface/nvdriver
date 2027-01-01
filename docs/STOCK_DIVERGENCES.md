@@ -7148,6 +7148,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp106_sec2_control.rs` (`read_sec2`, `scrub`, `pulse`, `reset`, `bind_wait`, `bind`, `wait_halt`, comment `stock divergence SD-5334`).
 - **Status:** open.
 
+### SD-5356: `falcon_ls_start` fails closed on PRI-fault or bus-loss words in control reads
+
+- **Stock:** In 580.178.04 `falcon_ls_start` (`_nv028539rm` `interface_enable`, `_nv055882rm` `Sec2Reset::slot_c8`, `_nv028398rm` `start_with_descriptor`, `_nv028391rm` `bootstrap_os`, and `_nv055947rm` `sec2_unload`), BAR0 reads of `ITFEN` (`+0x48`), `ENGINE_RESET` (`+0x3c0`, both reads), `HWCFG` (`+0x108`), `READY_STATE` (`+0x294`), and `CPUCTL` (`+0x100`) are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** Those six control reads go through `bar0_poll::read32_checked` and fail closed with `Error::Provider(INVALID_STATE)` (`0x40`) when a PRI-fault or bus-loss word is returned (matching `falcon_cpu::start` and `SD-5326`).
+- **Why:** A PRI fault or bus loss must abort light-secure Falcon start or unload rather than performing corrupted read-modify-writes on `ITFEN`/`ENGINE_RESET`, computing a bogus DMEM argv offset from `HWCFG`, treating a faulted `READY_STATE` or `CPUCTL` word as ready or halted, or proceeding past a failed reset.
+- **Stock's likely reason:** Guess: stock assumes the target Falcon BAR0 aperture is healthy during light-secure start and unload and treats these control registers as plain scalar words.
+- **Suspect it when:** `start`, `sec2_unload`, or `falcon_unload` returns `Error::Provider(NV_ERR_INVALID_STATE)` (`0x40`) on a board where one of those control reads returns `0xbad0_0000..=0xbadf_ffff` or `0xffff_ffff`.
+- **Code:** `src/nvidia/src/gpu/falcon_ls_start.rs` (`interface_enable`, `Sec2Reset::slot_c8`, `start_with_descriptor`, `bootstrap_os`, `sec2_unload`, comment `stock divergence SD-5356`).
+- **Status:** open.
+
 ---
 
 ## Non-GPL kernel-open adapters (#5214)
