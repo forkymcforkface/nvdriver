@@ -137,6 +137,11 @@ class StockOracle:
     def _make_hook(self, name: str):
         raise NotImplementedError
 
+    def _read_bar0(self, offset: int) -> int:
+        offset &= 0xFFFFFFFF
+        self.state["bar0_reads"].append(offset)
+        return self.state["bar0"].get(offset, 0) & 0xFFFFFFFF
+
     def _leave(self, emu, value: int = 0) -> None:
         rsp = emu.reg_read(self._rsp)
         emu.reg_write(self._rsp, rsp + 8)

@@ -96,11 +96,6 @@ class OracleHarness(StockOracle):
         self.d(CHAN_OWNER + 0x270, 0x0A)
         self.d(CHAN_OWNER + 0x274, 0x01)
 
-    def _read_bar0(self, offset: int) -> int:
-        offset &= 0xFFFFFFFF
-        self.state["bar0_reads"].append(offset)
-        return self.state["bar0"].get(offset, 0) & 0xFFFFFFFF
-
     def _make_hook(self, name: str):
         def run(emu, _address, _size, _unused) -> None:
             args = [emu.reg_read(r) for r in self.arg_regs]

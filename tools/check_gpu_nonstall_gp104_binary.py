@@ -75,7 +75,7 @@ ENG_SW, ENG_SEC2, ENG_NVDEC0, ENG_GR0 = 46, 47, 65, 84
 STATUS_OK = 0x00
 STATUS_NOT_SUPPORTED = 0x0F
 STATUS_NOT_READY = 0x10
-STATUS_INVALID_STATE = 0x11
+STATUS_RAIL_GATED = 0x11  # Observed _nv037625rm return when [gpu+0x69e4] != 0 (not rmapi INVALID_STATE 0x40)
 STATUS_INVALID_ARGUMENT = 0x1F
 STATUS_INVALID_DATA = 0x56
 STATUS_ERR_GENERIC = 0xFFFF
@@ -170,6 +170,12 @@ class OracleHarness(StockOracle):
         words = struct.unpack("<QQQ", self.cpu.mem_read(ENGINES, 24))
         return words[0] | (words[1] << 64) | (words[2] << 128)
 
+    def _write_bar0(self, offset: int, value: int) -> None:
+        offset &= 0xFFFFFFFF
+        value &= 0xFFFFFFFF
+        self.state["bar0_writes"].append((offset, value))
+        self.state["bar0"][offset] = value
+
     def _make_hook(self, name: str):
         def run(emu, _address, _size, _unused) -> None:
             args = [emu.reg_read(r) for r in self.arg_regs]
@@ -183,14 +189,9 @@ class OracleHarness(StockOracle):
             elif name == "_nv052705rm":
                 emu.mem_write(args[0], bytes([args[1] & 0xFF]) * (args[2] & 0xFFFFFFFF))
             elif name == "_nv053907rm":
-                off = args[3] & 0xFFFFFFFF
-                self.state["bar0_reads"].append(off)
-                ret = self.state["bar0"].get(off, 0) & 0xFFFFFFFF
+                ret = self._read_bar0(args[3])
             elif name == "_nv053912rm":
-                off = args[3] & 0xFFFFFFFF
-                val = args[4] & 0xFFFFFFFF
-                self.state["bar0_writes"].append((off, val))
-                self.state["bar0"][off] = val
+                self._write_bar0(args[3], args[4])
             elif name == "_nv026827rm":
                 self.state["events"].append(args[1] & 0xFFFFFFFF)
             elif name == "_nv031391rm":
@@ -201,14 +202,9 @@ class OracleHarness(StockOracle):
             elif name in ("_nv060474rm", "_nv060506rm"):
                 self.state["calls"].append(name)
             elif name == "GR_READ32":
-                off = args[1] & 0xFFFFFFFF
-                self.state["bar0_reads"].append(off)
-                ret = self.state["bar0"].get(off, 0) & 0xFFFFFFFF
+                ret = self._read_bar0(args[1])
             elif name == "GR_WRITE32":
-                off = args[1] & 0xFFFFFFFF
-                val = args[2] & 0xFFFFFFFF
-                self.state["bar0_writes"].append((off, val))
-                self.state["bar0"][off] = val
+                self._write_bar0(args[1], args[2])
             elif name == "FIFO_BIT30_CB":
                 self.state["calls"].append("FIFO_BIT30_CB")
             elif name == "SVC_LEAF":
@@ -239,7 +235,7 @@ def run_checks(h: OracleHarness) -> int:
     h.reset_state()
     h.d(GPU + 0x69E4, 3)
     rc = h.call("_nv037625rm", GPU, INTR, ENGINES, THREAD)
-    check("pending_rail_gated", rc == STATUS_INVALID_STATE and h.engine_bits() == 0 and not h.state["bar0_reads"], f"rc={rc:#x}")
+    check("pending_rail_gated", rc == STATUS_RAIL_GATED and h.engine_bits() == 0 and not h.state["bar0_reads"], f"rc={rc:#x}")
 
     h.reset_state()
     h.cpu.mem_write(GPU + 0x911, b"\x00")
