@@ -16,7 +16,7 @@
 use super::bar0_poll::{is_masked_pending, is_pri_fault_word, poll_register};
 use super::nvdec_hs_run as falcon;
 use super::registers::RegisterIo;
-use super::video_falcon::FALCON_IDLESTATE;
+use super::video_falcon::{service_host_interrupt, FalconInterruptOutcome, FALCON_IDLESTATE};
 use crate::le;
 use crate::rmapi::status::{
     INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_CLASS, INVALID_STATE, NOT_SUPPORTED,
@@ -539,13 +539,6 @@ impl EngineRegisters {
         )
     }
 
-    fn read_host_pending<S: RegisterIo>(self, io: &mut S) -> Result<u32, NvStatus> {
-        let stat = read32_checked(io, self.falcon + FALCON_IRQSTAT)?;
-        let mask = read32_checked(io, self.falcon + FALCON_IRQMASK)?;
-        let dest = read32_checked(io, self.falcon + FALCON_IRQDEST)?;
-        Ok(stat & mask & dest)
-    }
-
     /// Services host-routed Falcon interrupts for this `OBJMSENC` instance
     /// (`_nv046422rm` -> `_nv028741rm` -> `_nv028663rm`).
     ///
@@ -560,35 +553,26 @@ impl EngineRegisters {
         io: &mut S,
         mc_engine_idx: u16,
     ) -> Result<NvencInterruptOutcome, NvencInterruptError> {
-        let mut outcome = NvencInterruptOutcome {
-            initial_pending: 0,
-            acked: 0,
-            rc_error: None,
-            swgen0: false,
-            swgen1: false,
-            remaining_pending: None,
+        let map_outcome = |o: FalconInterruptOutcome| NvencInterruptOutcome {
+            initial_pending: o.initial_pending,
+            acked: o.acked,
+            rc_error: o.rc_error_id,
+            swgen0: o.swgen0,
+            swgen1: o.swgen1,
+            remaining_pending: o.remaining_pending,
         };
-        let fail = |status, partial| NvencInterruptError { status, partial };
-
         if mc_engine_idx != self.mc_engine_idx() {
-            return Err(fail(INVALID_ARGUMENT, outcome));
+            return Err(NvencInterruptError {
+                status: INVALID_ARGUMENT,
+                partial: map_outcome(FalconInterruptOutcome::empty()),
+            });
         }
-        let pending = self.read_host_pending(io).map_err(|s| fail(s, outcome))?;
-        outcome.initial_pending = pending;
-        if pending == 0 {
-            outcome.remaining_pending = Some(0);
-            return Ok(outcome);
-        }
-        io.write32(self.falcon + FALCON_IRQSCLR, pending)
-            .map_err(|s| fail(s, outcome))?;
-        outcome.acked = pending;
-        outcome.swgen0 = (pending & FALCON_IRQ_SWGEN0) != 0;
-        outcome.swgen1 = (pending & FALCON_IRQ_SWGEN1) != 0;
-        if (pending & FALCON_IRQ_ERROR_MASK) != 0 {
-            outcome.rc_error = Some(self.rc_error_id());
-        }
-        outcome.remaining_pending = Some(self.read_host_pending(io).map_err(|s| fail(s, outcome))?);
-        Ok(outcome)
+        service_host_interrupt(io, self.falcon, self.rc_error_id())
+            .map(map_outcome)
+            .map_err(|e| NvencInterruptError {
+                status: e.status,
+                partial: map_outcome(e.partial),
+            })
     }
 
     /// Polls `FALCON_IDLESTATE` (`base + 0x4c`) until zero, failing closed on PRI faults.

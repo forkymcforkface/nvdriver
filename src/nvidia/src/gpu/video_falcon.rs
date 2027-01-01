@@ -4,7 +4,7 @@
 //! on runlists `1..=5` after ACR WPR authentication, enabling hardware video decode/encode
 //! (`NVDEC` `0xc3b0`, `NVENC` `0xc3b7`) and `SEC2` (`0xb6b9`) channel execution.
 
-use super::bar0_poll::{is_bus_loss_word, is_pri_error_word};
+use super::bar0_poll::{is_bus_loss_word, is_pri_error_word, read32_checked};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -353,6 +353,80 @@ pub fn boot_selected_video_engines(
     present: u32,
 ) -> Result<VideoBootReport, NvStatus> {
     boot_selected_video_engines_for_arch(io, 0x140, present)
+}
+
+/// Structured outcome of servicing one host-routed Falcon interrupt
+/// (`_nv028741rm` -> `_nv028663rm`, shared by `gp104_nvenc` and `nvdec_gp104`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FalconInterruptOutcome {
+    pub initial_pending: u32,
+    pub acked: u32,
+    pub rc_error_id: Option<u32>,
+    pub swgen0: bool,
+    pub swgen1: bool,
+    pub remaining_pending: Option<u32>,
+}
+
+impl FalconInterruptOutcome {
+    pub const fn empty() -> Self {
+        Self {
+            initial_pending: 0,
+            acked: 0,
+            rc_error_id: None,
+            swgen0: false,
+            swgen1: false,
+            remaining_pending: None,
+        }
+    }
+}
+
+/// Error returned by [`service_host_interrupt`], retaining any side effects already committed
+/// to hardware before the BAR0 failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FalconInterruptError {
+    pub status: NvStatus,
+    pub partial: FalconInterruptOutcome,
+}
+
+fn read_host_pending<R: RegisterIo>(io: &mut R, falcon_base: u32) -> Result<u32, NvStatus> {
+    let stat = read32_checked(io, falcon_base + FALCON_IRQSTAT)?;
+    let mask = read32_checked(io, falcon_base + FALCON_IRQMASK)?;
+    let dest = read32_checked(io, falcon_base + FALCON_IRQDEST)?;
+    Ok(stat & mask & dest)
+}
+
+/// Services host-routed Falcon interrupts at `falcon_base` (`_nv028741rm` -> `_nv028663rm`).
+///
+/// Clears only host-routed pending bits (`IRQSTAT & IRQMASK & IRQDEST`) via `IRQSCLR`, returns
+/// early without re-reading when idle, sets `rc_error_id` to `Some(error_id)` when `HALT` or
+/// `EXTERR` fires, and re-reads the remaining pending mask after clearing. On a mid-service
+/// BAR0 failure, returns [`FalconInterruptError`] preserving any `initial_pending`, `acked`,
+/// and decoded flags already committed.
+pub fn service_host_interrupt<R: RegisterIo>(
+    io: &mut R,
+    falcon_base: u32,
+    error_id: u32,
+) -> Result<FalconInterruptOutcome, FalconInterruptError> {
+    let mut outcome = FalconInterruptOutcome::empty();
+    let fail = |status, partial| FalconInterruptError { status, partial };
+
+    let pending = read_host_pending(io, falcon_base).map_err(|s| fail(s, outcome))?;
+    outcome.initial_pending = pending;
+    if pending == 0 {
+        outcome.remaining_pending = Some(0);
+        return Ok(outcome);
+    }
+    io.write32(falcon_base + FALCON_IRQSCLR, pending)
+        .map_err(|s| fail(s, outcome))?;
+    outcome.acked = pending;
+    outcome.swgen0 = (pending & FALCON_IRQ_SWGEN0) != 0;
+    outcome.swgen1 = (pending & FALCON_IRQ_SWGEN1) != 0;
+    if (pending & FALCON_IRQ_ERROR_MASK) != 0 {
+        outcome.rc_error_id = Some(error_id);
+    }
+    outcome.remaining_pending =
+        Some(read_host_pending(io, falcon_base).map_err(|s| fail(s, outcome))?);
+    Ok(outcome)
 }
 
 #[cfg(test)]

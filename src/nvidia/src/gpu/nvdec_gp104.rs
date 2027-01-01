@@ -34,8 +34,8 @@ use super::nvdec_hs_run::{
 };
 use super::registers::RegisterIo;
 use super::video_falcon::{
-    FALCON_BOOTVEC, FALCON_IDLESTATE, FALCON_IRQMCLR, FALCON_MAILBOX0, FALCON_SCTL,
-    FALCON_SCTL_LSMODE,
+    service_host_interrupt, FalconInterruptError, FalconInterruptOutcome, FALCON_BOOTVEC,
+    FALCON_IDLESTATE, FALCON_IRQMCLR, FALCON_MAILBOX0, FALCON_SCTL, FALCON_SCTL_LSMODE,
 };
 use crate::rmapi::status::{
     INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_CLASS, INVALID_STATE, STATE_IN_USE, TIMEOUT,
@@ -135,23 +135,11 @@ pub fn check_scrub_mailbox<R: RegisterIo>(
 }
 
 /// Structured outcome of servicing one GP104 `OBJBSP` interrupt (`_nv046983rm` -> `_nv028741rm`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NvdecInterruptOutcome {
-    pub initial_pending: u32,
-    pub acked: u32,
-    pub rc_error_id: Option<u32>,
-    pub swgen0: bool,
-    pub swgen1: bool,
-    pub remaining_pending: Option<u32>,
-}
+pub type NvdecInterruptOutcome = FalconInterruptOutcome;
 
 /// Error returned by [`service_interrupt`], retaining any side effects already committed to
 /// hardware before the BAR0 failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NvdecInterruptError {
-    pub status: NvStatus,
-    pub partial: NvdecInterruptOutcome,
-}
+pub type NvdecInterruptError = FalconInterruptError;
 
 /// Polls `FALCON_IDLESTATE` (`0x8_404c`) until zero, failing closed on PRI faults.
 pub fn wait_idle<R: RegisterIo, D: FnMut(u32)>(
@@ -183,16 +171,6 @@ pub fn is_interrupt_pending<R: RegisterIo>(
     )
 }
 
-fn read_host_pending<R: RegisterIo>(
-    regs: Gp104NvdecRegisters,
-    io: &mut R,
-) -> Result<u32, NvStatus> {
-    let stat = read32_checked(io, regs.falcon + FALCON_IRQSTAT)?;
-    let mask = read32_checked(io, regs.falcon + FALCON_IRQMASK)?;
-    let dest = read32_checked(io, regs.falcon + FALCON_IRQDEST)?;
-    Ok(stat & mask & dest)
-}
-
 /// Services host-routed Falcon interrupts for GP104 `OBJBSP` (`NVDEC0`,
 /// `_nv046983rm` -> `_nv028741rm` -> `_nv028663rm`).
 ///
@@ -208,35 +186,13 @@ pub fn service_interrupt<R: RegisterIo>(
     io: &mut R,
     mc_engine_idx: u16,
 ) -> Result<NvdecInterruptOutcome, NvdecInterruptError> {
-    let mut outcome = NvdecInterruptOutcome {
-        initial_pending: 0,
-        acked: 0,
-        rc_error_id: None,
-        swgen0: false,
-        swgen1: false,
-        remaining_pending: None,
-    };
-    let fail = |status, partial| NvdecInterruptError { status, partial };
-
     let Some(error_id) = rc_error_id(mc_engine_idx) else {
-        return Err(fail(INVALID_ARGUMENT, outcome));
+        return Err(NvdecInterruptError {
+            status: INVALID_ARGUMENT,
+            partial: NvdecInterruptOutcome::empty(),
+        });
     };
-    let pending = read_host_pending(regs, io).map_err(|s| fail(s, outcome))?;
-    outcome.initial_pending = pending;
-    if pending == 0 {
-        outcome.remaining_pending = Some(0);
-        return Ok(outcome);
-    }
-    io.write32(regs.falcon + FALCON_IRQSCLR, pending)
-        .map_err(|s| fail(s, outcome))?;
-    outcome.acked = pending;
-    outcome.swgen0 = (pending & FALCON_IRQ_SWGEN0) != 0;
-    outcome.swgen1 = (pending & FALCON_IRQ_SWGEN1) != 0;
-    if (pending & FALCON_IRQ_ERROR_MASK) != 0 {
-        outcome.rc_error_id = Some(error_id);
-    }
-    outcome.remaining_pending = Some(read_host_pending(regs, io).map_err(|s| fail(s, outcome))?);
-    Ok(outcome)
+    service_host_interrupt(io, regs.falcon, error_id)
 }
 
 /// Polls `FALCON_CPUCTL` (`0x8_4100`) until `HALTED` (bit 4) is set (`_nv028782rm`).
