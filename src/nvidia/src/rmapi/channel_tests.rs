@@ -56,6 +56,9 @@ fn test_runlist(engine: u32) -> Option<u32> {
     match engine {
         1 | 9 | 10 => Some(0),
         11..=16 => Some(engine - 9),
+        channel::ENGINE_NVDEC0 => Some(1),
+        channel::ENGINE_NVENC0 => Some(2),
+        0x1c => Some(4), // ENGINE_NVENC1
         _ => None,
     }
 }
@@ -697,6 +700,24 @@ impl Engine for RecordingEngine {
                 self.lost_sm_errors.push(error.sm);
             }
         }
+    }
+    fn video_object_alloc(
+        &mut self,
+        _: u32,
+        channel: u32,
+        runlist: u32,
+        _: Instance,
+        class: u32,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "video-alloc ch={channel:x} runlist={runlist} class={class:x}"
+        ));
+        self.result("video-alloc")
+    }
+    fn video_object_free(&mut self, _: u32, channel: u32, runlist: u32, _: Instance, class: u32) {
+        self.log.push(format!(
+            "video-free ch={channel:x} runlist={runlist} class={class:x}"
+        ));
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.gr_alloc_modes
@@ -6610,7 +6631,7 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
-fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
+fn pascal_video_classes_are_reported_and_gp10x_allocation_is_admitted() {
     // Chip, PCI device and the numbers of decoders and encoders with the GP100 and the GP10x classes.
     for (boot0, pci, gp100, gp10x) in [
         (0x1300_00a1, 0x15f8_10de, [1, 3], [0, 0]),
@@ -6620,30 +6641,6 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
         (0x1370_00a1, 0x1c82_10de, [0, 0], [1, 1]),
         (0x1380_00a1, 0x1d01_10de, [0, 0], [1, 0]),
     ] {
-        let mut world = World::bare();
-        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
-        facts.video = v100().facts.unwrap().video;
-        world.node.gpus.set_facts(GPU, facts).unwrap();
-        world.populate(world.client);
-        assert_eq!(
-            world
-                .alloc(
-                    DEVICE,
-                    TSG,
-                    channel::CLASS_GROUP,
-                    &group_params(0, SPACE, 1)
-                )
-                .0,
-            0
-        );
-        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
-        assert_eq!(
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
-                .0,
-            0
-        );
-        world.engine.take();
         let handle = 0x5c00_0050;
         for (class, instances) in [
             (channel::CLASS_NVDEC_GP100, gp100[0]),
@@ -6654,9 +6651,41 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
             (channel::CLASS_NVDEC, 0),
             (channel::CLASS_NVENC, 0),
         ] {
+            let admitted_class = matches!(
+                class,
+                channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+            );
             for instance in 0..3 {
+                let mut world = World::bare();
+                let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+                facts.video = v100().facts.unwrap().video;
+                world.node.gpus.set_facts(GPU, facts).unwrap();
+                world.populate(world.client);
+                assert_eq!(
+                    world
+                        .alloc(
+                            DEVICE,
+                            TSG,
+                            channel::CLASS_GROUP,
+                            &group_params(0, SPACE, 1)
+                        )
+                        .0,
+                    0
+                );
+                let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+                assert_eq!(
+                    world
+                        .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                        .0,
+                    0
+                );
+                world.engine.take();
                 let expected = if instance < instances {
-                    status::NOT_SUPPORTED
+                    if admitted_class {
+                        status::OK
+                    } else {
+                        status::NOT_SUPPORTED
+                    }
                 } else {
                     status::INVALID_CLASS
                 };
@@ -6668,13 +6697,145 @@ fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
                     "{boot0:#x} {class:#x} {instance}"
                 );
                 let table = &world.node.classes.channels;
-                assert!(table.object(world.client, handle).is_none());
-                assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
-                assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
-                assert!(world.engine.take().is_empty());
+                if expected == status::OK {
+                    let obj = table.object(world.client, handle).expect("object stored");
+                    let (want_desc, want_eng, want_rl) = if class == channel::CLASS_NVDEC_GP104 {
+                        (
+                            channel::ENGDESC_NVDEC | instance,
+                            channel::ENGINE_NVDEC0 + instance,
+                            1,
+                        )
+                    } else {
+                        (
+                            channel::ENGDESC_NVENC | instance,
+                            channel::ENGINE_NVENC0 + instance,
+                            if instance == 0 { 2 } else { 4 },
+                        )
+                    };
+                    assert_eq!(
+                        (obj.class, obj.engine_descriptor, obj.engine),
+                        (class, want_desc, want_eng)
+                    );
+                    assert_eq!(table.channel(world.client, CH0).unwrap().runlist, want_rl);
+                    assert!(table.channel(world.client, CH0).unwrap().runlist_set);
+                    assert!(table.group(world.client, TSG).unwrap().runlist_assigned);
+                    assert!(world.engine.take().iter().any(|e| {
+                        e == &format!("video-alloc ch=0 runlist={want_rl} class={class:x}")
+                    }));
+                    assert_eq!(world.free(handle), status::OK.0);
+                    assert!(world
+                        .node
+                        .classes
+                        .channels
+                        .object(world.client, handle)
+                        .is_none());
+                    let free_log = world.engine.take();
+                    assert!(free_log.iter().any(|e| {
+                        e == &format!("video-free ch=0 runlist={want_rl} class={class:x}")
+                    }));
+                } else {
+                    assert!(table.object(world.client, handle).is_none());
+                    assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+                    assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+                    assert!(world.engine.take().is_empty());
+                }
             }
         }
     }
+}
+
+#[test]
+fn gp104_video_classes_reject_non_pascal_chips_and_propagate_errors() {
+    // GV100 must reject 0xc2b0/0xc2b7 with INVALID_CLASS end-to-end through object_alloc.
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let ch = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &ch).0, 0);
+    world.engine.take();
+    for class in [channel::CLASS_NVDEC_GP104, channel::CLASS_NVENC_GP104] {
+        let params = [0u8; 12];
+        assert_eq!(
+            world.alloc(CH0, 0x5c00_0060, class, &params).0,
+            status::INVALID_CLASS.0,
+            "gv100 {class:#x}"
+        );
+        assert!(world.engine.take().is_empty());
+    }
+
+    // Turing (TU104) and Ampere (GA102) must not advertise 0xc2b0/0xc2b7 in class_db, so
+    // gpu.rs's class_on predicate rejects them with INVALID_CLASS.
+    let stage = crate::rmapi::providers::class_db::Stage::Constructed;
+    for arch in [[0x160, 0x04, 0xa1], [0x170, 0x02, 0xa1]] {
+        assert!(
+            !crate::rmapi::providers::class_db::records_for_arch(arch, stage).any(
+                |(class, _)| matches!(
+                    class,
+                    channel::CLASS_NVDEC_GP104 | channel::CLASS_NVENC_GP104
+                )
+            )
+        );
+    }
+
+    // Engine failure during video_object_alloc must propagate without storing the object.
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let ch = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &ch).0,
+        0
+    );
+    world.engine.take();
+    // 0xc2b7 requires a 12-byte parameter block; an empty/NULL block is rejected before the engine is called.
+    // (When a non-NULL pointer is supplied, RM_ALLOC prepare() copies the fixed 12-byte resource-table size.)
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0062, channel::CLASS_NVENC_GP104, &[])
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.take().is_empty());
+    world.engine.fail = Some(("video-alloc", status::NO_MEMORY));
+    let params = [0u8; 12];
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0061, channel::CLASS_NVDEC_GP104, &params)
+            .0,
+        status::NO_MEMORY.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .object(world.client, 0x5c00_0061)
+        .is_none());
 }
 
 #[test]
