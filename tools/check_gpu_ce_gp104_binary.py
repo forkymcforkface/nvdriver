@@ -75,6 +75,7 @@ class CeOracle:
         self.binary_path = binary_path
         self.checks = 0
         self.trace: list[tuple] = []
+        self.events: list[tuple] = []
         self.mmio_reads: list[int] = []
         self.mmio_writes: list[tuple[int, int]] = []
         self.regs: dict[int, int] = {}
@@ -189,6 +190,10 @@ class CeOracle:
         emu.reg_write(UC_X86_REG_RAX, value & 0xFFFFFFFFFFFFFFFF)
         emu.reg_write(UC_X86_REG_RIP, ret)
 
+    def _record(self, event: tuple) -> None:
+        self.trace.append(event)
+        self.events.append(event)
+
     def _make_hook(self, name: str) -> Callable:
         def handler(emu: Uc, _addr: int, _size: int, _user: object) -> None:
             args = [emu.reg_read(r) for r in ARG_REGS]
@@ -207,19 +212,20 @@ class CeOracle:
                 off = args[1] & 0xFFFFFFFF
                 wval = args[2] & 0xFFFFFFFF
                 self.mmio_writes.append((off, wval))
+                self.events.append(("mmio_write", off, wval))
                 if 0x400 <= off < 0x700 and (off - 0x400) % 0x80 == 0x10:
                     self.regs[off] = self.regs.get(off, 0) & (~wval & 0xFFFFFFFF)
                 else:
                     self.regs[off] = wval
             elif name == "_nv037841rm":
-                self.trace.append(("aperture", args[0], args[1], args[2], args[3]))
+                self._record(("aperture", args[0], args[1], args[2], args[3]))
             elif name == "_nv018998rm":
-                self.trace.append(("is_grce", args[1]))
+                self._record(("is_grce", args[1]))
                 val = int(bool(self.state.get("is_grce", False)))
             elif name == "_nv059509rm":
-                self.trace.append(("timer_start", args[0] - GPU))
+                self._record(("timer_start", args[0] - GPU))
             elif name == "_nv049819rm":
-                self.trace.append(("delay",))
+                self._record(("delay",))
             elif name == "_nv059505rm":
                 rem = int(self.state.get("timeout_after", 0))
                 if rem <= 0:
@@ -228,43 +234,43 @@ class CeOracle:
                     self.state["timeout_after"] = rem - 1
                     val = STATUS_OK
             elif name == "_nv031021rm":
-                self.trace.append(("notifier", args[1] & 0xFFFFFFFF))
+                self._record(("notifier", args[1] & 0xFFFFFFFF))
             elif name == "HELPER_ACK":
-                self.trace.append(("ack_helper", args[1]))
+                self._record(("ack_helper", args[1]))
             elif name == "SLOT_1B0":
-                self.trace.append(("slot_1b0", args[2] & 0xFFFFFFFF))
+                self._record(("slot_1b0", args[2] & 0xFFFFFFFF))
                 val = int(bool(self.state.get("slot_1b0_ret", 0)))
             elif name == "SLOT_1C8":
-                self.trace.append(("slot_1c8", args[2] & 0xFFFFFFFF))
+                self._record(("slot_1c8", args[2] & 0xFFFFFFFF))
                 val = int(self.state.get("slot_1c8_ret", 0))
             elif name == "SLOT_1E0":
-                self.trace.append(("slot_1e0", args[2] & 0xFFFFFFFF, args[3] & 0xFFFFFFFF))
+                self._record(("slot_1e0", args[2] & 0xFFFFFFFF, args[3] & 0xFFFFFFFF))
             elif name == "SLOT_250":
-                self.trace.append(("slot_250", args[2] & 0xFFFFFFFF))
+                self._record(("slot_250", args[2] & 0xFFFFFFFF))
                 val = int(self.state.get("slot_250_ret", 0))
             elif name in ("SLOT_358", "SLOT_360", "SLOT_368"):
-                self.trace.append((name.lower(),))
+                self._record((name.lower(),))
             elif name == "SLOT_380":
-                self.trace.append(("slot_380", args[2] & 0xFFFFFFFF))
+                self._record(("slot_380", args[2] & 0xFFFFFFFF))
                 val = int(self.state.get("slot_380_ret", 0))
             elif name == "SLOT_398":
-                self.trace.append(("slot_398", args[2] & 0xFFFFFFFF))
+                self._record(("slot_398", args[2] & 0xFFFFFFFF))
                 val = int(self.state.get("slot_398_ret", 0))
             elif name == "SLOT_3E8":
-                self.trace.append(("slot_3e8",))
+                self._record(("slot_3e8",))
                 val = int(self.state.get("slot_3e8_ret", 0))
             elif name == "_nv019105rm":
-                self.trace.append(("nv019105", args[2] & 0xFFFFFFFF))
+                self._record(("nv019105", args[2] & 0xFFFFFFFF))
                 val = int(bool(self.state.get("is_cg_owner", False)))
             elif name == "_nv037825rm":
-                self.trace.append(("pmc_enable", args[1]))
+                self._record(("pmc_enable", args[1]))
                 val = int(self.state.get("pmc_ret", 0))
             elif name == "GPU_SLCG_5C8":
-                self.trace.append(("slcg", args[1] & 0xFFFFFFFF))
+                self._record(("slcg", args[1] & 0xFFFFFFFF))
             elif name == "_nv030976rm":
-                self.trace.append(("blcg", args[1] & 0xFFFFFFFF))
+                self._record(("blcg", args[1] & 0xFFFFFFFF))
             elif name in ("_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv046752rm"):
-                self.trace.append(("diag", name, args[1] & 0xFFFFFFFF))
+                self._record(("diag", name, args[1] & 0xFFFFFFFF))
             else:
                 raise AssertionError(f"unhandled hook {name}")
             self._leave(emu, val)
@@ -273,6 +279,7 @@ class CeOracle:
 
     def reset_objce(self, public_id: int = 0, lce_index: int = 0) -> None:
         self.trace.clear()
+        self.events.clear()
         self.mmio_reads.clear()
         self.mmio_writes.clear()
         self.regs.clear()
@@ -441,10 +448,23 @@ class CeOracle:
             self.mmio_writes == [(0x490, 0x2), (0x490, 0x1)],
             f"_nv019080rm ack writes: {self.mmio_writes}",
         )
-        self.check(("notifier", 0x1A) in self.trace, f"missing notifier 0x1a: {self.trace}")
-        self.check(self.trace.count(("ack_helper", OBJCE)) == 2, f"expected 2 ack_helper calls: {self.trace}")
-        self.check(("slot_1e0", 0x7, 0x0A) in self.trace, f"missing launcherr code 0x0a: {self.trace}")
-        self.check(("slot_368",) in self.trace, f"missing +0x368 call: {self.trace}")
+        events = [e if e[0] != "diag" else ("diag", e[1]) for e in self.events]
+        self.check(
+            events == [
+                ("notifier", 0x1A),
+                ("ack_helper", OBJCE),
+                ("mmio_write", 0x490, 0x2),
+                ("ack_helper", OBJCE),
+                ("mmio_write", 0x490, 0x1),
+                ("slot_1c8", 0x7),
+                ("diag", "_nv047869rm"),
+                ("diag", "_nv047869rm"),
+                ("slot_1b0", 0x7),
+                ("slot_1e0", 0x7, 0x0A),
+                ("slot_368",),
+            ],
+            f"_nv019080rm ordered event trace: {events}",
+        )
 
         self.reset_objce(public_id=3, lce_index=1)
         self.write_w(ENG_ID, 0x12)
@@ -465,8 +485,16 @@ class CeOracle:
         self.regs[0x48C] = 0x1
         got = self.call("_nv019080rm", GPU, OBJCE, ENG_ID)
         self.check(got == 0 and self.mmio_writes == [(0x490, 0x1)], "unmasked bits ignored")
-        self.check(not any(t[0] == "notifier" for t in self.trace), f"unmasked notified: {self.trace}")
-        self.check(self.trace.count(("ack_helper", OBJCE)) == 1, f"expected 1 ack_helper: {self.trace}")
+        self.check(
+            self.events == [
+                ("ack_helper", OBJCE),
+                ("mmio_write", 0x490, 0x1),
+                ("slot_1c8", 0x1),
+                ("slot_1b0", 0x1),
+                ("slot_368",),
+            ],
+            f"unmasked ordered event trace: {self.events}",
+        )
 
     def _verify_post_load(self) -> None:
         self.reset_objce()
