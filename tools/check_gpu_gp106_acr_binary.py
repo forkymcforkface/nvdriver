@@ -424,49 +424,42 @@ def run_checks(h: OracleHarness) -> int:
     ok(h.read_u64(OUT_HDR) == 0 and h.read_u64(OUT_CODE) == 0xBBBB, "loader null hdr ptrs")
     ok(("assert_tag", 0x3E8) in h.events, "loader null hdr tag 0x3e8")
 
+    def run_uncached_loader(unpack_0x12, unpack_0x23, out_code_init=None):
+        h.reset()
+        h.write_u64(GPU + 0x2308, FLCN)
+        h.write_u64(FLCN + 0x3A0, STUBS["FLCN_3A0"])
+        h.state["loader_desc"] = 0x5555
+        h.state["fw_records"] = {0x12: 0x6012, 0x23: 0x6023}
+        h.state["fw_unpack"] = {0x6012: unpack_0x12, 0x6023: unpack_0x23}
+        if out_code_init is not None:
+            h.write_u64(OUT_CODE, out_code_init)
+        st = h.call("_nv028502rm", GPU, 0, OUT_HDR, OUT_CODE) & 0xFFFFFFFF
+        return st, h.read_u64(OUT_HDR), h.read_u64(OUT_CODE), list(h.events)
+
     # Uncached happy path: tag 0x12 then tag 0x23.
-    h.reset()
-    h.write_u64(GPU + 0x2308, FLCN)
-    h.write_u64(FLCN + 0x3A0, STUBS["FLCN_3A0"])
-    h.state["loader_desc"] = 0x5555
-    h.state["fw_records"] = {0x12: 0x6012, 0x23: 0x6023}
-    h.state["fw_unpack"] = {0x6012: (STATUS_OK, 0x7012), 0x6023: (STATUS_OK, 0x7023)}
-    ok((h.call("_nv028502rm", GPU, 0, OUT_HDR, OUT_CODE) & 0xFFFFFFFF) == STATUS_OK, "loader uncached ok")
-    ok(h.read_u64(OUT_HDR) == 0x7012 and h.read_u64(OUT_CODE) == 0x7023, "loader uncached ptrs")
-    ok(("fw_find", 0x5555, 0x12) in h.events and ("fw_find", 0x5555, 0x23) in h.events, "loader tags")
+    st, hdr, code, ev = run_uncached_loader((STATUS_OK, 0x7012), (STATUS_OK, 0x7023))
+    ok(st == STATUS_OK, "loader uncached ok")
+    ok(hdr == 0x7012 and code == 0x7023, "loader uncached ptrs")
+    ok(("fw_find", 0x5555, 0x12) in ev and ("fw_find", 0x5555, 0x23) in ev, "loader tags")
 
     # Uncached tag 0x12 unpack failure -> returns status, skips tag 0x23.
-    h.reset()
-    h.write_u64(GPU + 0x2308, FLCN)
-    h.write_u64(FLCN + 0x3A0, STUBS["FLCN_3A0"])
-    h.state["loader_desc"] = 0x5555
-    h.state["fw_records"] = {0x12: 0x6012, 0x23: 0x6023}
-    h.state["fw_unpack"] = {0x6012: (0x40, 0), 0x6023: (STATUS_OK, 0x7023)}
-    ok((h.call("_nv028502rm", GPU, 0, OUT_HDR, OUT_CODE) & 0xFFFFFFFF) == 0x40, "loader 0x12 fail")
-    ok(("status_tag", 0x40, 0x3DF) in h.events, "loader 0x12 tag 0x3df")
-    ok(("fw_find", 0x5555, 0x23) not in h.events, "loader 0x12 fail skipped 0x23")
+    st, _, _, ev = run_uncached_loader((0x40, 0), (STATUS_OK, 0x7023))
+    ok(st == 0x40, "loader 0x12 fail")
+    ok(("status_tag", 0x40, 0x3DF) in ev, "loader 0x12 tag 0x3df")
+    ok(("fw_find", 0x5555, 0x23) not in ev, "loader 0x12 fail skipped 0x23")
 
     # Uncached tag 0x23 unpack failure -> returns status with tag 0x3e2.
-    h.reset()
-    h.write_u64(GPU + 0x2308, FLCN)
-    h.write_u64(FLCN + 0x3A0, STUBS["FLCN_3A0"])
-    h.state["loader_desc"] = 0x5555
-    h.state["fw_records"] = {0x12: 0x6012, 0x23: 0x6023}
-    h.state["fw_unpack"] = {0x6012: (STATUS_OK, 0x7012), 0x6023: (0x41, 0)}
-    ok((h.call("_nv028502rm", GPU, 0, OUT_HDR, OUT_CODE) & 0xFFFFFFFF) == 0x41, "loader 0x23 fail")
-    ok(("status_tag", 0x41, 0x3E2) in h.events, "loader 0x23 tag 0x3e2")
+    st, _, _, ev = run_uncached_loader((STATUS_OK, 0x7012), (0x41, 0))
+    ok(st == 0x41, "loader 0x23 fail")
+    ok(("status_tag", 0x41, 0x3E2) in ev, "loader 0x23 tag 0x3e2")
 
     # Uncached tag 0x23 succeeds with NULL code pointer -> logs 0x3e7.
-    h.reset()
-    h.write_u64(GPU + 0x2308, FLCN)
-    h.write_u64(FLCN + 0x3A0, STUBS["FLCN_3A0"])
-    h.state["loader_desc"] = 0x5555
-    h.state["fw_records"] = {0x12: 0x6012, 0x23: 0x6023}
-    h.state["fw_unpack"] = {0x6012: (STATUS_OK, 0x7012), 0x6023: (STATUS_OK, 0)}
-    h.write_u64(OUT_CODE, 0xDEADBEEFDEADBEEF)
-    ok((h.call("_nv028502rm", GPU, 0, OUT_HDR, OUT_CODE) & 0xFFFFFFFF) == STATUS_OK, "loader null code ok")
-    ok(("assert_tag", 0x3E7) in h.events, "loader null code tag 0x3e7")
-    ok(h.read_u64(OUT_HDR) == 0x7012 and h.read_u64(OUT_CODE) == 0, "loader null code outputs")
+    st, hdr, code, ev = run_uncached_loader(
+        (STATUS_OK, 0x7012), (STATUS_OK, 0), out_code_init=0xDEADBEEFDEADBEEF
+    )
+    ok(st == STATUS_OK, "loader null code ok")
+    ok(("assert_tag", 0x3E7) in ev, "loader null code tag 0x3e7")
+    ok(hdr == 0x7012 and code == 0, "loader null code outputs")
 
     return passed
 
