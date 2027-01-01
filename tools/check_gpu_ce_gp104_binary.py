@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Unicorn binary oracle for stock 580.178.04 GP104 OBJCE (HAL 0x1f) functions.
+"""Unicorn characterization of stock 580.178.04 GP104 OBJCE (HAL 0x1f) functions.
 
-Verifies `src/nvidia/src/gpu/gp104_ce.rs` against the original `nv-kernel.o_binary`
-instructions (`5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`):
+Executes the original `nv-kernel.o_binary` instructions
+(`5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) under Unicorn,
+with BAR0 accesses, vtable/HAL slots and helper calls replaced by stubbed callbacks,
+and compares the observed return values, MMIO accesses and call order against
+expectations written in this file. It does not read or execute any Rust source.
   - _nv018987rm  (OBJCE+0x318): NV_PCE BAR0 aperture base 0x104000, size 0x1000
-  - _nv018880rm  (OBJCE+0x2e0): active PCE count = popcount(read32(0x28) & 0xffff)
+  - _nv018880rm  (OBJCE+0x320): active PCE count = popcount(read32(0x28) & 0xffff)
   - _nv019004rm  (OBJCE+0x2a0): dual-GRCE sharing check on NV_PCE_GRCE_CONFIG (0x34)
   - _nv019128rm  (OBJCE+0x1e8): wait_for_idle polling 0x400 + lce*0x80 bit 0 (0 / 0x65)
   - _nv018829rm  (OBJCE+0x1d8): clear_launch_error on 0x410 + lce*0x80 (0 / 0x40)
