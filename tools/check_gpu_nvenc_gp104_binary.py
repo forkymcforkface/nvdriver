@@ -344,6 +344,9 @@ def run_checks(oracle: StockOracle) -> dict[str, int]:
     for inst in (0, 1, 2, 3):
         for flag_fb in (0, 1):
             oracle.reset_objects(inst)
+            # reset_objects already stores 0xE97B6C00|inst; clear it so the
+            # engdesc check below proves the function writes the descriptor.
+            oracle.w32(FLCN + 0x5EC, 0xDEADBEEF)
             oracle.w8(MSENC + 0xFB, flag_fb)
             _require(oracle.call("_nv046276rm", GPU, MSENC) == 0, "_nv046276rm return")
             _require(oracle.r64(FLCN + 0x564) == 0xFFF20000FFF2, "_nv046276rm +0x564")
