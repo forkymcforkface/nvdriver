@@ -7371,6 +7371,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp106_sec2_boot.rs` (`Loader::load`, comment `stock divergence SD-5366`).
 - **Status:** open.
 
+### SD-5470: GP104 `OBJMSENC` clock-gating loader rejects overflowing table indices and propagates BLCG/SLCG errors
+
+- **Stock:** In 580.178.04 `_nv046424rm` (`OBJMSENC` clock-gating loader on GP104), the table base `(instance + 0x72) << 14` is computed with wrapping 32-bit arithmetic, `_nv030976rm` (BLCG) is called and its return value discarded, and `GPU+0x5c8` (`_nv030977rm`, SLCG) is called next and its return value discarded.
+- **nvdriver:** `gp104_nvenc::encode_clock_gating_table` (shared by `EngineRegisters::clock_gating_table` and `load_clock_gating`) rejects any `instance` whose `(instance + 0x72) << 14` would overflow `u32` with `INVALID_ARGUMENT`. `gp104_nvenc::load_clock_gating` still invokes BLCG then SLCG unconditionally (a BLCG failure does not skip SLCG), then returns `blcg.and(slcg)` so any error propagates fail-closed with BLCG's error taking precedence (matching `nvdec_gp104::load_clock_gating`).
+- **Why:** An out-of-range instance index must not silently wrap around and alias another engine's clock-gating register table, and a failed BLCG or SLCG register write/feature query must not silently report `OK`. Continuing into SLCG after a BLCG failure preserves stock's call sequence.
+- **Stock's likely reason:** Guess: stock only passes valid `OBJMSENC` instance indices (`0`/`1`) from constructed engine objects and treats clock-gating programming as best-effort during engine load.
+- **Suspect it when:** `gp104_nvenc::load_clock_gating` returns `NV_ERR_INVALID_ARGUMENT` for an out-of-range instance index or propagates an error from `load_blcg_for`/`load_slcg_for` where stock `_nv046424rm` would have ignored it.
+- **Code:** `src/nvidia/src/gpu/gp104_nvenc.rs` (`encode_clock_gating_table`, `EngineRegisters::clock_gating_table`, `load_clock_gating`, comment `stock divergence SD-5470`).
+- **Status:** open.
+
 ---
 
 ## Non-GPL kernel-open adapters (#5214)
