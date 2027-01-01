@@ -6,7 +6,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
-- `docs/STOCK_DIVERGENCES.md` — every deliberate divergence from stock behaviour, with the symptom that points to it (read when a bug looks unexplained; add an entry with each new one, §1.4).
+- `docs/stock-divergences/` and `docs/STOCK_DIVERGENCES.md` — every deliberate divergence from stock behaviour, with the symptom that points to it (search **both** `docs/stock-divergences/` and `docs/STOCK_DIVERGENCES.md` when a bug looks unexplained until migration finishes; add every **new** entry as its own `docs/stock-divergences/SD-<id>.md` file, §1.4 — do not append to frozen `docs/STOCK_DIVERGENCES.md`).
 - `docs/RUNTIME_KTHREAD_STATES.md` — what a parked `nvidia_rs_rtN` looks like in `ps` per tree, and how not to mistake it for a wedge (read before writing any watchdog that inspects process states).
 
 ---
@@ -45,7 +45,7 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Keep evidence categories strictly separate in notes and reports (`[T]`/`[O]` observed original behavior, `[A]`/`[D]`/`[E]` static/emulated analysis, guest QEMU tests, replacement hardware execution).
 
 4. **Record every divergence from stock.**
-   - Any behaviour that knowingly differs from stock (a shortcut, a different mechanism, a skipped step) gets an entry in `docs/STOCK_DIVERGENCES.md`: stock's behaviour with its source, ours, why, stock's likely reason, the symptom that should lead back to it, and its status. Stock may do a thing for a reason nobody wrote down.
+   - Any behaviour that knowingly differs from stock (a shortcut, a different mechanism, a skipped step) gets its own file `docs/stock-divergences/SD-<id>.md` (do **not** append new entries to the frozen `docs/STOCK_DIVERGENCES.md` archive): stock's behaviour with its source, ours, why, stock's likely reason, the symptom that should lead back to it, and its status. Stock may do a thing for a reason nobody wrote down.
    - The code site names it in a comment (`stock divergence SD-<id>`), so `rg 'SD-<id>\b'` finds both ends. New entries use their GitHub PR number (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when a PR adds more than one) so concurrent open PRs never collide; existing entries keep their numbers. When the divergence goes away, mark the entry closed with the commit.
 
 5. **Validation gate.**

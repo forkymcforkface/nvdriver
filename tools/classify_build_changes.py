@@ -16,6 +16,14 @@ EXCLUDED_DOCS = frozenset({
     "docs/OPERATION_INVENTORY_TRIAGE.md",
 })
 STOCK_DIVERGENCES = "docs/STOCK_DIVERGENCES.md"
+STOCK_DIVERGENCES_PREFIX = "docs/stock-divergences/"
+
+
+def is_stock_divergence_path(path: str) -> bool:
+    """Return True when `path` is the frozen archive or a per-entry SD shard."""
+    return path == STOCK_DIVERGENCES or (
+        path.startswith(STOCK_DIVERGENCES_PREFIX) and path.endswith(".md")
+    )
 
 
 def is_fast_path_doc(path: str) -> bool:
@@ -32,7 +40,7 @@ def classify_paths(paths: list[str]) -> tuple[bool, bool]:
     if not paths:
         return (False, False)
     docs_only = all(is_fast_path_doc(p) for p in paths)
-    return (docs_only, docs_only and STOCK_DIVERGENCES in paths)
+    return (docs_only, docs_only and any(is_stock_divergence_path(p) for p in paths))
 
 
 def changed_paths_for_pr_head(run_fn=subprocess.run) -> list[str] | None:
@@ -86,7 +94,7 @@ def main(event_name: str | None = None, output_path: str | None = None, run_fn=s
         print(f"  {path}")
 
     if check_sd:
-        print(f"running test_stock_divergence_ids.py for {STOCK_DIVERGENCES}")
+        print("running test_stock_divergence_ids.py for stock divergence docs")
         run_fn(
             [sys.executable, "-m", "unittest", "tests/offline/test_stock_divergence_ids.py"],
             check=True,

@@ -32,8 +32,14 @@ class ClassifyBuildChangesTests(unittest.TestCase):
 
     def test_stock_divergences_triggers_sd_id_check(self):
         self.assertEqual(classify_paths(["docs/STOCK_DIVERGENCES.md"]), (True, True))
+        self.assertEqual(classify_paths(["docs/stock-divergences/SD-5350.md"]), (True, True))
+        self.assertEqual(classify_paths(["docs/stock-divergences/README.md"]), (True, True))
         self.assertEqual(
             classify_paths(["docs/STOCK_DIVERGENCES.md", "src/nvidia/src/lib.rs"]),
+            (False, False),
+        )
+        self.assertEqual(
+            classify_paths(["docs/stock-divergences/SD-5350.md", "src/nvidia/src/lib.rs"]),
             (False, False),
         )
 
@@ -76,22 +82,27 @@ class ClassifyBuildChangesTests(unittest.TestCase):
             self.assertEqual(out.read_text(encoding="utf-8"), "docs_only=false\n")
 
     def test_main_runs_stock_divergence_unittest_when_touched(self):
-        calls = []
+        for diff_payload in (
+            b"docs/STOCK_DIVERGENCES.md\0",
+            b"docs/stock-divergences/SD-5350.md\0",
+        ):
+            with self.subTest(diff_payload=diff_payload):
+                calls = []
 
-        def fake_run(argv, **_kwargs):
-            calls.append(argv)
-            if argv[:2] == ["git", "rev-parse"]:
-                return subprocess.CompletedProcess(argv, 0, b"abc\n", b"")
-            if argv[:2] == ["git", "diff"]:
-                return subprocess.CompletedProcess(argv, 0, b"docs/STOCK_DIVERGENCES.md\0", b"")
-            return subprocess.CompletedProcess(argv, 0, b"", b"")
+                def fake_run(argv, **_kwargs):
+                    calls.append(argv)
+                    if argv[:2] == ["git", "rev-parse"]:
+                        return subprocess.CompletedProcess(argv, 0, b"abc\n", b"")
+                    if argv[:2] == ["git", "diff"]:
+                        return subprocess.CompletedProcess(argv, 0, diff_payload, b"")
+                    return subprocess.CompletedProcess(argv, 0, b"", b"")
 
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "out"
-            rc = main(event_name="pull_request", output_path=str(out), run_fn=fake_run)
-            self.assertEqual(rc, 0)
-            self.assertEqual(out.read_text(encoding="utf-8"), "docs_only=true\n")
-            self.assertTrue(any("test_stock_divergence_ids.py" in " ".join(c) for c in calls))
+                with tempfile.TemporaryDirectory() as td:
+                    out = Path(td) / "out"
+                    rc = main(event_name="pull_request", output_path=str(out), run_fn=fake_run)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(out.read_text(encoding="utf-8"), "docs_only=true\n")
+                    self.assertTrue(any("test_stock_divergence_ids.py" in " ".join(c) for c in calls))
 
 
 if __name__ == "__main__":
