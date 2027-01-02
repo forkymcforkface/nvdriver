@@ -13521,8 +13521,8 @@ impl LiveEngine {
             unsafe { core::ptr::write_volatile(c, 0) };
         }
         self.power_policy.disabled = false;
-        self.power_policy.policy_type = 1;
-        self.power_policy.limit_mw = self.power_policy.default_limit_mw;
+        self.power_policy
+            .set_type1_state(self.power_policy.default_limit_mw);
         self.fan_policy = if active_fan {
             FanPolicyState::active_default()
         } else {
@@ -21750,6 +21750,28 @@ mod tests {
         pool.engines[0].scrub_ce.retire_pending = false;
         assert!(pool.engines[0].record_channel(1));
         assert!(!pool.eviction_ready(7));
+    }
+
+    #[test]
+    fn reset_mig_and_pmu_defaults_clears_power_policy_target_flag() {
+        let mut eng = LiveEngine::new();
+        let default_limit = eng.power_policy.default_limit_mw;
+        let mut inp = [0u8; 0x38];
+        inp[0x2c] = 2;
+        inp[0x31] = 0x5a;
+        nv_rs_core::le::idx::put_u32(&mut inp, 0x34, 180_000);
+        assert_eq!(eng.pmu_apply_power_control(&inp), NvStatus::OK);
+
+        let mut out = [0u8; 0x38];
+        assert_eq!(eng.pmu_get_power_status(&mut out), NvStatus::OK);
+        assert_eq!((out[0x2c], out[0x31]), (2, 0x5a));
+
+        eng.reset_mig_and_pmu_defaults(true);
+
+        assert_eq!(eng.pmu_get_power_status(&mut out), NvStatus::OK);
+        assert_eq!(out[0x2c], 1);
+        assert_eq!(out[0x31], 0);
+        assert_eq!(nv_rs_core::le::idx::u32(&out, 0x34), default_limit);
     }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
