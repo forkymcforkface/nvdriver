@@ -236,6 +236,7 @@ pub struct Gp104EncoderOwner<B> {
     state: LoadState,
     load_generation: u64,
     active_contexts: u32,
+    isolated: bool,
 }
 
 impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
@@ -254,7 +255,19 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
             state: LoadState::Unloaded,
             load_generation: 0,
             active_contexts: 0,
+            isolated: false,
         })
+    }
+
+    pub const fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    /// Marks this owner as isolated until [`Self::retire`] resets it, so new
+    /// allocations fail closed while existing tokens may still release mappings.
+    // stock divergence SD-5647: pairs with `Gp104VideoRuntime::rc_reset_nvenc` isolation.
+    pub fn isolate(&mut self) {
+        self.isolated = true;
     }
 
     pub const fn owner_id(&self) -> u64 {
@@ -265,6 +278,10 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         self.classes
             .as_ref()
             .is_some_and(|classes| classes.as_ref().contains(&class))
+    }
+
+    fn can_allocate(&self) -> bool {
+        self.state == LoadState::Loaded && !self.isolated
     }
 
     /// Class-list portion of Falcon StateLoad. Both queries see the same
@@ -331,6 +348,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         }
         self.classes = None;
         self.state = LoadState::Unloaded;
+        self.isolated = false;
         Ok(())
     }
 
@@ -343,7 +361,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
     /// borrow this owner via [`Self::media_contexts`] so retirement cannot
     /// proceed while any context is live and foreign or stale tokens are rejected.
     pub fn ready_media(&self, class: u32) -> Option<Gp104ReadyMedia> {
-        if self.state != LoadState::Loaded || !self.has_class(class) {
+        if !self.can_allocate() || !self.has_class(class) {
             return None;
         }
         Some(Gp104ReadyMedia {
@@ -359,6 +377,8 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
     /// single `active_contexts` counter. Fails with `INVALID_STATE` if the
     /// encoder is not currently `Loaded`, or if `ready` belongs to a different
     /// owner instance, engine instance, layout, or earlier load generation.
+    /// Intentionally remains callable while isolated so saved tokens can
+    /// still release mappings (while `allocate` returns `INVALID_STATE`).
     pub fn media_contexts(
         &mut self,
         ready: Gp104ReadyMedia,
@@ -385,7 +405,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104EncoderOwner<B> {
         fixed_context: bool,
     ) -> Result<(), NvStatus> {
         let channel = channel.ok_or(INVALID_CHANNEL)?;
-        if self.state != LoadState::Loaded {
+        if !self.can_allocate() {
             return Err(INVALID_STATE);
         }
         if !self.has_class(class) {
@@ -453,6 +473,9 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104MediaContextOwner<'_, B> {
         channel: M::Channel,
         class: u32,
     ) -> Result<(), NvStatus> {
+        if !self.owner.can_allocate() {
+            return Err(INVALID_STATE);
+        }
         if class != self.ready.class {
             return Err(INVALID_OBJECT);
         }
@@ -1241,5 +1264,63 @@ mod tests {
         assert_eq!(owner_a.retire(), Err(NvStatus::STATE_IN_USE));
         assert_eq!(owner_a.release(&mut shared, CH_B, false), Ok(()));
         owner_a.retire().unwrap();
+    }
+
+    #[test]
+    fn isolated_owner_rejects_alloc_and_allows_release() {
+        let mut owner: Gp104EncoderOwner<std::vec::Vec<u32>> =
+            Gp104EncoderOwner::new(1, 3).unwrap();
+        owner
+            .load_registered_classes([(CLASS, ENGINE)].into_iter(), &[], |c| {
+                Some(std::vec![0u32; c])
+            })
+            .unwrap();
+        owner.finish_load(|| Ok(())).unwrap();
+        let ready = owner.ready_media(CLASS).expect("ready token");
+
+        let mut mem = Memory::default();
+        owner
+            .media_contexts(ready)
+            .unwrap()
+            .allocate(&mut mem, CHANNEL, CLASS)
+            .unwrap();
+        assert_eq!(owner.active_contexts, 1);
+
+        owner.isolate();
+        assert!(owner.is_isolated());
+        assert_eq!(owner.ready_media(CLASS), None);
+
+        // Both direct owner and existing-token handles reject allocation without side effects.
+        mem.calls.clear();
+        assert_eq!(
+            owner.allocate(&mut mem, Some(CHANNEL), CLASS, false),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(
+            owner.allocate(&mut mem, Some(CHANNEL), CLASS, true),
+            Err(INVALID_STATE)
+        );
+        {
+            let mut media = owner.media_contexts(ready).unwrap();
+            assert!(!media.is_idle());
+            assert_eq!(media.allocate(&mut mem, CHANNEL, CLASS), Err(INVALID_STATE));
+            assert_eq!(
+                media.allocate(&mut mem, CHANNEL + 1, CLASS),
+                Err(INVALID_STATE)
+            );
+            assert!(mem.calls.is_empty());
+            assert_eq!(owner.active_contexts, 1);
+        }
+
+        // Release via the existing token still succeeds and clears active_contexts for retire.
+        owner
+            .media_contexts(ready)
+            .unwrap()
+            .release(&mut mem, CHANNEL)
+            .unwrap();
+        assert_eq!(owner.active_contexts, 0);
+        owner.retire().unwrap();
+        assert!(!owner.is_isolated());
+        assert!(matches!(owner.media_contexts(ready), Err(INVALID_STATE)));
     }
 }

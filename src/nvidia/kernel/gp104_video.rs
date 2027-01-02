@@ -14,10 +14,12 @@ use nv_rs_core::gpu::{
     bar0_poll::is_pri_fault_word,
     clock_gating::{self, ChipTable, Inputs as ClockGatingInputs, Services as ClockGatingServices},
     gp104_nvenc::{
-        self, Gp104NvencEngine, Gp104NvencLoadConfig, Gp104NvencPresence, ImageSegments, ResetIo,
-        GP104_NVENC_INSTANCE_COUNT,
+        self, Gp104NvencEngine, Gp104NvencLoadConfig, Gp104NvencPresence, ImageSegments,
+        NvencInterruptError, NvencInterruptOutcome, ResetIo, GP104_NVENC_INSTANCE_COUNT,
     },
-    nvdec_gp104::{Gp104NvdecAllocConfig, Gp104NvdecEngine},
+    nvdec_gp104::{
+        self, Gp104NvdecAllocConfig, Gp104NvdecEngine, NvdecInterruptError, NvdecInterruptOutcome,
+    },
     nvdec_hs_run::{NVDEC_TABLE, PMC_ENABLE},
     registers::RegisterIo,
     video_context_gp104::{Gp104EncoderOwner, Gp104MediaContextOwner, Gp104ReadyMedia},
@@ -82,6 +84,7 @@ pub struct Gp104VideoRuntime<B> {
     nvenc_cg_loaded: [bool; NVENC_COUNT],
     nvenc_reset_bits: [Option<u8>; NVENC_COUNT],
     nvenc_rehold_pending: [bool; NVENC_COUNT],
+    nvenc_isolated: [bool; NVENC_COUNT],
 }
 
 impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
@@ -96,6 +99,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
             nvenc_cg_loaded: [false, false],
             nvenc_reset_bits: [None, None],
             nvenc_rehold_pending: [false, false],
+            nvenc_isolated: [false, false],
         }
     }
 
@@ -109,8 +113,16 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
     pub fn nvenc_cg_loaded(&self, instance: u32) -> bool {
         self.nvenc_cg_loaded.get(instance as usize).copied().unwrap_or(false)
     }
+    /// Returns whether `instance` has been isolated by [`Self::rc_reset_nvenc`].
+    ///
+    /// Out-of-range indices return `false` to match [`Self::nvenc_cg_loaded`] because no such
+    /// slot exists or can be latched; internal access guards (`alloc_nvenc_channel`,
+    /// `ready_nvenc_media`, `ready_nvenc_regs`) fail closed independently.
+    pub fn nvenc_isolated(&self, instance: u32) -> bool {
+        self.nvenc_isolated.get(instance as usize).copied().unwrap_or(false)
+    }
 
-    /// Returns `true` if any engine, owner, BLCG rollback, or reset-rehold obligation remains active.
+    /// Returns `true` if any engine, owner, BLCG rollback, isolation, or reset-rehold obligation remains active.
     pub fn needs_cleanup(&self) -> bool {
         self.nvdec.is_some()
             || self.nvdec_cg_loaded
@@ -119,6 +131,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
             || self.nvenc_cg_loaded.iter().any(|&v| v)
             || self.nvenc_reset_bits.iter().any(Option::is_some)
             || self.nvenc_rehold_pending.iter().any(|&v| v)
+            || self.nvenc_isolated.iter().any(|&v| v)
     }
 
     fn record_nvenc_slot(
@@ -145,6 +158,10 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
             Gp104NvencEngine::validate_load_args(slot.engine_load_config())?;
         }
         Ok(())
+    }
+
+    fn nvenc_slot_blocked(&self, idx: usize) -> bool {
+        !self.loaded || self.nvenc_isolated.get(idx).copied().unwrap_or(true)
     }
 
     fn has_active_channels(&self) -> bool {
@@ -257,8 +274,9 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
         class_id: u32,
         param_bytes: u32,
     ) -> Result<u32, NvStatus> {
-        if !self.loaded
-            || self.nvenc_owners.get(instance as usize).and_then(Option::as_ref).is_none()
+        let idx = usize::try_from(instance).map_err(|_| INVALID_STATE)?;
+        if self.nvenc_slot_blocked(idx)
+            || self.nvenc_owners.get(idx).and_then(Option::as_ref).is_none()
         {
             return Err(INVALID_STATE);
         }
@@ -270,7 +288,7 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
             return Err(INVALID_CLASS);
         }
         self.nvenc
-            .get_mut(instance as usize)
+            .get_mut(idx)
             .and_then(Option::as_mut)
             .ok_or(INVALID_STATE)?
             .alloc_channel(class_id, param_bytes, instance)
@@ -285,7 +303,11 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
     }
 
     pub fn ready_nvenc_media(&self, instance: u32, class_id: u32) -> Option<Gp104ReadyMedia> {
-        self.nvenc_owners.get(instance as usize)?.as_ref()?.ready_media(class_id)
+        let idx = usize::try_from(instance).ok()?;
+        if self.nvenc_slot_blocked(idx) {
+            return None;
+        }
+        self.nvenc_owners.get(idx)?.as_ref()?.ready_media(class_id)
     }
 
     pub fn nvenc_media_contexts(
@@ -298,6 +320,178 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
             .and_then(Option::as_mut)
             .ok_or(INVALID_STATE)?
             .media_contexts(ready)
+    }
+
+    fn ready_nvdec_regs(&self) -> Result<nvdec_gp104::Gp104NvdecRegisters, NvStatus> {
+        if !self.loaded {
+            return Err(INVALID_STATE);
+        }
+        Ok(self.nvdec.as_ref().ok_or(INVALID_STATE)?.regs())
+    }
+
+    /// Returns `(IRQSTAT & IRQMASK) != 0` for GP104 `NVDEC0` (`_nv028543rm`), failing closed
+    /// when the runtime is unloaded, `NVDEC0` is absent, or a PRI fault occurs.
+    pub fn is_nvdec_interrupt_pending<R: RegisterIo>(&self, io: &mut R) -> Result<bool, NvStatus> {
+        nvdec_gp104::is_interrupt_pending(self.ready_nvdec_regs()?, io)
+    }
+
+    /// Services host-routed Falcon interrupts for GP104 `OBJBSP` (`NVDEC0`,
+    /// `_nv046983rm` -> `_nv028741rm` -> `_nv028663rm`). Validates `mc_engine_idx` (`0x41` ->
+    /// `ROBUST_CHANNEL_NVDEC0_ERROR` `0x44`) before touching BAR0.
+    pub fn service_nvdec_interrupt<R: RegisterIo>(
+        &self,
+        io: &mut R,
+        mc_engine_idx: u16,
+    ) -> Result<NvdecInterruptOutcome, NvdecInterruptError> {
+        let regs = self.ready_nvdec_regs().map_err(|status| NvdecInterruptError {
+            status,
+            partial: NvdecInterruptOutcome::empty(),
+        })?;
+        nvdec_gp104::service_interrupt(regs, io, mc_engine_idx)
+    }
+
+    /// Polls `NVDEC0` `FALCON_IDLESTATE` (`0x8_404c`) until zero, failing closed on PRI faults.
+    pub fn wait_nvdec_idle<R: RegisterIo, D: FnMut(u32)>(
+        &self,
+        io: &mut R,
+        max_polls: u32,
+        delay_us: u32,
+        delay: D,
+    ) -> Result<u32, NvStatus> {
+        nvdec_gp104::wait_idle(self.ready_nvdec_regs()?, io, max_polls, delay_us, delay)
+    }
+
+    fn ready_nvenc_regs(&self, instance: u32) -> Result<gp104_nvenc::EngineRegisters, NvStatus> {
+        let idx = usize::try_from(instance).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let slot = self.nvenc.get(idx).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if self.nvenc_slot_blocked(idx) {
+            return Err(INVALID_STATE);
+        }
+        let engine = slot.as_ref().ok_or(INVALID_STATE)?;
+        if !engine.is_loaded() {
+            return Err(INVALID_STATE);
+        }
+        Ok(engine.regs())
+    }
+
+    /// Returns `(IRQSTAT & IRQMASK) != 0` for GP104 `OBJMSENC{0,1}` (`_nv046407rm` ->
+    /// `_nv028543rm`), failing closed on out-of-range instance, unloaded/isolated engine, or
+    /// PRI faults.
+    pub fn is_nvenc_interrupt_pending<R: RegisterIo>(
+        &self,
+        io: &mut R,
+        instance: u32,
+    ) -> Result<bool, NvStatus> {
+        self.ready_nvenc_regs(instance)?.is_interrupt_pending(io)
+    }
+
+    /// Services host-routed Falcon interrupts for GP104 `OBJMSENC{0,1}` (`_nv046422rm` ->
+    /// `_nv028741rm` -> `_nv028663rm`). Validates `instance` and `mc_engine_idx`
+    /// (`0x26 -> 0x2f` for `NVENC0`, `0x27 -> 0x41` for `NVENC1`) before touching BAR0.
+    pub fn service_nvenc_interrupt<R: RegisterIo>(
+        &self,
+        io: &mut R,
+        instance: u32,
+        mc_engine_idx: u16,
+    ) -> Result<NvencInterruptOutcome, NvencInterruptError> {
+        let regs = self.ready_nvenc_regs(instance).map_err(|status| NvencInterruptError {
+            status,
+            partial: NvencInterruptOutcome {
+                initial_pending: 0,
+                acked: 0,
+                rc_error: None,
+                swgen0: false,
+                swgen1: false,
+                remaining_pending: None,
+            },
+        })?;
+        regs.service_interrupt(io, mc_engine_idx)
+    }
+
+    /// Polls `OBJMSENC{0,1}` `FALCON_IDLESTATE` until zero, failing closed on PRI faults.
+    pub fn wait_nvenc_idle<R: RegisterIo, D: FnMut(u32)>(
+        &self,
+        io: &mut R,
+        instance: u32,
+        max_polls: u32,
+        delay_us: u32,
+        delay: D,
+    ) -> Result<u32, NvStatus> {
+        self.ready_nvenc_regs(instance)?.wait_idle(io, max_polls, delay_us, delay)
+    }
+
+    /// Isolates and resets a single wedged `OBJMSENC{0,1}` slot without disturbing the healthy
+    /// sibling encoder or `NVDEC0`.
+    ///
+    /// Validates `instance` and `reset_bit` before touching BAR0, latches the slot as isolated
+    /// so new channel allocations, media-context allocations (including via saved tokens), IRQ
+    /// servicing, and idle waits fail closed with `INVALID_STATE` even if reset fails mid-way,
+    /// retires the class owner when no active channel or retained VA mapping blocks retirement
+    /// (otherwise keeping it release-only for saved tokens), clears BLCG when the engine is still out of reset, and holds the
+    /// slot in `PMC_ENABLE` reset. If `PMC_ENABLE` already shows the slot in reset while BLCG
+    /// stays latched, keeps the engine in reset and defers BLCG clearing to [`Self::state_unload`]
+    /// instead of transiently releasing reset on a wedged engine. If `alloc_count != 0`, retains
+    /// the engine handle so callers can drain channels via [`Self::free_nvenc_channel`] before
+    /// [`Self::state_unload`].
+    pub fn rc_reset_nvenc<S: ResetIo + ClockGatingServices>(
+        &mut self,
+        io: &mut S,
+        instance: u32,
+        reset_bit: u8,
+    ) -> Result<(), NvStatus> {
+        let idx = usize::try_from(instance).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let slot = self.nvenc.get(idx).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if !self.loaded {
+            return Err(INVALID_STATE);
+        }
+        let engine = slot.as_ref().ok_or(INVALID_STATE)?;
+        let expected_bit = self.nvenc_reset_bits[idx]
+            .or_else(|| engine.active_reset_bit())
+            .ok_or(INVALID_STATE)?;
+        if reset_bit != expected_bit || 1u32.checked_shl(reset_bit.into()).is_none() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let table = engine.regs().clock_gating_table();
+        let has_channels = engine.alloc_count() != 0;
+
+        // stock divergence SD-5647: single-engine fail-closed RC reset/isolation policy;
+        // latches isolation before reset MMIO and keeps owner release-only when contexts remain.
+        self.nvenc_isolated[idx] = true;
+        if let Some(owner) = self.nvenc_owners[idx].as_mut() {
+            owner.isolate();
+        }
+        let mut first_err: Option<NvStatus> = None;
+        let mut record = |e: NvStatus| { first_err.get_or_insert(e); };
+
+        if !has_channels
+            && self.nvenc_owners[idx].as_ref().is_some_and(|o| o.can_retire())
+            && let Err(e) = self.retire_nvenc_owner(idx)
+        {
+            record(e);
+        }
+
+        if self.nvenc_cg_loaded[idx] {
+            let Some((bit, mask, pmc)) =
+                Self::read_nvenc_reset_state(io, Some(expected_bit), &mut record)
+            else {
+                return first_err.map_or(Ok(()), Err);
+            };
+            // stock divergence SD-5361: slot is already in PMC_ENABLE reset; never write BLCG
+            // while in reset. Keep nvenc_cg_loaded latched and defer BLCG clear to
+            // state_unload/unwind_locked instead of transiently releasing reset on a wedged engine.
+            if pmc & mask == 0 {
+                self.nvenc_rehold_pending[idx] = false;
+                return first_err.map_or(Ok(()), Err);
+            }
+            self.nvenc_rehold_pending[idx] = true;
+            if !self.clear_nvenc_blcg(io, idx, table, Some(bit), &mut record) {
+                return first_err.map_or(Ok(()), Err);
+            }
+        }
+
+        self.reset_nvenc_slot_engine(io, idx, Some(expected_bit), false, &mut record);
+        self.clear_nvenc_slot_cleanup_if_done(idx);
+        first_err.map_or(Ok(()), Err)
     }
 
     fn retire_nvenc_owner(&mut self, idx: usize) -> Result<(), NvStatus> {
@@ -410,6 +604,64 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
         }
     }
 
+    fn read_nvenc_reset_state<S: ResetIo>(
+        io: &mut S,
+        effective_bit: Option<u8>,
+        record: &mut impl FnMut(NvStatus),
+    ) -> Option<(u8, u32, u32)> {
+        match effective_bit.and_then(|bit| 1u32.checked_shl(bit.into()).map(|mask| (bit, mask))) {
+            Some((bit, mask)) => match io.read32(PMC_ENABLE) {
+                Ok(pmc) if !is_pri_fault_word(pmc) => Some((bit, mask, pmc)),
+                Ok(_) => { record(INVALID_STATE); None }
+                Err(e) => { record(e); None }
+            },
+            None => { record(INVALID_STATE); None }
+        }
+    }
+
+    fn reset_nvenc_slot_engine<S: ResetIo>(
+        &mut self,
+        io: &mut S,
+        idx: usize,
+        effective_bit: Option<u8>,
+        allow_take: bool,
+        record: &mut impl FnMut(NvStatus),
+    ) {
+        let Some(mut engine) = self.nvenc[idx].take() else {
+            return;
+        };
+        let keep_for_channels = !allow_take && engine.alloc_count() != 0;
+        let unload_res = match effective_bit {
+            Some(bit) if !keep_for_channels && engine.active_reset_bit().is_some() => {
+                engine.state_unload(io, bit)
+            }
+            Some(bit) => engine.regs().hold_reset(io, bit),
+            None => Err(INVALID_STATE),
+        };
+        if let Err(e) = unload_res {
+            record(e);
+            if !allow_take {
+                self.nvenc_rehold_pending[idx] = true;
+            }
+            self.nvenc[idx] = Some(engine);
+        } else {
+            self.nvenc_rehold_pending[idx] = false;
+            if keep_for_channels {
+                self.nvenc[idx] = Some(engine);
+            }
+        }
+    }
+
+    fn clear_nvenc_slot_cleanup_if_done(&mut self, idx: usize) {
+        if !self.nvenc_cg_loaded[idx] && self.nvenc[idx].is_none() {
+            self.nvenc_reset_bits[idx] = None;
+            self.nvenc_rehold_pending[idx] = false;
+            if self.nvenc_owners[idx].is_none() {
+                self.nvenc_isolated[idx] = false;
+            }
+        }
+    }
+
     fn unwind_locked<S, T>(
         &mut self,
         io: &mut S,
@@ -436,21 +688,13 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
                     self.nvenc_cg_loaded[idx] = false;
                     self.nvenc_reset_bits[idx] = None;
                     self.nvenc_rehold_pending[idx] = false;
+                    self.nvenc_isolated[idx] = false;
                     continue;
                 };
                 // Check PMC_ENABLE before any BLCG write so teardown never writes BLCG to an
                 // engine that is already in reset (e.g. hold_reset cleared PMC_ENABLE and then
                 // failed its final read) and keeps the latch when reset state is unreadable.
-                let reset_state = match effective_bit
-                    .and_then(|bit| 1u32.checked_shl(bit.into()).map(|mask| (bit, mask)))
-                {
-                    Some((bit, mask)) => match io.read32(PMC_ENABLE) {
-                        Ok(pmc) if !is_pri_fault_word(pmc) => Some((bit, mask, pmc)),
-                        Ok(_) => { record(INVALID_STATE); None }
-                        Err(e) => { record(e); None }
-                    },
-                    None => { record(INVALID_STATE); None }
-                };
+                let reset_state = Self::read_nvenc_reset_state(io, effective_bit, &mut record);
                 let rehold_bit = match reset_state {
                     None => continue,
                     // stock divergence SD-5361: engine is already in reset; never write BLCG while
@@ -477,23 +721,8 @@ impl<B: AsMut<[u32]> + AsRef<[u32]>> Gp104VideoRuntime<B> {
                     continue;
                 }
             }
-            if let Some(mut engine) = self.nvenc[idx].take() {
-                let unload_res = match effective_bit {
-                    Some(bit) if engine.active_reset_bit().is_some() => engine.state_unload(io, bit),
-                    Some(bit) => engine.regs().hold_reset(io, bit),
-                    None => Err(INVALID_STATE),
-                };
-                if let Err(e) = unload_res {
-                    record(e);
-                    self.nvenc[idx] = Some(engine);
-                } else {
-                    self.nvenc_rehold_pending[idx] = false;
-                }
-            }
-            if !self.nvenc_cg_loaded[idx] && self.nvenc[idx].is_none() {
-                self.nvenc_reset_bits[idx] = None;
-                self.nvenc_rehold_pending[idx] = false;
-            }
+            self.reset_nvenc_slot_engine(io, idx, effective_bit, true, &mut record);
+            self.clear_nvenc_slot_cleanup_if_done(idx);
         }
         // Clear NVDEC0 BLCG before unloading/tearing down ACR (strict reverse of state_load).
         if self.nvdec_cg_loaded {
@@ -1342,5 +1571,410 @@ mod tests {
         assert!(rt.ready_nvenc_media(1, GP104_NVENC_CLASS).is_some());
         rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
         assert!(!rt.is_loaded() && !rt.needs_cleanup());
+    }
+
+    fn full_load_all(io: &mut MockIo, rt: &mut Gp104VideoRuntime<Vec<u32>>, s: &ImageSegments) {
+        let cfg = Gp104VideoLoadConfig {
+            enable_nvdec: true,
+            nvdec_ls_mode: true,
+            nvdec_scrubbing: false,
+            cg_inputs: CG_IN,
+            nvenc: [Some(slot(18, 0x10_0000, s)), Some(slot(19, 0x20_0000, s))],
+        };
+        let pres = rt.state_load(io, cfg, classes(), |_, n| Some(vec![0; n])).unwrap();
+        assert!(pres.nvenc0 && pres.nvenc1 && rt.is_loaded());
+    }
+
+    #[test]
+    fn runtime_irq_pending_service_and_wait_idle_happy_and_guards() {
+        use nv_rs_core::gpu::gp104_nvenc::{
+            GP104_NVENC0_MC_ENGINE_IDX, GP104_NVENC0_RC_ERROR_ID, GP104_NVENC1_MC_ENGINE_IDX,
+            GP104_NVENC1_RC_ERROR_ID,
+        };
+        use nv_rs_core::gpu::nvdec_gp104::GP104_NVDEC_MC_ENGINE_IDX;
+        use nv_rs_core::gpu::video_falcon::{
+            FALCON_IRQDEST, FALCON_IRQMASK, FALCON_IRQSCLR, FALCON_IRQSTAT, FALCON_IRQ_EXTERR,
+            FALCON_IRQ_HALT, FALCON_IRQ_SWGEN0, FALCON_IRQ_SWGEN1,
+        };
+        let empty_enc = NvencInterruptOutcome {
+            initial_pending: 0, acked: 0, rc_error: None, swgen0: false, swgen1: false, remaining_pending: None,
+        };
+        let s = seg();
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+
+        // Unloaded runtime refuses IRQ/idle entry points with zero MMIO; invalid instances return INVALID_ARGUMENT.
+        assert_eq!(rt.is_nvdec_interrupt_pending(&mut io), Err(INVALID_STATE));
+        let e = rt.service_nvdec_interrupt(&mut io, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+        assert_eq!((e.status, e.partial), (INVALID_STATE, NvdecInterruptOutcome::empty()));
+        assert_eq!(rt.wait_nvdec_idle(&mut io, 2, 1, |_| {}), Err(INVALID_STATE));
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 0), Err(INVALID_STATE));
+        let e = rt.service_nvenc_interrupt(&mut io, 1, GP104_NVENC1_MC_ENGINE_IDX).unwrap_err();
+        assert_eq!((e.status, e.partial), (INVALID_STATE, empty_enc));
+        assert_eq!(rt.wait_nvenc_idle(&mut io, 0, 2, 1, |_| {}), Err(INVALID_STATE));
+        for bad in [2u32, u32::MAX] {
+            assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, bad), Err(NvStatus::INVALID_ARGUMENT));
+            let e = rt.service_nvenc_interrupt(&mut io, bad, 0x26).unwrap_err();
+            assert_eq!((e.status, e.partial), (NvStatus::INVALID_ARGUMENT, empty_enc));
+            assert_eq!(rt.wait_nvenc_idle(&mut io, bad, 2, 1, |_| {}), Err(NvStatus::INVALID_ARGUMENT));
+        }
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+
+        // Partial fuse (only NVENC1 present, NVDEC disabled): absent engines fail closed with zero MMIO.
+        let mut p_io = MockIo::gp104(0x1);
+        let mut p_rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        let p_cfg = Gp104VideoLoadConfig {
+            enable_nvdec: false, nvdec_ls_mode: false, nvdec_scrubbing: false, cg_inputs: CG_IN,
+            nvenc: [Some(slot(18, 0x10_0000, &s)), Some(slot(19, 0x20_0000, &s))],
+        };
+        p_rt.state_load(&mut p_io, p_cfg, classes(), |_, n| Some(vec![0; n])).unwrap();
+        p_io.reads.clear();
+        p_io.writes.clear();
+        assert_eq!(p_rt.is_nvdec_interrupt_pending(&mut p_io), Err(INVALID_STATE));
+        assert_eq!(p_rt.service_nvdec_interrupt(&mut p_io, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err().status, INVALID_STATE);
+        assert_eq!(p_rt.wait_nvdec_idle(&mut p_io, 2, 1, |_| {}), Err(INVALID_STATE));
+        assert_eq!(p_rt.is_nvenc_interrupt_pending(&mut p_io, 0), Err(INVALID_STATE));
+        assert_eq!(p_rt.service_nvenc_interrupt(&mut p_io, 0, GP104_NVENC0_MC_ENGINE_IDX).unwrap_err().status, INVALID_STATE);
+        assert_eq!(p_rt.wait_nvenc_idle(&mut p_io, 0, 2, 1, |_| {}), Err(INVALID_STATE));
+        assert!(p_io.reads.is_empty() && p_io.writes.is_empty());
+        assert_eq!(p_rt.is_nvenc_interrupt_pending(&mut p_io, 1), Ok(false));
+        let idle = p_rt.service_nvenc_interrupt(&mut p_io, 1, GP104_NVENC1_MC_ENGINE_IDX).unwrap();
+        assert_eq!((idle.initial_pending, idle.acked, idle.remaining_pending), (0, 0, Some(0)));
+        p_rt.state_unload(&mut p_io, [None, Some(19)], |_| Ok(())).unwrap();
+
+        // Full load: verify IRQ pending, host-routed service (0x41->0x44, 0x26->0x2f, 0x27->0x41), and idle wait.
+        full_load_all(&mut io, &mut rt, &s);
+        io.reads.clear();
+        io.writes.clear();
+        assert_eq!(rt.service_nvdec_interrupt(&mut io, 0x42).unwrap_err().status, NvStatus::INVALID_ARGUMENT);
+        assert_eq!(rt.service_nvenc_interrupt(&mut io, 0, GP104_NVENC1_MC_ENGINE_IDX).unwrap_err().status, NvStatus::INVALID_ARGUMENT);
+        assert_eq!(rt.service_nvenc_interrupt(&mut io, 1, GP104_NVENC0_MC_ENGINE_IDX).unwrap_err().status, NvStatus::INVALID_ARGUMENT);
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+
+        for (base, irq, mc, rc, sw0, sw1) in [
+            (0x8_4000u32, FALCON_IRQ_HALT | FALCON_IRQ_SWGEN0, GP104_NVDEC_MC_ENGINE_IDX, 0x44u32, true, false),
+            (0x1c_8000, FALCON_IRQ_EXTERR | FALCON_IRQ_SWGEN1, GP104_NVENC0_MC_ENGINE_IDX, GP104_NVENC0_RC_ERROR_ID, false, true),
+            (0x1c_c000, FALCON_IRQ_HALT, GP104_NVENC1_MC_ENGINE_IDX, GP104_NVENC1_RC_ERROR_ID, false, false),
+        ] {
+            io.regs.insert(base + FALCON_IRQSTAT, irq | 1);
+            io.regs.insert(base + FALCON_IRQMASK, irq | 1);
+            io.regs.insert(base + FALCON_IRQDEST, irq);
+            io.regs.insert(base + FALCON_IDLESTATE, 0);
+            io.writes.clear();
+            if base == 0x8_4000 {
+                assert_eq!(rt.is_nvdec_interrupt_pending(&mut io), Ok(true));
+                let out = rt.service_nvdec_interrupt(&mut io, mc).unwrap();
+                assert_eq!((out.initial_pending, out.acked, out.rc_error_id, out.swgen0, out.swgen1), (irq, irq, Some(rc), sw0, sw1));
+                assert_eq!(rt.wait_nvdec_idle(&mut io, 2, 1, |_| {}), Ok(0));
+                assert_eq!(rt.wait_nvdec_idle(&mut io, 0, 1, |_| {}), Err(NvStatus::INVALID_ARGUMENT));
+            } else {
+                let inst = u32::from(base == 0x1c_c000);
+                assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, inst), Ok(true));
+                let out = rt.service_nvenc_interrupt(&mut io, inst, mc).unwrap();
+                assert_eq!((out.initial_pending, out.acked, out.rc_error, out.swgen0, out.swgen1), (irq, irq, Some(rc), sw0, sw1));
+                assert_eq!(rt.wait_nvenc_idle(&mut io, inst, 2, 1, |_| {}), Ok(0));
+                assert_eq!(rt.wait_nvenc_idle(&mut io, inst, 0, 1, |_| {}), Err(NvStatus::INVALID_ARGUMENT));
+            }
+            assert!(io.writes.contains(&(base + FALCON_IRQSCLR, irq)));
+        }
+
+        // Partial BAR0 failures preserve committed state: IRQSCLR write failure vs post-clear re-read failure.
+        for (base, is_dec) in [(0x8_4000u32, true), (0x1c_8000, false)] {
+            let irq = FALCON_IRQ_HALT;
+            io.regs.insert(base + FALCON_IRQSTAT, irq);
+            io.regs.insert(base + FALCON_IRQMASK, irq);
+            io.regs.insert(base + FALCON_IRQDEST, irq);
+            io.fail_w = vec![(base + FALCON_IRQSCLR, Some(irq))];
+            if is_dec {
+                let e = rt.service_nvdec_interrupt(&mut io, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+                assert_eq!((e.status, e.partial.initial_pending, e.partial.acked, e.partial.rc_error_id, e.partial.remaining_pending), (INVALID_STATE, irq, 0, None, None));
+            } else {
+                let e = rt.service_nvenc_interrupt(&mut io, 0, GP104_NVENC0_MC_ENGINE_IDX).unwrap_err();
+                assert_eq!((e.status, e.partial.initial_pending, e.partial.acked, e.partial.rc_error, e.partial.remaining_pending), (INVALID_STATE, irq, 0, None, None));
+            }
+            io.fail_w.clear();
+            io.fail_r = vec![(base + FALCON_IRQSTAT, Ok(irq)), (base + FALCON_IRQSTAT, Err(nv_rs_core::rmapi::status::TIMEOUT))];
+            if is_dec {
+                let e = rt.service_nvdec_interrupt(&mut io, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err();
+                assert_eq!((e.status, e.partial.initial_pending, e.partial.acked, e.partial.rc_error_id, e.partial.remaining_pending), (nv_rs_core::rmapi::status::TIMEOUT, irq, irq, Some(0x44), None));
+            } else {
+                let e = rt.service_nvenc_interrupt(&mut io, 0, GP104_NVENC0_MC_ENGINE_IDX).unwrap_err();
+                assert_eq!((e.status, e.partial.initial_pending, e.partial.acked, e.partial.rc_error, e.partial.remaining_pending), (nv_rs_core::rmapi::status::TIMEOUT, irq, irq, Some(GP104_NVENC0_RC_ERROR_ID), None));
+            }
+            io.fail_r.clear();
+        }
+
+        // PRI fault and bus-loss (u32::MAX) on IRQSTAT/IDLESTATE fail closed.
+        for bad in [0xbadf_5044u32, u32::MAX] {
+            io.regs.insert(0x8_4000 + FALCON_IRQSTAT, bad);
+            io.regs.insert(0x8_4000 + FALCON_IDLESTATE, bad);
+            io.regs.insert(0x1c_8000 + FALCON_IRQSTAT, bad);
+            io.regs.insert(0x1c_8000 + FALCON_IDLESTATE, bad);
+            assert_eq!(rt.is_nvdec_interrupt_pending(&mut io), Err(INVALID_STATE));
+            assert_eq!(rt.service_nvdec_interrupt(&mut io, GP104_NVDEC_MC_ENGINE_IDX).unwrap_err().status, INVALID_STATE);
+            assert_eq!(rt.wait_nvdec_idle(&mut io, 2, 1, |_| {}), Err(INVALID_STATE));
+            assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 0), Err(INVALID_STATE));
+            assert_eq!(rt.service_nvenc_interrupt(&mut io, 0, GP104_NVENC0_MC_ENGINE_IDX).unwrap_err().status, INVALID_STATE);
+            assert_eq!(rt.wait_nvenc_idle(&mut io, 0, 2, 1, |_| {}), Err(INVALID_STATE));
+        }
+        rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn runtime_rc_reset_nvenc_isolates_slot_and_preserves_siblings() {
+        use nv_rs_core::gpu::gp104_nvenc::GP104_NVENC1_MC_ENGINE_IDX;
+        let s = seg();
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        // Unloaded runtime rejects rc_reset_nvenc with zero MMIO; invalid instance still returns INVALID_ARGUMENT.
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 2, 18), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+
+        full_load_all(&mut io, &mut rt, &s);
+
+        // Out-of-range instance / mismatched reset_bit fail closed with zero MMIO and no isolation.
+        io.reads.clear();
+        io.writes.clear();
+        for (inst, bit) in [(2, 18), (u32::MAX, 18), (0, 19), (1, 18), (0, 32)] {
+            assert_eq!(rt.rc_reset_nvenc(&mut io, inst, bit), Err(NvStatus::INVALID_ARGUMENT));
+        }
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+        assert!(!rt.nvenc_isolated(0) && !rt.nvenc_isolated(1));
+        assert!(!rt.nvenc_isolated(2) && !rt.nvenc_isolated(u32::MAX));
+
+        // Reset idle wedged NVENC0: clears 0x1c_8f20 before PMC bit 18, leaves NVENC1 and NVDEC0 untouched.
+        rt.rc_reset_nvenc(&mut io, 0, 18).unwrap();
+        let blcg0 = io.writes.iter().position(|w| *w == (0x1c_8f20, 0)).unwrap();
+        let pmc0 = io.writes.iter().position(|w| w.0 == PMC_ENABLE && (w.1 & (1 << 18)) == 0).unwrap();
+        assert!(blcg0 < pmc0);
+        assert!(io.writes.contains(&(0x1c_8014, u32::MAX)));
+        assert!(!io.writes.iter().any(|w| matches!(w.0, 0x1c_cf20 | 0x8_5320 | 0x1c_c014 | 0x8_4014)));
+        assert_eq!(io.regs.get(&PMC_ENABLE).copied().unwrap_or(0) & ((1 << 18) | (1 << 19)), 1 << 19);
+        assert!(rt.is_loaded() && rt.nvenc(0).is_none() && !rt.nvenc_cg_loaded(0) && !rt.nvenc_isolated(0));
+
+        // Slot 0 is gone; NVENC1 and NVDEC0 remain fully usable.
+        io.reads.clear();
+        io.writes.clear();
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert_eq!(rt.alloc_nvenc_channel(0, GP104_NVENC_CLASS, GP104_NVENC_ALLOC_PARAM_BYTES), Err(INVALID_STATE));
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 0), Err(INVALID_STATE));
+        assert_eq!(rt.service_nvenc_interrupt(&mut io, 0, 0x26).unwrap_err().status, INVALID_STATE);
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+        assert_eq!(rt.alloc_nvenc_channel(1, GP104_NVENC_CLASS, GP104_NVENC_ALLOC_PARAM_BYTES), Ok(1));
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 1), Ok(false));
+        assert!(rt.service_nvenc_interrupt(&mut io, 1, GP104_NVENC1_MC_ENGINE_IDX).is_ok());
+        assert_eq!(rt.wait_nvenc_idle(&mut io, 1, 2, 1, |_| {}), Ok(0));
+        assert_eq!(rt.is_nvdec_interrupt_pending(&mut io), Ok(false));
+        assert_eq!(rt.wait_nvdec_idle(&mut io, 2, 1, |_| {}), Ok(0));
+
+        // RC reset of NVENC1 with an active channel holds HW in reset while retaining handle for drain.
+        rt.rc_reset_nvenc(&mut io, 1, 19).unwrap();
+        assert!(rt.nvenc_isolated(1) && rt.nvenc(1).is_some() && !rt.nvenc_cg_loaded(1));
+        assert_eq!(io.regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 19), 0);
+        io.reads.clear();
+        io.writes.clear();
+        assert_eq!(rt.alloc_nvenc_channel(1, GP104_NVENC_CLASS, GP104_NVENC_ALLOC_PARAM_BYTES), Err(INVALID_STATE));
+        assert_eq!(rt.ready_nvenc_media(1, GP104_NVENC_CLASS), None);
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 1), Err(INVALID_STATE));
+        assert_eq!(rt.service_nvenc_interrupt(&mut io, 1, GP104_NVENC1_MC_ENGINE_IDX).unwrap_err().status, INVALID_STATE);
+        assert_eq!(rt.wait_nvenc_idle(&mut io, 1, 2, 1, |_| {}), Err(INVALID_STATE));
+        assert!(io.reads.is_empty() && io.writes.is_empty());
+        let reload_cfg = Gp104VideoLoadConfig { enable_nvdec: false, nvdec_ls_mode: false, nvdec_scrubbing: false, cg_inputs: CG_IN, nvenc: [None, None] };
+        assert_eq!(rt.state_load(&mut io, reload_cfg, classes(), |_, n| Some(vec![0; n])), Err(NvStatus::STATE_IN_USE));
+        assert_eq!(rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())), Err(NvStatus::STATE_IN_USE));
+        assert_eq!(rt.free_nvenc_channel(1), Ok(0));
+        io.reads.clear();
+        io.writes.clear();
+        rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())).unwrap();
+        assert!(io.reads.iter().all(|&r| !(0x1c_c000..0x1c_d000).contains(&r)));
+        assert!(io.writes.iter().all(|&(r, _)| !(0x1c_c000..0x1c_d000).contains(&r)));
+        assert!(!rt.is_loaded() && !rt.needs_cleanup() && !rt.nvenc_isolated(1));
+    }
+
+    #[test]
+    fn runtime_rc_reset_nvenc_failure_rollback_and_retained_va() {
+        use nv_rs_core::gpu::video_context_gp104::{
+            ContextAperture, ContextMapError, Gp104VideoContextMemory, RecordedContext,
+        };
+        #[derive(Default)]
+        struct OneVa(Option<(u32, u32, RecordedContext<u32>)>);
+        impl Gp104VideoContextMemory for OneVa {
+            type Channel = u32;
+            type Descriptor = u32;
+            fn lookup(&mut self, ch: u32, eng: u32) -> Result<Option<RecordedContext<u32>>, NvStatus> {
+                Ok(self.0.filter(|&(c, e, _)| c == ch && e == eng).map(|(_, _, r)| r))
+            }
+            fn describe(&mut self, _: u32, _: u32, _: u32) -> Result<u32, NvStatus> { Ok(1) }
+            fn attach_gpu(&mut self, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn allocate(&mut self, _: u32, _: &[ContextAperture]) -> Result<(), NvStatus> { Ok(()) }
+            fn clear_cpu(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn record(&mut self, ch: u32, eng: u32, r: RecordedContext<u32>) -> Result<(), NvStatus> { self.0 = Some((ch, eng, r)); Ok(()) }
+            fn reusable(&mut self, _: u32) -> bool { false }
+            fn map_gpu(&mut self, _: u32, _: u32) -> Result<(), ContextMapError> { Err(ContextMapError { status: INVALID_STATE, retained_va: Some(0x1000_0000) }) }
+            fn detach(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn forget(&mut self, _: u32, _: u32) { self.0 = None; }
+            fn free(&mut self, _: u32) {}
+            fn destroy(&mut self, _: u32) {}
+        }
+        let s = seg();
+
+        // 1. BLCG clear fails: slot 0 isolated and held in reset; retry never un-resets; unload recovers.
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+        io.fail_w = vec![(0x1c_8f20, Some(0))];
+        io.writes.clear();
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert!(rt.nvenc_isolated(0) && rt.nvenc_cg_loaded(0) && !rt.nvenc_rehold_pending[0]);
+        assert_eq!(io.regs.get(&PMC_ENABLE).copied().unwrap_or(0) & ((1 << 18) | (1 << 19)), 1 << 19);
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 0), Err(INVALID_STATE));
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 1), Ok(false));
+        io.fail_w.clear();
+        io.writes.clear();
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Ok(()));
+        assert!(io.writes.is_empty() && rt.nvenc_cg_loaded(0));
+        assert_eq!(io.regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 18), 0);
+        rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && !rt.nvenc_isolated(0));
+
+        // 2. PMC_ENABLE PRI fault skips both BLCG and PMC writes while isolating slot 0 and preserving NVENC1.
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+        io.fail_r = vec![(PMC_ENABLE, Ok(0xbadf_5044))];
+        io.writes.clear();
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert!(rt.nvenc_isolated(0) && rt.nvenc_cg_loaded(0));
+        assert!(io.writes.is_empty());
+        io.reads.clear();
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 0), Err(INVALID_STATE));
+        assert!(io.reads.is_empty());
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 1), Ok(false));
+        rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && !rt.nvenc_isolated(0));
+
+        // 3. BLCG clear succeeds then hold_reset fails (sticky PMC_ENABLE): cg_loaded cleared, rehold latched.
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+        io.sticky_pmc = 1 << 18;
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert!(rt.nvenc_isolated(0) && !rt.nvenc_cg_loaded(0) && rt.nvenc_rehold_pending[0]);
+        assert_eq!(rt.is_nvenc_interrupt_pending(&mut io, 1), Ok(false));
+        io.sticky_pmc = 0;
+        rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && !rt.nvenc_isolated(0) && !rt.nvenc_rehold_pending[0]);
+
+        // 4. BLCG clear fails with active channel: engine handle stays retained for free_nvenc_channel drain.
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+        assert_eq!(rt.alloc_nvenc_channel(0, GP104_NVENC_CLASS, GP104_NVENC_ALLOC_PARAM_BYTES), Ok(1));
+        io.fail_w = vec![(0x1c_8f20, Some(0))];
+        assert_eq!(rt.rc_reset_nvenc(&mut io, 0, 18), Err(INVALID_STATE));
+        assert!(rt.nvenc_isolated(0) && rt.nvenc_cg_loaded(0) && rt.nvenc(0).is_some());
+        assert_eq!(io.regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 18), 0);
+        assert_eq!(rt.free_nvenc_channel(0), Ok(0));
+        io.fail_w.clear();
+        rt.state_unload(&mut io, [Some(18), Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && !rt.nvenc_isolated(0));
+
+        // 5. Retained VA mapping during rc_reset_nvenc drops HW handle, blocks fresh ready_nvenc_media token,
+        //    and lets caller release the mapping via the existing token before state_unload clears cleanup.
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+        let ready0 = rt.ready_nvenc_media(0, GP104_NVENC_CLASS).expect("ready0");
+        let mut mem = OneVa::default();
+        assert_eq!(rt.nvenc_media_contexts(0, ready0).unwrap().allocate(&mut mem, 9, GP104_NVENC_CLASS), Err(INVALID_STATE));
+        rt.rc_reset_nvenc(&mut io, 0, 18).unwrap();
+        assert!(rt.nvenc(0).is_none() && rt.nvenc_owners[0].is_some() && rt.nvenc_isolated(0) && rt.needs_cleanup());
+        assert_eq!(rt.ready_nvenc_media(0, GP104_NVENC_CLASS), None);
+        assert_eq!(rt.alloc_nvenc_channel(0, GP104_NVENC_CLASS, GP104_NVENC_ALLOC_PARAM_BYTES), Err(INVALID_STATE));
+        assert_eq!(rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())), Err(NvStatus::STATE_IN_USE));
+        rt.nvenc_media_contexts(0, ready0).unwrap().release(&mut mem, 9).unwrap();
+        rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && !rt.nvenc_isolated(0));
+    }
+
+    #[test]
+    fn runtime_rc_reset_nvenc_blocks_existing_token_alloc_allows_release() {
+        use nv_rs_core::gpu::video_context_gp104::{
+            ContextAperture, ContextMapError, Gp104VideoContextMemory, RecordedContext,
+        };
+        #[derive(Default)]
+        struct TrackingMem {
+            entries: BTreeMap<(u32, u32), RecordedContext<u32>>,
+            lookup_calls: u32,
+            describe_calls: u32,
+            map_calls: u32,
+        }
+        impl Gp104VideoContextMemory for TrackingMem {
+            type Channel = u32;
+            type Descriptor = u32;
+            fn lookup(&mut self, ch: u32, eng: u32) -> Result<Option<RecordedContext<u32>>, NvStatus> {
+                self.lookup_calls += 1;
+                Ok(self.entries.get(&(ch, eng)).copied())
+            }
+            fn describe(&mut self, _: u32, _: u32, _: u32) -> Result<u32, NvStatus> {
+                self.describe_calls += 1;
+                Ok(self.describe_calls)
+            }
+            fn attach_gpu(&mut self, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn allocate(&mut self, _: u32, _: &[ContextAperture]) -> Result<(), NvStatus> { Ok(()) }
+            fn clear_cpu(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn record(&mut self, ch: u32, eng: u32, r: RecordedContext<u32>) -> Result<(), NvStatus> {
+                self.entries.insert((ch, eng), r);
+                Ok(())
+            }
+            fn reusable(&mut self, _: u32) -> bool { true }
+            fn map_gpu(&mut self, _: u32, _: u32) -> Result<(), ContextMapError> {
+                self.map_calls += 1;
+                Ok(())
+            }
+            fn detach(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { Ok(()) }
+            fn forget(&mut self, ch: u32, eng: u32) { self.entries.remove(&(ch, eng)); }
+            fn free(&mut self, _: u32) {}
+            fn destroy(&mut self, _: u32) {}
+        }
+
+        let s = seg();
+        let mut io = MockIo::gp104(0);
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        full_load_all(&mut io, &mut rt, &s);
+
+        let ready0 = rt.ready_nvenc_media(0, GP104_NVENC_CLASS).expect("ready0");
+        let mut mem = TrackingMem::default();
+        rt.nvenc_media_contexts(0, ready0).unwrap().allocate(&mut mem, 9, GP104_NVENC_CLASS).unwrap();
+        assert_eq!((mem.describe_calls, mem.map_calls, mem.entries.len()), (1, 1, 1));
+        assert!(!rt.nvenc_media_contexts(0, ready0).unwrap().is_idle());
+
+        // Isolate slot 0 while active context prevents owner retirement.
+        rt.rc_reset_nvenc(&mut io, 0, 18).unwrap();
+        assert!(rt.nvenc_isolated(0) && rt.nvenc(0).is_none() && rt.nvenc_owners[0].is_some());
+        assert!(rt.nvenc_owners[0].as_ref().unwrap().is_isolated());
+        assert_eq!(rt.ready_nvenc_media(0, GP104_NVENC_CLASS), None);
+
+        // Existing saved token cannot allocate another mapping or touch memory on the isolated slot.
+        let lookups_before = mem.lookup_calls;
+        assert_eq!(
+            rt.nvenc_media_contexts(0, ready0).unwrap().allocate(&mut mem, 10, GP104_NVENC_CLASS),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(
+            rt.nvenc_media_contexts(0, ready0).unwrap().allocate(&mut mem, 9, GP104_NVENC_CLASS),
+            Err(INVALID_STATE)
+        );
+        assert_eq!((mem.lookup_calls, mem.describe_calls, mem.map_calls, mem.entries.len()), (lookups_before, 1, 1, 1));
+        assert!(!rt.nvenc_media_contexts(0, ready0).unwrap().is_idle());
+        assert_eq!(rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())), Err(NvStatus::STATE_IN_USE));
+
+        // Existing saved token still permits release, draining active_contexts so state_unload succeeds.
+        rt.nvenc_media_contexts(0, ready0).unwrap().release(&mut mem, 9).unwrap();
+        assert!(mem.entries.is_empty());
+        assert!(rt.nvenc_media_contexts(0, ready0).unwrap().is_idle());
+        rt.state_unload(&mut io, [None, Some(19)], |_| Ok(())).unwrap();
+        assert!(!rt.is_loaded() && !rt.needs_cleanup() && !rt.nvenc_isolated(0));
     }
 }
