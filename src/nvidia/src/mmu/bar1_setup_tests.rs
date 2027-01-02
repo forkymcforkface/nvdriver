@@ -933,6 +933,103 @@ fn inputs_and_refusals() {
     );
 }
 
+#[test]
+fn map_rejects_rounded_pa_overflow_and_37_bit_ceiling() {
+    let plan = v100_plan();
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder::new(heap);
+    let mut space = Space::new(Inputs {
+        aperture: 32 << 30,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    });
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+
+    let before_space = format!("{space:?}");
+    let before_heap = io.heap.free_ranges().to_vec();
+    io.bar0.clear();
+    io.bar2.clear();
+
+    let rejected = [
+        // Huge: rounded bytes = 0x20_0000 wraps address + bytes to 0.
+        Mapping {
+            address: 0xffff_ffff_ffe0_0000,
+            bytes: PAGE,
+            page: PageSize::Huge,
+            downward: false,
+            read_only: false,
+        },
+        // Big: rounded bytes = 0x1_0000 wraps address + bytes to 0.
+        Mapping {
+            address: 0xffff_ffff_ffff_0000,
+            bytes: PAGE,
+            page: PageSize::Big,
+            downward: false,
+            read_only: false,
+        },
+        // Small: rounded bytes = 0x1_0000 wraps address + bytes past u64::MAX to 0xe000.
+        Mapping {
+            address: 0xffff_ffff_ffff_e000,
+            bytes: PAGE,
+            page: PageSize::Small,
+            downward: false,
+            read_only: false,
+        },
+        // Exact 1 << 37 boundary is rejected by `end >> 37 != 0`.
+        Mapping {
+            address: (1 << 37) - SLOT,
+            bytes: SLOT,
+            page: PageSize::Huge,
+            downward: false,
+            read_only: false,
+        },
+        // Rounded-up end reaching 1 << 37 is rejected by `end >> 37 != 0`.
+        Mapping {
+            address: (1 << 37) - SLOT,
+            bytes: PAGE,
+            page: PageSize::Huge,
+            downward: false,
+            read_only: false,
+        },
+        // Strictly above 1 << 37.
+        Mapping {
+            address: 1 << 37,
+            bytes: SLOT,
+            page: PageSize::Huge,
+            downward: false,
+            read_only: false,
+        },
+    ];
+    for mapping in rejected {
+        assert_eq!(
+            space.map(&mut io, &plan, mapping),
+            Err(NvStatus::NOT_SUPPORTED),
+            "{mapping:?}"
+        );
+        assert!(io.bar0.is_empty(), "{mapping:?}: {:?}", io.bar0);
+        assert!(io.bar2.is_empty(), "{mapping:?}: {:?}", io.bar2);
+        assert_eq!(io.heap.free_ranges(), before_heap.as_slice(), "{mapping:?}");
+        assert_eq!(format!("{space:?}"), before_space, "{mapping:?}");
+    }
+
+    // Highest valid huge mapping strictly below 1 << 37 succeeds.
+    let va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: (1 << 37) - 2 * SLOT,
+                bytes: SLOT,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(space.unmap(&mut io, &plan, va), Ok(NvStatus::OK));
+}
+
 /// The kernel keeps the space in zeroed storage and starts from
 /// `set_inputs`: that must behave as `Space::new` does.
 #[test]

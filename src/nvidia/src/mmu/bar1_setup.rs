@@ -1836,7 +1836,11 @@ impl Space {
             .bytes
             .checked_next_multiple_of(alignment)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        if (mapping.address + bytes) >> 37 != 0 {
+        if mapping
+            .address
+            .checked_add(bytes)
+            .is_none_or(|end| end >> 37 != 0)
+        {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let va = self
