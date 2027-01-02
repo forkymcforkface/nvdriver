@@ -89,6 +89,8 @@ ROOTS = (
     "_nv032936rm", "_nv032998rm", "_nv032999rm", "_nv033002rm", "_nv033005rm",
     "_nv032985rm", "_nv033477rm",
 )
+REAL_CALLEES = ("_nv034023rm", "_nv029329rm")
+REQUIRED_SYMBOLS = (*ROOTS, *REAL_CALLEES)
 HOOKED = ("_nv047869rm", "_nv046745rm", "_nv046747rm", "_nv053907rm")
 
 
@@ -148,13 +150,13 @@ class OracleHarness:
 
         offsets = [r[0] for r in relocations]
         entries = {start: name for start, _, name in starts}
-        executed: set[str] = set()
+        loaded: set[str] = set()
         pending = list(ROOTS)
         while pending:
             name = pending.pop()
-            if name in executed or name in HOOKED:
+            if name in loaded or name in HOOKED:
                 continue
-            executed.add(name)
+            loaded.add(name)
             sym = self.by_name[name]
             start, size = sym["st_value"], sym["st_size"]
             for off, kind, idx, addend in relocations[
@@ -183,7 +185,8 @@ class OracleHarness:
                     raise RuntimeError(f"reloc {value:#x} out of range in {name}+{off - start:#x}")
                 struct.pack_into("<i", text, off, value)
 
-        self.executed_symbols = executed
+        self.loaded_symbols = loaded
+        self.entry_counts: dict[str, int] = {name: 0 for name in sorted(loaded)}
         self.cpu = Uc(UC_ARCH_X86, UC_MODE_64)
         for addr, size in (
             (TEXT, (len(text) + 4095) & ~4095),
@@ -203,13 +206,14 @@ class OracleHarness:
             lambda emu, _a, _s, _u: emu.reg_write(self._rip, emu.reg_read(self._rax)),
             begin=INDIRECT, end=INDIRECT,
         )
-        # Non-intrusive entry counter for stock _nv033999rm (does not alter execution).
-        nv33999 = TEXT + self.by_name["_nv033999rm"]["st_value"]
-        self.cpu.hook_add(
-            UC_HOOK_CODE,
-            lambda _e, _a, _s, _u: self.state["entry_hits"].append("_nv033999rm"),
-            begin=nv33999, end=nv33999,
-        )
+        # Non-intrusive entry counters for unhooked stock symbols (do not alter execution).
+        for name in sorted(self.loaded_symbols):
+            entry = TEXT + self.by_name[name]["st_value"]
+            self.cpu.hook_add(
+                UC_HOOK_CODE,
+                self._make_entry_hook(name),
+                begin=entry, end=entry,
+            )
         for name in HOOKED:
             entry = TEXT + self.by_name[name]["st_value"]
             self.cpu.hook_add(UC_HOOK_CODE, self._make_hook(name), begin=entry, end=entry)
@@ -292,6 +296,14 @@ class OracleHarness:
         emu.reg_write(self._rsp, rsp + 8)
         emu.reg_write(self._rax, value & 0xFFFFFFFFFFFFFFFF)
         emu.reg_write(self._rip, struct.unpack("<Q", emu.mem_read(rsp, 8))[0])
+
+    def _make_entry_hook(self, name: str):
+        def on_entry(_emu, _address, _size, _unused) -> None:
+            self.entry_counts[name] = self.entry_counts.get(name, 0) + 1
+            if name == "_nv033999rm":
+                self.state["entry_hits"].append(name)
+
+        return on_entry
 
     def _make_hook(self, name: str):
         def run(emu, _address, _size, _unused) -> None:
@@ -449,6 +461,8 @@ def test_bus_fuse_masks(h: OracleHarness, chk: Checker) -> None:
         h.state["fuse_118_val"] = fval
         chk.eq(h.call("_nv018499rm", GPU, BUS, OUT_WORD, chk=chk), STATUS_OK, f"18499 {label}")
         chk.eq(h.rd(OUT_WORD), exp_out, f"18499 {label} out")
+        chk.eq(h.state["calls"], [("fuse_118", FUSE_GPC_MASK_ID)], f"18499 {label} calls")
+        chk.eq(h.state["entry_hits"], ["_nv033999rm", "_nv033999rm"], f"18499 {label} calls _nv033999rm twice")
 
     for label, valid, exp_diag in (
         ("fb_zero", True, ()),
@@ -520,16 +534,27 @@ def test_grinfo_and_32985(h: OracleHarness, chk: Checker) -> None:
     h.set_record(0, 7, 3, (3, 2, 2), (0x07, 0x18, 0x60))
     h.set_record(1, 5, 2, (3, 2, 0), (0x15, 0x22, 0x00))
 
-    for name, args, expected in (
-        ("_nv033002rm", (GPU, GR, 0), 7), ("_nv033002rm", (GPU, GR, 1), 5), ("_nv033002rm", (GPU, GR, 2), 0),
-        ("_nv032998rm", (GPU, GR, 0), 3), ("_nv032998rm", (GPU, GR, 1), 2), ("_nv032998rm", (GPU, GR, 2), 0),
-        ("_nv032999rm", (GPU, GR, 0, 2), 2), ("_nv032999rm", (GPU, GR, 1, 2), 0),
-        ("_nv032999rm", (GPU, GR, 0, 3), 0), ("_nv032999rm", (GPU, GR, 2, 0), 0),
-        ("_nv032936rm", (GPU, GR, 0, 1), 0x18), ("_nv032936rm", (GPU, GR, 1, 0), 0x15),
-        ("_nv032936rm", (GPU, GR, 0, 3), 0), ("_nv032936rm", (GPU, GR, 2, 0), 0),
-        ("_nv033005rm", (GPU, GR), 5),
+    gr_c78 = [("gr_c78",)]
+    for name, args, expected, exp_calls in (
+        ("_nv033002rm", (GPU, GR, 0), 7, gr_c78),
+        ("_nv033002rm", (GPU, GR, 1), 5, gr_c78),
+        ("_nv033002rm", (GPU, GR, 2), 0, gr_c78),
+        ("_nv032998rm", (GPU, GR, 0), 3, gr_c78),
+        ("_nv032998rm", (GPU, GR, 1), 2, gr_c78),
+        ("_nv032998rm", (GPU, GR, 2), 0, gr_c78),
+        ("_nv032999rm", (GPU, GR, 0, 2), 2, gr_c78),
+        ("_nv032999rm", (GPU, GR, 1, 2), 0, gr_c78),
+        ("_nv032999rm", (GPU, GR, 0, 3), 0, gr_c78),
+        ("_nv032999rm", (GPU, GR, 2, 0), 0, gr_c78),
+        ("_nv032936rm", (GPU, GR, 0, 1), 0x18, gr_c78),
+        ("_nv032936rm", (GPU, GR, 1, 0), 0x15, gr_c78),
+        ("_nv032936rm", (GPU, GR, 0, 3), 0, gr_c78),
+        ("_nv032936rm", (GPU, GR, 2, 0), 0, gr_c78),
+        ("_nv033005rm", (GPU, GR), 5, []),
     ):
+        h.state["calls"].clear()
         chk.eq(h.call(name, *args, chk=chk), expected, f"{name} {args[2:]}")
+        chk.eq(h.state["calls"], exp_calls, f"{name} {args[2:]} calls")
 
     for name, args, code in (
         ("_nv032936rm", (GPU, GR, 0, 0), 0x21E6),
@@ -541,6 +566,7 @@ def test_grinfo_and_32985(h: OracleHarness, chk: Checker) -> None:
         h.reset()
         h.b(GRINFO + 0x530, 0)
         chk.eq(h.call(name, *args, chk=chk, expect_diag=_diag(0x0E474F82, code)), 0, f"{name} uninit")
+        chk.eq(h.state["calls"], [], f"{name} uninit calls")
 
     # _nv032985rm: valid positions (including tpc == 32 wrap), missing, gpc oob, zero ppcs, uninit fall-through.
     h.reset()
@@ -674,16 +700,22 @@ def test_nv033477rm(h: OracleHarness, chk: Checker) -> None:
     chk.eq(h.rd(OUT_WORD), SENTINEL_U32, "33477 #DE sentinel")
 
 
+def _assert_entered(entry_counts: dict[str, int], required: tuple[str, ...], chk: Checker) -> None:
+    for sym in required:
+        chk.true(entry_counts.get(sym, 0) > 0, f"symbol {sym} never entered")
+
+
 def run_all(binary_path: Path) -> int:
     verify_580_binary(binary_path, REFERENCE_580_SHA256)
     harness = OracleHarness(binary_path)
     chk = Checker()
-    for sym in (*ROOTS, "_nv034023rm", "_nv029329rm"):
-        chk.true(sym in harness.executed_symbols, f"symbol {sym} not loaded")
+    for sym in REQUIRED_SYMBOLS:
+        chk.true(sym in harness.loaded_symbols, f"symbol {sym} not loaded")
     test_grmgr_and_33986(harness, chk)
     test_bus_fuse_masks(harness, chk)
     test_grinfo_and_32985(harness, chk)
     test_nv033477rm(harness, chk)
+    _assert_entered(harness.entry_counts, REQUIRED_SYMBOLS, chk)
     return chk.count
 
 
