@@ -7777,6 +7777,25 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp106_early.rs` (`flush_timeout_diagnostic`, comment `stock divergence SD-5362`).
 - **Status:** open.
 
+## GP104 copy-engine PCE2LCE/GRCE programming
+
+### SD-5610: `gp104_ce::program_pce2lce_and_grce_config` omits stock `_nv047869rm` diagnostic tail-call
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` `_nv019053rm` (`0x16a380`, 682 B) ends with a tail-call to
+  `_nv047869rm` at `0x16a625` logging diagnostic tag `0x01841100` along with the programmed
+  `NV_PCE_PCE2LCE_CONFIG0` (`0x10_402c`) and `NV_PCE_GRCE_CONFIG` (`0x10_4034`) register values.
+- **nvdriver:** `program_pce2lce_and_grce_config` returns `Ok((pce2lce, grce_cfg))` directly after
+  the `0x10_4034 = 0 -> 0x10_402c -> 0x10_4034` write sequence without calling `_nv047869rm` or
+  taking a diagnostic sink.
+- **Why:** Keeps the standalone `gp104_ce` helper API minimal and consistent with the other helpers
+  in `gp104_ce.rs`, returning the programmed register pair so callers may log it if desired.
+- **Stock's likely reason:** Guess: stock emits the programmed PCE2LCE/GRCE configuration through its
+  global RM diagnostic/trace sink for bring-up visibility.
+- **Suspect it when:** a GP104 bring-up trace lacks the `0x01841100` diagnostic record after
+  PCE2LCE/GRCE override programming.
+- **Code:** `src/nvidia/src/gpu/gp104_ce.rs` (`program_pce2lce_and_grce_config`, comment `stock divergence SD-5610`).
+- **Status:** open.
+
 ## Voltage equations (VFE) of Pascal and Volta
 
 ### SD-5563: the VFE evaluator refuses some inputs that stock's PMU program calculates
