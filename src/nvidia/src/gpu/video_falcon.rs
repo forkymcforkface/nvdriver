@@ -20,9 +20,10 @@ pub const FALCON_MAILBOX1: u32 = 0x044;
 /// Falcon interface-enable register (`CTXEN | MTHDEN`) offset relative to engine base.
 pub const FALCON_ITFEN: u32 = 0x048;
 pub const FALCON_IDLESTATE: u32 = 0x04c;
-pub const FALCON_CPUCTL: u32 = 0x100;
+pub const FALCON_CPUCTL: u32 = super::falcon_cpu::CPUCTL;
 pub const FALCON_BOOTVEC: u32 = 0x104;
 pub const FALCON_DMACTL: u32 = 0x10c;
+pub const FALCON_CPUCTL_ALIAS: u32 = super::falcon_cpu::CPUCTL_ALIAS;
 pub const FALCON_SCTL: u32 = 0x240;
 
 /// Falcon interrupt bits (`dev_falcon_v4.h`, matching `pmu_irq_service`, `gp104_nvenc`,
@@ -37,8 +38,9 @@ pub const FALCON_IRQ_ERROR_MASK: u32 = FALCON_IRQ_HALT | FALCON_IRQ_EXTERR;
 /// `FALCON_ITFEN` bits enabling host context and method interfaces (`CTXEN | MTHDEN`).
 pub const FALCON_ITFEN_READY_MASK: u32 = 0x03;
 
-pub const FALCON_CPUCTL_STARTCPU: u32 = 1 << 1;
+pub const FALCON_CPUCTL_STARTCPU: u32 = super::falcon_cpu::STARTCPU;
 pub const FALCON_CPUCTL_HALTED: u32 = 1 << 4;
+pub const FALCON_CPUCTL_ALIAS_EN: u32 = super::falcon_cpu::ALIAS_EN;
 pub const FALCON_SCTL_LSMODE: u32 = 1 << 2;
 
 /// Video & security Falcon engines on GV100.
@@ -232,11 +234,18 @@ fn start_ls_falcon_outcome(
     bootvec: u32,
 ) -> Result<StartOutcome, NvStatus> {
     let base = engine.base_for_arch(arch_id);
-    // Validate DMACTL before mutating IRQ/mailbox/boot registers so a PRI fault or
-    // bus-loss never writes a corrupted word back or starts the Falcon CPU.
+    // Validate DMACTL and CPUCTL before mutating IRQ/mailbox/boot registers so a PRI fault
+    // or bus-loss never writes a corrupted word back or starts the Falcon CPU.
     // Deliberate sequence change: DMACTL is read before the IRQMCLR/MAILBOX0 writes
     // (previously read after them). Divergence entry: SD-5318 (docs/STOCK_DIVERGENCES.md).
     let dmactl = match read32_classify(io, base + FALCON_DMACTL)? {
+        CheckedWord::Ok(value) => value,
+        CheckedWord::PriError => return Ok(StartOutcome::PreStartPriError),
+    };
+    // stock divergence SD-5653: read and classify CPUCTL before mutating bootstrap
+    // registers (stock `_nv028764rm` reads CPUCTL only after caller setup writes) so a
+    // pre-start PRI fault returns PreStartPriError and bus-loss aborts with zero writes.
+    let initial_cpuctl = match read32_classify(io, base + FALCON_CPUCTL)? {
         CheckedWord::Ok(value) => value,
         CheckedWord::PriError => return Ok(StartOutcome::PreStartPriError),
     };
@@ -246,9 +255,12 @@ fn start_ls_falcon_outcome(
     // Disable REQUIRE_CTX so LS microcode can issue boot DMA before a channel context is bound.
     io.write32(base + FALCON_DMACTL, dmactl & !0x1)?;
     io.write32(base + FALCON_BOOTVEC, bootvec)?;
-    io.write32(base + FALCON_CPUCTL, FALCON_CPUCTL_STARTCPU)?;
+    // Stock `_nv028764rm`: use `CPUCTL_ALIAS` (`0x130`) when `CPUCTL_ALIAS_EN` (`0x40`)
+    // is set (LS mode after ACR bootstrap), else `CPUCTL` (`0x100`).
+    let start_reg = super::falcon_cpu::start_register(initial_cpuctl);
+    io.write32(base + start_reg, FALCON_CPUCTL_STARTCPU)?;
 
-    // Bounded wait for Falcon CPU to run and become idle (or halt cleanly with MAILBOX0 == 0).
+    // Bounded wait for Falcon CPU to become idle (or halt cleanly with MAILBOX0 == 0).
     for _ in 0..256 {
         let cpuctl = match read32_classify(io, base + FALCON_CPUCTL)? {
             CheckedWord::Ok(value) => value,
@@ -277,12 +289,13 @@ fn start_ls_falcon_outcome(
     Ok(StartOutcome::NotReady)
 }
 
-/// Starts a Light-Secure (LS) video/security Falcon for `arch_id` from `bootvec` and waits
+/// Starts a Light-Secure (LS) video/security Falcon for `arch_id` from `bootvec` via
+/// `CPUCTL_ALIAS` (`0x130`) when `CPUCTL_ALIAS_EN` is set, else `CPUCTL` (`0x100`), and waits
 /// for it to reach ready/idle (bounded poll, never hangs).
 ///
-/// If the Falcon halts (`FALCON_CPUCTL_HALTED`), `FALCON_MAILBOX0` must be `0` to report
-/// ready; a non-zero mailbox code reports `Ok(false)`. Fails closed with `INVALID_STATE`
-/// on PRI-fault or bus-loss readbacks.
+/// If the Falcon halts (`FALCON_CPUCTL_HALTED`), `FALCON_MAILBOX0` must be `0` to report ready
+/// (matching stock `_nv028782rm`'s immediate `HALTED` check); a non-zero mailbox code reports
+/// `Ok(false)`. Fails closed with `INVALID_STATE` on PRI-fault or bus-loss readbacks.
 pub fn start_ls_falcon_for_arch(
     io: &mut impl RegisterIo,
     engine: VideoEngine,
@@ -530,6 +543,13 @@ mod tests {
                 if offset == eng.base() + FALCON_DMACTL {
                     return Ok(1);
                 }
+                if offset == eng.base() + FALCON_CPUCTL {
+                    return Ok(if (self.started & eng.bit()) != 0 {
+                        0
+                    } else {
+                        FALCON_CPUCTL_HALTED
+                    });
+                }
             }
             Ok(0)
         }
@@ -627,10 +647,11 @@ mod tests {
             halted_mask: u32,
             mailbox_err_mask: u32,
             started: u32,
+            cpuctl_reads: [u32; 5],
         }
         impl RegisterIo for ArchVideoRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                for eng in VideoEngine::ALL {
+                for (i, eng) in VideoEngine::ALL.iter().enumerate() {
                     let base = eng.base_for_arch(self.arch_id);
                     if offset == base + FALCON_SCTL {
                         return Ok(if (self.sctl_mask & eng.bit()) != 0 {
@@ -640,7 +661,9 @@ mod tests {
                         });
                     }
                     if offset == base + FALCON_CPUCTL {
-                        return Ok(if (self.halted_mask & eng.bit()) != 0 {
+                        let n = self.cpuctl_reads[i];
+                        self.cpuctl_reads[i] = n + 1;
+                        return Ok(if (self.halted_mask & eng.bit()) != 0 && n != 1 {
                             FALCON_CPUCTL_HALTED
                         } else {
                             0
@@ -654,7 +677,7 @@ mod tests {
                         });
                     }
                     if offset == base + FALCON_IDLESTATE {
-                        return Ok(0);
+                        return Ok(1);
                     }
                 }
                 Ok(0)
@@ -672,13 +695,14 @@ mod tests {
         }
 
         // Ampere arch 0x170: NVDEC0 at 0x848000 halts with error in MAILBOX0 -> NOT ready;
-        // SEC2 at 0x840000 halts cleanly with MAILBOX0 == 0 -> ready.
+        // SEC2 at 0x840000 runs (poll 0) then halts cleanly with MAILBOX0 == 0 -> ready.
         let mut regs = ArchVideoRegs {
             arch_id: 0x170,
             sctl_mask: VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit(),
             halted_mask: VideoEngine::Nvdec0.bit() | VideoEngine::Sec2.bit(),
             mailbox_err_mask: VideoEngine::Nvdec0.bit(),
             started: 0,
+            cpuctl_reads: [0; 5],
         };
         let report = boot_video_engines_for_arch(&mut regs, 0x170).unwrap();
         assert_eq!(
@@ -688,6 +712,10 @@ mod tests {
         assert_eq!(report.started_mask, report.ls_authenticated_mask);
         assert_eq!(regs.started, report.ls_authenticated_mask);
         assert_eq!(report.ready_mask, VideoEngine::Sec2.bit());
+        // Both engines: pre-start (halted) + poll 0 (running) + poll 1 (halted; NVDEC0 has
+        // MAILBOX0 error, SEC2 has MAILBOX0 == 0).
+        assert_eq!(regs.cpuctl_reads[0], 3);
+        assert_eq!(regs.cpuctl_reads[4], 3);
     }
 
     #[test]
@@ -752,17 +780,29 @@ mod tests {
             assert!(io.writes.is_empty());
         }
 
-        // PRI fault / bus-loss on CPUCTL or IDLESTATE fails closed instead of Ok(false).
-        for (cpuctl, idlestate) in [
-            (0xbadf_5010, 0),
-            (u32::MAX, 0),
-            (0, 0xbadf_5000),
-            (0, u32::MAX),
-        ] {
+        // PRI fault / bus-loss on pre-start CPUCTL (including with ALIAS_EN set) fails closed
+        // with zero BAR0 writes (never writes CPUCTL_ALIAS 0x130).
+        for bad in [0xbadf_5010, 0xbadf_5040, u32::MAX] {
             let mut io = FaultIo {
                 sctl: FALCON_SCTL_LSMODE,
                 dmactl: 1,
-                cpuctl,
+                cpuctl: bad,
+                idlestate: 0,
+                writes: Vec::new(),
+            };
+            assert_eq!(
+                start_ls_falcon_for_arch(&mut io, VideoEngine::Nvdec0, 0x132, 0),
+                Err(crate::rmapi::status::INVALID_STATE)
+            );
+            assert!(io.writes.is_empty());
+        }
+
+        // PRI fault / bus-loss on IDLESTATE fails closed instead of Ok(false).
+        for idlestate in [0xbadf_5000, u32::MAX] {
+            let mut io = FaultIo {
+                sctl: FALCON_SCTL_LSMODE,
+                dmactl: 1,
+                cpuctl: 0,
                 idlestate,
                 writes: Vec::new(),
             };
@@ -778,7 +818,10 @@ mod tests {
             nvdec_sctl: u32,
             nvdec_dmactl: u32,
             nvdec_cpuctl: u32,
+            nvdec_cpuctl_poll: Option<u32>,
             nvdec_idlestate: u32,
+            cpuctl_reads: u32,
+            nvdec_writes: usize,
             sec2_touched: bool,
         }
         impl RegisterIo for BatchIo {
@@ -792,7 +835,12 @@ mod tests {
                     return Ok(self.nvdec_dmactl);
                 }
                 if offset == nvdec + FALCON_CPUCTL {
-                    return Ok(self.nvdec_cpuctl);
+                    let word = match self.nvdec_cpuctl_poll {
+                        Some(poll) if self.cpuctl_reads > 0 => poll,
+                        _ => self.nvdec_cpuctl,
+                    };
+                    self.cpuctl_reads += 1;
+                    return Ok(word);
                 }
                 if offset == nvdec + FALCON_IDLESTATE {
                     return Ok(self.nvdec_idlestate);
@@ -803,7 +851,10 @@ mod tests {
                 }
                 Ok(0)
             }
-            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            fn write32(&mut self, offset: u32, _value: u32) -> Result<(), NvStatus> {
+                if offset.wrapping_sub(VideoEngine::Nvdec0.base()) < 0x1000 {
+                    self.nvdec_writes += 1;
+                }
                 Ok(())
             }
         }
@@ -812,7 +863,10 @@ mod tests {
             nvdec_sctl: 0xbadf_5004,
             nvdec_dmactl: 1,
             nvdec_cpuctl: 0,
+            nvdec_cpuctl_poll: None,
             nvdec_idlestate: 0,
+            cpuctl_reads: 0,
+            nvdec_writes: 0,
             sec2_touched: false,
         };
         let rep = boot_selected_video_engines(&mut pri_batch, present).unwrap();
@@ -821,50 +875,75 @@ mod tests {
         assert_eq!(rep.started_mask, VideoEngine::Sec2.bit());
         assert_eq!(rep.ready_mask, VideoEngine::Sec2.bit());
 
-        // Engine-local DMACTL PRI error skips starting NVDEC0 and still boots SEC2.
-        let mut pri_dmactl = BatchIo {
-            nvdec_sctl: FALCON_SCTL_LSMODE,
-            nvdec_dmactl: 0xbad0_0001,
-            nvdec_cpuctl: 0,
-            nvdec_idlestate: 0,
-            sec2_touched: false,
-        };
-        let rep = boot_selected_video_engines(&mut pri_dmactl, present).unwrap();
-        assert!(pri_dmactl.sec2_touched);
-        assert_eq!(rep.ls_authenticated_mask, present);
-        assert_eq!(rep.started_mask, VideoEngine::Sec2.bit());
-        assert_eq!(rep.ready_mask, VideoEngine::Sec2.bit());
-
-        // Engine-local IDLESTATE / CPUCTL PRI error records NVDEC0 as started (not ready)
+        // Engine-local pre-start DMACTL or CPUCTL PRI error skips NVDEC0 with zero writes
         // and still boots SEC2.
-        for (cpuctl, idlestate) in [(0xbadf_5010, 0), (0, 0xbadf_5000)] {
+        for (dmactl, cpuctl) in [(0xbad0_0001, 0), (1, 0xbadf_5010)] {
+            let mut pri_pre = BatchIo {
+                nvdec_sctl: FALCON_SCTL_LSMODE,
+                nvdec_dmactl: dmactl,
+                nvdec_cpuctl: cpuctl,
+                nvdec_cpuctl_poll: None,
+                nvdec_idlestate: 0,
+                cpuctl_reads: 0,
+                nvdec_writes: 0,
+                sec2_touched: false,
+            };
+            let rep = boot_selected_video_engines(&mut pri_pre, present).unwrap();
+            assert!(pri_pre.sec2_touched);
+            assert_eq!(pri_pre.nvdec_writes, 0);
+            assert_eq!(rep.ls_authenticated_mask, present);
+            assert_eq!(rep.started_mask, VideoEngine::Sec2.bit());
+            assert_eq!(rep.ready_mask, VideoEngine::Sec2.bit());
+        }
+
+        // Engine-local post-start IDLESTATE / CPUCTL PRI error records NVDEC0 as started
+        // (not ready) and still boots SEC2.
+        for (cpuctl_poll, idlestate) in [(Some(0xbadf_5010), 0), (None, 0xbadf_5000)] {
             let mut pri_post = BatchIo {
                 nvdec_sctl: FALCON_SCTL_LSMODE,
                 nvdec_dmactl: 1,
-                nvdec_cpuctl: cpuctl,
+                nvdec_cpuctl: FALCON_CPUCTL_HALTED,
+                nvdec_cpuctl_poll: cpuctl_poll,
                 nvdec_idlestate: idlestate,
+                cpuctl_reads: 0,
+                nvdec_writes: 0,
                 sec2_touched: false,
             };
+            if cpuctl_poll.is_none() {
+                pri_post.nvdec_cpuctl = 0;
+            }
             let rep = boot_selected_video_engines(&mut pri_post, present).unwrap();
             assert!(pri_post.sec2_touched);
+            assert!(pri_post.nvdec_writes > 0);
             assert_eq!(rep.ls_authenticated_mask, present);
             assert_eq!(rep.started_mask, present);
             assert_eq!(rep.ready_mask, VideoEngine::Sec2.bit());
         }
 
-        // PCIe bus-loss (0xffff_ffff) on SCTL, DMACTL, CPUCTL, or IDLESTATE aborts the batch
-        // without touching SEC2.
-        for (sctl, dmactl, cpuctl, idlestate) in [
-            (u32::MAX, 1, 0, 0),
-            (FALCON_SCTL_LSMODE, u32::MAX, 0, 0),
-            (FALCON_SCTL_LSMODE, 1, u32::MAX, 0),
-            (FALCON_SCTL_LSMODE, 1, 0, u32::MAX),
+        // PCIe bus-loss (0xffff_ffff) on SCTL, DMACTL, pre-start CPUCTL, post-start CPUCTL,
+        // or IDLESTATE aborts the batch without touching SEC2.
+        for (sctl, dmactl, cpuctl, cpuctl_poll, idlestate, expect_zero_writes) in [
+            (u32::MAX, 1, 0, None, 0, true),
+            (FALCON_SCTL_LSMODE, u32::MAX, 0, None, 0, true),
+            (FALCON_SCTL_LSMODE, 1, u32::MAX, None, 0, true),
+            (
+                FALCON_SCTL_LSMODE,
+                1,
+                FALCON_CPUCTL_HALTED,
+                Some(u32::MAX),
+                0,
+                false,
+            ),
+            (FALCON_SCTL_LSMODE, 1, 0, None, u32::MAX, false),
         ] {
             let mut lost_batch = BatchIo {
                 nvdec_sctl: sctl,
                 nvdec_dmactl: dmactl,
                 nvdec_cpuctl: cpuctl,
+                nvdec_cpuctl_poll: cpuctl_poll,
                 nvdec_idlestate: idlestate,
+                cpuctl_reads: 0,
+                nvdec_writes: 0,
                 sec2_touched: false,
             };
             assert_eq!(
@@ -872,6 +951,9 @@ mod tests {
                 Err(crate::rmapi::status::INVALID_STATE)
             );
             assert!(!lost_batch.sec2_touched);
+            if expect_zero_writes {
+                assert_eq!(lost_batch.nvdec_writes, 0);
+            }
         }
     }
 
@@ -911,6 +993,163 @@ mod tests {
             start_ls_falcon_for_arch(&mut pri, VideoEngine::Nvdec0, 0x132, 0),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn start_ls_falcon_routes_cpuctl_alias_and_matches_stock_halt_poll() {
+        extern crate std;
+        use std::vec::Vec;
+
+        struct SeqIo<'a> {
+            base: u32,
+            cpuctl: &'a [u32],
+            mailbox0: u32,
+            idx: usize,
+            idle: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl RegisterIo for SeqIo<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset - self.base {
+                    FALCON_DMACTL => 1,
+                    FALCON_CPUCTL => {
+                        let w = self.cpuctl[self.idx.min(self.cpuctl.len() - 1)];
+                        self.idx += 1;
+                        w
+                    }
+                    FALCON_MAILBOX0 => self.mailbox0,
+                    FALCON_IDLESTATE => self.idle,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset - self.base, value));
+                Ok(())
+            }
+        }
+
+        let base = VideoEngine::Nvdec0.base();
+        // (a) CPUCTL_ALIAS_EN set -> STARTCPU goes to 0x130, not 0x100.
+        // (d) Fast-completion: halted Falcon with MAILBOX0 == 0 on poll 0 returns Ready
+        // immediately (matching stock `_nv028782rm`, no observed_running gate).
+        let seq_alias = [
+            FALCON_CPUCTL_HALTED | FALCON_CPUCTL_ALIAS_EN,
+            FALCON_CPUCTL_HALTED,
+        ];
+        let mut io = SeqIo {
+            base,
+            cpuctl: &seq_alias,
+            mailbox0: 0,
+            idx: 0,
+            idle: 1,
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            start_ls_falcon(&mut io, VideoEngine::Nvdec0, 0x200),
+            Ok(true)
+        );
+        assert_eq!(io.idx, 2);
+        assert_eq!(
+            io.writes,
+            [
+                (FALCON_IRQMCLR, u32::MAX),
+                (FALCON_MAILBOX0, 0),
+                (FALCON_DMACTL, 0),
+                (FALCON_BOOTVEC, 0x200),
+                (FALCON_CPUCTL_ALIAS, FALCON_CPUCTL_STARTCPU),
+            ]
+        );
+
+        // (b) CPUCTL_ALIAS_EN clear -> STARTCPU goes to 0x100, not 0x130.
+        // (e) Halted Falcon with nonzero MAILBOX0 returns NotReady immediately.
+        let seq_err = [FALCON_CPUCTL_HALTED];
+        let mut io = SeqIo {
+            base,
+            cpuctl: &seq_err,
+            mailbox0: 0xdead_beef,
+            idx: 0,
+            idle: 1,
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            start_ls_falcon(&mut io, VideoEngine::Nvdec0, 0x300),
+            Ok(false)
+        );
+        assert_eq!(io.idx, 2);
+        assert_eq!(
+            io.writes,
+            [
+                (FALCON_IRQMCLR, u32::MAX),
+                (FALCON_MAILBOX0, 0),
+                (FALCON_DMACTL, 0),
+                (FALCON_BOOTVEC, 0x300),
+                (FALCON_CPUCTL, FALCON_CPUCTL_STARTCPU),
+            ]
+        );
+
+        // (c) Pre-start CPUCTL engine-local PRI error -> PreStartPriError with zero writes;
+        // bus-loss (0xffff_ffff) -> Err(INVALID_STATE) with zero writes.
+        let seq_pri = [0xbadf_5040];
+        let mut io = SeqIo {
+            base,
+            cpuctl: &seq_pri,
+            mailbox0: 0,
+            idx: 0,
+            idle: 0,
+            writes: Vec::new(),
+        };
+        assert!(matches!(
+            start_ls_falcon_outcome(&mut io, VideoEngine::Nvdec0, 0x140, 0x400),
+            Ok(StartOutcome::PreStartPriError)
+        ));
+        assert!(io.writes.is_empty());
+
+        let seq_lost = [u32::MAX];
+        let mut io = SeqIo {
+            base,
+            cpuctl: &seq_lost,
+            mailbox0: 0,
+            idx: 0,
+            idle: 0,
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            start_ls_falcon_outcome(&mut io, VideoEngine::Nvdec0, 0x140, 0x400).err(),
+            Some(crate::rmapi::status::INVALID_STATE)
+        );
+        assert!(io.writes.is_empty());
+
+        // (f) Initial CPUCTL with HALTED == 0 still writes IRQMCLR/MAILBOX0=0/DMACTL/BOOTVEC/
+        // STARTCPU (no silent bootvec drop and no HALTED gate on CPUCTL_ALIAS).
+        for (initial, expected_reg) in [
+            (0, FALCON_CPUCTL),
+            (FALCON_CPUCTL_ALIAS_EN, FALCON_CPUCTL_ALIAS),
+        ] {
+            let seq_running = [initial, FALCON_CPUCTL_HALTED];
+            let mut io = SeqIo {
+                base,
+                cpuctl: &seq_running,
+                mailbox0: 0,
+                idx: 0,
+                idle: 1,
+                writes: Vec::new(),
+            };
+            assert_eq!(
+                start_ls_falcon(&mut io, VideoEngine::Nvdec0, 0x500),
+                Ok(true)
+            );
+            assert_eq!(io.idx, 2);
+            assert_eq!(
+                io.writes,
+                [
+                    (FALCON_IRQMCLR, u32::MAX),
+                    (FALCON_MAILBOX0, 0),
+                    (FALCON_DMACTL, 0),
+                    (FALCON_BOOTVEC, 0x500),
+                    (expected_reg, FALCON_CPUCTL_STARTCPU),
+                ]
+            );
+        }
     }
 
     #[test]

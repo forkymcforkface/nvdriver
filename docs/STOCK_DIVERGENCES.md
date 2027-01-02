@@ -7640,6 +7640,16 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/video_falcon.rs` (`read32_classify`, `probe_ls_authenticated_for_arch`, `start_ls_falcon_outcome`, comment `SD-5318`).
 - **Status:** open.
 
+### SD-5653: `start_ls_falcon_outcome` reads and classifies `FALCON_CPUCTL` before bootstrap writes (and omits `_nv028764rm`'s `+0x1d0` non-alias predicate)
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary`, `_nv028764rm` (`0x57eed0`) reads `CPUCTL` (`0x100`) via `_nv028672rm` at start time (after caller setup writes), tests `CPUCTL_ALIAS_EN` (`0x40`), and writes `STARTCPU` (`0x2`) to `CPUCTL_ALIAS` (`0x130`) via `_nv028674rm` when set; when clear, it calls the HAL predicate at `+0x1d0` and only writes `0x2` to `CPUCTL` (`0x100`) if that predicate returns non-zero. It does not classify PRI-error or bus-loss words before mutating `IRQMCLR`/`MAILBOX0`/`DMACTL`/`BOOTVEC`.
+- **nvdriver:** `start_ls_falcon_outcome` reads and classifies `base + FALCON_CPUCTL` via `read32_classify` immediately after `FALCON_DMACTL` and **before** writing `IRQMCLR`, `MAILBOX0`, `DMACTL`, `BOOTVEC`, or `STARTCPU` (extending `SD-5318`'s zero-write pre-start guard). An engine-local PRI error returns `PreStartPriError` with zero writes; bus-loss (`0xffff_ffff`) fails closed with `INVALID_STATE` (`0x40`) and zero writes. The saved `initial_cpuctl` word selects `CPUCTL_ALIAS` vs `CPUCTL` via `falcon_cpu::start_register`, and the non-alias path writes `STARTCPU` unconditionally without a `+0x1d0` HAL predicate (unchanged from prior `video_falcon.rs`).
+- **Why:** Prevents mutating bootstrap registers or launching the Falcon on a faulted or lost aperture while keeping `CPUCTL_ALIAS_EN` routing aligned with `_nv028764rm`.
+- **Stock's likely reason:** Guess: stock assumes the engine aperture is healthy and un-gated when starting an LS Falcon, and caches whether non-alias `CPUCTL` is startable in the `+0x1d0` HAL slot.
+- **Suspect it when:** `start_ls_falcon_for_arch` or `boot_video_engines_for_arch` skips an engine or returns `NV_ERR_INVALID_STATE` (`0x40`) with zero writes when `CPUCTL` reads a PRI-error or bus-loss word, or if `CPUCTL_ALIAS_EN` changes between pre-start setup and `STARTCPU` write.
+- **Code:** `src/nvidia/src/gpu/video_falcon.rs` (`start_ls_falcon_outcome`, comment `stock divergence SD-5653`).
+- **Status:** open.
+
 ### SD-5357: `gp106_sec2_run::prepare_mc` fails closed on PRI-fault or bus-loss words in the else-branch `0x20c` diagnostic read
 
 - **Stock:** In 580.178.04 GP106 MC+1a8 `_nv043589rm` (called via MC+198 `_nv043581rm`, reproduced in `src/nvidia/src/gpu/gp106_sec2_run.rs`), the `else` branch performs a void diagnostic read of `0x20c` whose value is discarded; an unexpected `0x20c` word does not abort `prepare_mc`.

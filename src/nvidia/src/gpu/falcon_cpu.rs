@@ -2,16 +2,24 @@
 use super::{bar0_poll::read32_checked, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
-const CPUCTL: u32 = 0x100;
-const CPUCTL_ALIAS: u32 = 0x130;
-const STARTCPU: u32 = 1 << 1;
-const ALIAS_EN: u32 = 1 << 6;
+pub const CPUCTL: u32 = 0x100;
+pub const CPUCTL_ALIAS: u32 = 0x130;
+pub const STARTCPU: u32 = 1 << 1;
+pub const ALIAS_EN: u32 = 1 << 6;
+
+/// Register offset accepting `STARTCPU` for an already-read `CPUCTL` word (`_nv028764rm`).
+pub const fn start_register(cpuctl: u32) -> u32 {
+    if cpuctl & ALIAS_EN != 0 {
+        CPUCTL_ALIAS
+    } else {
+        CPUCTL
+    }
+}
 
 /// `_nv028764rm`, `kflcnStartCpu_TU102`: a secure image can close CPUCTL to the driver. The alias
 /// register then takes the start. Fails closed with `INVALID_STATE` on PRI-fault or bus-loss reads.
 pub fn start(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
-    let alias = read32_checked(io, base.wrapping_add(CPUCTL))? & ALIAS_EN != 0;
-    let register = if alias { CPUCTL_ALIAS } else { CPUCTL };
+    let register = start_register(read32_checked(io, base.wrapping_add(CPUCTL))?);
     io.write32(base.wrapping_add(register), STARTCPU)
 }
 
