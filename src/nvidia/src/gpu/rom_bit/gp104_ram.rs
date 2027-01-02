@@ -33,9 +33,9 @@ impl<'a> VirtualFields<'a> {
         self.records.get(off..)?.get(..width)
     }
 }
-fn check_fuse_jtag(io: &mut impl RegisterIo, addr: u32) -> Result<(), NvStatus> {
-    // Exact _nv029027rm predicate (sub 0x21001; cmp 0xffe; setbe): read JTAG before FUSE.
-    if (0x21001..0x22000).contains(&addr) {
+fn check_fuse_jtag_addrs(io: &mut impl RegisterIo, addrs: &[u32]) -> Result<(), NvStatus> {
+    // Exact _nv029027rm predicate (sub 0x21001; cmp 0xffe; setbe): read JTAG at most once before FUSE.
+    if addrs.iter().any(|&addr| (0x21001..0x22000).contains(&addr)) {
         read32_checked(io, REG_PDISP_FUSE_1373A0)?;
     }
     Ok(())
@@ -45,7 +45,7 @@ fn read_direct_bar0(
     addr: u32,
     access_width: u8,
 ) -> Result<u32, NvStatus> {
-    check_fuse_jtag(io, addr)?;
+    check_fuse_jtag_addrs(io, &[addr])?;
     let aligned = addr & !3;
     match access_width {
         // _nv053905rm / _nv049610rm: byte read via enclosing aligned dword.
@@ -63,11 +63,9 @@ fn read_indexed_bar0_32(
     index_val: u32,
 ) -> Result<u32, NvStatus> {
     // _nv000919rm (2, 2): _nv053912rm writes index then _nv053907rm reads data (both shr $2).
-    // Unlike stock, save/restore index_addr (fail closed before writing if unreadable) and
-    // check JTAG status before any FUSE-aperture address.
-    if (0x21001..0x22000).contains(&data_addr) || (0x21001..0x22000).contains(&index_addr) {
-        read32_checked(io, REG_PDISP_FUSE_1373A0)?;
-    }
+    // stock divergence SD-5618: save/restore index_addr (fail closed before writing if unreadable)
+    // and check JTAG status once before any FUSE-aperture address in [data_addr, index_addr].
+    check_fuse_jtag_addrs(io, &[data_addr, index_addr])?;
     let (aligned_idx, aligned_data) = (index_addr & !3, data_addr & !3);
     let saved = read32_checked(io, aligned_idx)?;
     io.write32(aligned_idx, index_val)?;
@@ -486,10 +484,11 @@ mod tests {
             ),
             Err(err_w)
         );
-        // Indexed 32-bit FUSE data or index address checks JTAG once before touching index.
+        // Indexed 32-bit FUSE data, index, or both inside 0x21001..0x22000 check JTAG once before touching index.
         for (data, idx, d_al, i_al) in [
             (0x21004, 0x2000, 0x21004, 0x2000),
             (0x2000, 0x21004, 0x2000, 0x21004),
+            (0x21004, 0x21008, 0x21004, 0x21008),
         ] {
             set_desc(&mut rom, 0x50, data, idx, 0x05);
             assert_eq!(
@@ -509,6 +508,41 @@ mod tests {
                 ),
                 Ok(0x67)
             );
+        }
+        // Exact FUSE-aperture boundaries 0x21000..=0x22000 (predicate is 0x21001..0x22000).
+        for (addr, aligned, needs_jtag, val) in [
+            (0x21000, 0x21000, false, 0x11),
+            (0x21001, 0x21000, true, 0x22),
+            (0x21fff, 0x21ffc, true, 0x33),
+            (0x22000, 0x22000, false, 0x44),
+        ] {
+            set_desc(&mut rom, 0x30, addr, 0, 0);
+            let res = if needs_jtag {
+                run_ops(&[r(jtag, 0), r(aligned, val)], |m| read_strap(&rom, tok, m))
+            } else {
+                run_ops(&[r(aligned, val)], |m| read_strap(&rom, tok, m))
+            };
+            assert_eq!(res, Ok(val));
+        }
+        for (data, idx, d_al, i_al, needs_jtag) in [
+            (0x21000, 0x22000, 0x21000, 0x22000, false),
+            (0x21001, 0x2000, 0x21000, 0x2000, true),
+            (0x2000, 0x21fff, 0x2000, 0x21ffc, true),
+        ] {
+            set_desc(&mut rom, 0x50, data, idx, 0x05);
+            let ops_with_jtag = [
+                r(jtag, 0),
+                r(i_al, 0x01),
+                w(i_al, 0x05),
+                r(d_al, 0x67),
+                w(i_al, 0x01),
+            ];
+            let ops = if needs_jtag {
+                &ops_with_jtag[..]
+            } else {
+                &ops_with_jtag[1..]
+            };
+            assert_eq!(run_ops(ops, |m| read_strap(&rom, tok, m)), Ok(0x67));
         }
         // Zero-returning selectors stay 0; (2, 0|1) and VGA (4|5, 0) return NOT_SUPPORTED.
         for flags in [0x00, 0x60, 0xc0, 0xe0, 0x38, 0x88, 0x90, 0xa8, 0xb0] {
