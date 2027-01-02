@@ -16,6 +16,7 @@
 //!
 //! The first-open wrapper `_nv000790rm` calls it with every engine listed and a
 //! zero delay argument, which takes the full-reset branch.
+use super::bar0_poll::read32_checked;
 use super::bringup::ExecutedStatus;
 use crate::gpu::registers::{RegisterIo, PCFG_BASE};
 use nv_rs_abi::NvStatus;
@@ -308,7 +309,8 @@ fn full_reset<S: Services>(
     keep_engine_2: bool,
 ) -> Result<(), NvStatus> {
     let alternate = inputs.gpu_52fc && inputs.gpu_6d29;
-    let mut value = services.read32(PMC_ENABLE)? & !(ENGINE_54_ENABLE | ENGINE_4_ENABLE);
+    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
+    let mut value = read32_checked(services, PMC_ENABLE)? & !(ENGINE_54_ENABLE | ENGINE_4_ENABLE);
     services.write32(PMC_ENABLE, value)?;
     services.delay_us(SETTLE_US)?;
     if alternate {
@@ -317,7 +319,8 @@ fn full_reset<S: Services>(
     value |= ENGINE_54_ENABLE | ENGINE_4_ENABLE;
     services.write32(PMC_ENABLE, value)?;
     services.delay_us(SETTLE_US)?;
-    let enabled = services.read32(PMC_ENABLE)?;
+    // stock divergence SD-5661: fail closed before latching a fault word into mc_1c0.
+    let enabled = read32_checked(services, PMC_ENABLE)?;
     state.mc_1c0 = if alternate {
         enabled
     } else {
@@ -328,6 +331,7 @@ fn full_reset<S: Services>(
         state.mc_1c0 |= NVLINK_ENABLE;
     }
     // _nv037727rm -> _nv037574rm -> `OBJINTR+0x150` (`_nv037527rm` GV100 / `_nv037526rm` GP104).
+    // Note: `0xffff_ffff` on PMC_INTR_EN_0 is a valid all-ones mask (classified as state 3).
     state.intr_16d0 = if inputs.gpu_69e4 == 3 {
         0
     } else {
@@ -342,7 +346,8 @@ fn full_reset<S: Services>(
         value &= 0xffef_ffff;
     }
     services.write32(PMC_ENABLE, value)?;
-    state.gpu_de8 = services.read32(PMC_ENABLE)?;
+    // stock divergence SD-5661: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
+    state.gpu_de8 = read32_checked(services, PMC_ENABLE)?;
     Ok(())
 }
 
@@ -352,7 +357,8 @@ fn partial_reset<S: Services>(
     delay: u32,
     keep_engine_2: bool,
 ) -> Result<(), NvStatus> {
-    let saved = services.read32(PMC_ENABLE)?;
+    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE RMW entry read.
+    let saved = read32_checked(services, PMC_ENABLE)?;
     let mut selected = 0;
     if engines.lists(0x54) {
         selected |= ENGINE_54_ENABLE;
@@ -380,8 +386,9 @@ fn partial_reset<S: Services>(
 
 /// Chip-gated `_nv043609rm(gpu, mc, engines, delay)` for GV100 (`McChip::Gv100`)
 /// and GP104 (`McChip::Gp104`). Returns the executed original status, which is
-/// always success. A provider failure is the outer error; `state` then holds the
-/// stores made up to that point.
+/// always success. A provider failure (or a PRI-fault/bus-loss `PMC_ENABLE`
+/// readback, returning `INVALID_STATE` under `SD-5661`) is the outer error;
+/// `state` then holds the stores made up to that point.
 pub fn reset_engines_for<S: Services>(
     chip: McChip,
     services: &mut S,
@@ -464,9 +471,10 @@ pub trait Gm107Services: RegisterIo {
 
 /// GM107 OBJMC+130 (_nv043608rm), all engines, for first-owner VBIOS POST.
 /// The caller runs OBJBUS+220 after this returns successfully. If a provider
-/// fails during reset or the interrupt snapshot needs error recovery, return
-/// before restoring bus mastering. Recover the device to a known state before
-/// retrying, since the next attempt samples the current PCI command word.
+/// fails during reset, a `PMC_ENABLE` read returns a PRI-fault or bus-loss word
+/// (`INVALID_STATE`, `SD-5661`), or the interrupt snapshot needs error recovery,
+/// return before restoring bus mastering. Recover the device to a known state
+/// before retrying, since the next attempt samples the current PCI command word.
 pub fn gm107_reset_all_engines(
     services: &mut impl Gm107Services,
     inputs: Gm107Inputs,
@@ -475,7 +483,8 @@ pub fn gm107_reset_all_engines(
     let command = services.read32(PCI_COMMAND)?;
     services.write32(PCI_COMMAND, command & !PCI_COMMAND_BUS_MASTER)?;
 
-    let mut enable = (services.read32(PMC_ENABLE)? & !ENGINE_4_ENABLE) | ENGINE_1_ENABLE;
+    // stock divergence SD-5661: fail closed on PRI-fault or bus-loss PMC_ENABLE reads.
+    let mut enable = (read32_checked(services, PMC_ENABLE)? & !ENGINE_4_ENABLE) | ENGINE_1_ENABLE;
     if !inputs.skip_gr_reset {
         enable &= !ENGINE_54_ENABLE;
     }
@@ -488,7 +497,8 @@ pub fn gm107_reset_all_engines(
     services.write32(PMC_ENABLE, enable)?;
     services.delay_us(SETTLE_US)?;
 
-    let mut mc_1c0 = services.read32(PMC_ENABLE)? | 0x2000_000c;
+    // stock divergence SD-5661: fail closed before latching a fault word into mc_1c0.
+    let mut mc_1c0 = read32_checked(services, PMC_ENABLE)? | 0x2000_000c;
     if !inputs.alternate {
         mc_1c0 |= ALTERNATE_ENABLE;
     }
@@ -511,7 +521,8 @@ pub fn gm107_reset_all_engines(
         enable &= !ALTERNATE_ENABLE;
     }
     services.write32(PMC_ENABLE, enable)?;
-    let gpu_de8 = services.read32(PMC_ENABLE)?;
+    // stock divergence SD-5661: reserved PMC_ENABLE bits read back 0, so all-ones/PRI fault is invalid.
+    let gpu_de8 = read32_checked(services, PMC_ENABLE)?;
     services.write32(PCI_COMMAND, command)?;
     Ok(Gm107State {
         gpu_de8,
@@ -778,7 +789,8 @@ mod tests {
 
     #[test]
     fn partial_reset_leaves_the_engine_d_bit_clear() {
-        let mut model = Model::new(&[0x10_0506, 0xffff_ffff]);
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        let mut model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         let mut state = UNSET;
         let engines = EngineList([1 << 0xd | 1 << 4, 0, 0]);
         assert_eq!(
@@ -790,11 +802,11 @@ mod tests {
             [
                 "r:88004:100506",
                 "w:88004:100502",
-                "r:200:ffffffff",
-                "w:200:fffffedf",
+                "r:200:1fecdff1",
+                "w:200:1fecded1",
                 "t:2",
                 "d:bb8",
-                "w:200:ffffffdf",
+                "w:200:1fecdfd1",
                 "t:2",
                 "w:88004:100506",
                 "b220"
@@ -806,7 +818,8 @@ mod tests {
 
     #[test]
     fn unavailable_timer_stops_with_bus_mastering_still_off() {
-        let mut model = Model::new(&[0x10_0506, 0xffff_ffff]);
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        let mut model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         model.fail_timer = true;
         let mut state = UNSET;
         let engines = EngineList([1 << 4, 0, 0]);
@@ -819,8 +832,8 @@ mod tests {
             [
                 "r:88004:100506",
                 "w:88004:100502",
-                "r:200:ffffffff",
-                "w:200:fffffeff",
+                "r:200:1fecdff1",
+                "w:200:1fecdef1",
                 "t:2"
             ]
         );
@@ -911,7 +924,8 @@ mod tests {
         // Partial reset on GP104 uses the same `_nv043605rm` (`OBJMC+0x138`) loop `0..0x14`:
         // CE5 (`0x14`, descriptor `0x793c_eb05`) succeeds while absent CE6 (`0x15`, descriptor
         // `0x793c_eb06`) returns a FIFO error that logs and stops the CE loop without failing reset.
-        let mut partial_model = Model::new(&[0x10_0506, 0xffff_ffff]);
+        // Use a realistic non-fault PMC_ENABLE word (0xffff_ffff is rejected as bus loss, SD-5661).
+        let mut partial_model = Model::new(&[0x10_0506, 0x1fec_dff1]);
         partial_model.fifo_base = 6;
         partial_model.fifo_fail = 6;
         partial_model.fifo_status = NvStatus::INVALID_ARGUMENT.0;
@@ -932,19 +946,19 @@ mod tests {
             [
                 "r:88004:100506",
                 "w:88004:100502",
-                "r:200:ffffffff",
+                "r:200:1fecdff1",
                 "f:793ceb05:0:b",
                 "f:793ceb06:1f",
                 "log:e3598f4:361000:1f",
                 "nv046747:1f:36",
-                "w:200:fffff7ff",
+                "w:200:1fecd7f1",
                 "t:2",
                 "d:3e8",
                 "f:793ceb05:0:b",
                 "f:793ceb06:1f",
                 "log:e3598f4:361000:1f",
                 "nv046747:1f:36",
-                "w:200:ffffffff",
+                "w:200:1fecdff1",
                 "t:2",
                 "w:88004:100506",
                 "b220",
@@ -1096,6 +1110,209 @@ mod tests {
     }
 
     #[test]
+    fn full_reset_fails_closed_on_pmc_enable_pri_fault_and_bus_loss() {
+        for fault in [0xbadf_5000, u32::MAX] {
+            let fault_read = format!("r:200:{fault:x}");
+            // Entry read: zero PMC_ENABLE writes, no state latches, bus mastering stays off.
+            let mut model = Model::new(&[0x10_0506, fault]);
+            let mut state = UNSET;
+            assert_eq!(
+                reset_engines(&mut model, PLAIN, &mut state, EngineList::all(), 0),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                ["r:88004:100506", "w:88004:100502", fault_read.as_str()]
+            );
+            assert_eq!(
+                state,
+                State {
+                    gpu_96c: 0,
+                    gpu_de8: FILL,
+                    mc_1c0: FILL,
+                    kernel_bif_2358: 0x10_0506,
+                    intr_16d0: FILL,
+                }
+            );
+
+            // Second read (latch into mc_1c0): stops before mutating mc_1c0 or writing final PMC_ENABLE.
+            let mut model = Model::new(&[0x10_0506, 0x4200_1120, fault]);
+            let mut state = UNSET;
+            assert_eq!(
+                reset_engines(&mut model, PLAIN, &mut state, EngineList::all(), 0),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                [
+                    "r:88004:100506",
+                    "w:88004:100502",
+                    "r:200:42001120",
+                    "w:200:42000020",
+                    "t:2",
+                    "w:200:42001120",
+                    "t:2",
+                    fault_read.as_str(),
+                ]
+            );
+            assert_eq!(state.mc_1c0, FILL);
+            assert_eq!(state.intr_16d0, FILL);
+            assert_eq!(state.gpu_de8, FILL);
+            assert_eq!(state.gpu_96c, 0);
+
+            // Post-write readback (gpu_de8): stops before overwriting gpu_de8 or restoring bus mastering.
+            let mut model = Model::new(&[0x10_0506, 0x4200_1120, 0x4200_1120, 0, fault]);
+            let mut state = UNSET;
+            assert_eq!(
+                reset_engines(&mut model, PLAIN, &mut state, EngineList::all(), 0),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                [
+                    "r:88004:100506",
+                    "w:88004:100502",
+                    "r:200:42001120",
+                    "w:200:42000020",
+                    "t:2",
+                    "w:200:42001120",
+                    "t:2",
+                    "r:200:42001120",
+                    "r:140:0",
+                    "w:200:bfffffff",
+                    fault_read.as_str(),
+                ]
+            );
+            assert_eq!(state.mc_1c0, 0x6210_112c);
+            assert_eq!(state.intr_16d0, 0);
+            assert_eq!(state.gpu_de8, FILL);
+            assert_eq!(state.gpu_96c, 0);
+        }
+
+        // All-ones on PMC_INTR_EN_0 remains valid (classified as state 3 on GV100 and GP104).
+        for chip in [McChip::Gv100, McChip::Gp104] {
+            let mut model =
+                Model::new(&[0x10_0506, 0x4200_1120, 0x4200_1120, u32::MAX, 0x1fec_dff1]);
+            let mut state = UNSET;
+            assert_eq!(
+                reset_engines_for(chip, &mut model, PLAIN, &mut state, EngineList::all(), 0),
+                Ok(NvStatus::OK)
+            );
+            assert_eq!(state.intr_16d0, 3);
+            assert_eq!(state.gpu_de8, 0x1fec_dff1);
+        }
+    }
+
+    #[test]
+    fn partial_reset_fails_closed_on_pmc_enable_pri_fault_and_bus_loss() {
+        let engines = EngineList([(1 << 4) | (1 << 0x14), 0, 0]);
+        for fault in [0xbadf_5000, u32::MAX] {
+            let fault_read = format!("r:200:{fault:x}");
+            let mut model = Model::new(&[0x10_0506, fault]);
+            let mut state = UNSET;
+            assert_eq!(
+                reset_engines(&mut model, PLAIN, &mut state, engines, 1),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                ["r:88004:100506", "w:88004:100502", fault_read.as_str()]
+            );
+            assert_eq!(state.gpu_96c, 0);
+            assert_eq!(state.mc_1c0, FILL);
+            assert_eq!(state.kernel_bif_2358, 0x10_0506);
+        }
+    }
+
+    #[test]
+    fn gm107_reset_fails_closed_on_pmc_enable_pri_fault_and_bus_loss() {
+        for fault in [0xbadf_5000, u32::MAX] {
+            let fault_read = format!("r:200:{fault:x}");
+            // Entry read: zero PMC_ENABLE writes, bus mastering left off.
+            let mut model = Model::new(&[0x10_0507, fault]);
+            assert_eq!(
+                gm107_reset_all_engines(&mut model, GM107_FIRST_OWNER),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                ["r:88004:100507", "w:88004:100503", fault_read.as_str()]
+            );
+
+            // Second read (mc_1c0 latch): stops before PMC_INTR_EN_0 and final PMC_ENABLE write.
+            let mut model = Model::new(&[0x10_0507, 0xd001_2020, fault]);
+            assert_eq!(
+                gm107_reset_all_engines(&mut model, GM107_FIRST_OWNER),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                [
+                    "r:88004:100507",
+                    "w:88004:100503",
+                    "r:200:d0012020",
+                    "w:200:d0012020",
+                    "t:2",
+                    "w:200:d0013120",
+                    "t:2",
+                    fault_read.as_str(),
+                ]
+            );
+
+            // Post-write readback (gpu_de8): stops before restoring PCI_COMMAND bus mastering.
+            let mut model = Model::new(&[0x10_0507, 0xd001_2020, 0xd001_3120, 0, fault]);
+            assert_eq!(
+                gm107_reset_all_engines(&mut model, GM107_FIRST_OWNER),
+                Err(crate::gpu::stage::INVALID_STATE)
+            );
+            assert_eq!(
+                model.trace,
+                [
+                    "r:88004:100507",
+                    "w:88004:100503",
+                    "r:200:d0012020",
+                    "w:200:d0012020",
+                    "t:2",
+                    "w:200:d0013120",
+                    "t:2",
+                    "r:200:d0013120",
+                    "r:140:0",
+                    "w:200:ffffffff",
+                    fault_read.as_str(),
+                ]
+            );
+        }
+    }
+
+    /// Returns the expected trace prefix and zero-based `PMC_ENABLE` read index
+    /// through the first `PMC_ENABLE` read that replays a PRI-fault or bus-loss
+    /// word (`SD-5661`), matching `falcon_ls_start_tests::checked_read_fault_prefix`.
+    fn pmc_enable_fault_prefix(expected: &str) -> Option<(String, usize)> {
+        let tokens: Vec<&str> = expected.split_whitespace().collect();
+        let mut pmc_read_index = 0;
+        for (index, token) in tokens.iter().enumerate() {
+            let mut parts = token.split(':');
+            if parts.next() != Some("r") {
+                continue;
+            }
+            if parts.next() != Some("200") {
+                continue;
+            }
+            let Some(value) = parts.next().and_then(|s| u32::from_str_radix(s, 16).ok()) else {
+                continue;
+            };
+            if parts.next().is_some() {
+                continue;
+            }
+            if crate::gpu::bar0_poll::is_pri_fault_word(value) {
+                return Some((tokens[..=index].join(" "), pmc_read_index));
+            }
+            pmc_read_index += 1;
+        }
+        None
+    }
+
+    #[test]
     #[ignore = "requires the hash-pinned original MC reset oracle"]
     fn compare_original_mc_reset() {
         let path = std::env::var_os("NV_RS_MC_RESET_ORACLE").expect("generate the oracle first");
@@ -1143,25 +1360,42 @@ mod tests {
                 &mut state,
                 engines,
                 *delay as u32,
-            )
-            .unwrap();
-            assert_eq!(
-                outcome.0,
-                u32::from_str_radix(status, 16).unwrap(),
-                "{line}"
             );
-            assert!(model.reads.is_empty(), "{line}");
-            assert_eq!(model.trace.join(" "), *expected, "{line}");
-            let actual = [
-                u32::from(state.gpu_96c),
-                state.gpu_de8,
-                state.mc_1c0,
-                state.kernel_bif_2358,
-                state.intr_16d0,
-            ]
-            .map(|word| format!("{word:x}"))
-            .join(" ");
-            assert_eq!(actual, *expected_state, "{line}");
+            if let Some((prefix, pmc_read_index)) = pmc_enable_fault_prefix(expected) {
+                assert_eq!(pmc_read_index, 0, "{line}");
+                assert_eq!(outcome, Err(crate::gpu::stage::INVALID_STATE), "{line}");
+                assert_eq!(model.trace.join(" "), prefix, "{line}");
+                assert_eq!(
+                    state,
+                    State {
+                        gpu_96c: if engines.lists(4) { 0 } else { *gpu_96c as u8 },
+                        gpu_de8: FILL,
+                        mc_1c0: FILL,
+                        kernel_bif_2358: reads[0],
+                        intr_16d0: FILL,
+                    },
+                    "{line}"
+                );
+            } else {
+                let outcome = outcome.unwrap();
+                assert_eq!(
+                    outcome.0,
+                    u32::from_str_radix(status, 16).unwrap(),
+                    "{line}"
+                );
+                assert!(model.reads.is_empty(), "{line}");
+                assert_eq!(model.trace.join(" "), *expected, "{line}");
+                let actual = [
+                    u32::from(state.gpu_96c),
+                    state.gpu_de8,
+                    state.mc_1c0,
+                    state.kernel_bif_2358,
+                    state.intr_16d0,
+                ]
+                .map(|word| format!("{word:x}"))
+                .join(" ");
+                assert_eq!(actual, *expected_state, "{line}");
+            }
             full += usize::from(engines.is_all());
             count += 1;
         }

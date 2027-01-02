@@ -8047,3 +8047,15 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when:** a GP10x board with a valid VBIOS Fan Cooler v1.0 / Fan Policy v1.0 table (such as a 0-dB semi-passive AIB card, a board with non-unity PWM scaling, or a board with `max_fan_pwm_pct < 100` / `pwm_max_pct < 100` with a nonzero MAXFAN hold) returns `Err(FanRefusal::CoolerEntry)` or `Err(FanRefusal::FanStopUnsupported)` from `gp10x_fan::FanTables::from_rom`.
 - **Code:** `src/nvidia/src/gpu/gp10x_fan.rs` (`parse_cooler` ~L253 and `parse_policy` ~L386, comments `stock divergence SD-5281`).
 - **Status:** open (standalone `no_std` library module; not yet wired into live PMU upload or run on hardware).
+
+## OBJMC engine reset (`mc_reset`)
+
+### SD-5661: `mc_reset` fails closed on PRI-fault or bus-loss words in `NV_PMC_ENABLE` reads
+
+- **Stock:** In 580.178.04 `OBJMC+0x130` (`_nv043609rm` GV100/GP104 `full_reset` / `partial_reset` and `_nv043608rm` GM107 `gm107_reset_all_engines`), all `NV_PMC_ENABLE` (`0x200`) reads and post-write readbacks are consumed as read without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words.
+- **nvdriver:** All seven `NV_PMC_ENABLE` reads in `src/nvidia/src/gpu/mc_reset.rs` (`full_reset` RMW entry read, `mc_1c0` latch read, and `gpu_de8` post-write readback; `partial_reset` `saved` RMW entry read; and `gm107_reset_all_engines` entry read, `mc_1c0` latch read, and `gpu_de8` post-write readback) go through `bar0_poll::read32_checked` and fail closed with `Err(INVALID_STATE)` (`0x40`, `rmapi::status::INVALID_STATE` / `gpu::stage::INVALID_STATE`), leaving bus mastering off on failure and avoiding any subsequent `PMC_ENABLE` write or state latch. `PMC_INTR_EN_0` (`0x140`) in `full_reset` stays unchecked because `0xffff_ffff` is a valid all-ones interrupt-enable mask (classified as state `3` by `interrupt_enable_state_for`); GM107 `PMC_INTR_EN_0` is already rejected when `intr_16d0 & !3 != 0`.
+- **Why:** Reserved `NV_PMC_ENABLE` bits read back `0` on Maxwell/Pascal/Volta hardware (`0x1fec_dff1` on V100, `0xfc35_f16d` on GTX 750 Ti), so `0xffff_ffff` or `0xbad0_0000..=0xbadf_ffff` indicates bus loss or a PRI fault. Failing closed prevents writing a faulted mask back into `NV_PMC_ENABLE` or poisoning `OBJMC+0x1c0` / `GPU+0xde8`, matching `SD-5326` (`nvdec_hs_run::mc_reset`) and `mc_load::read_pmc_enable`.
+- **Stock's likely reason:** Guess: stock assumes the BAR0 aperture is healthy during `OBJMC` engine reset and treats `NV_PMC_ENABLE` reads as plain scalar words.
+- **Suspect it when:** `mc_reset::reset_engines_for`, `mc_reset::reset_engines`, `mc_reset::gp104_reset_engines`, or `mc_reset::gm107_reset_all_engines` returns `Err(NV_ERR_INVALID_STATE)` (`0x40`) immediately after reading `0x200`.
+- **Code:** `src/nvidia/src/gpu/mc_reset.rs` (`full_reset`, `partial_reset`, `gm107_reset_all_engines`, comments `stock divergence SD-5661`).
+- **Status:** open.
