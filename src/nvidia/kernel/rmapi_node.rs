@@ -13729,11 +13729,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent = vbios_inforom_absent;
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
-        let (has_pascal_userd_bar1, legacy_copy_runlists) =
+        let (has_pascal_userd_bar1, has_dynamic_bar1, legacy_copy_runlists) =
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
                 .by_gpu_mut(gpu_id)
-                .map_or((false, None), |engine| {
-                    (engine.has_pascal_userd_bar1(), engine.uvm_copy_runlists())
+                .map_or((false, false, None), |engine| {
+                    (
+                        engine.has_pascal_userd_bar1(),
+                        engine.has_dynamic_bar1(),
+                        engine.uvm_copy_runlists(),
+                    )
                 });
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
@@ -13784,6 +13788,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
+        if has_dynamic_bar1 {
+            mark_dyn_bar1_ready(gpu_id, 0);
         }
     }
     Ok(())
