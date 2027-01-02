@@ -84,6 +84,11 @@ def _require(cond: bool, message: str = "") -> None:
         raise RuntimeError(message or "oracle check failed")
 
 
+# The ELF loader below is a separate copy of the one in check_gpu_nvenc_gp104_binary.py
+# (StockOracle) on purpose. This oracle needs strict checks: a unique symbol per
+# helper, expected address and size, bounds on every relocation, and an error for
+# unknown relocation types. The older loader has none of these, and sharing one
+# body would change what the existing gate accepts.
 class StockOracle:
     """Unicorn harness loading real 580.178.04 `.text`/`.rodata`/`.data`/`.bss`."""
 
