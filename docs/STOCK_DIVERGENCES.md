@@ -1866,6 +1866,48 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/kepler_bar1.rs` (`run_kepler_bar1_selftest`, comment `stock divergence SD-5410b`).
 - **Status:** open.
 
+### SD-5654: GP104 dynamic BAR1 fails closed on >= 40-bit PRAMIN spans and misaligned or >= 60-bit PDBs
+
+- **Stock:** Sourced from 580.178.04 `nv-kernel.o_binary` static disassembly (`[A]`):
+  - **PRAMIN window (`NV_PBUS_BAR0_WINDOW`, `0x1700`):** `_nv039556rm` (`0x1554c0`, size `0x150`;
+    `KernelBus` HAL slot `+0x3e0` installed by `_nv005902rm` at `0xb2fc94`, named
+    `kbusSetBAR0WindowVidOffset_GM107` in `src/nvidia/kernel/ga10x_mem.rs`) takes a single 64 KiB window base
+    in `%rdx`, not an 8-byte span `[phys, phys + 8)`. It tests `(addr & 0xffff) != 0` (`0x1554d8`) and
+    `(addr >> 16) > 0xffffff` (`0x1554e4..0x1554ef`); on either failure it logs/asserts via `_nv047869rm` +
+    `_nv046745rm` (`0x13eb`/`0x13ec`) and **jumps back inline** (`0x1555eb -> 0x1554f5`,
+    `0x15560b -> 0x1554e1`) without returning an error. It then masks `r14d &= 0xffffff` (`0x155520`), RMWs
+    `0x1700` preserving bits `[31:24]` (`0x155536..0x155546`), RMWs `0x1700` clearing `TARGET` bits `[25:24]`
+    (`and $0xfcffffff, %eax`, `0x15555a..0x155576`), caches the unmasked `%rbx` at `0x598(%r13)`, and
+    unconditionally returns `0` (`NV_OK`, `0x155586`). Caller `_nv039504rm` (`0x155670`, at `0x1556e5..0x155700`)
+    zeros the low 16 bits (`xor %dx, %dx`) before invoking slot `+0x3e0`. `_nv039394rm` (`0x155610`, size `0x52`)
+    reads `0x1700`, shifts left 16, and masks with `0xffffff0000` (bits `[39:16]`).
+  - **MMU PDB invalidate (`0x10_0cb8` / `0x10_0cec`):** `_nv040941rm` (`0x5b02a0`, size `0x68`; `KernelGmmu`
+    HAL slot `+0x170` installed by `_nv005914rm` at `0xbe97a8` for bitmask `0xe000_0000`, named
+    `gmmuInvalidateTlbPdb_GP10X` in `src/nvidia/src/gpu/legacy_hal.rs`) computes
+    `(((pdb >> 12) as u32) << 4) | ((aperture * 2) & 2)` and writes `0x10_0cb8` (`0x5b02c2..0x5b02da`), then
+    computes `(pdb >> 40) & 0xfffff` and tail-calls `_nv053912rm` to write `0x10_0cec` (`0x5b02df..0x5b0303`).
+    It performs no `pdb == 0`, `(pdb & 0xfff) != 0`, or `pdb >= (1 << 60)` check; bits `[11:0]` are shifted out
+    and bits `[63:60]` are masked off silently. Caller `_nv040663rm` (`0x5afe90`, slot `+0x168`) calls slot
+    `+0x170` directly when `ALL_PDB` (bit 1 of `*(rdx + 0x10)`) is clear (`0x5afea9..0x5afeb6`). The only other
+    function in `nv-kernel.o_binary` referencing `0x10_0cec` is `_nv040943rm` (`0x5b67f0`, size `0x68`), which
+    has the identical shifts/masks and no validation.
+- **nvdriver:** `Gp104Bar1Io::pramin_window_pair` returns `status::INVALID_ADDRESS` before any BAR0 read/write when
+  `phys.checked_add(8)` overflows `u64` or exceeds `PRAMIN_VID_MEM_LIMIT` (`1 << 40`).
+  `Gp104Bar1Io::encode_vram_pdb_words` preserves `pdb == 0 -> status::INVALID_STATE` and returns
+  `status::INVALID_ARGUMENT` before `BUS_FLUSH_REG` or `MMU_*` MMIO when `(pdb & 0xfff) != 0` or
+  `pdb >= MMU_PDB_ADDR_LIMIT` (`1 << 60`).
+- **Why:** Fail-closed hardening — prevents silent truncation, post-assert `NV_OK` continuation on out-of-range
+  PRAMIN addresses (or `TARGET` bits `[25:24]` corruption if an unmasked shift reached `0x1700`), and malformed MMU
+  invalidation requests from reaching hardware when a caller passes an out-of-range or misaligned physical address.
+- **Stock's likely reason:** Stock uses non-fatal assertions (`_nv047869rm` + `_nv046745rm`) in `_nv039556rm` and
+  unchecked shifts/masks in `_nv040941rm`/`_nv040943rm`, relying on internal RM callers to pass valid 64 KiB
+  PRAMIN bases `< (1 << 40)` and 4 KiB-aligned PDB addresses `< (1 << 60)` rather than returning status errors.
+- **Suspect it when:** A GP104 dynamic BAR1 PRAMIN read/write fails with `INVALID_ADDRESS` or `invalidate_bar1`
+  fails with `INVALID_ARGUMENT` before issuing any BAR0/MMU MMIO.
+- **Code:** `src/nvidia/kernel/gp104_bar1_dynamic.rs` (`Gp104Bar1Io::pramin_window_pair`,
+  `Gp104Bar1Io::encode_vram_pdb_words`, comments `stock divergence SD-5654`).
+- **Status:** open (intentional fail-closed hardening).
+
 ## UVM
 
 ### SD-5225: Non-GPL fallbacks for DMA-BUF export/import and UVM memcg/mm_ref/class_device/sysfs hooks

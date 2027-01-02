@@ -37,6 +37,12 @@ pub(crate) const MMU_INVALIDATE_REG: u32 = 0x10_0cbc;
 pub(crate) const MMU_INVALIDATE_BAR1_TRIGGER: u32 = 0x8000_00c5;
 /// Bounded poll limit matching `wait_gv100_mmu_pci`.
 pub(crate) const MMU_WAIT_POLLS: u32 = 10_000;
+/// Exclusive 40-bit physical address limit for `NV_PBUS_BAR0_WINDOW` `VID_MEM` base bits `[23:0]`
+/// (64 KiB aligned). Addresses `>= (1 << 40)` spill into `TARGET` bits `[25:24]` or above.
+pub(crate) const PRAMIN_VID_MEM_LIMIT: u64 = 1u64 << 40;
+/// Exclusive 60-bit physical address limit for Pascal MMU v2 `INVALIDATE_PDB` / `UPPER_PDB`
+/// (28-bit low field `[39:12]` + 20-bit upper field `[59:40]`).
+pub(crate) const MMU_PDB_ADDR_LIMIT: u64 = 1u64 << 60;
 
 /// Reserved floor at the bottom of GP104 BAR1 VA space (2 MiB).
 ///
@@ -132,9 +138,24 @@ impl<B: Gp104Bar1Bus> Gp104Bar1Io<B> {
     }
 
     #[inline]
+    fn pramin_window_pair(phys: u64) -> Result<(u64, u32, u32), NvStatus> {
+        let phys_end = phys.checked_add(8).ok_or(status::INVALID_ADDRESS)?;
+        // stock divergence SD-5654: fail closed instead of masking/asserting (_nv039556rm) or spilling into TARGET
+        if phys_end > PRAMIN_VID_MEM_LIMIT {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let phys_hi = phys + 4;
+        Ok((phys_hi, (phys >> 16) as u32, (phys_hi >> 16) as u32))
+    }
+
+    #[inline]
     fn encode_vram_pdb_words(pdb: u64) -> Result<(u32, u32), NvStatus> {
         if pdb == 0 {
             return Err(status::INVALID_STATE);
+        }
+        // stock divergence SD-5654: reject misaligned or >= 60-bit PDBs instead of masking/truncating (_nv040941rm)
+        if (pdb & 0xfff) != 0 || pdb >= MMU_PDB_ADDR_LIMIT {
+            return Err(status::INVALID_ARGUMENT);
         }
         let pdb_lo = (((pdb >> 12) as u32) & 0x0fff_ffff) << 4;
         let pdb_hi = ((pdb >> 40) as u32) & 0xf_ffff;
@@ -178,13 +199,11 @@ impl<B: Gp104Bar1Bus> DynBar1Io for Gp104Bar1Io<B> {
         if !self.bus.hw_live() {
             return Err(status::INVALID_STATE);
         }
-        let phys_hi = phys.checked_add(4).ok_or(status::INVALID_ADDRESS)?;
+        let (phys_hi, win_lo, win_hi) = Self::pramin_window_pair(phys)?;
         let saved = self.bus.read32_checked(PRAMIN_WIN_REG)?;
         if is_pri_fault_word(saved) {
             return Err(status::INVALID_STATE);
         }
-        let win_lo = (phys >> 16) as u32;
-        let win_hi = (phys_hi >> 16) as u32;
         let res = (|| {
             self.bus.write32_checked(PRAMIN_WIN_REG, win_lo)?;
             let lo = self
@@ -215,7 +234,8 @@ impl<B: Gp104Bar1Bus> DynBar1Io for Gp104Bar1Io<B> {
         if !self.bus.hw_live() {
             return Err((status::INVALID_STATE, false));
         }
-        let phys_hi = phys.checked_add(4).ok_or((status::INVALID_ADDRESS, false))?;
+        let (phys_hi, win_lo, win_hi) =
+            Self::pramin_window_pair(phys).map_err(|st| (st, false))?;
         let saved = self
             .bus
             .read32_checked(PRAMIN_WIN_REG)
@@ -223,8 +243,6 @@ impl<B: Gp104Bar1Bus> DynBar1Io for Gp104Bar1Io<B> {
         if is_pri_fault_word(saved) {
             return Err((status::INVALID_STATE, false));
         }
-        let win_lo = (phys >> 16) as u32;
-        let win_hi = (phys_hi >> 16) as u32;
         let mut may_have_stored = false;
         let res = (|| {
             self.bus.write32_checked(PRAMIN_WIN_REG, win_lo)?;
@@ -277,7 +295,7 @@ mod tests {
     struct MockState {
         live: bool,
         regs: BTreeMap<u32, u32>,
-        vram: BTreeMap<u32, u32>,
+        vram: BTreeMap<u64, u32>,
         ops: Vec<(char, u32, u32)>,
         fail_read_at: Option<u32>,
         fail_write_at: Option<u32>,
@@ -309,6 +327,22 @@ mod tests {
                 freed_pages: Vec::new(),
             }
         }
+
+        fn pramin_addr(&self, offset: u32) -> u64 {
+            let win = *self.regs.get(&PRAMIN_WIN_REG).unwrap_or(&0);
+            (u64::from(win) << 16) | u64::from(offset - PRAMIN_BASE)
+        }
+    }
+
+    fn pramin_win_writes(io: &Gp104Bar1Io<MockBus>) -> Vec<u32> {
+        io.bus()
+            .state
+            .borrow()
+            .ops
+            .iter()
+            .filter(|&&(k, off, _)| k == 'w' && off == PRAMIN_WIN_REG)
+            .map(|&(_, _, val)| val)
+            .collect()
     }
 
     struct MockBus {
@@ -339,8 +373,7 @@ mod tests {
                 s.mmu_poll_idx += 1;
                 v
             } else if offset >= PRAMIN_BASE && offset < PRAMIN_BASE + 0x1_0000 {
-                let win = *s.regs.get(&PRAMIN_WIN_REG).unwrap_or(&0);
-                let addr = (win << 16) | (offset - PRAMIN_BASE);
+                let addr = s.pramin_addr(offset);
                 *s.vram.get(&addr).unwrap_or(&0)
             } else {
                 *s.regs.get(&offset).unwrap_or(&0)
@@ -358,8 +391,7 @@ mod tests {
                 return Err(status::INVALID_STATE);
             }
             if offset >= PRAMIN_BASE && offset < PRAMIN_BASE + 0x1_0000 {
-                let win = *s.regs.get(&PRAMIN_WIN_REG).unwrap_or(&0);
-                let addr = (win << 16) | (offset - PRAMIN_BASE);
+                let addr = s.pramin_addr(offset);
                 s.vram.insert(addr, value);
             } else if offset == BUS_FLUSH_REG && (value & BUS_FLUSH_TRIGGER) != 0 {
                 // Model hardware completing the flush request by clearing the trigger bit,
@@ -568,5 +600,102 @@ mod tests {
         let page = io.alloc_pt_page().unwrap();
         io.free_pt_page(page);
         assert_eq!(io.bus().state.borrow().freed_pages, std::vec![page]);
+    }
+
+    #[test]
+    fn pramin_window_rejects_out_of_range_and_accepts_40bit_top() {
+        for bad in [
+            PRAMIN_VID_MEM_LIMIT,
+            PRAMIN_VID_MEM_LIMIT - 4,
+            PRAMIN_VID_MEM_LIMIT - 7,
+            u64::MAX,
+        ] {
+            let io = Gp104Bar1Io::new(MockBus::new(MockState::new()));
+            assert_eq!(io.read64_checked(bad), Err(status::INVALID_ADDRESS));
+            assert!(io.bus().state.borrow().ops.is_empty());
+            assert_eq!(
+                io.write64_checked(bad, 0x1122_3344_5566_7788),
+                Err((status::INVALID_ADDRESS, false))
+            );
+            assert!(io.bus().state.borrow().ops.is_empty());
+        }
+
+        let top = PRAMIN_VID_MEM_LIMIT - 8;
+        let io = Gp104Bar1Io::new(MockBus::new(MockState::new()));
+        assert_eq!(io.write64_checked(top, 0xdead_beef_cafe_babe), Ok(()));
+        assert_eq!(io.read64_checked(top), Ok(0xdead_beef_cafe_babe));
+        assert_eq!(io.bus().state.borrow().vram[&top], 0xcafe_babe);
+        assert_eq!(io.bus().state.borrow().vram[&(top + 4)], 0xdead_beef);
+        assert_eq!(io.bus().state.borrow().regs[&PRAMIN_WIN_REG], 0x42);
+        assert_eq!(
+            pramin_win_writes(&io),
+            std::vec![0x00ff_ffff, 0x42, 0x00ff_ffff, 0x42]
+        );
+
+        let cross_top = PRAMIN_VID_MEM_LIMIT - 0x1_0000 - 4;
+        let io = Gp104Bar1Io::new(MockBus::new(MockState::new()));
+        assert_eq!(io.write64_checked(cross_top, 0x0123_4567_89ab_cdef), Ok(()));
+        assert_eq!(io.read64_checked(cross_top), Ok(0x0123_4567_89ab_cdef));
+        assert_eq!(io.bus().state.borrow().vram[&cross_top], 0x89ab_cdef);
+        assert_eq!(io.bus().state.borrow().vram[&(cross_top + 4)], 0x0123_4567);
+        assert_eq!(io.bus().state.borrow().regs[&PRAMIN_WIN_REG], 0x42);
+        assert_eq!(
+            pramin_win_writes(&io),
+            std::vec![0x00ff_fffe, 0x00ff_ffff, 0x42, 0x00ff_fffe, 0x00ff_ffff, 0x42]
+        );
+    }
+
+    #[test]
+    fn encode_vram_pdb_words_bounds_and_alignment() {
+        assert_eq!(
+            Gp104Bar1Io::<MockBus>::encode_vram_pdb_words(0),
+            Err(status::INVALID_STATE)
+        );
+        for bad in [
+            0x0fff,
+            0x1001,
+            MMU_PDB_ADDR_LIMIT,
+            MMU_PDB_ADDR_LIMIT + 0x1000,
+            MMU_PDB_ADDR_LIMIT - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                Gp104Bar1Io::<MockBus>::encode_vram_pdb_words(bad),
+                Err(status::INVALID_ARGUMENT)
+            );
+            let io = Gp104Bar1Io::new(MockBus::new(MockState::new()));
+            assert_eq!(io.invalidate_bar1(bad), Err(status::INVALID_ARGUMENT));
+            assert!(io.bus().state.borrow().ops.is_empty());
+        }
+
+        let max_valid = MMU_PDB_ADDR_LIMIT - 0x1000;
+        assert_eq!(
+            Gp104Bar1Io::<MockBus>::encode_vram_pdb_words(max_valid),
+            Ok((0xffff_fff0, 0x000f_ffff))
+        );
+        let io = Gp104Bar1Io::new(MockBus::new(MockState::new()));
+        assert_eq!(io.invalidate_bar1(max_valid), Ok(()));
+        let writes: Vec<(u32, u32)> = io
+            .bus()
+            .state
+            .borrow()
+            .ops
+            .iter()
+            .filter(|&&(k, _, _)| k == 'w')
+            .map(|&(_, off, val)| (off, val))
+            .collect();
+        assert_eq!(
+            writes,
+            std::vec![
+                (BUS_FLUSH_REG, BUS_FLUSH_TRIGGER),
+                (MMU_INVALIDATE_PDB_REG, 0xffff_fff0),
+                (MMU_INVALIDATE_UPPER_REG, 0x000f_ffff),
+                (MMU_INVALIDATE_REG, MMU_INVALIDATE_BAR1_TRIGGER),
+            ]
+        );
+        assert_eq!(
+            Gp104Bar1Io::<MockBus>::encode_vram_pdb_words(0x1000),
+            Ok((0x10, 0))
+        );
     }
 }
