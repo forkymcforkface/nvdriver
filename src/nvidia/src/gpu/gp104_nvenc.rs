@@ -347,28 +347,39 @@ impl EngineRegisters {
         Ok((word << 4) | (word >> 6))
     }
 
-    fn wait_dmatrf_not_full<S: ResetIo>(self, io: &mut S) -> Result<(), NvStatus> {
-        // `_nv028446rm`: poll `DMATRFCMD` (`base + 0x118`) until bit 0 (`FULL`) clears.
+    fn wait_dmatrf_state<S: ResetIo>(
+        self,
+        io: &mut S,
+        mask: u32,
+        expected: u32,
+    ) -> Result<(), NvStatus> {
+        // `_nv028446rm` -> `_nv059506rm` + `_nv055388rm` on `DMATRFCMD` (`base + 0x118`).
         io.timeout_start()?;
-        while read32_checked(io, self.falcon + 0x118)? & 1 != 0 {
+        while read32_checked(io, self.falcon + 0x118)? & mask != expected {
             let status = io.timeout_check(DMATRF_CHECK_LINE)?;
             if status != NvStatus::OK {
+                // `_nv059506rm`: on `0x65` (`NV_ERR_TIMEOUT`), re-check `DMATRFCMD` once
+                // and convert to `Ok(())` if the transition completed; non-`0x65` exits
+                // immediately. `read32_checked` fails closed on PRI faults / bus loss.
+                if status == falcon::TIMEOUT
+                    && read32_checked(io, self.falcon + 0x118)? & mask == expected
+                {
+                    return Ok(());
+                }
                 return Err(status);
             }
         }
         Ok(())
     }
 
+    fn wait_dmatrf_not_full<S: ResetIo>(self, io: &mut S) -> Result<(), NvStatus> {
+        // `_nv028446rm(edx = 0)`: poll until bit 0 (`FULL`) clears.
+        self.wait_dmatrf_state(io, 1, 0)
+    }
+
     fn wait_dmatrf_idle<S: ResetIo>(self, io: &mut S) -> Result<(), NvStatus> {
-        // Poll `DMATRFCMD` (`base + 0x118`) until bit 1 (`IDLE`) sets before starting the CPU.
-        io.timeout_start()?;
-        while read32_checked(io, self.falcon + 0x118)? & 2 == 0 {
-            let status = io.timeout_check(DMATRF_CHECK_LINE)?;
-            if status != NvStatus::OK {
-                return Err(status);
-            }
-        }
-        Ok(())
+        // `_nv028446rm(edx != 0)`: poll until bit 1 (`IDLE`) sets.
+        self.wait_dmatrf_state(io, 2, 2)
     }
 
     /// GP104 `Falcon+0xd0` (`_nv028401rm` -> `_nv028531rm` `MAILBOX0 = 0`, then
@@ -840,10 +851,13 @@ mod tests {
         cpuctl: u32,
         dmactl_scrub_polls: u32,
         dmatrf_override: Option<u32>,
+        dmatrf_script: Vec<Result<u32, NvStatus>>,
+        dmatrf_script_idx: usize,
         dmatrf_busy_polls: u32,
         dmatrf_idle_polls: u32,
         dmatrf_busy_on_write: u32,
         dmatrf_idle_on_write: u32,
+        dmatrf_polls_on_write: u32,
         dmatrf_writes: u32,
         timeout_status: Option<NvStatus>,
     }
@@ -914,6 +928,17 @@ mod tests {
                     }
                 }
                 0x1c8118 | 0x1cc118 => {
+                    if self.dmatrf_script_idx < self.dmatrf_script.len() {
+                        let entry = self.dmatrf_script[self.dmatrf_script_idx];
+                        self.dmatrf_script_idx += 1;
+                        return match entry {
+                            Ok(word) => {
+                                self.ops.push((false, register, word));
+                                Ok(word)
+                            }
+                            Err(status) => Err(status),
+                        };
+                    }
                     if let Some(word) = self.dmatrf_override {
                         word
                     } else if self.dmatrf_busy_polls > 0 {
@@ -950,13 +975,14 @@ mod tests {
                 self.itfen = value;
             } else if register == 0x1c8118 || register == 0x1cc118 {
                 self.dmatrf_writes += 1;
+                let polls = self.dmatrf_polls_on_write.max(1);
                 if self.dmatrf_busy_on_write != 0 && self.dmatrf_writes == self.dmatrf_busy_on_write
                 {
-                    self.dmatrf_busy_polls += 1;
+                    self.dmatrf_busy_polls += polls;
                 }
                 if self.dmatrf_idle_on_write != 0 && self.dmatrf_writes == self.dmatrf_idle_on_write
                 {
-                    self.dmatrf_idle_polls += 1;
+                    self.dmatrf_idle_polls += polls;
                 }
             }
             Ok(())
@@ -1126,8 +1152,10 @@ mod tests {
         );
 
         // Mid-loop FULL timeout and final IDLE timeout both abort before BOOTVEC / CPUCTL_STARTCPU.
+        // Use 2 polls so the final `_nv059506rm` `0x65` re-check still observes the busy/non-idle state.
         let mut mid_to = Trace {
             dmatrf_busy_on_write: 2,
+            dmatrf_polls_on_write: 2,
             timeout_status: Some(falcon::TIMEOUT),
             ..Trace::with_ready(0)
         };
@@ -1143,6 +1171,7 @@ mod tests {
 
         let mut idle_to = Trace {
             dmatrf_idle_on_write: 2,
+            dmatrf_polls_on_write: 2,
             timeout_status: Some(falcon::TIMEOUT),
             ..Trace::with_ready(0)
         };
@@ -1155,6 +1184,75 @@ mod tests {
             .ops
             .iter()
             .any(|&(w, r, _)| w && (r == 0x1cc104 || r == 0x1cc100)));
+    }
+
+    #[test]
+    fn gp104_nvenc_dmatrf_timeout_rescue_and_fail_closed_recheck() {
+        let enc = EngineRegisters::for_instance(0).unwrap();
+        let dmatrf_reg = enc.falcon() + 0x118;
+        let run = |is_idle: bool,
+                   script: Vec<Result<u32, NvStatus>>,
+                   timeout_status: NvStatus|
+         -> (Result<(), NvStatus>, usize, Vec<u32>) {
+            let mut io = Trace {
+                dmatrf_script: script,
+                timeout_status: Some(timeout_status),
+                ..Trace::default()
+            };
+            let res = if is_idle {
+                enc.wait_dmatrf_idle(&mut io)
+            } else {
+                enc.wait_dmatrf_not_full(&mut io)
+            };
+            (res, io.dmatrf_script_idx, io.checked_lines)
+        };
+
+        for (is_idle, busy, ready, fault_matching) in [
+            (false, 1u32, 0u32, 0xbad0_0002u32),
+            (true, 0u32, 2u32, 0xbad0_0002u32),
+        ] {
+            // 0x65 timeout with transitioned final DMATRFCMD re-read rescues to Ok(()).
+            assert_eq!(
+                run(is_idle, Vec::from([Ok(busy), Ok(ready)]), falcon::TIMEOUT),
+                (Ok(()), 2, Vec::from([DMATRF_CHECK_LINE]))
+            );
+            // 0x65 timeout with still-busy final re-read returns TIMEOUT (0x65).
+            assert_eq!(
+                run(is_idle, Vec::from([Ok(busy), Ok(busy)]), falcon::TIMEOUT),
+                (Err(falcon::TIMEOUT), 2, Vec::from([DMATRF_CHECK_LINE]))
+            );
+            // 0x65 timeout with PRI fault (even with matching FULL/IDLE bits), bus loss,
+            // or I/O error on final re-read fails closed with that error.
+            for (bad, expected) in [
+                (Ok(fault_matching), INVALID_STATE),
+                (Ok(0xbadf_5000), INVALID_STATE),
+                (Ok(u32::MAX), INVALID_STATE),
+                (Err(NOT_SUPPORTED), NOT_SUPPORTED),
+            ] {
+                assert_eq!(
+                    run(is_idle, Vec::from([Ok(busy), bad]), falcon::TIMEOUT),
+                    (Err(expected), 2, Vec::from([DMATRF_CHECK_LINE]))
+                );
+            }
+            // Non-0x65 timeout_check statuses exit immediately without a final DMATRFCMD read.
+            for non_timeout in [INVALID_STATE, crate::rmapi::status::TIMEOUT_RETRY] {
+                assert_eq!(
+                    run(is_idle, Vec::from([Ok(busy), Ok(ready)]), non_timeout),
+                    (Err(non_timeout), 1, Vec::from([DMATRF_CHECK_LINE]))
+                );
+            }
+        }
+        // Verify exact BAR0 offset read on rescue (DMATRFCMD = falcon + 0x118).
+        let mut rescue_io = Trace {
+            dmatrf_script: Vec::from([Ok(1), Ok(0)]),
+            timeout_status: Some(falcon::TIMEOUT),
+            ..Trace::default()
+        };
+        assert_eq!(enc.wait_dmatrf_not_full(&mut rescue_io), Ok(()));
+        assert_eq!(
+            rescue_io.ops,
+            [(false, dmatrf_reg, 1), (false, dmatrf_reg, 0)]
+        );
     }
 
     #[test]
