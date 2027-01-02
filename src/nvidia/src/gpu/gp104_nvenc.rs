@@ -519,10 +519,15 @@ impl EngineRegisters {
                 while read32_checked(io, self.falcon + falcon::DMACTL)? & 6 != 0 {
                     let status = io.timeout_check(falcon::SCRUB_CHECK_LINE)?;
                     if status != NvStatus::OK {
-                        if read32_checked(io, self.falcon + falcon::DMACTL)? & 6 != 0 {
-                            return Err(status);
+                        // `_nv028785rm` -> `_nv059506rm` + `_nv055400rm`: on `0x65`
+                        // (`NV_ERR_TIMEOUT`), re-check `DMACTL` once and succeed if scrub
+                        // completed; non-`0x65` exits immediately without an extra BAR0 read.
+                        if status == falcon::TIMEOUT
+                            && read32_checked(io, self.falcon + falcon::DMACTL)? & 6 == 0
+                        {
+                            break;
                         }
-                        break;
+                        return Err(status);
                     }
                 }
             }
@@ -850,6 +855,8 @@ mod tests {
         hwcfg1: u32,
         cpuctl: u32,
         dmactl_scrub_polls: u32,
+        dmactl_script: Vec<Result<u32, NvStatus>>,
+        dmactl_script_idx: usize,
         dmatrf_override: Option<u32>,
         dmatrf_script: Vec<Result<u32, NvStatus>>,
         dmatrf_script_idx: usize,
@@ -920,6 +927,17 @@ mod tests {
                 }
                 0x1c8108 | 0x1cc108 => 0x1010,
                 0x1c810c | 0x1cc10c => {
+                    if self.dmactl_script_idx < self.dmactl_script.len() {
+                        let entry = self.dmactl_script[self.dmactl_script_idx];
+                        self.dmactl_script_idx += 1;
+                        return match entry {
+                            Ok(word) => {
+                                self.ops.push((false, register, word));
+                                Ok(word)
+                            }
+                            Err(status) => Err(status),
+                        };
+                    }
                     if self.dmactl_scrub_polls > 0 {
                         self.dmactl_scrub_polls -= 1;
                         6
@@ -1331,6 +1349,125 @@ mod tests {
             Err(INVALID_STATE)
         );
         assert_ne!(sticky_rollback.pmc_enable & (1 << 18), 0);
+    }
+
+    #[test]
+    fn gp104_encoder_scrub_timeout_rescue_and_non_timeout_exit() {
+        let enc = EngineRegisters::for_instance(0).unwrap();
+        let dmactl_reg = enc.falcon() + falcon::DMACTL;
+        let run = |script: Vec<Result<u32, NvStatus>>,
+                   timeout_status: NvStatus,
+                   sticky_mask: u32|
+         -> (
+            Result<u8, (NvStatus, bool)>,
+            usize,
+            Vec<u32>,
+            u32,
+            bool,
+            usize,
+        ) {
+            let mut io = Trace {
+                hwcfg1: 4,
+                pmc_sticky_mask: sticky_mask,
+                dmactl_script: script,
+                timeout_status: Some(timeout_status),
+                ..Trace::default()
+            };
+            let res = enc.reset_for_boot_inner(&mut io, 18, 0xbeef_cafe, false);
+            let dmactl_reads = io.ops.iter().filter(|&&(_, r, _)| r == dmactl_reg).count();
+            let wrote_reg84 = io
+                .ops
+                .iter()
+                .any(|&(w, r, v)| w && r == enc.falcon() + falcon::REG_84 && v == 0xbeef_cafe);
+            (
+                res,
+                dmactl_reads,
+                io.checked_lines,
+                io.pmc_enable & (1 << 18),
+                wrote_reg84,
+                io.dmactl_script_idx,
+            )
+        };
+
+        // 0x65 timeout with cleared scrub bits (bits 1..=2) on final DMACTL re-read rescues
+        // to Ok(version) with no rollback, ignoring unrelated bits such as DMACTL bit 0.
+        for (busy, cleared) in [(2u32, 0u32), (4u32, 1u32), (6u32, 0u32)] {
+            assert_eq!(
+                run(Vec::from([Ok(busy), Ok(cleared)]), falcon::TIMEOUT, 0),
+                (
+                    Ok(0x40),
+                    2,
+                    Vec::from([falcon::SCRUB_CHECK_LINE]),
+                    1 << 18,
+                    true,
+                    2,
+                )
+            );
+        }
+        // 0x65 timeout with still-scrubbing final re-read returns (TIMEOUT, false) and rolls back.
+        assert_eq!(
+            run(Vec::from([Ok(6), Ok(2)]), falcon::TIMEOUT, 0),
+            (
+                Err((falcon::TIMEOUT, false)),
+                2,
+                Vec::from([falcon::SCRUB_CHECK_LINE]),
+                0,
+                false,
+                2,
+            )
+        );
+        // 0x65 timeout with sticky PMC_ENABLE during rollback keeps cleanup pending.
+        assert_eq!(
+            run(Vec::from([Ok(6), Ok(6)]), falcon::TIMEOUT, 1 << 18),
+            (
+                Err((INVALID_STATE, true)),
+                2,
+                Vec::from([falcon::SCRUB_CHECK_LINE]),
+                1 << 18,
+                false,
+                2,
+            )
+        );
+        // 0x65 timeout with PRI fault (even with scrub bits clear), bus loss, or I/O error
+        // on final re-read fails closed and rolls back.
+        for (bad, expected) in [
+            (Ok(0xbad0_0000), INVALID_STATE),
+            (Ok(0xbadf_5000), INVALID_STATE),
+            (Ok(u32::MAX), INVALID_STATE),
+            (Err(NOT_SUPPORTED), NOT_SUPPORTED),
+        ] {
+            // `Trace::read32` only appends `Ok` reads to `ops`, while `dmactl_script_idx`
+            // counts every attempted `DMACTL` read including `Err`.
+            let expected_ok_reads = if bad.is_ok() { 2 } else { 1 };
+            assert_eq!(
+                run(Vec::from([Ok(6), bad]), falcon::TIMEOUT, 0),
+                (
+                    Err((expected, false)),
+                    expected_ok_reads,
+                    Vec::from([falcon::SCRUB_CHECK_LINE]),
+                    0,
+                    false,
+                    2,
+                )
+            );
+        }
+        // Non-0x65 timeout_check statuses exit immediately without a final DMACTL read,
+        // neither swallowing the error on a clear second word nor masking it with a fault/error.
+        for non_timeout in [INVALID_STATE, crate::rmapi::status::TIMEOUT_RETRY] {
+            for second in [Ok(0), Ok(0xbadf_5000), Err(NOT_SUPPORTED)] {
+                assert_eq!(
+                    run(Vec::from([Ok(6), second]), non_timeout, 0),
+                    (
+                        Err((non_timeout, false)),
+                        1,
+                        Vec::from([falcon::SCRUB_CHECK_LINE]),
+                        0,
+                        false,
+                        1,
+                    )
+                );
+            }
+        }
     }
 
     #[test]
