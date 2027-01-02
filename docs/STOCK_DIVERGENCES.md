@@ -7737,6 +7737,18 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/acr_wpr_region.rs` (`data`, comment `stock divergence SD-5385`).
 - **Status:** open.
 
+## OBJMC StateLoad
+
+### SD-5662: `mc_load::load` fails closed on PRI-fault or bus-loss `NV_PMC_ENABLE` reads
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary` (class body `_nv043630rm`, HAL `_nv043573rm`, engine-2 reset `_nv043634rm` / `_nv043619rm` / `_nv041568rm`; verified via the repo's pinned Unicorn harness `tools/check_gpu_mc_load_binary.py` and `reports/gpu-mc-load-original.json`, `[A]`/`[E]`), `OBJMC` StateLoad consumes both `NV_PMC_ENABLE` (`0x200`) reads without checking for NVIDIA PRI-error (`0xbad0_0000..=0xbadf_ffff`) or PCIe bus-loss (`0xffff_ffff`) words. In particular, `tools/check_gpu_mc_load_binary.py` tests `first = 0xffff_ffff` across 32 of its 160 oracle cases and expects `OK` with the masked write performed.
+- **nvdriver:** `mc_load::load` routes both `NV_PMC_ENABLE` reads through the existing `read_pmc_enable(io)?` helper (which checks `bar0_poll::is_pri_fault_word`), returning `Err(PMC_ACCESS_FAILED)` (`NvStatus(0xffff)`) immediately without issuing the following write or `SETTLE_US` delay.
+- **Why:** On a PRI fault or PCIe bus loss, masking the fault word (`enable | 0xffff_fffe`, `enable & 1 | 0xffef_fffe`, `enable | ENGINE_2_ENABLE`, `enable & !ENGINE_2_ENABLE`) corrupts the value and writes it directly back to `NV_PMC_ENABLE` (`0x200`). Failing closed matches `mc_load::enable_gm107_copy_engines` (which already uses `read_pmc_enable(io)?`).
+- **Stock's likely reason:** Guess: stock assumes the `NV_PMC_ENABLE` BAR0 aperture is healthy during `OBJMC` StateLoad.
+- **Suspect it when:** `mc_load::load` returns `Err(NvStatus(0xffff))` (`-EIO` via `adapter_start::status_errno`) on a PRI-fault or `0xffff_ffff` read of `0x200`, or when comparing against the stock `OBJMC` StateLoad oracle cases where `first == 0xffff_ffff`.
+- **Code:** `src/nvidia/src/gpu/mc_load.rs` (`load`, comments `stock divergence SD-5662`).
+- **Status:** open.
+
 ## Kepler GK104 offline PFIFO / RAMFC helpers
 
 ### SD-5358: `gk104_fifo::translate_ramfc_write` clears only `0xac` bit 17, omits `nouveau`'s extra `0xb8` write, and forces `0xe4` unprivileged

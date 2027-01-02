@@ -27,10 +27,12 @@ pub trait Io: RegisterIo {
 }
 
 /// Returns the executed original status, which is always success on this
-/// path. A register or delay provider failure is the outer error.
+/// path. A register, PRI-fault/bus-loss `PMC_ENABLE` read, or delay provider
+/// failure is the outer error.
 pub fn load<I: Io>(io: &mut I, inputs: Inputs) -> Result<NvStatus, NvStatus> {
     let keep_engine_2 = inputs.gpu_1f70_190a == Some(false);
-    let enable = io.read32(PMC_ENABLE)?;
+    // stock divergence SD-5662: fail closed on PRI-fault/bus-loss PMC_ENABLE reads
+    let enable = read_pmc_enable(io)?;
     let value = if inputs.gpu_52fc && inputs.gpu_6d29 {
         enable & 1 | 0xffef_fffe
     } else {
@@ -38,7 +40,8 @@ pub fn load<I: Io>(io: &mut I, inputs: Inputs) -> Result<NvStatus, NvStatus> {
     };
     io.write32(PMC_ENABLE, value)?;
     io.delay_us(SETTLE_US)?;
-    let enable = io.read32(PMC_ENABLE)?;
+    // stock divergence SD-5662: fail closed on PRI-fault/bus-loss PMC_ENABLE reads
+    let enable = read_pmc_enable(io)?;
     let value = if keep_engine_2 {
         enable | ENGINE_2_ENABLE
     } else {
@@ -239,6 +242,52 @@ mod tests {
     }
 
     #[test]
+    fn load_fails_closed_on_first_pmc_enable_pri_fault_or_bus_loss() {
+        for fault in [0xbadf_5000, 0xffff_ffff] {
+            for alternate in [false, true] {
+                let mut model = Model {
+                    reads: std::vec![fault, 0x5fec_dff1],
+                    trace: Vec::new(),
+                    fail_delay: false,
+                };
+                let inputs = Inputs {
+                    gpu_1f70_190a: None,
+                    gpu_52fc: alternate,
+                    gpu_6d29: alternate,
+                };
+                assert_eq!(load(&mut model, inputs), Err(PMC_ACCESS_FAILED));
+                assert_eq!(model.trace, [format!("r:200:{fault:x}")]);
+            }
+        }
+    }
+
+    #[test]
+    fn load_fails_closed_on_second_pmc_enable_pri_fault_or_bus_loss() {
+        for fault in [0xbadf_5000, 0xffff_ffff] {
+            let mut model = Model {
+                reads: std::vec![0x4200_1120, fault],
+                trace: Vec::new(),
+                fail_delay: false,
+            };
+            let inputs = Inputs {
+                gpu_1f70_190a: Some(false),
+                gpu_52fc: false,
+                gpu_6d29: false,
+            };
+            assert_eq!(load(&mut model, inputs), Err(PMC_ACCESS_FAILED));
+            assert_eq!(
+                model.trace,
+                [
+                    "r:200:42001120",
+                    "w:200:fffffffe",
+                    "t:2",
+                    &format!("r:200:{fault:x}"),
+                ]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires the hash-pinned original MC load oracle"]
     fn compare_original_mc_load() {
         let path = std::env::var_os("NV_RS_MC_LOAD_ORACLE").expect("generate the oracle first");
@@ -266,14 +315,27 @@ mod tests {
                     gpu_52fc: *gpu_52fc != 0,
                     gpu_6d29: *gpu_6d29 != 0,
                 },
-            )
-            .unwrap();
-            assert_eq!(
-                outcome.0,
-                u32::from_str_radix(status, 16).unwrap(),
-                "{line}"
             );
-            assert_eq!(model.trace.join(" "), expected, "{line}");
+            // stock divergence SD-5662: oracle cases with PRI-fault/bus-loss reads fail closed.
+            if crate::gpu::bar0_poll::is_pri_fault_word(*first) {
+                assert_eq!(outcome, Err(PMC_ACCESS_FAILED), "{line}");
+                assert_eq!(model.trace, [format!("r:200:{first:x}")], "{line}");
+            } else if crate::gpu::bar0_poll::is_pri_fault_word(*second) {
+                assert_eq!(outcome, Err(PMC_ACCESS_FAILED), "{line}");
+                assert_eq!(
+                    model.trace.last(),
+                    Some(&format!("r:200:{second:x}")),
+                    "{line}"
+                );
+                assert_eq!(model.trace.len(), 4, "{line}");
+            } else {
+                assert_eq!(
+                    outcome.unwrap().0,
+                    u32::from_str_radix(status, 16).unwrap(),
+                    "{line}"
+                );
+                assert_eq!(model.trace.join(" "), expected, "{line}");
+            }
             count += 1;
         }
         assert_eq!(count, 160);
