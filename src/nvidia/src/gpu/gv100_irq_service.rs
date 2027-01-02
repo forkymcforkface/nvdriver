@@ -204,12 +204,25 @@ const GPC_EX_UNITS: u32 = (1 << 0) | (1 << 1) | (1 << 3) | GPC_EX_PES;
 /// The error registers of PROP, ZCULL and SETUP: the bit of [`GPC_EXCEPTION`] and the offset in the
 /// GPC.
 const GPC_UNIT_ESRS: [(u32, u32); 3] = [(1 << 0, 0x420), (1 << 1, 0x900), (1 << 3, 0x824)];
+const TPC_EX_TEX: u32 = 1 << 0;
 const TPC_EX_SM: u32 = 1 << 1;
 const TPC_EX_PE: u32 = 1 << 2;
+const TPC_EX_BIT3: u32 = 1 << 3;
 const TPC_EX_MPC: u32 = 1 << 4;
-/// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
-/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-5265.
+/// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same across all chips: PE (bit 2)
+/// and MPC (bit 4).
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
+/// Additional TPC units (`TPC + 0x508`) handled on Maxwell and Pascal (`boot0_arch`
+/// `0x110 | 0x120 | 0x130`): TEX (bit 0, `_nv032540rm`) and bit 3 (`_nv032522rm`). GV100 has stubs
+/// for both (`_nv032538rm` is Turing+); startup enable on non-GP104 Pascal remains open under
+/// SD-5265.
+const TPC_EX_GP10X_UNITS: u32 = TPC_EX_TEX | TPC_EX_BIT3;
+/// Maxwell/Pascal TEX pipe-select register (`TPC + 0x2c4`, bits 0/1 choose pipe 0/1).
+const TPC_TEX_PIPE_SEL: u32 = 0x2c4;
+/// Maxwell/Pascal TEX HWW ESR (`TPC + 0x224`, bit 30 = RESET, bit 31 = ENABLE).
+const TPC_TEX_ESR: u32 = 0x224;
+/// Maxwell/Pascal `TPC + 0x508` bit 3 HWW ESR (`TPC + 0x48c`, bit 30 = RESET, bit 31 = ENABLE).
+const TPC_BIT3_ESR: u32 = 0x48c;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -344,7 +357,7 @@ pub struct PgraphExceptionSummary {
     /// errors (`SM_ECC_UNIT_*`).
     pub sm_ecc_uncorrected: u32,
     /// `true` when a unit of a GPC or TPC other than an SM has an error (`GPC_EX_UNITS`,
-    /// `TPC_EX_UNITS`).
+    /// `TPC_EX_UNITS`, or on Maxwell/Pascal `TPC_EX_GP10X_UNITS`).
     pub unit_error: bool,
     /// `true` when `gpc_detail` was populated from a TPC with `tpc_ex != 0` or a GPC unit.
     pub gpc_detail_valid: bool,
@@ -523,24 +536,25 @@ enum HwwUnit {
     Gpc(u32),
 }
 
-/// Sets the reset bit of the error register of one unit. An error that it shows is added to `out`
-/// before that, also if the word that names the unit could not be read: no error is cleared
-/// without a record. An error is each bit that the start-up value `start` does not have.
+/// Sets the reset bit of the error register of one unit, returning `true` when it wrote. An error
+/// that it shows is added to `out` before that, also if the word that names the unit could not be
+/// read: no error is cleared without a record. An error is each bit that the start-up value `start`
+/// does not have.
 ///
 /// Stock divergence SD-5265b: an unread register is not written back. It gets `start` if `restart`
 /// says so: in any attempt if a word that was read names the unit, whose error is in `out` then, and
 /// without that word in the last attempt if the unit is known to exist.
-fn reset_hww(
+fn reset_hww_inner(
     io: &mut impl RegisterIo,
     out: &mut PgraphExceptionSummary,
     unit: HwwUnit,
     (reg, start): (u32, u32),
     restart: bool,
-) -> Result<(), NvStatus> {
+) -> Result<bool, NvStatus> {
     let value = match read_word(io, reg) {
         Ok(value) => value,
         Err(_) if restart => start,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     if value & !(start | HWW_ENABLE) != 0 {
         match unit {
@@ -548,7 +562,89 @@ fn reset_hww(
             HwwUnit::Gpc(detail) => out.add_unit_error(detail),
         }
     }
-    io.write32(reg, value | PGRAPH_HWW_RESET_BIT30)
+    io.write32(reg, value | PGRAPH_HWW_RESET_BIT30)?;
+    Ok(true)
+}
+
+fn reset_hww(
+    io: &mut impl RegisterIo,
+    out: &mut PgraphExceptionSummary,
+    unit: HwwUnit,
+    esr: (u32, u32),
+    restart: bool,
+) -> Result<(), NvStatus> {
+    reset_hww_inner(io, out, unit, esr, restart).map(|_| ())
+}
+
+/// Handles Maxwell/Pascal `TPC + 0x508` bit 0 (`TEX`, stock `_nv032540rm`).
+///
+/// Saves `TPC + 0x2c4`, sweeps pipe 0 (`(orig & !0x3) | 1`) and pipe 1 (`(orig & !0x3) | 2`) by
+/// reading/reporting/resetting `TPC + 0x224` with bit 30 set followed by a readback flush, and
+/// always restores the original `TPC + 0x2c4` once it has been modified.
+///
+/// Stock divergence SD-5265b: an unread `TPC + 0x2c4` is never written back (and when `restart`
+/// is true, records it in `tex_unread` so the caller can retry); an unread `TPC + 0x224` is never
+/// written back and receives `HWW_ENABLE` only when `restart` is true.
+fn reset_gp10x_tex(
+    io: &mut impl RegisterIo,
+    out: &mut PgraphExceptionSummary,
+    detail: u32,
+    base: u32,
+    restart: bool,
+    tex_unread: &mut Option<(u32, NvStatus)>,
+) -> Result<(), NvStatus> {
+    let sel_reg = base + TPC_TEX_PIPE_SEL;
+    let esr_reg = base + TPC_TEX_ESR;
+    let orig_sel = match read_word(io, sel_reg) {
+        Ok(value) => value,
+        Err(status) => {
+            if restart {
+                tex_unread.get_or_insert((sel_reg, status));
+                if out.unread == 0 {
+                    out.unread = sel_reg;
+                }
+            }
+            return Ok(());
+        }
+    };
+    let base_sel = orig_sel & !0x3;
+    let mut sel_dirty = false;
+    let mut first_err: Option<NvStatus> = None;
+    let mut record = |status: NvStatus| {
+        if first_err.is_none() {
+            first_err = Some(status);
+        }
+    };
+    for pipe in [1u32, 2u32] {
+        if let Err(status) = io.write32(sel_reg, base_sel | pipe) {
+            record(status);
+            break;
+        }
+        sel_dirty = true;
+        match reset_hww_inner(
+            io,
+            out,
+            HwwUnit::Gpc(detail),
+            (esr_reg, HWW_ENABLE),
+            restart,
+        ) {
+            Ok(true) => {
+                let _ = io.read32(esr_reg);
+            }
+            Ok(false) => {}
+            Err(status) => {
+                record(status);
+                break;
+            }
+        }
+    }
+    if sel_dirty && let Err(status) = io.write32(sel_reg, orig_sel) {
+        record(status);
+    }
+    match first_err {
+        Some(status) => Err(status),
+        None => Ok(()),
+    }
 }
 
 /// What a sweep could not read.
@@ -798,9 +894,10 @@ pub fn clear_pgraph_exceptions_capturing(
         None
     };
 
-    // The units with an error: of each GPC, and the TPCs (bit `gpc * 8 + tpc`) with one of PE and MPC.
+    // The units with an error: of each GPC, and the TPCs (bit `gpc * 8 + tpc`) with one of PE, MPC,
+    // and on Maxwell/Pascal TEX (bit 0) and bit 3.
     let mut units = [0u32; 6];
-    let (mut pe, mut mpc) = (0u64, 0u64);
+    let (mut pe, mut mpc, mut tex, mut tex3) = (0u64, 0u64, 0u64, 0u64);
     // The TPCs whose SM registers were looked at.
     let mut read = 0u64;
     if (raised & PGRAPH_EX_GPC) != 0 {
@@ -840,11 +937,15 @@ pub fn clear_pgraph_exceptions_capturing(
                 }
                 let tpc_ex = tpc_word.unwrap_or(0);
                 // Without the chip the MPC ESR is not written, so its error is left like that of an SM:
-                // each pass would report it again, for the context of its own time.
-                let units = if chip_known {
-                    TPC_EX_UNITS
-                } else {
+                // each pass would report it again, for the context of its own time. On Maxwell and
+                // Pascal, `TPC + 0x508` bit 0 (TEX) and bit 3 are handled as well (`_nv032540rm`,
+                // `_nv032522rm`); GV100 has stubs for both.
+                let units = if !chip_known {
                     TPC_EX_UNITS & !TPC_EX_MPC
+                } else if gp10x {
+                    TPC_EX_UNITS | TPC_EX_GP10X_UNITS
+                } else {
+                    TPC_EX_UNITS
                 };
                 let unit = (tpc_ex & units) != 0;
                 // The SM registers count only if the TPC names its SM, or if its word is unread. Without
@@ -866,6 +967,12 @@ pub fn clear_pgraph_exceptions_capturing(
                     }
                     if (tpc_ex & TPC_EX_MPC) != 0 {
                         mpc |= place;
+                    }
+                    if gp10x && (tpc_ex & TPC_EX_TEX) != 0 {
+                        tex |= place;
+                    }
+                    if gp10x && (tpc_ex & TPC_EX_BIT3) != 0 {
+                        tex3 |= place;
                     }
                     merge_gpc_detail_fields(
                         &mut out.gpc_detail,
@@ -1058,21 +1165,33 @@ pub fn clear_pgraph_exceptions_capturing(
             .map_err(failed)?;
     }
 
+    let mut tex_unread: Option<(u32, NvStatus)> = None;
+    let failed_with = |status, tex_unread: Option<(u32, NvStatus)>| {
+        if !all {
+            PgraphClearPhaseError::CaptureFailed(lost.status)
+        } else if retry && let Some((_, tex_status)) = tex_unread {
+            PgraphClearPhaseError::CaptureFailed(tex_status)
+        } else {
+            PgraphClearPhaseError::CleanupFailed(status)
+        }
+    };
     if (eff & PGRAPH_EX_GPC) != 0 {
         // The start-up value of the MPC ESR of a TPC, which is not the same on each chip: without the
         // chip id it is not written.
         let mpc_start = chip_known.then_some(if volta { 0x403f_0000 } else { HWW_ENABLE });
         // Before the broadcast writes: the ESR of each unit that raised an error. Those writes do not
-        // reach the ESRs of a PES (`PPC + 0x38`, up to three in a GPC, `_nv032513rm`) and of a PE
-        // (`TPC + 0x84`), and an unread word can prevent them. With `all` also the ESRs of each
-        // unit behind an unread word.
+        // reach the ESRs of a PES (`PPC + 0x38`, up to three in a GPC, `_nv032513rm`), of a PE
+        // (`TPC + 0x84`), or of Maxwell/Pascal TEX (`TPC + 0x224`, `_nv032540rm`) and bit 3
+        // (`TPC + 0x48c`, `_nv032522rm`), and an unread word can prevent them. With `all` also the
+        // ESRs of each unit behind an unread word.
         for (gpc, raised) in (0u32..).zip(units) {
             let base = 0x0050_0000 + gpc * 0x8000;
             let tpcs_of = |places: u64| (places >> (gpc * 8)) as u32 & 0x7f;
             let (pe, mpc) = (tpcs_of(pe), tpcs_of(mpc));
+            let (tex, tex3) = (tpcs_of(tex), tpcs_of(tex3));
             let unread = all && (lost.gpcs >> gpc) & 1 != 0;
             let unread_tpcs = if all { tpcs_of(lost.tpcs) } else { 0 };
-            if raised == 0 && !unread && (pe | mpc | unread_tpcs) == 0 {
+            if raised == 0 && !unread && (pe | mpc | tex | tex3 | unread_tpcs) == 0 {
                 continue;
             }
             // The TPCs of each PPC: 0 if the GPC does not have it or if that is not known.
@@ -1082,7 +1201,7 @@ pub fn clear_pgraph_exceptions_capturing(
                     let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | bit);
                     let restart = (raised & bit) != 0;
                     reset_hww(io, out, place, (base + unit, HWW_ENABLE), restart)
-                        .map_err(failed)?;
+                        .map_err(|s| failed_with(s, tex_unread))?;
                 }
             }
             let has = ppcs.iter().fold(0, |has, tpcs| has | tpcs);
@@ -1092,23 +1211,43 @@ pub fn clear_pgraph_exceptions_capturing(
                 for (ppc, tpcs) in (0u32..).zip(ppcs) {
                     let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | GPC_EX_PES);
                     let esr = (base + 0x3038 + ppc * 0x200, HWW_ENABLE);
-                    reset_hww(io, out, place, esr, tpcs != 0).map_err(failed)?;
+                    reset_hww(io, out, place, esr, tpcs != 0)
+                        .map_err(|s| failed_with(s, tex_unread))?;
                 }
             }
-            for tpc in (0..7).filter(|tpc| ((pe | mpc | unread_tpcs) >> tpc) & 1 != 0) {
+            for tpc in (0..7).filter(|tpc| ((pe | mpc | tex | tex3 | unread_tpcs) >> tpc) & 1 != 0)
+            {
                 let bit = 1 << tpc;
-                let place = || HwwUnit::Gpc((gpc << 28) | (tpc << 24));
+                let detail = (gpc << 28) | (tpc << 24);
+                let place = || HwwUnit::Gpc(detail);
                 let base = tpc_base(gpc, tpc);
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)
-                        .map_err(failed)?;
+                        .map_err(|s| failed_with(s, tex_unread))?;
                 }
                 if let Some(start) = mpc_start
                     && (mpc | unread_tpcs) & bit != 0
                 {
                     reset_hww(io, out, place(), (base + 0x430, start), mpc & bit != 0)
-                        .map_err(failed)?;
+                        .map_err(|s| failed_with(s, tex_unread))?;
+                }
+                if gp10x && (tex | unread_tpcs) & bit != 0 {
+                    reset_gp10x_tex(io, out, detail, base, tex & bit != 0, &mut tex_unread)
+                        .map_err(|s| failed_with(s, tex_unread))?;
+                }
+                if gp10x
+                    && (tex3 | unread_tpcs) & bit != 0
+                    && reset_hww_inner(
+                        io,
+                        out,
+                        place(),
+                        (base + TPC_BIT3_ESR, HWW_ENABLE),
+                        tex3 & bit != 0,
+                    )
+                    .map_err(|s| failed_with(s, tex_unread))?
+                {
+                    let _ = io.read32(base + TPC_BIT3_ESR);
                 }
             }
         }
@@ -1117,36 +1256,43 @@ pub fn clear_pgraph_exceptions_capturing(
         // Pascal have other SM registers at these offsets, so without the chip id no SM register is
         // written: its errors stay for the next interrupt (stock divergence SD-5265b).
         if chip_known && !gp10x {
-            clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all).map_err(failed)?;
+            clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all)
+                .map_err(|s| failed_with(s, tex_unread))?;
         }
         // A GP100's ECC errors, before its global ESR: a status word left as it is could raise the
         // exception again until the storm breaker turns the PGRAPH interrupts off.
-        gp100_ecc.clear(io, out).map_err(failed)?;
+        gp100_ecc
+            .clear(io, out)
+            .map_err(|s| failed_with(s, tex_unread))?;
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30).map_err(failed)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                .map_err(|s| failed_with(s, tex_unread))?;
         }
         io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
-            .map_err(failed)?;
+            .map_err(|s| failed_with(s, tex_unread))?;
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC MPC HWW ESR (`+0x430`), which gets the value of the start-up.
         // It is `_nv032403rm` on GV100, and before Volta the one of `gp100_gr_init` and `gp106_gr_init`.
         let hww = if gp10x { 0 } else { SM_ECC_REGS };
         if chip_known {
-            clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all).map_err(failed)?;
+            clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all)
+                .map_err(|s| failed_with(s, tex_unread))?;
         }
         if let Some(start) = mpc_start
             && (all || lost.tpcs == 0)
         {
-            io.write32(0x0041_9c30, start).map_err(failed)?;
+            io.write32(0x0041_9c30, start)
+                .map_err(|s| failed_with(s, tex_unread))?;
         }
 
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`), with the value
         // of the start-up. The words of the GPCs, or the loop above, named their errors.
         if all || lost.gpcs == 0 {
             for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
-                io.write32(reg, HWW_ENABLE).map_err(failed)?;
+                io.write32(reg, HWW_ENABLE)
+                    .map_err(|s| failed_with(s, tex_unread))?;
             }
         }
     }
@@ -1154,11 +1300,23 @@ pub fn clear_pgraph_exceptions_capturing(
     if (eff & PGRAPH_EX_BE) != 0 {
         // Broadcast BE/ROP HWW ESRs (`gr_load_sequence::ltc_enables` / `_nv032247rm`).
         io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)
-            .map_err(failed)?;
+            .map_err(|s| failed_with(s, tex_unread))?;
         io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)
-            .map_err(failed)?;
+            .map_err(|s| failed_with(s, tex_unread))?;
     }
 
+    if let Some((reg, status)) = tex_unread {
+        if out.unread == 0 {
+            out.unread = reg;
+        }
+        if retry {
+            return Err(PgraphClearPhaseError::CaptureFailed(if lost.reg != 0 {
+                lost.status
+            } else {
+                status
+            }));
+        }
+    }
     if all {
         Ok(())
     } else {
@@ -3846,12 +4004,13 @@ mod tests {
                 };
                 assert_eq!(xid(&[(GPC2 + 0x2c90, 1 << bit)]), expected, "bit {bit}");
             }
-            for (bit, reported) in [(0, false), (1, false), (2, true), (3, false), (4, true)] {
+            let gp10x = boot0 != 0x1400_00a1;
+            for (bit, reported) in [(0, gp10x), (1, false), (2, true), (3, gp10x), (4, true)] {
                 // `+0x64c` before Volta: the report mask of the global ESR, not an ECC status.
                 let mask = if bit == 1 { 0 } else { 0x17f };
                 let regs = [(TPC3 + 0x508, 1 << bit), (TPC3 + 0x64c, mask)];
                 let expected = (reported.then_some(GR_EXCEPTION), 0x2300_0000);
-                assert_eq!(xid(&regs), expected, "TPC bit {bit}");
+                assert_eq!(xid(&regs), expected, "boot0 {boot0:x} TPC bit {bit}");
             }
 
             // A TPC that the GPC does not name does not count.
@@ -4822,6 +4981,384 @@ mod tests {
                 assert_eq!(result, (true, expected.to_vec()), "{esr:x} {answer:x?}");
             }
         }
+    }
+
+    /// Minimal trace-recording `RegisterIo` for verifying exact Maxwell/Pascal TEX (`_nv032540rm`)
+    /// and `TPC+0x508` bit 3 (`_nv032522rm`) register sequences, pipe-select save/restore, and
+    /// fail-closed PRI-fault behavior (`SD-5265` / `SD-5265b`).
+    struct TexTraceGpu {
+        regs: BTreeMap<u32, u32>,
+        pipe_esr: [Result<u32, NvStatus>; 2],
+        pipe_sel_read: Option<Result<u32, NvStatus>>,
+        bit3_read: Option<Result<u32, NvStatus>>,
+        fail_writes: std::vec::Vec<(u32, u32, NvStatus)>,
+        ops: std::vec::Vec<(char, u32, u32)>,
+        current_pipe: usize,
+        pipe_sel: u32,
+    }
+
+    impl TexTraceGpu {
+        fn new(boot0: u32, tpc_ex: u32) -> Self {
+            let mut regs = BTreeMap::new();
+            regs.insert(PMC_BOOT_0, boot0);
+            regs.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            regs.insert(PGRAPH_EXCEPTION1, 1);
+            regs.insert(FECS_CURRENT_CTX, 0x8000_0200);
+            regs.insert(0x0050_2c90, 1 << 16);
+            regs.insert(tpc_base(0, 0) + 0x508, tpc_ex);
+            Self {
+                regs,
+                pipe_esr: [Ok(0x8000_0000), Ok(0x8000_0000)],
+                pipe_sel_read: None,
+                bit3_read: None,
+                fail_writes: std::vec::Vec::new(),
+                ops: std::vec::Vec::new(),
+                current_pipe: 0,
+                pipe_sel: 0x13,
+            }
+        }
+
+        fn tex_ops(&self, base: u32) -> std::vec::Vec<(char, u32, u32)> {
+            self.ops
+                .iter()
+                .copied()
+                .filter(|&(_, reg, _)| {
+                    reg == base + TPC_TEX_PIPE_SEL
+                        || reg == base + TPC_TEX_ESR
+                        || reg == base + TPC_BIT3_ESR
+                })
+                .collect()
+        }
+    }
+
+    impl RegisterIo for TexTraceGpu {
+        fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+            let base = tpc_base(0, 0);
+            let value = if reg == base + TPC_TEX_PIPE_SEL {
+                self.pipe_sel_read.unwrap_or(Ok(self.pipe_sel))
+            } else if reg == base + TPC_TEX_ESR {
+                self.pipe_esr[self.current_pipe]
+            } else if reg == base + TPC_BIT3_ESR {
+                self.bit3_read
+                    .unwrap_or_else(|| Ok(self.regs.get(&reg).copied().unwrap_or(0)))
+            } else {
+                Ok(self.regs.get(&reg).copied().unwrap_or(0))
+            };
+            self.ops.push(('R', reg, value.unwrap_or(0xdead_0000)));
+            value
+        }
+
+        fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+            self.ops.push(('W', reg, val));
+            if let Some(&(_, _, status)) = self
+                .fail_writes
+                .iter()
+                .find(|&&(fail_reg, fail_val, _)| reg == fail_reg && val == fail_val)
+            {
+                return Err(status);
+            }
+            let base = tpc_base(0, 0);
+            if reg == base + TPC_TEX_PIPE_SEL {
+                self.pipe_sel = val;
+                if val & 0x3 == 1 {
+                    self.current_pipe = 0;
+                } else if val & 0x3 == 2 {
+                    self.current_pipe = 1;
+                }
+            } else if reg == base + TPC_TEX_ESR {
+                self.pipe_esr[self.current_pipe] = Ok(val);
+            } else {
+                self.regs.insert(reg, val);
+            }
+            Ok(())
+        }
+    }
+
+    /// `_nv032540rm` on Maxwell/Pascal: sweeps both TEX pipes, sets bit 30, flushes each write,
+    /// restores `TPC + 0x2c4` (preserving upper bits and original low 2 bits), and reports Xid 13.
+    #[test]
+    fn gp10x_tex_bit0_sweeps_both_pipes_flushes_and_restores_pipe_sel() {
+        let base = tpc_base(0, 0);
+        for boot0 in [0x1170_00a2, 0x1200_00a1, 0x1340_00a1, 0x1300_00a1] {
+            let mut gpu = TexTraceGpu::new(boot0, TPC_EX_TEX);
+            gpu.pipe_sel = 0x13; // upper bits 0x10 + original pipe bits 0x3
+            gpu.pipe_esr = [Ok(0x8000_0004), Ok(0x8000_0020)];
+            let mut summary = PgraphExceptionSummary::default();
+            let res = clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary);
+            assert_eq!(res, Ok(()), "boot0 {boot0:x}");
+            assert!(summary.unit_error, "boot0 {boot0:x}");
+            assert_eq!(summary.fatal_xid_code(), Some(13), "boot0 {boot0:x}");
+            assert_eq!(summary.gpc_detail, 0);
+            assert!(summary.gpc_detail_valid && summary.gpc_detail_fatal);
+            assert_eq!(gpu.pipe_sel, 0x13, "TPC+0x2c4 must be restored");
+            assert_eq!(
+                gpu.tex_ops(base),
+                std::vec![
+                    ('R', base + TPC_TEX_PIPE_SEL, 0x13),
+                    ('W', base + TPC_TEX_PIPE_SEL, 0x11),
+                    ('R', base + TPC_TEX_ESR, 0x8000_0004),
+                    ('W', base + TPC_TEX_ESR, 0xc000_0004),
+                    ('R', base + TPC_TEX_ESR, 0xc000_0004),
+                    ('W', base + TPC_TEX_PIPE_SEL, 0x12),
+                    ('R', base + TPC_TEX_ESR, 0x8000_0020),
+                    ('W', base + TPC_TEX_ESR, 0xc000_0020),
+                    ('R', base + TPC_TEX_ESR, 0xc000_0020),
+                    ('W', base + TPC_TEX_PIPE_SEL, 0x13),
+                ],
+                "boot0 {boot0:x}"
+            );
+        }
+    }
+
+    /// `_nv032522rm` on Maxwell/Pascal: reads `TPC + 0x48c`, reports Xid 13, writes bit 30, and
+    /// flushes with a readback.
+    #[test]
+    fn gp10x_tex_bit3_resets_48c_flushes_and_reports_xid13() {
+        let base = tpc_base(0, 0);
+        for boot0 in [0x1170_00a2, 0x1340_00a1] {
+            let mut gpu = TexTraceGpu::new(boot0, TPC_EX_BIT3);
+            gpu.regs.insert(base + TPC_BIT3_ESR, 0x8000_0008);
+            let mut summary = PgraphExceptionSummary::default();
+            let res = clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary);
+            assert_eq!(res, Ok(()));
+            assert!(summary.unit_error);
+            assert_eq!(summary.fatal_xid_code(), Some(13));
+            assert_eq!(
+                gpu.tex_ops(base),
+                std::vec![
+                    ('R', base + TPC_BIT3_ESR, 0x8000_0008),
+                    ('W', base + TPC_BIT3_ESR, 0xc000_0008),
+                    ('R', base + TPC_BIT3_ESR, 0xc000_0008),
+                ]
+            );
+        }
+    }
+
+    /// On GV100 stock uses stubs for both bit 0 and bit 3, and on an unknown chip we must not touch
+    /// Maxwell/Pascal TEX registers: zero reads/writes to `0x2c4`, `0x224`, or `0x48c`.
+    #[test]
+    fn volta_and_unknown_chip_leave_tex_registers_untouched() {
+        let base = tpc_base(0, 0);
+        for boot0 in [0x1400_00a1, 0x0000_0000] {
+            for tpc_ex in [TPC_EX_TEX | TPC_EX_BIT3, 0xbadf_1300] {
+                let mut gpu = TexTraceGpu::new(boot0, tpc_ex);
+                gpu.regs.insert(PMC_BOOT_42, boot0);
+                let mut summary = PgraphExceptionSummary::default();
+                let res =
+                    clear_pgraph_exceptions_capturing(&mut gpu, true, &|_| false, &mut summary);
+                assert_eq!(res, Ok(()), "boot0 {boot0:x} tpc_ex {tpc_ex:x}");
+                assert!(!summary.unit_error, "boot0 {boot0:x} tpc_ex {tpc_ex:x}");
+                assert_eq!(summary.fatal_xid_code(), None, "boot0 {boot0:x}");
+                assert!(
+                    gpu.tex_ops(base).is_empty(),
+                    "boot0 {boot0:x} tpc_ex {tpc_ex:x}"
+                );
+            }
+        }
+    }
+
+    /// `SD-5265b` fail-closed safety for Maxwell/Pascal TEX handlers:
+    /// - unread `TPC + 0x2c4` writes nothing to `0x2c4`/`0x224`, sets `out.unread`, and triggers retry;
+    /// - unread `TPC + 0x224` or `TPC + 0x48c` never writes back the fault word (writes `HWW_ENABLE`
+    ///   when `TPC + 0x508` named the unit, and still restores `TPC + 0x2c4`);
+    /// - a write failure while sweeping pipe 0 still restores `TPC + 0x2c4`.
+    #[test]
+    fn gp10x_tex_pri_faults_fail_closed_and_restore_pipe_sel() {
+        let base = tpc_base(0, 0);
+        // 1. Unread TPC+0x2c4: no writes, recorded in unread, CaptureFailed while retryable.
+        for bad in [Ok(0xbadf_1300), Ok(u32::MAX), Err(NvStatus(0x21))] {
+            let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+            gpu.pipe_sel_read = Some(bad);
+            let mut summary = PgraphExceptionSummary::default();
+            let res = clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| true, &mut summary);
+            assert!(matches!(res, Err(PgraphClearPhaseError::CaptureFailed(_))));
+            assert_eq!(summary.unread, base + TPC_TEX_PIPE_SEL);
+            assert!(
+                gpu.tex_ops(base).iter().all(|&(op, _, _)| op == 'R'),
+                "must not write when TPC+0x2c4 is unread: {bad:x?}"
+            );
+            assert!(summary.unit_error);
+            // On the final attempt it succeeds without writing the fault word.
+            let mut final_summary = PgraphExceptionSummary::default();
+            let final_res =
+                clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut final_summary);
+            assert_eq!(final_res, Ok(()));
+            assert_eq!(final_summary.unread, base + TPC_TEX_PIPE_SEL);
+        }
+
+        // 2. Unread TPC+0x224 on pipe 0 and pipe 1: writes HWW_ENABLE (never fault word), restores 0x2c4.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x22;
+        gpu.pipe_esr = [Ok(0xbadf_1300), Err(NvStatus(0x21))];
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Ok(())
+        );
+        assert_eq!(gpu.pipe_sel, 0x22);
+        let esr_writes: std::vec::Vec<u32> = gpu
+            .tex_ops(base)
+            .into_iter()
+            .filter(|&(op, reg, _)| op == 'W' && reg == base + TPC_TEX_ESR)
+            .map(|(_, _, val)| val)
+            .collect();
+        assert_eq!(esr_writes, std::vec![HWW_ENABLE, HWW_ENABLE]);
+
+        // 3. Unread TPC+0x48c when bit 3 is named: writes HWW_ENABLE (never fault word).
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_BIT3);
+        gpu.bit3_read = Some(Ok(0xbadf_5040));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Ok(())
+        );
+        assert!(summary.unit_error);
+        let bit3_writes: std::vec::Vec<u32> = gpu
+            .tex_ops(base)
+            .into_iter()
+            .filter(|&(op, reg, _)| op == 'W' && reg == base + TPC_BIT3_ESR)
+            .map(|(_, _, val)| val)
+            .collect();
+        assert_eq!(bit3_writes, std::vec![HWW_ENABLE]);
+
+        // 4. Write failure on pipe 0 ESR skips pipe 1 and still restores TPC+0x2c4.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x13;
+        gpu.pipe_esr = [Ok(0x8000_0004), Ok(0x8000_0008)];
+        gpu.fail_writes
+            .push((base + TPC_TEX_ESR, 0xc000_0004, NvStatus(0x22)));
+        let mut summary = PgraphExceptionSummary::default();
+        let res = clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary);
+        assert_eq!(
+            res,
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x22)))
+        );
+        assert_eq!(gpu.pipe_sel, 0x13);
+        let tex_ops = gpu.tex_ops(base);
+        assert!(!tex_ops.contains(&('W', base + TPC_TEX_PIPE_SEL, 0x12)));
+        assert_eq!(
+            tex_ops.last().copied(),
+            Some(('W', base + TPC_TEX_PIPE_SEL, 0x13))
+        );
+
+        // 5. Pipe 0 TPC+0x2c4 write failure issues no restore write; pipe 1 failure restores.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x13;
+        gpu.fail_writes
+            .push((base + TPC_TEX_PIPE_SEL, 0x11, NvStatus(0x23)));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x23)))
+        );
+        assert_eq!(
+            gpu.tex_ops(base),
+            std::vec![
+                ('R', base + TPC_TEX_PIPE_SEL, 0x13),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x11),
+            ]
+        );
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x13;
+        gpu.fail_writes
+            .push((base + TPC_TEX_PIPE_SEL, 0x12, NvStatus(0x24)));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x24)))
+        );
+        assert_eq!(gpu.pipe_sel, 0x13);
+        assert_eq!(
+            gpu.tex_ops(base).last().copied(),
+            Some(('W', base + TPC_TEX_PIPE_SEL, 0x13))
+        );
+
+        // 6. Unread TPC+0x508 (restart == false) on last attempt never writes unread 0x2c4/0x224/0x48c
+        //    and does not flush skipped 0x48c.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, 0xbadf_1300);
+        gpu.pipe_sel = 0x13;
+        gpu.pipe_esr = [Ok(0xbadf_1300), Ok(0xbadf_1300)];
+        gpu.bit3_read = Some(Ok(0xbadf_1300));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Ok(())
+        );
+        assert_eq!(gpu.pipe_sel, 0x13);
+        assert_eq!(
+            gpu.tex_ops(base),
+            std::vec![
+                ('R', base + TPC_TEX_PIPE_SEL, 0x13),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x11),
+                ('R', base + TPC_TEX_ESR, 0xbadf_1300),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x12),
+                ('R', base + TPC_TEX_ESR, 0xbadf_1300),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x13),
+                ('R', base + TPC_BIT3_ESR, 0xbadf_1300),
+            ]
+        );
+
+        // 7. tex_unread + later cleanup write failure preserves out.unread and original CaptureFailed status.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel_read = Some(Err(NvStatus(0x21)));
+        gpu.fail_writes.push((
+            BCAST_GPCCS_ECC_STATUS,
+            PGRAPH_ECC_RESET_BIT31,
+            NvStatus(0x55),
+        ));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| true, &mut summary),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x21)))
+        );
+        assert_eq!(summary.unread, base + TPC_TEX_PIPE_SEL);
+
+        // 8. Selector-restore-only failure returns CleanupFailed with the restore error status.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x13;
+        gpu.pipe_esr = [Ok(0x8000_0004), Ok(0x8000_0008)];
+        gpu.fail_writes
+            .push((base + TPC_TEX_PIPE_SEL, 0x13, NvStatus(0x34)));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x34)))
+        );
+        assert_eq!(
+            gpu.tex_ops(base),
+            std::vec![
+                ('R', base + TPC_TEX_PIPE_SEL, 0x13),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x11),
+                ('R', base + TPC_TEX_ESR, 0x8000_0004),
+                ('W', base + TPC_TEX_ESR, 0xc000_0004),
+                ('R', base + TPC_TEX_ESR, 0xc000_0004),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x12),
+                ('R', base + TPC_TEX_ESR, 0x8000_0008),
+                ('W', base + TPC_TEX_ESR, 0xc000_0008),
+                ('R', base + TPC_TEX_ESR, 0xc000_0008),
+                ('W', base + TPC_TEX_PIPE_SEL, 0x13),
+            ]
+        );
+
+        // 9. Combined ESR-write + selector-restore failure preserves the first (ESR-write) error.
+        let mut gpu = TexTraceGpu::new(0x1340_00a1, TPC_EX_TEX);
+        gpu.pipe_sel = 0x13;
+        gpu.pipe_esr = [Ok(0x8000_0004), Ok(0x8000_0008)];
+        gpu.fail_writes
+            .push((base + TPC_TEX_ESR, 0xc000_0004, NvStatus(0x22)));
+        gpu.fail_writes
+            .push((base + TPC_TEX_PIPE_SEL, 0x13, NvStatus(0x34)));
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &|_| false, &mut summary),
+            Err(PgraphClearPhaseError::CleanupFailed(NvStatus(0x22)))
+        );
+        let tex_ops = gpu.tex_ops(base);
+        assert!(!tex_ops.contains(&('W', base + TPC_TEX_PIPE_SEL, 0x12)));
+        assert_eq!(
+            tex_ops.last().copied(),
+            Some(('W', base + TPC_TEX_PIPE_SEL, 0x13))
+        );
     }
 
     /// Without the chip id the sweep names `PMC_BOOT_42`: the address of `PMC_BOOT_0` is 0.

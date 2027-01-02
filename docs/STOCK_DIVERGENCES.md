@@ -7181,20 +7181,24 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code**: `src/nvidia/src/gpu/gv100_irq_service.rs` (`GV100_HUB_NON_REPLAYABLE_INTR_MASK`, `StormGuardedServicer::thread_service_into_with_sink`), `src/nvidia/kernel/rmapi_engine.rs` (`queue_gv100_non_replayable_mmu_fault`, `rearm_replayable_fault_irq`, comment `stock divergence SD-2209`).
 - **Status**: Open for non-replayable queue 0. NVD-1088 closes the GV100 queue 1 idle polling divergence while HUB IRQ delivery is available.
 
-### SD-5265: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+### SD-5265: startup enable for Maxwell and non-GP104 Pascal TEX exception registers (`TPC+0x224`, `TPC+0x48c`)
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
   `TPC+0x48c`. GV100 has a stub for both. On a GP102 its start-up enables both registers.
-- **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
-  so the error can stay pending. Of the Pascal chips only the start of a GP104 enables both (`gp106_gr_init::init`);
-  `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM errors are handled on all these chips.
-- **Why:** not built yet.
+- **nvdriver:** `gv100_irq_service.rs` now handles both bits on Maxwell and Pascal (`boot0_arch` `0x110 | 0x120 | 0x130`),
+  setting `unit_error` (Xid 13), resetting `TPC+0x224` across both pipes with `TPC+0x2c4` save/restore and readback
+  flushes (`_nv032540rm`), and resetting `TPC+0x48c` with a readback flush (`_nv032522rm`), while preserving `SD-5265b`
+  fail-closed PRI-fault handling. GV100 continues to leave both registers untouched. Of the Pascal chips only the start
+  of a GP104 enables both (`gp106_gr_init::init`); `gp100_gr_init::init` would, but has no caller. PE, MPC and the SM
+  errors are handled on all these chips.
+- **Why:** startup enable on non-GP104 Pascal (`gp100_gr_init::init` / GP102) is not wired yet.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
-  graphics interrupts are masked as stuck after such an exception.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-5265`).
-- **Status:** open.
+- **Suspect it when:** a Maxwell or non-GP104 Pascal chip never raises `TPC+0x508` bit 0 or bit 3 because `TPC+0x224`
+  or `TPC+0x48c` was not enabled during GR init.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_GP10X_UNITS`, `reset_gp10x_tex`, `reset_hww_inner`,
+  comment `SD-5265`).
+- **Status:** partial (IRQ handling implemented for Maxwell and Pascal; startup enable on non-GP104 Pascal still open).
 
 ### SD-5265b: a graphics error register that can't be read is no error, is read again and is not written back
 
