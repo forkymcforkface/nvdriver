@@ -27,6 +27,9 @@ mod gp104_video;
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 mod gp104_video_fw;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video_io;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
