@@ -718,7 +718,8 @@ impl Gp104NvencEngine {
         self.alloc_count
     }
 
-    fn validate_load_args(cfg: Gp104NvencLoadConfig<'_>) -> Result<(), NvStatus> {
+    /// Non-mutating caller validation for [`Self::state_load`], safe to run before any BAR0 access.
+    pub fn validate_load_args(cfg: Gp104NvencLoadConfig<'_>) -> Result<(), NvStatus> {
         let _ = EngineRegisters::reset_mask(cfg.reset_bit)?;
         // When `cfg.version == 0`, pre-MMIO validation checks the 49-bit upper bound;
         // `state_load` re-checks `validate_dma_bounds` against the resolved `hw_version`.

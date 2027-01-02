@@ -7550,6 +7550,16 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/gp104_nvenc.rs` (`encode_clock_gating_table`, `EngineRegisters::clock_gating_table`, `load_clock_gating`, comment `stock divergence SD-5470`).
 - **Status:** open.
 
+### SD-5361: GP104 video runtime temporarily releases `PMC_ENABLE` with readback verification and persistent reset-rehold tracking for BLCG rollback recovery
+
+- **Stock:** In 580.178.04 `nv-kernel.o_binary` (`_nv046424rm` `0x7c7000`, `_nv046446rm` `0x7c6a90` -> `_nv028772rm` `0x579320` -> `_nv028467rm(false)` `0x577470`, and `_nv046443rm` `0x7c7190`), `_nv046424rm` loads BLCG (`_nv030976rm`) and SLCG (`GPU+0x5c8`, `_nv030977rm`) and returns `NV_OK`, and `_nv046446rm` delegates to Falcon reset (`Falcon+0x90`) and returns `NV_OK`. Stock `OBJMSENC` unload does not call `_nv030310rm` (`clear_blcg`), does not temporarily release `PMC_ENABLE` with a 2 us delay and verified readback/PRI-fault check during failed-load rollback, and does not persist a reset-rehold obligation across unload retries.
+- **nvdriver:** `Gp104VideoRuntime::release_reset`, `clear_nvenc_blcg`, `rehold_nvenc_reset`, and `unwind_locked` check `PMC_ENABLE` before clearing latched `OBJMSENC` BLCG. If the encoder is already in reset (`pmc & mask == 0`), recovery writes `pmc | mask`, waits 2 us, verifies a readable non-PRI-fault `PMC_ENABLE` word with `mask` set, clears BLCG via `clock_gating::clear_blcg_for`, and re-asserts reset via `hold_reset`. A per-instance `nvenc_rehold_pending` flag is set whenever recovery enables `PMC_ENABLE` (including on post-write readback error or PRI fault) and stays persisted across unload retries — even when `PMC_ENABLE` reads enabled — until `hold_reset` confirms reset (or no engine remains).
+- **Why:** Prevents writing BLCG registers to an encoder in reset (PRI faults), avoids abandoning pending BLCG rollback after a partial load failure whose `hold_reset` already succeeded, and prevents an encoder temporarily enabled solely for BLCG recovery from being left enabled across retries when `clear_blcg_for` and `hold_reset` both fail.
+- **Stock's likely reason:** Guess: stock ignores BLCG/SLCG errors on `OBJMSENC` load (`SD-5470`), does not clear `OBJMSENC` BLCG in `_nv046446rm`, and relies on whole-GPU teardown rather than per-engine BLCG rollback recovery.
+- **Suspect it when:** A failed GP104 video load leaves `nvenc_cg_loaded` latched while `NVENC` is in reset and a subsequent `state_unload` emits a temporary `PMC_ENABLE` enable write (with 2 us delay and readback), clears BLCG, and re-asserts `PMC_ENABLE` reset (or keeps retrying `hold_reset` on subsequent unloads until confirmed).
+- **Code:** `src/nvidia/kernel/gp104_video.rs` (`Gp104VideoRuntime::release_reset`, `Gp104VideoRuntime::clear_nvenc_blcg`, `Gp104VideoRuntime::rehold_nvenc_reset`, `Gp104VideoRuntime::unwind_locked`, comment `stock divergence SD-5361`).
+- **Status:** open.
+
 ---
 
 ## Non-GPL kernel-open adapters (#5214)
