@@ -5777,14 +5777,14 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## VBIOS BIT token admission
 
-### SD-3222: GP104 virtual-strap reader rejects narrow, indexed, and VGA virtual-register descriptors
+### SD-3222: GP104 virtual-strap reader rejects narrow indexed and VGA virtual-register descriptors
 
-- **Stock:** 580.178.04 `_nv000919rm` handles 32-bit BAR0 (`(1, 2)`), zero-returning selectors, and narrow (8/16-bit), indexed, and VGA virtual-register descriptors when decoding BIT Virtual strap fields.
-- **nvdriver:** `read_strap` implements 32-bit BAR0 reads (with the `_nv029027rm`/`_nv029045rm` JTAG status read before FUSE addresses `0x21001..0x22000`) and the selectors that return `0` in `_nv000919rm`, and returns `NOT_SUPPORTED` for narrow, indexed, and VGA virtual-register descriptors.
-- **Why:** GP104 VBIOS strap tables use 32-bit BAR0/FUSE descriptors; narrow, indexed, and VGA virtual-register paths are not needed on GP104 and failing closed avoids misreading an unsupported descriptor.
-- **Stock's likely reason:** `_nv000919rm` is shared across older GPU families whose VBIOS virtual-register tables used narrow/indexed/VGA descriptors.
-- **Suspect it when:** a GP104 VBIOS uses a non-32-bit, indexed, or VGA virtual-register descriptor in BIT `V` and `gp104_ram_type` returns `NOT_SUPPORTED`.
-- **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`), comment `stock divergence SD-3222`.
+- **Stock:** 580.178.04 `_nv000919rm` handles direct 8/16/32-bit BAR0 (`(1, 0..=2)`), indexed 8/16/32-bit BAR0 (`(2, 0..=2)`), VGA CRTC/SEQ/GR/AR indexed 8-bit (`(4 | 5, 0)`, optional `OBJDISP`/`OBJVGA` vtable `+0x50` falling through to BAR0 `0x601000+port` / `0x0c0000+port`), and zero-returning selectors when decoding BIT Virtual strap fields.
+- **nvdriver:** `read_strap` implements direct 8/16/32-bit BAR0 reads via aligned `read32_checked` (byte/halfword extraction matching `_nv049610rm`/`_nv049611rm`, ignoring bit 0 on 16-bit), indexed 32-bit BAR0 reads `(2, 2)` (matching `_nv053912rm`/`_nv053907rm` `shr $2` alignment, while saving/restoring `index_addr` and checking JTAG status `0x1373a0` before any FUSE-aperture address `0x21001..0x22000`), and all zero-returning selectors. It still returns `NOT_SUPPORTED` for narrow indexed `(2, 0 | 1)` and VGA `(4 | 5, 0)` descriptors.
+- **Why:** `RegisterIo` only provides aligned 32-bit `read32`/`write32` (`nv_rs_pci_read8`/`nv_rs_pci_write8` are not exposed on `RegisterIo`, and no `write16` shim exists in `pci_adapter.c`). Emulating 8/16-bit index writes with 32-bit RMW could perform unintended reads or clobber adjacent write-sensitive bytes, and `read_strap` has no `OBJDISP`/`OBJVGA` handle for the VGA vtable path.
+- **Stock's likely reason:** `_nv000919rm` is shared across older GPU families whose VBIOS virtual-register tables used narrow indexed and VGA descriptors.
+- **Suspect it when:** a GP104 VBIOS uses an 8/16-bit indexed `(2, 0 | 1)` or VGA `(4 | 5, 0)` virtual-register descriptor in BIT `V` and `gp104_ram_type` returns `NOT_SUPPORTED`.
+- **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`, `read_direct_bar0`, `read_indexed_bar0_32`), comment `stock divergence SD-3222`.
 - **Status:** open.
 
 ### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
