@@ -2792,6 +2792,10 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 const NOTE_GM107_BA_POWER: u32 = 0x4c47_00bf;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_MC_LOAD: u32 = 0x4c47_0026;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_MC_LOAD_FAIL: u32 = 0x4c47_0027;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
@@ -4085,6 +4089,201 @@ fn poll_and_publish_board_power(
     Some(power.map(|p| p.mw))
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct TrackingMcIo<'a, I> {
+    inner: &'a mut I,
+    saved_pmc: u32,
+    wrote: bool,
+    attempted_toggle: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<I: nv_rs_core::gpu::registers::RegisterIo> nv_rs_core::gpu::registers::RegisterIo
+    for TrackingMcIo<'_, I>
+{
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let value = self.inner.read32(offset)?;
+        if offset == mc_load::PMC_ENABLE
+            && nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value)
+        {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(value)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.wrote = true;
+        if offset == mc_load::PMC_ENABLE {
+            self.attempted_toggle |= value ^ self.saved_pmc;
+        }
+        self.inner.write32(offset, value)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<I: mc_load::Io> mc_load::Io for TrackingMcIo<'_, I> {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        self.inner.delay_us(microseconds)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct McLoadError {
+    errno: i32,
+    rollback_failed: bool,
+    pending_restore: Option<(u32, u32)>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl McLoadError {
+    const fn clean(errno: i32) -> Self {
+        Self {
+            errno,
+            rollback_failed: false,
+            pending_restore: None,
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn restore_pmc_exact(io: &mut impl mc_load::Io, expected: u32) -> Result<(), i32> {
+    io.write32(mc_load::PMC_ENABLE, expected)
+        .map_err(status_errno)?;
+    io.delay_us(2).map_err(status_errno)?;
+    let rb = io.read32(mc_load::PMC_ENABLE).map_err(status_errno)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(rb) || rb != expected {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rollback_gp104_mc_enable(
+    io: &mut impl mc_load::Io,
+    errno: i32,
+    saved_pmc: u32,
+    wrote: bool,
+    attempted_toggle: u32,
+) -> McLoadError {
+    let rollback_failed = wrote && restore_pmc_exact(io, saved_pmc).is_err();
+    let pending_restore = (rollback_failed && attempted_toggle != 0)
+        .then_some((saved_pmc, saved_pmc ^ attempted_toggle));
+    McLoadError {
+        errno,
+        rollback_failed,
+        pending_restore,
+    }
+}
+
+/// Runs stock 580.178.04 `OBJMC` `StateLoad` (`_nv043573rm` / `mc_load::load`) on GP104
+/// after `gp104_pmu_i2c::Session::start` finishes so non-PMU/PGRAPH/PFIFO engines held in
+/// reset after cold FLR (`NV_PMC_ENABLE` = `0x0000_7121` on Tesla P4) are enabled before
+/// CUDA runlist submission (stock divergence SD-5271). Fails closed before writing `0x200`
+/// if PCI class / display fuse verification or the initial `0x200` read fails. Returns
+/// `(saved_pmc, loaded_pmc)`. On failure after a write started, attempts verified rollback
+/// to `saved_pmc`; when rollback fails, retains `(saved_pmc, saved_pmc ^ attempted_toggle)`
+/// in `pending_restore` so safe teardown can retry restoration without a successful
+/// `loaded_pmc` readback.
+#[cfg(not(nv_rs_edu_guest))]
+fn enable_gp104_mc_engines_with_io(
+    io: &mut impl mc_load::Io,
+) -> Result<(u32, u32), McLoadError> {
+    let verified_display = placement::verify_vga_display_class(
+        io.read32(placement::PCI_CLASS_REGISTER).map_err(status_errno),
+        || io.read32(placement::DISPLAY_FUSE).map_err(status_errno),
+    )
+    .map_err(|err| McLoadError::clean(err.errno()))?;
+    let saved_pmc = io
+        .read32(mc_load::PMC_ENABLE)
+        .map_err(|s| McLoadError::clean(status_errno(s)))?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved_pmc) {
+        return Err(McLoadError::clean(-5));
+    }
+    let mut tracked = TrackingMcIo {
+        inner: io,
+        saved_pmc,
+        wrote: false,
+        attempted_toggle: 0,
+    };
+    if let Err(status) = mc_load::load(
+        &mut tracked,
+        mc_load::Inputs {
+            gpu_1f70_190a: verified_display.mc_gpu_1f70_190a(),
+            gpu_52fc: false,
+            gpu_6d29: false,
+        },
+    ) {
+        let wrote = tracked.wrote;
+        let attempted_toggle = tracked.attempted_toggle;
+        return Err(rollback_gp104_mc_enable(
+            io,
+            status_errno(status),
+            saved_pmc,
+            wrote,
+            attempted_toggle,
+        ));
+    }
+    let keep_engine_2 = verified_display.mc_gpu_1f70_190a() == Some(false);
+    // Require core GP104 runtime engines plus the PTOP-verified GP104 CE0..CE3 and SEC2 bits
+    // (`legacy_hal.rs` PR #282 fixture; all four CE bits are clear on cold-FLR Tesla P4
+    // `0x0000_7121` and set on both Tesla P4 `0x1c6c_f1e1` and Quadro P4000 `0x5c6c_f1e1`),
+    // preserved bit 0, and requested PDISP state. Avoid requiring unverified SKU-dependent
+    // media bits (15/18/19/26/27/28) without per-SKU fuse data.
+    const GP104_MC_REQUIRED_ENGINES: u32 = (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PGRAPH
+        | nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT
+        | (1 << 14)
+        | (1 << 21)
+        | (1 << 22);
+    let attempted_toggle = tracked.attempted_toggle;
+    let loaded_pmc = match io.read32(mc_load::PMC_ENABLE) {
+        Ok(val)
+            if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(val)
+                && (val & 1) == (saved_pmc & 1)
+                && (val & GP104_MC_REQUIRED_ENGINES) == GP104_MC_REQUIRED_ENGINES
+                && ((val & mc_load::ENGINE_2_ENABLE) != 0) == keep_engine_2 =>
+        {
+            val
+        }
+        _ => {
+            return Err(rollback_gp104_mc_enable(
+                io,
+                -5,
+                saved_pmc,
+                true,
+                attempted_toggle,
+            ));
+        }
+    };
+    Ok((saved_pmc, loaded_pmc))
+}
+
+/// Restores only the `NV_PMC_ENABLE` bits toggled by [`enable_gp104_mc_engines_with_io`],
+/// leaving bits owned by `gp104_pmu_i2c::Session::stop` (such as `PGRAPH` when re-gated)
+/// intact, with a 2 us settle delay and readback check.
+#[cfg(not(nv_rs_edu_guest))]
+fn restore_gp104_mc_engines_with_io(
+    io: &mut impl mc_load::Io,
+    saved_pmc: u32,
+    loaded_pmc: u32,
+) -> Result<(), i32> {
+    let toggled = loaded_pmc ^ saved_pmc;
+    if toggled == 0 {
+        return Ok(());
+    }
+    let cur = io.read32(mc_load::PMC_ENABLE).map_err(status_errno)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cur) {
+        return Err(-5);
+    }
+    let target = (cur & !toggled) | (saved_pmc & toggled);
+    if target != cur {
+        restore_pmc_exact(io, target)?;
+    }
+    Ok(())
+}
+
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
 ///
 /// GP104 and GP106 share the GP10x ACR/SEC2/PMU HAL: the GP106 getter slots
@@ -4920,11 +5119,58 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
-            // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
-            // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
-            // `PGRAPH_INTR`. Skip arming if `Session::start` returned an unresolved error, or if
-            // `NV_PMC_ENABLE_PGRAPH` is still clear (e.g. `StartError::Clean` rolled back PGRAPH
-            // or `Session::start` did not run).
+            let pascal_ecc_mask = if profile.id.is_pascal() {
+                crate::rmapi_node::gpu_ecc_partition_mask(pci)
+            } else {
+                0
+            };
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut gp102_events_started = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            if park_err.is_none() && profile.id == ChipId::Gp104 {
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        if !g.reserve_gp104_mc_baseline_slot() {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, 0x0300_0000 | 5);
+                            park_err = Some(-5);
+                        } else {
+                            match enable_gp104_mc_engines_with_io(&mut McRegisters(&mut g)) {
+                                Ok(pair) => {
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD, pair.1);
+                                    if pair.0 == pair.1 && lease.gp104_mc_baseline().is_none() {
+                                        g.release_unused_gp104_mc_baseline_slot();
+                                    } else {
+                                        g.record_gp104_mc_baseline(pair.0, pair.1);
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some((saved_pmc, loaded_pmc)) = err.pending_restore {
+                                        g.record_gp104_mc_baseline(saved_pmc, loaded_pmc);
+                                    } else if lease.gp104_mc_baseline().is_none() {
+                                        g.release_unused_gp104_mc_baseline_slot();
+                                    }
+                                    let tag = if err.rollback_failed { 0x0100_0000 } else { 0 };
+                                    nv_rs_bringup_note(
+                                        pci,
+                                        NOTE_LEGACY_MC_LOAD_FAIL,
+                                        tag | ((-err.errno) as u32),
+                                    );
+                                    park_err = Some(err.errno);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32);
+                        park_err = Some(err);
+                    }
+                }
+            }
+            // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` and
+            // `mc_load::load` finish; arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries
+            // against PRI-faulting `PGRAPH_INTR`, or skips arming when `mc_load::load` is what
+            // enables `NV_PMC_ENABLE_PGRAPH`. Skip arming if either step returned an error, or if
+            // `NV_PMC_ENABLE_PGRAPH` is still clear.
             // Deliberate divergence from stock's activation-time arm order (stock divergence SD-5255).
             #[cfg(not(nv_rs_edu_guest))]
             if defer_gp104_irq_arm {
@@ -4953,13 +5199,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            let pascal_ecc_mask = if profile.id.is_pascal() {
-                crate::rmapi_node::gpu_ecc_partition_mask(pci)
-            } else {
-                0
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
             if park_err.is_none() {
                 #[cfg(not(nv_rs_edu_guest))]
                 let energy_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -5261,6 +5500,32 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, retired.is_ok())
             {
                 restore_err = restore_err.or(Some(err));
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some((saved_pmc, loaded_pmc)) = lease.gp104_mc_baseline() {
+                if pmu_i2c_err.is_none() && stop_err.is_none() && retired.is_ok() {
+                    let res = lease.lock_register_io().and_then(|mut g| {
+                        restore_gp104_mc_engines_with_io(
+                            &mut McRegisters(&mut g),
+                            saved_pmc,
+                            loaded_pmc,
+                        )
+                    });
+                    match res {
+                        Ok(()) => lease.clear_gp104_mc_baseline(),
+                        Err(err) => {
+                            let _ = lease.pin_gp104_mc_baseline_slot();
+                            nv_rs_bringup_note(
+                                pci,
+                                NOTE_LEGACY_MC_LOAD_FAIL,
+                                0x0200_0000 | ((-err) as u32),
+                            );
+                            restore_err = restore_err.or(Some(err));
+                        }
+                    }
+                } else {
+                    let _ = lease.pin_gp104_mc_baseline_slot();
+                }
             }
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
@@ -8599,6 +8864,301 @@ mod pm_verify_tests {
                 assert_eq!(unsafe { fixture_mmio_get(PMU + register) }, 0, "{register:#x}");
             }
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp104_mc_load_enables_headless_display_and_restores_symmetrically() {
+        use super::{
+            McLoadError, enable_gp104_mc_engines_with_io, restore_gp104_mc_engines_with_io,
+        };
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::gpu::mc_load;
+        use nv_rs_core::mmu::placement;
+        struct FakeMc {
+            class: Result<u32, NvStatus>,
+            fuse: Result<u32, NvStatus>,
+            pmc: u32,
+            ro_zero_mask: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+            delays: std::vec::Vec<u32>,
+            fail_pmc_read_at: Option<usize>,
+            pmc_reads: usize,
+            force_pmc_read: Option<(usize, u32)>,
+            force_rb_word: Option<u32>,
+            fail_write_at: Option<usize>,
+        }
+        impl FakeMc {
+            fn new(class: u32, fuse: u32, pmc: u32, ro_zero_mask: u32) -> Self {
+                Self {
+                    class: Ok(class),
+                    fuse: Ok(fuse),
+                    pmc,
+                    ro_zero_mask,
+                    writes: std::vec::Vec::new(),
+                    delays: std::vec::Vec::new(),
+                    fail_pmc_read_at: None,
+                    pmc_reads: 0,
+                    force_pmc_read: None,
+                    force_rb_word: None,
+                    fail_write_at: None,
+                }
+            }
+        }
+        impl nv_rs_core::gpu::registers::RegisterIo for FakeMc {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    placement::PCI_CLASS_REGISTER => self.class,
+                    placement::DISPLAY_FUSE => self.fuse,
+                    mc_load::PMC_ENABLE => {
+                        let idx = self.pmc_reads;
+                        self.pmc_reads += 1;
+                        if self.fail_pmc_read_at == Some(idx) {
+                            return Err(NvStatus(0x65));
+                        }
+                        if let Some((at, w)) = self.force_pmc_read
+                            && idx == at
+                        {
+                            return Ok(w);
+                        }
+                        if idx == 3
+                            && let Some(w) = self.force_rb_word
+                        {
+                            return Ok(w);
+                        }
+                        Ok(self.pmc)
+                    }
+                    _ => Err(NvStatus(0x56)),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_write_at == Some(self.writes.len()) {
+                    return Err(NvStatus(0x65));
+                }
+                self.writes.push((offset, value));
+                if offset == mc_load::PMC_ENABLE {
+                    self.pmc = value & !self.ro_zero_mask;
+                }
+                Ok(())
+            }
+        }
+        impl mc_load::Io for FakeMc {
+            fn delay_us(&mut self, us: u32) -> Result<(), NvStatus> {
+                self.delays.push(us);
+                Ok(())
+            }
+        }
+
+        const RO0: u32 = !0x5c6c_f1e1; // real GP104 RO-0 bits (Quadro P4000 0x5c6c_f1e1 / P4 0x1c6c_f1e1)
+        // 1. Headless Tesla P4 (`0x03_0200`): clears PDISP bit 30, preserves Session::stop PGRAPH re-gate.
+        let mut p4 = FakeMc::new(0x03_0200 << 8, 0, 0x0000_7121, RO0);
+        let (saved, loaded) = enable_gp104_mc_engines_with_io(&mut p4).unwrap();
+        assert_eq!((saved, loaded), (0x0000_7121, 0x1c6c_f1e1));
+        assert_eq!(p4.delays, [2, 2]);
+        p4.pmc = loaded & !(1 << 12);
+        p4.writes.clear();
+        p4.delays.clear();
+        restore_gp104_mc_engines_with_io(&mut p4, saved, loaded).unwrap();
+        assert_eq!(p4.pmc, 0x0000_6121);
+        assert_eq!(p4.delays, [2]);
+        // No-op when toggled == 0 or target == cur.
+        p4.writes.clear();
+        restore_gp104_mc_engines_with_io(&mut p4, 0x6121, 0x6121).unwrap();
+        assert!(p4.writes.is_empty());
+        p4.pmc = 0x7121;
+        restore_gp104_mc_engines_with_io(&mut p4, 0x7121, 0x1c6c_f1e1).unwrap();
+        assert!(p4.writes.is_empty());
+
+        // 2. Display-equipped VGA GP104 (`0x03_0000`, fuse bit 0 = 0): keeps PDISP bit 30 enabled.
+        let mut vga = FakeMc::new(0x03_0000 << 8, 0, 0x0000_7121, RO0);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut vga).unwrap(),
+            (0x0000_7121, 0x5c6c_f1e1)
+        );
+
+        // 3. Fused-off VGA GP104 (`0x03_0000`, fuse bit 0 = 1): clears PDISP bit 30.
+        let mut fused = FakeMc::new(0x03_0000 << 8, 1, 0x0000_7121, RO0);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut fused).unwrap(),
+            (0x0000_7121, 0x1c6c_f1e1)
+        );
+
+        // 4. Pre-write failures leave `0x200` untouched (0 writes).
+        for mut bad in [
+            FakeMc::new(0xbadf_5040, 0, 0x7121, RO0),
+            FakeMc::new(0x03_0000 << 8, 0xbadf_5040, 0x7121, RO0),
+            FakeMc::new(0x03_0200 << 8, 0, 0xbadf_5040, RO0),
+        ] {
+            assert!(enable_gp104_mc_engines_with_io(&mut bad).is_err());
+            assert!(bad.writes.is_empty());
+        }
+
+        // 5. mc_load read error before any write skips rollback write.
+        let mut pre_rfail = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        pre_rfail.fail_pmc_read_at = Some(1);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut pre_rfail),
+            Err(McLoadError::clean(-5))
+        );
+        assert!(pre_rfail.writes.is_empty());
+
+        // 6. Mid-call failure after write and PRI-fault readback both roll back to `saved_pmc`,
+        //    and a failed rollback write sets `rollback_failed = true` while retaining the
+        //    original baseline and attempted-toggle bits for later teardown retry.
+        let mut mid = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        mid.fail_pmc_read_at = Some(2);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut mid),
+            Err(McLoadError::clean(-5))
+        );
+        assert_eq!(mid.pmc, 0x7121);
+        assert_eq!(mid.delays, [2, 2]);
+
+        let mut mid_pri = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        mid_pri.force_pmc_read = Some((2, 0xbadf_5040));
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut mid_pri),
+            Err(McLoadError::clean(-5))
+        );
+        assert_eq!(mid_pri.pmc, 0x7121);
+        assert_eq!(mid_pri.writes.last().copied(), Some((mc_load::PMC_ENABLE, 0x7121)));
+
+        let mut rb_fail = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        rb_fail.fail_pmc_read_at = Some(2);
+        rb_fail.fail_write_at = Some(1);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut rb_fail),
+            Err(McLoadError {
+                errno: -5,
+                rollback_failed: true,
+                pending_restore: Some((0x7121, 0xffff_ffff)),
+            })
+        );
+
+        let mut bad_rb = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        bad_rb.force_rb_word = Some(0xbadf_5040);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut bad_rb),
+            Err(McLoadError::clean(-5))
+        );
+        assert_eq!(bad_rb.pmc, 0x7121);
+
+        // Failed rollback after a bad loaded_pmc readback also retains pending_restore.
+        let mut bad_rb_fail = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        bad_rb_fail.force_rb_word = Some(0xbadf_5040);
+        bad_rb_fail.fail_write_at = Some(2);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut bad_rb_fail),
+            Err(McLoadError {
+                errno: -5,
+                rollback_failed: true,
+                pending_restore: Some((0x7121, 0xffff_ffff)),
+            })
+        );
+
+        // Readback state mismatches (PDISP wrong polarity, required engine clear, or
+        // unchanged cold-FLR Tesla P4 value `0x0000_7121`) roll back and fail closed.
+        for (class_code, bad_val) in [
+            (0x03_0200 << 8, 0x5c6c_f1e1),
+            (0x03_0000 << 8, 0x1c6c_f1e1),
+            (0x03_0200 << 8, 0x0000_7121),
+            (0x03_0200 << 8, 0x1c6c_f1a1),
+            (0x03_0200 << 8, 0x1c6c_f161),
+            (0x03_0200 << 8, 0x1c6c_e1e1),
+            (0x03_0200 << 8, 0x1c6c_f0e1),
+            (0x03_0200 << 8, 0x1c6c_d1e1),
+            (0x03_0200 << 8, 0x1c6c_b1e1),
+            (0x03_0200 << 8, 0x1c4c_f1e1),
+            (0x03_0200 << 8, 0x1c2c_f1e1),
+            (0x03_0200 << 8, 0x1c6c_f1e0),
+        ] {
+            let mut mm = FakeMc::new(class_code, 0, 0x7121, RO0);
+            mm.force_rb_word = Some(bad_val);
+            assert_eq!(
+                enable_gp104_mc_engines_with_io(&mut mm),
+                Err(McLoadError::clean(-5)),
+                "class={class_code:#x} bad_val={bad_val:#x}"
+            );
+            assert_eq!(mm.pmc, 0x7121);
+        }
+
+        // Write with no hardware effect (register stays stuck at cold-FLR `0x0000_7121`) fails closed.
+        let mut stuck = FakeMc::new(0x03_0200 << 8, 0, 0x0000_7121, !0x0000_7121);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut stuck),
+            Err(McLoadError::clean(-5))
+        );
+        assert_eq!(stuck.pmc, 0x0000_7121);
+
+        // Warm open where required engines are already enabled succeeds as a no-op pair.
+        let mut warm = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0);
+        assert_eq!(
+            enable_gp104_mc_engines_with_io(&mut warm).unwrap(),
+            (0x1c6c_f1e1, 0x1c6c_f1e1)
+        );
+
+        // 7. Restore error paths (PRI fault on cur, failed write, readback mismatch).
+        let mut r_pri = FakeMc::new(0x03_0200 << 8, 0, 0xbadf_5040, RO0);
+        assert_eq!(restore_gp104_mc_engines_with_io(&mut r_pri, 0x7121, 0x1c6c_f1e1), Err(-5));
+        let mut r_wr = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0);
+        r_wr.fail_write_at = Some(0);
+        assert!(restore_gp104_mc_engines_with_io(&mut r_wr, 0x7121, 0x1c6c_f1e1).is_err());
+        let mut r_mismatch = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0 | (1 << 12));
+        assert_eq!(restore_gp104_mc_engines_with_io(&mut r_mismatch, 0x7121, 0x1c6c_f1e1), Err(-5));
+
+        // 8. Retained GP104 baseline survives a failed restore across opens until restore succeeds,
+        //    and a failed load rollback keeps original 0x7121 across a subsequent open.
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+        let lease = fixture.lease();
+        assert_eq!(lease.gp104_mc_baseline(), None);
+        lease.record_gp104_mc_baseline(0x7121, 0x7121);
+        assert_eq!(lease.gp104_mc_baseline(), None);
+        lease.record_gp104_mc_baseline(0x7121, 0x1c6c_f1e1);
+        assert_eq!(lease.gp104_mc_baseline(), Some((0x7121, 0x1c6c_f1e1)));
+        // A later call preserves both original baseline and previously toggled bits.
+        lease.record_gp104_mc_baseline(0x1c6c_f1e1, 0x1c2c_f1e1);
+        assert_eq!(lease.gp104_mc_baseline(), Some((0x7121, 0x1c6c_f1e1)));
+        // Failed restore leaves baseline intact; next open preserves original pre-open baseline.
+        let mut r_fail = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0);
+        r_fail.fail_pmc_read_at = Some(0);
+        let (orig_saved, orig_loaded) = lease.gp104_mc_baseline().unwrap();
+        assert!(restore_gp104_mc_engines_with_io(&mut r_fail, orig_saved, orig_loaded).is_err());
+        assert_eq!(lease.gp104_mc_baseline(), Some((0x7121, 0x1c6c_f1e1)));
+        lease.record_gp104_mc_baseline(0x1c6c_f1e1, 0x1c6c_f1e1);
+        assert_eq!(lease.gp104_mc_baseline(), Some((0x7121, 0x1c6c_f1e1)));
+        let mut r_ok = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0);
+        let (orig_saved, orig_loaded) = lease.gp104_mc_baseline().unwrap();
+        restore_gp104_mc_engines_with_io(&mut r_ok, orig_saved, orig_loaded).unwrap();
+        lease.clear_gp104_mc_baseline();
+        assert_eq!(r_ok.pmc, 0x7121);
+        assert_eq!(lease.gp104_mc_baseline(), None);
+
+        // Failed rollback from 0x7121 followed by open seeing 0x5c6c_f1e1 still restores 0x7121.
+        let mut rb_fail2 = FakeMc::new(0x03_0200 << 8, 0, 0x7121, RO0);
+        rb_fail2.fail_pmc_read_at = Some(2);
+        rb_fail2.fail_write_at = Some(1);
+        let err = enable_gp104_mc_engines_with_io(&mut rb_fail2).unwrap_err();
+        let (rb_saved, rb_loaded) = err.pending_restore.unwrap();
+        lease.record_gp104_mc_baseline(rb_saved, rb_loaded);
+        let mut next_open = FakeMc::new(0x03_0200 << 8, 0, 0x5c6c_f1e1, RO0);
+        let (next_saved, next_loaded) = enable_gp104_mc_engines_with_io(&mut next_open).unwrap();
+        lease.record_gp104_mc_baseline(next_saved, next_loaded);
+        let (orig_saved, orig_loaded) = lease.gp104_mc_baseline().unwrap();
+        restore_gp104_mc_engines_with_io(&mut next_open, orig_saved, orig_loaded).unwrap();
+        lease.clear_gp104_mc_baseline();
+        assert_eq!(next_open.pmc, 0x7121);
+        assert_eq!(lease.gp104_mc_baseline(), None);
+
+        // Original (0x7121, 0x1c6c_f1e1), failed restore after PGRAPH gated, later load sees
+        // PGRAPH=0 (0x1c6c_e1e1 -> 0x1c6c_f1e1): restore preserves gated PGRAPH (0x6121).
+        lease.record_gp104_mc_baseline(0x7121, 0x1c6c_f1e1);
+        lease.record_gp104_mc_baseline(0x1c6c_e1e1, 0x1c6c_f1e1);
+        assert_eq!(lease.gp104_mc_baseline(), Some((0x6121, 0x1c6c_f1e1)));
+        let mut pgraph_gated = FakeMc::new(0x03_0200 << 8, 0, 0x1c6c_f1e1, RO0);
+        let (orig_saved, orig_loaded) = lease.gp104_mc_baseline().unwrap();
+        restore_gp104_mc_engines_with_io(&mut pgraph_gated, orig_saved, orig_loaded).unwrap();
+        lease.clear_gp104_mc_baseline();
+        assert_eq!(pgraph_gated.pmc, 0x6121);
     }
 
     #[test]

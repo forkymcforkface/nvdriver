@@ -590,6 +590,256 @@ fn gp104_cold_post_success_refreshes_devinit_posted_observation() {
 }
 
 #[test]
+fn gp104_clean_cold_post_latches_pre_post_devinit_and_retires_mc_baseline() {
+    struct Cleanup {
+        uuid: [u8; 16],
+        boot0: u32,
+        seeded: bool,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.seeded {
+                gpu::fixture_clear_gp104_mc_baseline(self.uuid, self.boot0);
+            }
+            // SAFETY: clear global fixture pointers before backing `Vec`s drop.
+            unsafe {
+                fixture_firmware_set(core::ptr::null(), 0);
+                fixture_prom_set(core::ptr::null(), 0);
+            }
+        }
+    }
+    let firmware = synthetic_gv100_firmware(true);
+    let prom = synthetic_gv100_prom();
+    // SAFETY: both fixture pointers remain valid until `cleanup` drops.
+    unsafe {
+        fixture_firmware_set(firmware.as_ptr(), firmware.len());
+        fixture_prom_set(prom.as_ptr(), prom.len());
+    }
+    let mut cleanup = Cleanup {
+        uuid: [0; 16],
+        boot0: 0,
+        seeded: false,
+    };
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+    let pair = (u64::from(0x1c6c_f1e1u32) << 32) | 0x7121;
+    for (offset, value) in [
+        (0x88004, 4),
+        (0x1728, 0),
+        (0x1724, 0x4000_0000),
+        (0x1594, 0x5000),
+        (0x1598, 0x1000),
+        (0x1584, 0),
+        (0x10a100, 0),
+        (0x100ce0, 0x209),
+        // Non-zero fuse words so `try_compute_gpu_uuid_from_fuses` succeeds.
+        (0x2_125c, 0x1111_2222),
+        (0x2_1260, 0x3333_4444),
+        (0x2_1264, 0x5555_6666),
+        (0x2_1268, 0x7777_8888),
+        (0x2_126c, 0x9999_aaaa),
+        (0x2_1270, 0xbbbb_cccc),
+        (0x2_1274, 0xdddd_eeee),
+        (0xa00, 0x0001_0002),
+    ] {
+        mmio_set(offset, value);
+    }
+    let cpuctl = acr_load::PMU_BASE as u64 + flcn::CPUCTL as u64;
+    let posted = vbios_devinit::REG_DEVINIT_COMPLETED as u64;
+    // One extra read occurs in `with_gp104_cold_post_dma` before `run` executes.
+    // SAFETY: fixture controls only this test's MMIO map.
+    unsafe {
+        fixture_mmio_halt_on_write(cpuctl, flcn::CPUCTL_HALTED);
+        fixture_mmio_after_reads(posted, 4, 2);
+        fixture_mmio_after_reads_second(posted, 6, 2);
+    }
+    let (boot0, uuid) = {
+        // SAFETY: the fixture owns this GPU and serializes register reads.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let boot0 = guard.read(0x0).unwrap();
+            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
+                guard.read(off as u32).ok()
+            })
+            .expect("fuse uuid");
+            (boot0, uuid)
+        }
+    };
+    cleanup.uuid = uuid;
+    cleanup.boot0 = boot0;
+    assert!(gpu::fixture_seed_gp104_mc_baseline(uuid, boot0, pair));
+    cleanup.seeded = true;
+    // SAFETY: fixture owns the live PCI object for the firmware request.
+    assert_eq!(unsafe { nv_rs_pci_bus_master(fixture.pci, true) }, 0);
+    // SAFETY: `fixture.pci` is a live test PCI object, `firmware` outlives `loaded`,
+    // `cleanup` clears the global fixture pointer on drop, and unit tests run in sleepable
+    // process context.
+    let loaded = unsafe { LoadedPack::request_gp104_runtime(fixture.pci) };
+    // Run `gp104_runtime_vram` directly WITHOUT `check_or_claim_gp104_recovery` first,
+    // exercising the probe-time UUID failure + no PMU recovery path.
+    // SAFETY: the fixture retains the GPU and serializes the production call.
+    let result = unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        gp104_runtime_vram(&mut guard, 0x1bb3, true, &loaded)
+    };
+    assert_eq!(result, Ok(Some(16u64 << 30)));
+    // SAFETY: the fixture retains the GPU and serializes register access.
+    unsafe {
+        let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+        let guard = lease.lock_register_io().unwrap();
+        assert_eq!(gpu::fixture_gp104_pre_post_devinit(&guard), Some(0));
+        // Retires the `reserve_refs == 0` seeded slot (and unpins it) before reserving.
+        assert!(guard.reserve_gp104_mc_baseline_slot());
+    }
+    assert!(!gpu::fixture_has_gp104_mc_baseline(uuid, boot0));
+    drop(cleanup);
+}
+
+#[test]
+fn gp104_cached_posted_cold_reset_retires_imported_mc_baseline() {
+    struct Cleanup {
+        uuid: [u8; 16],
+        boot0: u32,
+        seeded: bool,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.seeded {
+                gpu::fixture_clear_gp104_mc_baseline(self.uuid, self.boot0);
+            }
+        }
+    }
+    for run_cold_post in [true, false] {
+        let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+        for (offset, value) in [
+            // Non-zero fuse words so `try_compute_gpu_uuid_from_fuses` succeeds.
+            (0x2_125c, 0x1111_2222),
+            (0x2_1260, 0x3333_4444),
+            (0x2_1264, 0x5555_6666),
+            (0x2_1268, 0x7777_8888),
+            (0x2_126c, 0x9999_aaaa),
+            (0x2_1270, 0xbbbb_cccc),
+            (0x2_1274, 0xdddd_eeee),
+            (0xa00, 0x0001_0002),
+            // Cold-reset Devinit word (DEVINIT_COMPLETED clear).
+            (vbios_devinit::REG_DEVINIT_COMPLETED as u64, 0),
+        ] {
+            mmio_set(offset, value);
+        }
+        // SAFETY: fixture owns the live PCI object.
+        assert_eq!(unsafe { nv_rs_pci_bus_master(fixture.pci, true) }, 0);
+        let pair = (u64::from(0x1c6c_f1e1u32) << 32) | 0x7121;
+        let mut cleanup = Cleanup {
+            uuid: [0; 16],
+            boot0: 0,
+            seeded: false,
+        };
+        // SAFETY: the fixture owns this GPU and serializes register access.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let boot0 = guard.read(0x0).unwrap();
+            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
+                guard.read(off as u32).ok()
+            })
+            .expect("fuse uuid");
+            cleanup.uuid = uuid;
+            cleanup.boot0 = boot0;
+            assert!(gpu::fixture_gp104_seed_cached_posted_and_imported_mc(
+                &guard, uuid, boot0, pair
+            ));
+            cleanup.seeded = true;
+            assert_eq!(
+                gpu::fixture_gp104_local_mc_baseline(&guard),
+                Some((0x7121, 0x1c6c_f1e1))
+            );
+            if run_cold_post {
+                let exit = guard.with_gp104_cold_post_dma(true, |_g, _dma| {
+                    // Simulate cold POST completing in hardware after the pre-POST read.
+                    mmio_set(
+                        vbios_devinit::REG_DEVINIT_COMPLETED as u64,
+                        vbios_devinit::DEVINIT_COMPLETED_BIT,
+                    );
+                    Ok(())
+                });
+                assert!(matches!(exit, gpu::ColdPostDmaExit::Completed(Ok(()))));
+                assert_eq!(gpu::fixture_gp104_pre_post_devinit(&guard), Some(0));
+            }
+            assert!(guard.reserve_gp104_mc_baseline_slot());
+            assert_eq!(gpu::fixture_gp104_pre_post_devinit(&guard), Some(0));
+            assert_eq!(gpu::fixture_gp104_local_mc_baseline(&guard), None);
+            guard.release_unused_gp104_mc_baseline_slot();
+        }
+        assert!(!gpu::fixture_has_gp104_mc_baseline(cleanup.uuid, cleanup.boot0));
+        cleanup.seeded = false;
+        drop(cleanup);
+    }
+}
+
+#[test]
+fn gp104_local_dirty_mc_cold_reset_on_same_binding_uses_fresh_baseline() {
+    for run_cold_post in [true, false] {
+        let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+        for (offset, value) in [
+            (0x2_125c, 0x1111_2222),
+            (0x2_1260, 0x3333_4444),
+            (0x2_1264, 0x5555_6666),
+            (0x2_1268, 0x7777_8888),
+            (0x2_126c, 0x9999_aaaa),
+            (0x2_1270, 0xbbbb_cccc),
+            (0x2_1274, 0xdddd_eeee),
+            (0xa00, 0x0001_0002),
+            // First load runs after POST has completed.
+            (
+                vbios_devinit::REG_DEVINIT_COMPLETED as u64,
+                vbios_devinit::DEVINIT_COMPLETED_BIT,
+            ),
+        ] {
+            mmio_set(offset, value);
+        }
+        // SAFETY: fixture owns the live PCI object.
+        assert_eq!(unsafe { nv_rs_pci_bus_master(fixture.pci, true) }, 0);
+        // SAFETY: the fixture owns this GPU and serializes register access.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            // First load on headless GP104 clears PDISP (0x4000_7121 -> 0x1c6c_f1e1),
+            // and restore fails leaving the local MC pair dirty on this binding.
+            assert!(guard.reserve_gp104_mc_baseline_slot());
+            guard.record_gp104_mc_baseline(0x4000_7121, 0x1c6c_f1e1);
+            assert_eq!(
+                gpu::fixture_gp104_local_mc_baseline(&guard),
+                Some((0x4000_7121, 0x1c6c_f1e1))
+            );
+            // Cold reset occurs on the same binding.
+            mmio_set(vbios_devinit::REG_DEVINIT_COMPLETED as u64, 0);
+            if run_cold_post {
+                let exit = guard.with_gp104_cold_post_dma(true, |_g, _dma| {
+                    mmio_set(
+                        vbios_devinit::REG_DEVINIT_COMPLETED as u64,
+                        vbios_devinit::DEVINIT_COMPLETED_BIT,
+                    );
+                    Ok(())
+                });
+                assert!(matches!(exit, gpu::ColdPostDmaExit::Completed(Ok(()))));
+                assert_eq!(gpu::fixture_gp104_local_mc_baseline(&guard), None);
+            }
+            // Next load reserves and records 0x0000_7121 -> 0x1c6c_f1e1.
+            assert!(guard.reserve_gp104_mc_baseline_slot());
+            assert_eq!(gpu::fixture_gp104_local_mc_baseline(&guard), None);
+            guard.record_gp104_mc_baseline(0x0000_7121, 0x1c6c_f1e1);
+            assert_eq!(
+                gpu::fixture_gp104_local_mc_baseline(&guard),
+                Some((0x0000_7121, 0x1c6c_f1e1))
+            );
+            drop(guard);
+            lease.clear_gp104_mc_baseline();
+        }
+    }
+}
+
+#[test]
 fn gp104_bus_retry_refreshes_cold_post_baseline() {
     let fixture = Fixture::new(0x1bb3, DevinitProgress::BusPending, 0, false);
     // Latch the pre-POST baseline while the completion marker is still clear.
