@@ -11,7 +11,7 @@
 
 use crate::firmware::{self, Firmware};
 use crate::gp104_video::{Gp104NvencSlotConfig, GP104_NVENC_RESET_BITS};
-use crate::gp104_video_fw::Gp104VideoFirmware;
+use crate::gp104_video_fw::{Gp104VideoFirmware, GP104_NVDEC_LS_SIG_BYTES};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     clock_gating,
@@ -19,6 +19,10 @@ use nv_rs_core::gpu::{
     firmware_pack::Record,
     firmware_unpack::{self, Role},
     gp104_nvenc::{ImageSegments, ResetIo},
+    nvdec_gp104::{
+        GP104_NVDEC_LS_ALT_IMAGE, GP104_NVDEC_LS_ALT_LAYOUT, GP104_NVDEC_LS_PRIMARY_IMAGE,
+        GP104_NVDEC_LS_PRIMARY_LAYOUT, GP104_NVDEC_LS_SIGNATURE,
+    },
     nvdec_hs_run as falcon,
     registers::RegisterIo,
 };
@@ -33,11 +37,34 @@ pub const GP104_NVENC_SEGMENTS_DESC: u32 = 0x114_add8;
 pub const GP104_NVENC_IMAGE_BYTES: u32 = 110_336;
 /// Exact decoded byte length of the GP104 `OBJMSENC` segment header record (`0x114_add8`).
 pub const GP104_NVENC_SEGMENTS_BYTES: u32 = 236;
+/// Exact decoded byte length of the GP104 WPR1 NVDEC LS image records (`0x114_7148` / `0x114_7160`).
+pub const GP104_NVDEC_LS_IMAGE_BYTES: u32 = 230_144;
+/// Exact decoded byte length of the GP104 WPR1 NVDEC LS layout records (`0x114_7118` / `0x114_7130`).
+pub const GP104_NVDEC_LS_LAYOUT_BYTES: u32 = 364;
 
 const MIN_NVENC_SEGMENTS_BYTES: u32 = 16;
+const MIN_NVDEC_LS_LAYOUT_BYTES: u32 = 4;
 const MAX_PTE_SELECTOR: u8 = 3;
-const NVENC_UNPACK_MAX_BLOCKS: u32 = 4096;
-const NVENC_UNPACK_MAX_SYMBOLS: u64 = 1 << 24;
+const VIDEO_UNPACK_MAX_BLOCKS: u32 = 4096;
+const VIDEO_UNPACK_MAX_SYMBOLS: u64 = 1 << 24;
+
+const NVENC_IMAGE_DESCS: [u32; 1] = [GP104_NVENC_IMAGE_DESC];
+const NVENC_SEGMENTS_DESCS: [u32; 1] = [GP104_NVENC_SEGMENTS_DESC];
+const NVDEC_LS_IMAGE_DESCS: [u32; 2] = [GP104_NVDEC_LS_ALT_IMAGE, GP104_NVDEC_LS_PRIMARY_IMAGE];
+const NVDEC_LS_LAYOUT_DESCS: [u32; 2] = [GP104_NVDEC_LS_ALT_LAYOUT, GP104_NVDEC_LS_PRIMARY_LAYOUT];
+const NVDEC_LS_SIG_DESCS: [u32; 1] = [GP104_NVDEC_LS_SIGNATURE];
+
+/// Selects which GP104 WPR1 NVDEC LS record [`unpack_nvdec_ls_record`] validates and unpacks
+/// (corresponding to fields of [`crate::gp104_video_fw::Gp104NvdecLsRecords`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp104NvdecLsRecordKind {
+    /// Direct LS image (`0x114_7148` alternate or `0x114_7160` primary; stock `230_144` B).
+    Image,
+    /// Direct LS layout metadata (`0x114_7118` alternate or `0x114_7130` primary; stock `364` B).
+    Layout,
+    /// Shared uncompressed LS signature (`0x114_75e0`; exact `192` B, `flags & 1 == 0`).
+    Signature,
+}
 
 struct NullDiagnostics;
 
@@ -262,21 +289,78 @@ where
     }
 }
 
-fn validate_nvenc_record(
-    rec: &Record<'_>,
-    expected_desc: u32,
+#[derive(Clone, Copy)]
+struct VideoRecordSpec<'a> {
+    allowed_descriptors: &'a [u32],
+    role: Role,
     min_decoded: u32,
     max_decoded: u32,
     require_word_aligned: bool,
-) -> Result<u32, NvStatus> {
-    if rec.descriptor != expected_desc || rec.bundle != 0 || rec.tag != 0 {
+    require_uncompressed: bool,
+}
+
+fn nvenc_record_spec(role: Role, max_bytes: u32) -> VideoRecordSpec<'static> {
+    match role {
+        Role::Primary => VideoRecordSpec {
+            allowed_descriptors: &NVENC_IMAGE_DESCS,
+            role,
+            min_decoded: 1,
+            max_decoded: max_bytes,
+            require_word_aligned: false,
+            require_uncompressed: false,
+        },
+        Role::Metadata => VideoRecordSpec {
+            allowed_descriptors: &NVENC_SEGMENTS_DESCS,
+            role,
+            min_decoded: MIN_NVENC_SEGMENTS_BYTES,
+            max_decoded: max_bytes,
+            require_word_aligned: true,
+            require_uncompressed: false,
+        },
+    }
+}
+
+fn nvdec_ls_record_spec(kind: Gp104NvdecLsRecordKind, max_bytes: u32) -> VideoRecordSpec<'static> {
+    match kind {
+        Gp104NvdecLsRecordKind::Image => VideoRecordSpec {
+            allowed_descriptors: &NVDEC_LS_IMAGE_DESCS,
+            role: Role::Primary,
+            min_decoded: 1,
+            max_decoded: max_bytes.min(GP104_NVDEC_LS_IMAGE_BYTES),
+            require_word_aligned: false,
+            require_uncompressed: false,
+        },
+        Gp104NvdecLsRecordKind::Layout => VideoRecordSpec {
+            allowed_descriptors: &NVDEC_LS_LAYOUT_DESCS,
+            role: Role::Metadata,
+            min_decoded: MIN_NVDEC_LS_LAYOUT_BYTES,
+            max_decoded: max_bytes.min(GP104_NVDEC_LS_LAYOUT_BYTES),
+            require_word_aligned: true,
+            require_uncompressed: false,
+        },
+        Gp104NvdecLsRecordKind::Signature => VideoRecordSpec {
+            allowed_descriptors: &NVDEC_LS_SIG_DESCS,
+            role: Role::Metadata,
+            min_decoded: GP104_NVDEC_LS_SIG_BYTES,
+            max_decoded: max_bytes.min(GP104_NVDEC_LS_SIG_BYTES),
+            require_word_aligned: true,
+            require_uncompressed: true,
+        },
+    }
+}
+
+fn validate_video_record(rec: &Record<'_>, spec: VideoRecordSpec<'_>) -> Result<u32, NvStatus> {
+    if !spec.allowed_descriptors.contains(&rec.descriptor) || rec.bundle != 0 || rec.tag != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if spec.require_uncompressed && (rec.header.flags & 1) != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let decoded = rec.header.decoded_size;
-    if decoded < min_decoded || decoded > max_decoded || rec.stored.is_empty() {
+    if decoded < spec.min_decoded || decoded > spec.max_decoded || rec.stored.is_empty() {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    if require_word_aligned && (decoded & 3) != 0 {
+    if spec.require_word_aligned && (decoded & 3) != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     if (rec.header.flags & 1) == 0 && rec.stored.len() != decoded as usize {
@@ -296,6 +380,30 @@ fn map_firmware_error(err: firmware::Error) -> NvStatus {
     }
 }
 
+fn unpack_video_record(record: Record<'_>, spec: VideoRecordSpec<'_>) -> Result<Firmware, NvStatus> {
+    let expected_len = validate_video_record(&record, spec)?;
+    let max_alloc = record
+        .header
+        .allocation_size(spec.role)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .filter(|n| n.get() <= spec.max_decoded as usize)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let limits = firmware_unpack::Limits {
+        max_output: spec.max_decoded as usize,
+        max_blocks: VIDEO_UNPACK_MAX_BLOCKS,
+        max_symbols: VIDEO_UNPACK_MAX_SYMBOLS,
+    };
+    let mut unpacked = Firmware::unpack(record.header, spec.role, record.stored, limits, max_alloc)
+        .map_err(|failure| map_firmware_error(failure.error))?;
+    let len_ok = unpacked.bytes().map(<[u8]>::len) == Some(expected_len as usize);
+    if !len_ok {
+        let _ = unpacked.close();
+        return Err(INVALID_STATE);
+    }
+    Ok(unpacked)
+}
+
 /// Unpacks a validated GP104 `OBJMSENC` firmware record (`0x114_aca0` primary image or
 /// `0x114_add8` segment metadata) via [`Firmware::unpack`], supporting both raw-DEFLATE
 /// compressed records (`flags & 1 != 0`, including trailing gzip CRC32/ISIZE bytes as seen
@@ -313,37 +421,29 @@ pub fn unpack_nvenc_record(
     role: Role,
     max_bytes: u32,
 ) -> Result<Firmware, NvStatus> {
-    let (expected_desc, min_decoded, require_word_aligned) = match role {
-        Role::Primary => (GP104_NVENC_IMAGE_DESC, 1, false),
-        Role::Metadata => (GP104_NVENC_SEGMENTS_DESC, MIN_NVENC_SEGMENTS_BYTES, true),
-    };
-    let expected_len = validate_nvenc_record(
-        &record,
-        expected_desc,
-        min_decoded,
-        max_bytes,
-        require_word_aligned,
-    )?;
-    let max_alloc = record
-        .header
-        .allocation_size(role)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .filter(|n| n.get() <= max_bytes as usize)
-        .ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let limits = firmware_unpack::Limits {
-        max_output: max_bytes as usize,
-        max_blocks: NVENC_UNPACK_MAX_BLOCKS,
-        max_symbols: NVENC_UNPACK_MAX_SYMBOLS,
-    };
-    let mut unpacked = Firmware::unpack(record.header, role, record.stored, limits, max_alloc)
-        .map_err(|failure| map_firmware_error(failure.error))?;
-    let len_ok = unpacked.bytes().map(<[u8]>::len) == Some(expected_len as usize);
-    if !len_ok {
-        let _ = unpacked.close();
-        return Err(INVALID_STATE);
-    }
-    Ok(unpacked)
+    unpack_video_record(record, nvenc_record_spec(role, max_bytes))
+}
+
+/// Unpacks a validated GP104 WPR1 NVDEC LS firmware record from
+/// [`crate::gp104_video_fw::Gp104NvdecLsRecords`] via [`Firmware::unpack`]:
+/// - [`Gp104NvdecLsRecordKind::Image`]: `0x114_7148` (alt) or `0x114_7160` (primary),
+///   compressed or uncompressed, `decoded_size` in `1..=min(max_bytes, GP104_NVDEC_LS_IMAGE_BYTES)`
+///   (`230_144` B), with `min(max_bytes, GP104_NVDEC_LS_IMAGE_BYTES)` also capping the
+///   256-byte-rounded [`Role::Primary`] allocation size.
+/// - [`Gp104NvdecLsRecordKind::Layout`]: `0x114_7118` (alt) or `0x114_7130` (primary),
+///   compressed or uncompressed, word-aligned `4..=min(max_bytes, GP104_NVDEC_LS_LAYOUT_BYTES)`
+///   (`364` B).
+/// - [`Gp104NvdecLsRecordKind::Signature`]: `0x114_75e0`, uncompressed (`flags & 1 == 0`),
+///   exact `192` B (`max_bytes` must be `>= 192`).
+///
+/// Allocates both workspace and output on the kernel heap (zero MMIO). Matches
+/// [`unpack_nvenc_record`] cleanup semantics on unrecoverable `kvfree` failure (`INVALID_STATE`).
+pub fn unpack_nvdec_ls_record(
+    record: Record<'_>,
+    kind: Gp104NvdecLsRecordKind,
+    max_bytes: u32,
+) -> Result<Firmware, NvStatus> {
+    unpack_video_record(record, nvdec_ls_record_spec(kind, max_bytes))
 }
 
 /// Validates `fw.nvenc.image` bounds, unpacks `fw.nvenc.segments` (`0x114_add8`, compressed
@@ -355,12 +455,9 @@ pub fn unpack_nvenc_record(
 /// out-of-bounds records. Returns `(segments, image_bytes)` and surfaces `close()` errors as
 /// `INVALID_STATE`. Performs zero MMIO.
 pub fn decode_nvenc_segments(fw: &Gp104VideoFirmware<'_>) -> Result<(ImageSegments, u32), NvStatus> {
-    let image_bytes = validate_nvenc_record(
+    let image_bytes = validate_video_record(
         &fw.nvenc.image,
-        GP104_NVENC_IMAGE_DESC,
-        1,
-        GP104_NVENC_IMAGE_BYTES,
-        false,
+        nvenc_record_spec(Role::Primary, GP104_NVENC_IMAGE_BYTES),
     )?;
     let mut unpacked = unpack_nvenc_record(
         fw.nvenc.segments,
@@ -421,8 +518,8 @@ mod tests {
         firmware_pack::{Gp104NvdecHsBundle, Gp104Nvenc},
         firmware_unpack::Header,
         gp104_nvenc::{GP104_NVENC_ALLOC_PARAM_BYTES, GP104_NVENC_CLASS, GP104_NVENC_FUSE_REG},
-        nvdec_hs_run::{HWCFG1, PMC_ENABLE},
-        video_falcon::FALCON_SCTL_LSMODE,
+        nvdec_hs_run::{DMACTL, HWCFG1, PMC_ENABLE},
+        video_falcon::{FALCON_IRQMCLR, FALCON_SCTL_LSMODE},
     };
     use core::cell::{Cell, RefCell};
     use nv_rs_core::le;
@@ -437,6 +534,8 @@ mod tests {
         writes: Vec<(u32, u32)>,
         reads: Vec<u32>,
         busy_dmatrf_once: bool,
+        always_busy_scrub: Option<u32>,
+        sticky_pmc_mask: u32,
     }
 
     impl MockRegs {
@@ -460,19 +559,24 @@ mod tests {
                 self.busy_dmatrf_once = false;
                 return Ok(0x1); // FULL set, IDLE clear -> exercises ResetIo::timeout_check
             }
+            if let Some(base) = self.always_busy_scrub
+                && offset == base + DMACTL
+            {
+                return Ok(0x06); // persistent scrub-busy bits -> exercises runtime timeout cleanup
+            }
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes.push((offset, value));
-            self.regs.insert(
-                offset,
-                if matches!(offset, 0x1c_8118 | 0x1c_c118) {
-                    value | 2
-                } else {
-                    value
-                },
-            );
+            let stored = if offset == PMC_ENABLE {
+                value | self.sticky_pmc_mask
+            } else if matches!(offset, 0x1c_8118 | 0x1c_c118) {
+                value | 2
+            } else {
+                value
+            };
+            self.regs.insert(offset, stored);
             Ok(())
         }
     }
@@ -754,6 +858,99 @@ mod tests {
     }
 
     #[test]
+    fn unpack_nvdec_ls_record_accepts_alt_and_primary_pairs_and_uncompressed_sig() {
+        let img_raw = vec![0x3cu8; 256];
+        let mut img_deflate = stored_deflate(&img_raw);
+        img_deflate.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x00, 0x01, 0x00, 0x00]);
+        let lay_raw = vec![0xa5u8; GP104_NVDEC_LS_LAYOUT_BYTES as usize];
+        let mut lay_deflate = stored_deflate(&lay_raw);
+        lay_deflate.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x6c, 0x01, 0x00, 0x00]);
+        let sig_raw = vec![0x7eu8; GP104_NVDEC_LS_SIG_BYTES as usize];
+
+        for (img_desc, lay_desc) in [
+            (GP104_NVDEC_LS_ALT_IMAGE, GP104_NVDEC_LS_ALT_LAYOUT),
+            (GP104_NVDEC_LS_PRIMARY_IMAGE, GP104_NVDEC_LS_PRIMARY_LAYOUT),
+        ] {
+            let ls = Gp104NvdecLsRecords {
+                image: make_record(img_desc, img_raw.len() as u32, 0x0b, &img_deflate),
+                layout: make_record(lay_desc, GP104_NVDEC_LS_LAYOUT_BYTES, 0x0b, &lay_deflate),
+                signature: make_record(GP104_NVDEC_LS_SIGNATURE, GP104_NVDEC_LS_SIG_BYTES, 0x02, &sig_raw),
+            };
+            // Generous caller bound is safely capped at each stock descriptor ceiling.
+            let mut img = unpack_nvdec_ls_record(ls.image, Gp104NvdecLsRecordKind::Image, GP104_NVDEC_LS_IMAGE_BYTES + 1024).unwrap();
+            assert_eq!(img.bytes(), Some(&img_raw[..]));
+            img.close().unwrap();
+
+            let mut lay = unpack_nvdec_ls_record(ls.layout, Gp104NvdecLsRecordKind::Layout, GP104_NVDEC_LS_LAYOUT_BYTES + 64).unwrap();
+            assert_eq!(lay.bytes(), Some(&lay_raw[..]));
+            lay.close().unwrap();
+
+            let mut sig = unpack_nvdec_ls_record(ls.signature, Gp104NvdecLsRecordKind::Signature, GP104_NVDEC_LS_SIG_BYTES + 64).unwrap();
+            assert_eq!(sig.bytes(), Some(&sig_raw[..]));
+            sig.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn unpack_nvdec_ls_record_rejects_invalid_metadata_sizes_and_payloads() {
+        let img_raw = vec![0x11u8; 256];
+        let img_deflate = stored_deflate(&img_raw);
+        let lay_raw = vec![0x22u8; 16];
+        let lay_deflate = stored_deflate(&lay_raw);
+        let sig_raw = vec![0x33u8; GP104_NVDEC_LS_SIG_BYTES as usize];
+        let sig_deflate = stored_deflate(&sig_raw);
+
+        // Wrong descriptor for each kind (including cross-kind descriptors).
+        for (kind, rec, max) in [
+            (Gp104NvdecLsRecordKind::Image, make_record(GP104_NVDEC_LS_ALT_LAYOUT, 256, 0x0b, &img_deflate), GP104_NVDEC_LS_IMAGE_BYTES),
+            (Gp104NvdecLsRecordKind::Layout, make_record(GP104_NVDEC_LS_PRIMARY_IMAGE, 16, 0x0b, &lay_deflate), GP104_NVDEC_LS_LAYOUT_BYTES),
+            (Gp104NvdecLsRecordKind::Signature, make_record(GP104_NVDEC_LS_ALT_IMAGE, GP104_NVDEC_LS_SIG_BYTES, 0x02, &sig_raw), GP104_NVDEC_LS_SIG_BYTES),
+            (Gp104NvdecLsRecordKind::Image, make_record(GP104_NVENC_IMAGE_DESC, 256, 0x0b, &img_deflate), GP104_NVDEC_LS_IMAGE_BYTES),
+        ] {
+            assert_eq!(unpack_nvdec_ls_record(rec, kind, max).err(), Some(NvStatus::INVALID_ARGUMENT));
+        }
+
+        // Non-zero bundle or tag and empty stored slice.
+        let mut bad_bundle = make_record(GP104_NVDEC_LS_ALT_IMAGE, 256, 0x0b, &img_deflate);
+        bad_bundle.bundle = 0x114_6f18;
+        let mut bad_tag = make_record(GP104_NVDEC_LS_ALT_LAYOUT, 16, 0x0b, &lay_deflate);
+        bad_tag.tag = 0x23;
+        assert_eq!(unpack_nvdec_ls_record(bad_bundle, Gp104NvdecLsRecordKind::Image, GP104_NVDEC_LS_IMAGE_BYTES).err(), Some(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(unpack_nvdec_ls_record(bad_tag, Gp104NvdecLsRecordKind::Layout, GP104_NVDEC_LS_LAYOUT_BYTES).err(), Some(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(unpack_nvdec_ls_record(make_record(GP104_NVDEC_LS_PRIMARY_IMAGE, 256, 0x0b, &[]), Gp104NvdecLsRecordKind::Image, GP104_NVDEC_LS_IMAGE_BYTES).err(), Some(NvStatus::INVALID_ARGUMENT));
+
+        // Signature must be uncompressed and exactly 192 B with max_bytes >= 192.
+        let sig_short = vec![0x33u8; 188];
+        let sig_long = vec![0x33u8; 196];
+        for (rec, max) in [
+            (make_record(GP104_NVDEC_LS_SIGNATURE, GP104_NVDEC_LS_SIG_BYTES, 0x0b, &sig_deflate), GP104_NVDEC_LS_SIG_BYTES),
+            (make_record(GP104_NVDEC_LS_SIGNATURE, 188, 0x02, &sig_short), GP104_NVDEC_LS_SIG_BYTES),
+            (make_record(GP104_NVDEC_LS_SIGNATURE, 196, 0x02, &sig_long), GP104_NVDEC_LS_SIG_BYTES + 4),
+            (make_record(GP104_NVDEC_LS_SIGNATURE, GP104_NVDEC_LS_SIG_BYTES, 0x02, &sig_raw[..188]), GP104_NVDEC_LS_SIG_BYTES),
+            (make_record(GP104_NVDEC_LS_SIGNATURE, GP104_NVDEC_LS_SIG_BYTES, 0x02, &sig_raw), 188),
+        ] {
+            assert_eq!(unpack_nvdec_ls_record(rec, Gp104NvdecLsRecordKind::Signature, max).err(), Some(NvStatus::INVALID_ARGUMENT));
+        }
+
+        // Oversized, misaligned, zero, corrupt deflate, and wrong uncompressed lengths.
+        let img_oversized = vec![0u8; (GP104_NVDEC_LS_IMAGE_BYTES + 1) as usize];
+        let lay_misaligned = vec![0u8; 18];
+        let lay_oversized = vec![0u8; (GP104_NVDEC_LS_LAYOUT_BYTES + 4) as usize];
+        assert_eq!(unpack_nvdec_ls_record(make_record(GP104_NVDEC_LS_ALT_IMAGE, GP104_NVDEC_LS_IMAGE_BYTES + 1, 0x02, &img_oversized), Gp104NvdecLsRecordKind::Image, GP104_NVDEC_LS_IMAGE_BYTES + 1).err(), Some(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(unpack_nvdec_ls_record(make_record(GP104_NVDEC_LS_ALT_IMAGE, 100, 0x02, &img_raw[..100]), Gp104NvdecLsRecordKind::Image, 100).err(), Some(NvStatus::INVALID_ARGUMENT));
+        for rec in [
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, 0, 0x02, &lay_raw),
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, 18, 0x02, &lay_misaligned),
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, GP104_NVDEC_LS_LAYOUT_BYTES + 4, 0x02, &lay_oversized),
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, 16, 0x02, &lay_raw[..12]),
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, 16, 0x0b, &[0xff, 0xff]),
+            make_record(GP104_NVDEC_LS_PRIMARY_LAYOUT, 20, 0x0b, &lay_deflate),
+        ] {
+            assert_eq!(unpack_nvdec_ls_record(rec, Gp104NvdecLsRecordKind::Layout, GP104_NVDEC_LS_LAYOUT_BYTES + 4).err(), Some(NvStatus::INVALID_ARGUMENT));
+        }
+    }
+
+    #[test]
     fn build_nvenc_slot_config_assigns_reset_bits_and_rejects_invalid_args() {
         let seg = ImageSegments::parse(&valid_segments_bytes(16, 1024), 1024).unwrap();
         let suppressed = [0x9999u32];
@@ -834,5 +1031,79 @@ mod tests {
             (Some(&0), Some(&0), Some(&0))
         );
         assert_eq!(io.regs().regs.get(&PMC_ENABLE).copied().unwrap_or(0) & ((1 << 18) | (1 << 19)), 0);
+    }
+
+    #[test]
+    fn runtime_state_load_scrub_timeout_rolls_back_and_retains_sticky_cleanup() {
+        let seg = ImageSegments::parse(&valid_segments_bytes(16, 1024), 1024).unwrap();
+        let slot0 = build_nvenc_slot_config(0, 0x1340_00a1, false, 0x10_0000, &seg, 0, 3, &[]).unwrap();
+        let cfg = Gp104VideoLoadConfig {
+            enable_nvdec: true,
+            nvdec_ls_mode: true,
+            nvdec_scrubbing: false,
+            cg_inputs: ClockGatingInputs { gpu_22c8: None, gpu_6d41: false },
+            nvenc: [Some(slot0), None],
+        };
+        let classes = [(GP104_NVENC_CLASS, 0xe97b_6c00)];
+
+        // Persistent busy DMACTL with advancing clock times out with 0x65 and rolls back cleanly.
+        let mut regs = MockRegs::gp104(0);
+        regs.always_busy_scrub = Some(0x1c_8000);
+        let now = Cell::new(0u64);
+        let mut io = Gp104VideoIo::new(
+            &mut regs,
+            |_| {},
+            || {
+                let next = now.get() + 250_000;
+                now.set(next);
+                next
+            },
+            1_000,
+            default_feature_words(),
+        );
+        let mut rt: Gp104VideoRuntime<Vec<u32>> = Gp104VideoRuntime::new();
+        assert_eq!(
+            rt.state_load(&mut io, cfg, classes.into_iter(), |_, n| Some(vec![0; n])).err(),
+            Some(falcon::TIMEOUT)
+        );
+        assert!(!rt.is_loaded() && !rt.needs_cleanup() && rt.presence().is_none());
+        assert_eq!(io.regs().regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 18), 0);
+        assert_eq!(io.regs().regs.get(&0x8_5320), Some(&0));
+        assert_eq!(io.regs().reads.iter().filter(|&&r| r == 0x1c_8000 + DMACTL).count(), 5);
+        assert!(io.regs().writes.iter().any(|&(r, v)| r == 0x1c_8000 + FALCON_IRQMCLR && v == u32::MAX));
+        assert_eq!(io.timeout_check(0), Ok(falcon::TIMEOUT));
+
+        // Same persistent busy condition with sticky PMC_ENABLE keeps needs_cleanup() latched until retry succeeds.
+        let mut sticky_regs = MockRegs::gp104(0);
+        sticky_regs.always_busy_scrub = Some(0x1c_8000);
+        sticky_regs.sticky_pmc_mask = 1 << 18;
+        let sticky_now = Cell::new(0u64);
+        let mut sticky_io = Gp104VideoIo::new(
+            &mut sticky_regs,
+            |_| {},
+            || {
+                let next = sticky_now.get() + 250_000;
+                sticky_now.set(next);
+                next
+            },
+            1_000,
+            default_feature_words(),
+        );
+        assert_eq!(
+            rt.state_load(&mut sticky_io, cfg, classes.into_iter(), |_, n| Some(vec![0; n])).err(),
+            Some(INVALID_STATE)
+        );
+        assert!(!rt.is_loaded() && rt.needs_cleanup());
+        assert!(rt.nvenc(0).is_some_and(|e| e.needs_cleanup()) && !rt.nvdec_cg_loaded());
+        assert_eq!(sticky_io.regs().reads.iter().filter(|&&r| r == 0x1c_8000 + DMACTL).count(), 5);
+        assert!(sticky_io.regs().writes.iter().any(|&(r, v)| r == 0x1c_8000 + FALCON_IRQMCLR && v == u32::MAX));
+        assert_eq!(sticky_io.timeout_check(0), Ok(falcon::TIMEOUT));
+        assert_eq!(sticky_io.regs().regs.get(&0x8_5320), Some(&0));
+        assert_eq!(sticky_io.regs().regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 18), 1 << 18);
+
+        sticky_io.regs_mut().sticky_pmc_mask = 0;
+        rt.state_unload(&mut sticky_io, [Some(18), None], |_| Ok(())).unwrap();
+        assert!(!rt.needs_cleanup() && rt.presence().is_none());
+        assert_eq!(sticky_io.regs().regs.get(&PMC_ENABLE).copied().unwrap_or(0) & (1 << 18), 0);
     }
 }
