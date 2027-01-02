@@ -7932,6 +7932,28 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   `Stock divergence SD-5581`).
 - **Status:** open.
 
+## Live engine PMGR and thermal controls
+
+### SD-5613: live `0x2080_2609` fan-mode query writes `0` to `u32@0` (`fan_1d8_val`)
+
+- **Stock:** 580.178.04 `_nv058570rm` (`0x94e740`, 8 B) writes `fan_1d8_val` to `u32@0` and the fan mode byte to `u8@4` (leaving `params[5..8]` untouched) when a fan object is present. When no fan object exists (`GPU + 0x22e8 == 0`), it returns `NOT_SUPPORTED` (`0x56`) and leaves all 8 bytes untouched (`tools/check_gpu_thermal_power_binary.py:523-530`, `tools/mock_gv100_diff.py:1517`).
+- **nvdriver:** `LiveEnginePool::handle_pmu_mig_control` returns `NvStatus::OK` for any request with `params.len() >= 8`, writing `0` to `u32@0` and `eng.pmu_get_fan_mode()` to `params[4]` (mode `2` on the default `FanPolicyState::passive_board()`, matching `ctrl_ext3.rs` and `tools/mock_gv100_diff.py:2629`) because `FanPolicyState` does not track `fan_1d8_val`.
+- **Why:** `FanPolicyState` currently tracks only the fan mode (`active`/`passive`), not the board-specific `fan_1d8_val` word.
+- **Stock's likely reason:** Guess: stock caches `fan_1d8_val` in its thermal/fan state object during board initialization.
+- **Suspect it when:** a caller issuing `0x2080_2609` on a board where stock holds a nonzero `fan_1d8_val` reads `0` at `u32@0`, or a caller on a board without a fan object receives `OK` (with mode `2` on the default passive board) instead of `0x56` with all 8 bytes untouched (the physical V100 path is unconfirmed — verify whether stock has a fan object on V100 before changing the returned status).
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::handle_pmu_mig_control`, comment `stock divergence SD-5613`).
+- **Status:** open.
+
+### SD-5613b: live `0x2080_2621` power-policy `SET_CONTROL` falls through returning `NOT_SUPPORTED` (`0x56`)
+
+- **Stock:** 580.178.04 `_nv058606rm` (`0x9ca2b0`, 56 B / `0x38`) applies the power policy control request and sends the PMU RPC when power policy is enabled (`pmgr+0x152 == 0`).
+- **nvdriver:** `LiveEnginePool::handle_pmu_mig_control` intentionally leaves `0x2080_2621` unintercepted (`None`), so it falls through via `rmapi_node.rs` -> `gpu.rs` -> `ctrl_ext6.rs` and returns `status::NOT_SUPPORTED` (`0x56`) without mutating `power_policy` or `last_pmu_rpc`.
+- **Why:** the live engine has no path that sends the PMU RPC or enforces the power cap; returning `OK` without enforcing the cap would mislead callers.
+- **Stock's likely reason:** Guess: stock wires `_nv058606rm` directly into the live PMU RPC queue and power-policy enforcement loop.
+- **Suspect it when:** a live `0x2080_2621` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_SET_CONTROL`) call returns `0x56` (`NOT_SUPPORTED`) instead of applying the request.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::handle_pmu_mig_control`, comment `stock divergence SD-5613b`).
+- **Status:** open.
+
 ## WPR segment table preflight
 ### SD-3844: GP107/GP102 NVDEC WPR composition rejects 32-bit segment-sum wrap-around and out-of-image offsets
 - **Stock:** 580.178.04 `_nv043182rm` accumulates NVDEC segment table (`Falcon +0x3d8`) ucode and data sizes using wrapping
