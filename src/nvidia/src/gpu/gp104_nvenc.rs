@@ -13,13 +13,16 @@
 //! - `_nv046407rm` (`+0x1e8`) -> `_nv028543rm`: `(IRQSTAT & IRQMASK) != 0`.
 //! - `_nv046354rm`: class `0xc2b7` (`NVC2B7_VIDEO_ENCODER`), 12-byte alloc params (`instance` at `+8`).
 //! - `_nv046443rm` (`+0x290`) & `_nv046446rm` (`+0x298`): StateLoad/StateUnload with fail-closed rollback.
-use super::bar0_poll::{is_masked_pending, is_pri_fault_word, poll_register};
+use super::bar0_poll::{is_masked_pending, is_pri_fault_word, read32_checked};
 use super::clock_gating::{
     self, ChipTable, Inputs as ClockGatingInputs, Services as ClockGatingServices,
 };
 use super::nvdec_hs_run as falcon;
 use super::registers::RegisterIo;
-use super::video_falcon::{service_host_interrupt, FalconInterruptOutcome, FALCON_IDLESTATE};
+use super::video_falcon::{
+    service_host_interrupt, set_interface_enable, wait_for_halt as falcon_wait_for_halt,
+    wait_idle as falcon_wait_idle, write_interface_enable, FalconInterruptOutcome,
+};
 use crate::le;
 use crate::rmapi::status::{
     INSUFFICIENT_RESOURCES, INVALID_ARGUMENT, INVALID_CLASS, INVALID_STATE, NOT_SUPPORTED,
@@ -74,14 +77,6 @@ pub struct NvencInterruptOutcome {
 pub struct NvencInterruptError {
     pub status: NvStatus,
     pub partial: NvencInterruptOutcome,
-}
-
-fn read32_checked<S: RegisterIo>(io: &mut S, register: u32) -> Result<u32, NvStatus> {
-    let word = io.read32(register)?;
-    if is_pri_fault_word(word) {
-        return Err(INVALID_STATE);
-    }
-    Ok(word)
 }
 
 fn validate_dma_bounds(
@@ -475,7 +470,7 @@ impl EngineRegisters {
         // IRQ clear and PMC clear still run so the engine is reset.
         let itfen = io.read32(self.falcon + falcon::ITFEN)?;
         if !is_pri_fault_word(itfen) {
-            self.write_interface_enable(io, itfen, false)?;
+            write_interface_enable(io, self.falcon, itfen, false)?;
         }
         io.delay_us(1);
         io.write32(self.falcon + falcon::IRQMCLR, u32::MAX)?;
@@ -562,24 +557,7 @@ impl EngineRegisters {
 
     /// `_nv028539rm` on the GP104 engine with `Falcon+0x3a6` set.
     pub fn interface_enable<S: RegisterIo>(self, io: &mut S, enable: bool) -> Result<(), NvStatus> {
-        let old = read32_checked(io, self.falcon + falcon::ITFEN)?;
-        self.write_interface_enable(io, old, enable)
-    }
-
-    /// Writes `ITFEN` computed from an `old` value the caller already read, skipping the
-    /// write when the value would not change.
-    fn write_interface_enable<S: RegisterIo>(
-        self,
-        io: &mut S,
-        old: u32,
-        enable: bool,
-    ) -> Result<(), NvStatus> {
-        let address = self.falcon + falcon::ITFEN;
-        let value = if enable { old | 3 } else { old & !3 };
-        if value != old {
-            io.write32(address, value)?;
-        }
-        Ok(())
+        set_interface_enable(io, self.falcon, enable).map(|_| ())
     }
 
     /// `_nv046407rm` (`OBJMSENC+0x1e8`) -> `_nv028543rm`: returns `(IRQSTAT & IRQMASK) != 0`.
@@ -635,14 +613,7 @@ impl EngineRegisters {
         delay_us: u32,
         delay: D,
     ) -> Result<u32, NvStatus> {
-        poll_register(
-            io,
-            self.falcon + FALCON_IDLESTATE,
-            max_polls,
-            delay_us,
-            delay,
-            |w| w == 0,
-        )
+        falcon_wait_idle(io, self.falcon, max_polls, delay_us, delay)
     }
 
     /// Polls `FALCON_CPUCTL` (`base + 0x100`) until `HALTED` (bit 4) sets (`_nv028782rm`).
@@ -653,14 +624,7 @@ impl EngineRegisters {
         delay_us: u32,
         delay: D,
     ) -> Result<u32, NvStatus> {
-        poll_register(
-            io,
-            self.falcon + falcon::CPUCTL,
-            max_polls,
-            delay_us,
-            delay,
-            |w| (w & falcon::CPUCTL_HALTED) != 0,
-        )
+        falcon_wait_for_halt(io, self.falcon, max_polls, delay_us, delay)
     }
 }
 
