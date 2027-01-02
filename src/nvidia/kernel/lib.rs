@@ -19,6 +19,8 @@ mod device_software;
 mod devinit_bringup;
 #[allow(dead_code)]
 mod gp104_bar1_dynamic;
+#[allow(dead_code)]
+mod gp104_ce_io;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
 #[cfg(not(nv_rs_edu_guest))]

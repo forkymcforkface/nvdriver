@@ -7910,6 +7910,29 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Code:** `src/nvidia/src/gpu/gp104_ce.rs` (`program_pce2lce_and_grce_config`, comment `stock divergence SD-5610`).
 - **Status:** open.
 
+## GP104 copy-engine kernel bridge
+
+### SD-5649: `Gp104CeIo::set_ce_pmc_enable` fails closed on `reset_bit >= 32` and unmapped CE reset bits
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` GP104 `_nv043618rm` (`0x7ae930..0x7aed21`) calls
+  `FIFO+0x1b8(8, mc_engine_id, 6, &reset_bit)` (`0x7aea80..0x7aeab0`). On non-zero status it logs
+  `(0xe3598f4, 0x1731000, mc_engine_id)` and skips that engine (`0x7aed08..0x7aed1c`). On success it
+  masks `reset_bit` with `0x1f` (`and $0x1f, %esi` at `0x7aeac8`), silently wrapping any value
+  `>= 32` into bits `0..=31`.
+- **nvdriver:** `Gp104CeIo::set_ce_pmc_enable` returns `NvStatus::NOT_SUPPORTED` when
+  `ce_reset_bit` returns `Ok(None)`, propagates `Err(e)` from `ce_reset_bit`, and returns
+  `NvStatus::INVALID_ARGUMENT` when `reset_bit >= 32`, without reading or writing `NV_PMC_ENABLE`
+  (`0x200`) or issuing the `2 us` settle delay.
+- **Why:** fail-closed hardening — wrapping a `reset_bit >= 32` via `& 0x1f` would toggle an
+  unrelated engine's `NV_PMC_ENABLE` bit, and silently skipping a missing/failing lookup would leave
+  the requested CE in its prior reset state while reporting success.
+- **Stock's likely reason:** Guess: stock assumes `FIFO+0x1b8` only ever yields valid 5-bit
+  `NV_PMC_ENABLE` indices for present engines and continues scanning multi-engine lists on error.
+- **Suspect it when:** a GP104 CE enable/disable fails with `NOT_SUPPORTED` or `INVALID_ARGUMENT`
+  while stock skips the engine or masks `reset_bit & 0x1f`.
+- **Code:** `src/nvidia/kernel/gp104_ce_io.rs` (`Gp104CeIo::set_ce_pmc_enable`, comment `stock divergence SD-5649`).
+- **Status:** intentional hardening.
+
 ## Voltage equations (VFE) of Pascal and Volta
 
 ### SD-5563: the VFE evaluator refuses some inputs that stock's PMU program calculates
